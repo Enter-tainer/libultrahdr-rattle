@@ -1,0 +1,115 @@
+-- Proofs and concrete vectors for decoder metadata buffer selection and
+-- precedence (specs/MetaSel.antt, src/metasel.rt): XMP namespace prefix gate,
+-- ISO-over-XMP precedence, no XMP fallback on a failing ISO payload, and
+-- standard-branch XMP parsing after stripping the packet prefix.
+
+from RattleGenerated.Prelude use ThisTarget
+mod MetaSel ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from std.Option use Option, some, none
+from std.Bool use cond, not
+from Rattle.uhdr.specs.MetaSel use
+    metaFromBuffersSpec, metaSelHas, xmpXmlOf, xmpPacketOk, kXmpPrefix
+from Rattle.uhdr.specs.Container use
+    kXmpNamespace, kIsoNamespace, kXmpNameSpaceLen, kIsoNameSpaceLen
+from Rattle.uhdr.specs.Meta use MetaReal, metaRealOf
+from Rattle.uhdr.specs.Xmp use
+    XmpAttrs, xmpStdOk, xmpStdResult, xmpStdMeta,
+    kHdrgmVersion, kHdrgmGainMapMax, kHdrgmHdrCapacityMax
+from Rattle.uhdr.specs.XmpSem use xmpAttrsOfXml
+from Rattle.uhdr.specs.XmpParse use attrFloat, attrBool
+from Rattle.uhdr.crate.proofs.Vectors use
+    threeEqualBytes, threeEqual, threeMixedBytes, threeMixed,
+    threeEqual_checked, threeMixed_unchecked
+from Rattle.uhdr.crate.proofs.IsoMeta use isoThreePayload, isoDecode_three
+
+-- ── XMP packet prefix (jpegrutils.cpp:659-685) ───────────────────────────────
+
+-- Minimal standard-branch XML snippet: Version, GainMapMax, HDRCapacityMax.
+abbrev pub xmpStdXml : List ℕ
+xmpStdXml =
+    [ 60 ]
+  ++ kHdrgmVersion ++ [ 61, 34, 49, 46, 48, 34, 32 ]
+  ++ kHdrgmGainMapMax ++ [ 61, 34, 50, 46, 48, 34, 32 ]
+  ++ kHdrgmHdrCapacityMax ++ [ 61, 34, 49, 46, 48, 34, 32 ]
+  ++ [ 47, 62 ]
+
+abbrev pub xmpStdPayload : List ℕ
+xmpStdPayload = kXmpNamespace ++ xmpStdXml
+
+pub xmpPacketOk_full : xmpPacketOk xmpStdPayload ≡ true
+xmpPacketOk_full = refl
+
+pub xmpXmlOf_full : xmpXmlOf xmpStdPayload ≡ some xmpStdXml
+xmpXmlOf_full = refl
+
+-- Empty and too-short payloads are rejected.
+pub xmpPacketOk_empty : xmpPacketOk [] ≡ false
+xmpPacketOk_empty = refl
+
+pub xmpPacketOk_short : xmpPacketOk (kXmpNamespace) ≡ false
+xmpPacketOk_short = refl
+
+-- 29 bytes: namespace without XML still shorter than the 30-byte gate.
+pub xmpXmlOf_short : xmpXmlOf (kXmpNamespace) ≡ none
+xmpXmlOf_short = refl
+
+-- Wrong namespace prefix (ISO namespace bytes instead of XMP): rejected.
+abbrev pub xmpBadPrefix : List ℕ
+xmpBadPrefix = kIsoNamespace ++ xmpStdXml
+
+pub xmpPacketOk_badPrefix : xmpPacketOk xmpBadPrefix ≡ false
+xmpPacketOk_badPrefix = refl
+
+pub xmpXmlOf_badPrefix : xmpXmlOf xmpBadPrefix ≡ none
+xmpXmlOf_badPrefix = refl
+
+-- ── ISO branch ───────────────────────────────────────────────────────────────
+
+pub metaFromBuffersSpec_iso :
+    metaFromBuffersSpec isoThreePayload [] ≡ some (metaRealOf threeEqual)
+metaFromBuffersSpec_iso = refl
+
+pub metaSelHas_iso : metaSelHas isoThreePayload [] ≡ true
+metaSelHas_iso = refl
+
+-- ── XMP standard branch ──────────────────────────────────────────────────────
+
+pub metaFromBuffersSpec_xmp :
+    metaFromBuffersSpec [] xmpStdPayload ≡ xmpStdResult (xmpAttrsOfXml xmpStdXml)
+metaFromBuffersSpec_xmp = refl
+
+pub metaFromBuffersSpec_xmp_none_prefix :
+    metaFromBuffersSpec [] xmpBadPrefix ≡ none
+metaFromBuffersSpec_xmp_none_prefix = refl
+
+pub metaFromBuffersSpec_xmp_none_short :
+    metaFromBuffersSpec [] (kXmpNamespace) ≡ none
+metaFromBuffersSpec_xmp_none_short = refl
+
+-- ── Precedence: ISO wins when both buffers are present ───────────────────────
+
+pub metaFromBuffersSpec_both_iso_wins :
+    metaFromBuffersSpec isoThreePayload xmpStdPayload ≡ some (metaRealOf threeEqual)
+metaFromBuffersSpec_both_iso_wins = refl
+
+-- Invalid ISO body is an error, NOT a fall back to valid XMP.
+abbrev pub badIsoBody : List ℕ
+badIsoBody = kIsoNamespace ++ [ 0, 0, 0, 0, 0 ]
+
+pub metaFromBuffersSpec_badIso_body :
+    metaFromBuffersSpec badIsoBody xmpStdPayload ≡ none
+metaFromBuffersSpec_badIso_body = refl
+
+-- ISO fraction stream that decodes but fails fracChecked: also no fallback.
+abbrev pub badIsoFrac : List ℕ
+badIsoFrac = kIsoNamespace ++ threeMixedBytes
+
+pub metaFromBuffersSpec_badIso_frac :
+    metaFromBuffersSpec badIsoFrac xmpStdPayload ≡ none
+metaFromBuffersSpec_badIso_frac = refl
+
+-- Both buffers empty: none.
+pub metaFromBuffersSpec_empty : metaFromBuffersSpec [] [] ≡ none
+metaFromBuffersSpec_empty = refl

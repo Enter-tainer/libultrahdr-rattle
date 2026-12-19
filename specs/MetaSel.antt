@@ -1,0 +1,59 @@
+-- Gain map metadata buffer selection and precedence
+-- (lib/src/jpegr.cpp:1569-1603; XMP prefix check lib/src/jpegrutils.cpp:659-685).
+-- ISO APP2 metadata wins whenever its buffer is non-empty; an ISO branch that
+-- fails to decode or fails fraction validity is an error and does NOT fall
+-- back to XMP.  Only an empty ISO buffer consults a non-empty XMP buffer,
+-- whose 30-byte prefix check requires the 28-byte XMP namespace and skips the
+-- NUL byte at offset 28; the XML packet starts at offset 29.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb, leb
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.Path use ◌≡◌
+from std.List use List, ◌++◌
+from native.List use length, take, drop
+from std.Option use Option, none, some
+from Rattle.uhdr.specs.Container use kXmpNamespace, kXmpNameSpaceLen
+from Rattle.uhdr.specs.Markerext use prefixAt
+from Rattle.uhdr.specs.Meta use MetaReal, metaRealOf
+from Rattle.uhdr.specs.IsoMeta use isoDecode
+from Rattle.uhdr.specs.FracValid use fracChecked
+from Rattle.uhdr.specs.Xmp use XmpAttrs, xmpStdResult
+from Rattle.uhdr.specs.XmpSem use xmpAttrsOfXml
+
+-- "http://ns.adobe.com/xap/1.0/" — the 28-byte namespace without its NUL.
+abbrev pub kXmpPrefix : List ℕ
+kXmpPrefix = take 28 kXmpNamespace
+
+-- getMetadataFromXMP prefix gate (jpegrutils.cpp:661-685): size >= 28 + 2,
+-- and the first 28 bytes equal the XMP namespace.
+abbrev pub xmpPacketOk : List ℕ → Bool
+xmpPacketOk b = leb 30 (length b) && prefixAt b 0 kXmpPrefix
+
+-- XML packet bytes after the 28-byte namespace and NUL (27+1 = 28 chars,
+-- C++ advances nameSpace.size()+1 = 28+1 = 29 wire bytes).
+abbrev pub xmpXmlOf : List ℕ → Option (List ℕ)
+xmpXmlOf b = cond (xmpPacketOk b) (some (drop 29 b)) none
+
+-- parseGainMapMetadata buffer selection: ISO first (no fallback), else XMP.
+abbrev pub metaFromBuffersSpec : (iso : List ℕ) → (xmp : List ℕ) → Option MetaReal
+metaFromBuffersSpec iso xmp =
+    cond (ltb 0 (length iso))
+      (elim (isoDecode iso) [
+        | some m ↦ cond (fracChecked m) (some (metaRealOf m)) none
+        | none ↦ none
+      ])
+      (cond (ltb 0 (length xmp))
+        (elim (xmpXmlOf xmp) [
+          | some xml ↦ xmpStdResult (xmpAttrsOfXml xml)
+          | none ↦ none
+        ])
+        none)
+
+-- Presence of the spec result as a Bool (contract shape helper).
+abbrev pub metaSelHas : (iso : List ℕ) → (xmp : List ℕ) → Bool
+metaSelHas iso xmp =
+    elim (metaFromBuffersSpec iso xmp) [
+      | some _ ↦ true
+      | none ↦ false
+    ]
