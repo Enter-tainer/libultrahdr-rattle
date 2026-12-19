@@ -1,0 +1,88 @@
+//! Encoder encode preflight aggregation and encode-plan decision.
+//!
+//! Combines the validation sequence that gates `uhdr_encode`
+//! (lib/src/ultrahdr_api.cpp:1538-1793) with the stored-state validation
+//! results from the setters (`rawAspectOk` and `validate_meta_real`):
+//!   1. raw payload format/size validation → UHDR_CODEC_INVALID_PARAM (3)
+//!   2. gain-map metadata descriptor validation (only when metadata present)
+//!      → its code (OK 0 or INVALID_PARAM 3)
+//!   3. effect gating (`enc_effect_gate`, 1557-1600) → INVALID_OPERATION (5)
+//!   4. codec dispatch/scenario (`enc_dispatch`, 1608-1790) → OK (0),
+//!      INVALID_OPERATION (5) for missing resources, UNSUPPORTED_FEATURE (6)
+//!      for HEIF/AVIF with API-2/3/4.
+//!
+//! Mirrors `encPreflightCode` / `encPreflightMeta` / `encCanEncode` /
+//! `encPlanMode` in `specs/ApiEnc.antt`.
+
+use crate::GainMapMetaReal;
+use crate::apivalid::validate_meta_real;
+use crate::state::{
+    api_mode_of_state, enc_dispatch, enc_effect_gate, EncStateC, API_NONE,
+};
+
+ghost {
+    from Rattle.uhdr.specs.ApiEnc use
+        encPreflightCode, encPreflightMeta, encCanEncode, encPlanMode
+};
+ghost {
+    from Rattle.uhdr.specs.State use encOfC
+};
+
+/// Aggregated encoder preflight; returns the first failing error code in
+/// source order (raw validation, metadata, effect gating, dispatch), or 0.
+#[total]
+pub fn enc_preflight(s: EncStateC, raw_ok: bool, meta_code: u32) -> u32
+    ensures { result ≡ encPreflightCode (encOfC s) raw_ok meta_code }
+{
+    if !raw_ok {
+        return 3;
+    }
+    if s.has_metadata && meta_code != 0 {
+        return meta_code;
+    }
+    let mode = api_mode_of_state(s);
+    let gate = enc_effect_gate(mode, s.effects);
+    if gate != 0 {
+        return gate;
+    }
+    enc_dispatch(s.output_fmt, mode)
+}
+
+/// Descriptor-taking preflight: runs `validate_meta_real` on the float
+/// metadata descriptor only when the encoder holds metadata, then aggregates.
+#[total]
+pub fn enc_preflight_descriptor(
+    s: EncStateC,
+    raw_ok: bool,
+    m: &GainMapMetaReal,
+) -> u32
+    ensures { result ≡ encPreflightMeta (encOfC s) raw_ok m.now }
+{
+    let meta_code = if s.has_metadata {
+        validate_meta_real(m)
+    } else {
+        0
+    };
+    enc_preflight(s, raw_ok, meta_code)
+}
+
+/// Companion predicate: true iff preflight yields OK.
+#[total]
+pub fn enc_can_encode(s: EncStateC, raw_ok: bool, meta_code: u32) -> bool
+    ensures { result ≡ encCanEncode (encOfC s) raw_ok meta_code }
+{
+    enc_preflight(s, raw_ok, meta_code) == 0
+}
+
+/// Encode plan: successful preflight yields the scenario label API-0..4;
+/// failure yields 255 (kApiNone, no plan).
+#[total]
+pub fn enc_plan_mode(s: EncStateC, raw_ok: bool, meta_code: u32) -> u32
+    ensures { result ≡ encPlanMode (encOfC s) raw_ok meta_code }
+{
+    if enc_can_encode(s, raw_ok, meta_code) {
+        api_mode_of_state(s)
+    } else {
+        API_NONE
+    }
+}
