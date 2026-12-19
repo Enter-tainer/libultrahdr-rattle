@@ -1,0 +1,75 @@
+-- Codec FFI boundary pure model predicates (amendments 001/002).
+-- These predicates are normative for the Rattle-side validation of raw fields
+-- returned by the future C codec shim; no foreign function is declared here.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from native.Bool use eqb, leb
+from std.List use List
+from native.List use length
+from Rattle.uhdr.specs.Meta use rd8
+
+-- Default compile-time maximum dimensions (SPEC §7.5 parameter; 8192 default).
+abbrev pub kCodecMaxDim : ℕ
+kCodecMaxDim = 8192
+
+-- Strict-routing metadata size limit: nonzero and at most 64 KiB.
+abbrev pub kHeifMaxMeta : ℕ
+kHeifMaxMeta = 65536
+
+-- A JPEG sampling factor pair is valid iff both are in 1..4.
+abbrev pub sampOk : ℕ → ℕ → Bool
+sampOk h v = leb 1 h && leb h 4 && leb 1 v && leb v 4
+
+-- JPEG header validation (jpegdecoderhelper.cpp:302-397, notes/api-pipeline
+-- §6.3).  Mirrors the source checks: dims 1..kCodecMaxDim; num_components 1 or
+-- 3; active components' sampling factors in 1..4; sum h*v <= 10; for 3
+-- components the source checks plane width[1] <= width[0], height[2] <=
+-- height[0] and cb/cr planes sampled identically.
+abbrev pub jpegHeaderOk :
+    (w h nc : ℕ) → (h0 v0 h1 v1 h2 v2 : ℕ)
+  → (pw0 ph0 pw1 ph1 pw2 ph2 : ℕ) → Bool
+jpegHeaderOk w h nc h0 v0 h1 v1 h2 v2 pw0 ph0 pw1 ph1 pw2 ph2 =
+    leb 1 w && leb w kCodecMaxDim && leb 1 h && leb h kCodecMaxDim
+    && (eqb nc 1 || eqb nc 3)
+    && (cond (eqb nc 1)
+         (sampOk h0 v0 && leb (h0 * v0) 10)
+         (sampOk h0 v0 && sampOk h1 v1 && sampOk h2 v2
+          && leb (h0 * v0 + h1 * v1 + h2 * v2) 10
+          && leb pw1 pw0 && leb ph2 ph0
+          && eqb pw1 pw2 && eqb ph1 ph2))
+
+-- Structural post-check of a returned JPEG payload: length >= 4, SOI FF D8 at
+-- the start, EOI FF D9 at the end.  Deeper marker-length checks stay in pure
+-- Rattle as well (amendment 001 §3/§4).
+abbrev pub jpegEnvelopeOk : List ℕ → Bool
+jpegEnvelopeOk bs =
+    cond (not (leb 4 (length bs))) false
+      (eqb (rd8 bs 0) 255
+       && eqb (rd8 bs 1) 216
+       && eqb (rd8 bs (length bs - 2)) 255
+       && eqb (rd8 bs (length bs - 1)) 217)
+
+-- Shim decode-mode code: 0 = planar YCbCr/gray, 1 = packed RGB/RGBA.
+abbrev pub jpegDecodeModeOk : ℕ → Bool
+jpegDecodeModeOk mode = leb mode 1
+
+-- Raw formats accepted by the JPEG encoder helper (jpegencoderhelper.cpp:26-43):
+-- codes 1=420, 2=400, 6=444, 7=422, 8=440, 9=411, 10=410, 11=RGB888.
+abbrev pub jpegEncodeFmtOk : ℕ → Bool
+jpegEncodeFmtOk f =
+    eqb f 1 || eqb f 2 || eqb f 6 || eqb f 7
+    || eqb f 8 || eqb f 9 || eqb f 10 || eqb f 11
+
+-- HEIF/AVIF declared-dimension validation (lib/src/heifultrahdr.cpp:161-172):
+-- width/height in 1..kCodecMaxDim.
+abbrev pub heifDimsOk : ℕ → ℕ → Bool
+heifDimsOk w h = leb 1 w && leb w kCodecMaxDim && leb 1 h && leb h kCodecMaxDim
+
+-- Successful structural probe field predicate: valid primary and gain-map
+-- dims, gain-map channel count 1 or 3, metadata size nonzero and <= 64 KiB.
+abbrev pub heifProbeOk : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+heifProbeOk w h gw gh gc sz =
+    heifDimsOk w h && heifDimsOk gw gh
+    && (eqb gc 1 || eqb gc 3)
+    && leb 1 sz && leb sz kHeifMaxMeta

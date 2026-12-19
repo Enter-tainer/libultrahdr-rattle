@@ -1,0 +1,313 @@
+//! Codec FFI boundary — pure model layer and contract plan (amendments 001/002).
+//!
+//! This module currently contains ONLY pure Rattle code: boundary descriptor
+//! records (`EncodedImageHandle`, `DecodedImageHandle`, `#[repr(C)]` raw-field
+//! structs) and total predicates used by the future shim-attached wrappers.
+//! There is deliberately **no `extern` block and no C shim yet**; the build stays
+//! unconditional.  Planned foreign declarations are documented below as
+//! TODO-extern plans and normatively specified in amendments/001-codec-ffi-boundary.md
+//! and amendments/002-heif-avif-scope.md.
+//!
+//! Contract plan (TODO-extern — attach only with ffi/codec_shim.c + cc_deps):
+//!   unsafe extern "C" {
+//!     #[total] safe fn uhdr_jpeg_parse(input: &[u8], info: &mut JpegHeaderInfo) -> u32
+//!         requires { 2 ≤ |input| }
+//!         ensures { result ∈ {0,1,3} ∧ |input.new| = |input.old| ... };   // raw header fields
+//!     #[total] safe fn uhdr_jpeg_decode(input: &[u8], info: &JpegHeaderInfo,
+//!         mode: u32, out: &mut [u8]) -> u32
+//!         requires { 2 ≤ |input| ∧ mode ∈ {0,1} ∧ |out| ≥ jpegDecodedSpan info mode }
+//!         ensures { result ∈ {0,1,3,4} ∧ |out.new| = |out.old| ... };
+//!     #[total] safe fn uhdr_jpeg_encode(fmt: u32, width: u32, height: u32, quality: u32,
+//!         y: &[u8], y_stride: u32, u: &[u8], u_stride: u32, v: &[u8], v_stride: u32,
+//!         icc: &[u8], out: &mut [u8], needed: &mut u32) -> u32
+//!         requires { jpegEncodeFmtOk fmt ∧ 1 ≤ width ≤ 8192 ∧ 1 ≤ height ≤ 8192
+//!                    ∧ quality ≤ 100 ∧ plane slices cover strides·rows }
+//!         ensures { result ∈ {0,1,3,4} ∧ |out.new| = |out.old|
+//!                   ∧ (result = 0 → 0 < needed.new ≤ |out.old|)
+//!                   ∧ (result = 4 → needed.new is required capacity > |out.old|) };
+//!     #[total] safe fn uhdr_heif_check_filetype(input: &[u8]) -> u32
+//!         ensures { result ∈ {0,1,2} ∧ |input.new| = |input.old| };
+//!     #[total] safe fn uhdr_heif_probe(input: &[u8], info: &mut HeifProbeInfo,
+//!         meta_out: &mut [u8]) -> u32
+//!         requires { 2 ≤ |input| }
+//!         ensures { result ∈ {0,1,3,4} ∧ |meta_out.new| = |meta_out.old|
+//!                   ∧ (result = 0 → info.new.metadata_size ≤ |meta_out.old|) };
+//!     #[total] safe fn uhdr_heif_route(input: &[u8], info: &mut HeifRouteInfo) -> u32
+//!         requires { 2 ≤ |input| }
+//!         ensures { result ∈ {0,1,3,4} ∧ |input.new| = |input.old| };
+//!     #[total] safe fn uhdr_heif_decode(input: &[u8], info: &HeifDecodeInfo,
+//!         out_base: &mut [u8], out_gain: &mut [u8], want_gainmap: u32,
+//!         out_base_color: &mut HeifColorInfo, out_gain_color: &mut HeifColorInfo) -> u32
+//!         requires { 2 ≤ |input| ∧ |out_base| ≥ 4·width·height ∧ ... }
+//!         ensures { result ∈ {0,1,3,4} ∧ |out_base.new| = |out_base.old| ... };
+//!     #[total] safe fn uhdr_heif_encode(codec: u32, base: &HeifImageDesc,
+//!         gainmap: &HeifImageDesc, iso_metadata: &[u8], exif: &[u8], base_icc: &[u8],
+//!         base_nclx: &HeifColorInfo, gain_nclx: &HeifColorInfo,
+//!         hdr_nclx: &HeifColorInfo, base_quality: u32, gain_quality: u32,
+//!         out: &mut [u8], needed: &mut u32) -> u32
+//!         requires { codec ∈ {0,1} ∧ quality ≤ 100 ∧ valid dims/chroma ∧ planes cover }
+//!         ensures { result ∈ {0,1,3,4} ∧ (result = 0 → 0 < needed.new ≤ |out.old|) };
+//!   }
+//!
+//! Every axiom printed by a future verdict is conditional: if any foreign
+//! contract is false, all guarantees (including memory safety) are void.  No
+//! pixel/codec-correctness theorem is claimed; codec payload parity is a pinned
+//! build differential-test property.
+
+ghost {
+    from Rattle.uhdr.specs.CodecIface use
+        jpegHeaderOk, jpegEnvelopeOk, jpegDecodeModeOk, jpegEncodeFmtOk,
+        heifDimsOk, heifProbeOk
+};
+
+use crate::misc::byte_at;
+
+// ---- Raw shim status codes (equal to the public UHDR codes where named) ----
+
+pub const SHIM_OK: u32 = 0;
+pub const SHIM_CODEC_ERROR: u32 = 1;
+pub const SHIM_INVALID_PARAM: u32 = 3;
+pub const SHIM_MEM_ERROR: u32 = 4;
+
+/// Planned decode-mode raw code: 0 = planar YCbCr/gray, 1 = packed RGB/RGBA.
+pub const JPEG_MODE_YCBCR_PLANAR: u32 = 0;
+pub const JPEG_MODE_RGB: u32 = 1;
+
+/// Planned HEIF/AVIF codec selector: 0 = HEVC/HEIF, 1 = AV1/AVIF.
+pub const HEIF_CODEC_HEVC: u32 = 0;
+pub const HEIF_CODEC_AV1: u32 = 1;
+
+// ---- Pure model records for encoded/decoded image handles ------------------
+
+/// An encoded image's byte span inside a caller-owned stream buffer.
+/// `role`: 0 = primary/base image, 1 = gain map; `codec`: 0 JPG, 1 HEIF, 2 AVIF.
+#[derive(Clone, Copy)]
+pub struct EncodedImageHandle {
+    pub buf_offset: u32,
+    pub buf_len: u32,
+    pub codec: u32,
+    pub width: u32,
+    pub height: u32,
+    pub role: u32,
+}
+
+/// A decoded image's geometry and color descriptor.  `fmt`, `cg`, `ct`, `range`
+/// are raw `uhdr_*` enum codes; `mode` is a codec decode-mode code.
+#[derive(Clone, Copy)]
+pub struct DecodedImageHandle {
+    pub width: u32,
+    pub height: u32,
+    pub fmt: u32,
+    pub cg: u32,
+    pub ct: u32,
+    pub range: u32,
+    pub num_components: u32,
+    pub mode: u32,
+}
+
+// ---- Plain #[repr(C)] FFI descriptor layouts (no extern yet) ---------------
+
+/// JPEG header fields returned by `uhdr_jpeg_parse` (notes/jpeg-codec-boundary
+/// §6.2).  C declaration must match field order/types exactly; C-side static
+/// asserts are advisory only — layout is a trusted axiom reliance, not a proof.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct JpegHeaderInfo {
+    pub width: u32,
+    pub height: u32,
+    pub num_components: u32,
+    pub max_h_samp: u32,
+    pub max_v_samp: u32,
+    pub h_samp: [u32; 3],
+    pub v_samp: [u32; 3],
+    pub plane_width: [u32; 3],
+    pub plane_height: [u32; 3],
+    pub color_space: u32,
+    pub out_fmt: u32,
+}
+
+/// Raw fields extracted by `uhdr_heif_probe` (notes §6.3).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct HeifProbeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub gainmap_width: u32,
+    pub gainmap_height: u32,
+    pub gainmap_components: u32,
+    pub metadata_size: u32,
+    pub primary_ok: u32,
+}
+
+/// Raw strict-routing facts returned by `uhdr_heif_route`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct HeifRouteInfo {
+    pub supported: u32,
+    pub reason_code: u32,
+    pub primary_format: u32,
+    pub gainmap_format: u32,
+    pub has_alpha: u32,
+}
+
+/// Raw nclx color fields returned/written by the HEIF shim.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct HeifColorInfo {
+    pub primaries: u32,
+    pub transfer: u32,
+    pub matrix: u32,
+    pub full_range: u32,
+}
+
+/// Declared dimensions/colorspace facts passed to `uhdr_heif_decode`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct HeifDecodeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub gainmap_width: u32,
+    pub gainmap_height: u32,
+    pub gainmap_components: u32,
+    pub want_gainmap: u32,
+}
+
+/// HEIF image plane descriptor; slice fields pass as C address+length pairs.
+/// `chroma`: 0=420, 1=422, 2=444, 3=mono.
+#[repr(C)]
+pub struct HeifImageDesc<'a> {
+    pub y: &'a [u8],
+    pub cb: &'a [u8],
+    pub cr: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub chroma: u32,
+    pub alpha: &'a [u8],
+    pub has_alpha: u32,
+}
+
+// ---- Pure predicate specs (proved against specs/CodecIface.antt) -----------
+
+/// Validate raw libjpeg header fields before Rattle allocates/decodes.
+/// Mirrors jpegdecoderhelper.cpp:302-397; see `jpegHeaderOk`.
+#[total]
+pub fn jpeg_header_ok(
+    width: u32,
+    height: u32,
+    num_components: u32,
+    h0: u32,
+    v0: u32,
+    h1: u32,
+    v1: u32,
+    h2: u32,
+    v2: u32,
+    pw0: u32,
+    ph0: u32,
+    pw1: u32,
+    ph1: u32,
+    pw2: u32,
+    ph2: u32,
+) -> bool
+    ensures {
+        result ≡ jpegHeaderOk
+            width height num_components
+            h0 v0 h1 v1 h2 v2
+            pw0 ph0 pw1 ph1 pw2 ph2
+    }
+{
+    if width < 1 || width > 8192 || height < 1 || height > 8192 {
+        return false;
+    }
+    if num_components != 1 && num_components != 3 {
+        return false;
+    }
+    if h0 < 1 || h0 > 4 || v0 < 1 || v0 > 4 {
+        return false;
+    }
+    if num_components == 1 {
+        return h0 * v0 <= 10;
+    }
+    if h1 < 1 || h1 > 4 || v1 < 1 || v1 > 4 {
+        return false;
+    }
+    if h2 < 1 || h2 > 4 || v2 < 1 || v2 > 4 {
+        return false;
+    }
+    if h0 * v0 + h1 * v1 + h2 * v2 > 10 {
+        return false;
+    }
+    if pw1 > pw0 || ph2 > ph0 || pw1 != pw2 || ph1 != ph2 {
+        return false;
+    }
+    true
+}
+
+/// Structural check on an encoded JPEG payload returned by the shim: length
+/// >= 4, SOI `FF D8`, EOI `FF D9`.  Declares inner byte checks in bounds.
+#[total]
+pub fn jpeg_envelope_ok(bytes: &[u8]) -> bool
+    ensures { result ≡ jpegEnvelopeOk bytes.now }
+{
+    let n = bytes.len();
+    if n < 4 {
+        return false;
+    }
+    byte_at(bytes, 0) == 0xFF
+        && byte_at(bytes, 1) == 0xD8
+        && byte_at(bytes, n - 2) == 0xFF
+        && byte_at(bytes, n - 1) == 0xD9
+}
+
+/// Planned shim decode mode must be 0 (planar YCbCr/gray) or 1 (RGB/RGBA).
+#[total]
+pub fn jpeg_decode_mode_ok(mode: u32) -> bool
+    ensures { result ≡ jpegDecodeModeOk mode }
+{
+    mode <= 1
+}
+
+/// Raw format codes accepted by the JPEG encoder shim.
+#[total]
+pub fn jpeg_encode_fmt_ok(fmt: u32) -> bool
+    ensures { result ≡ jpegEncodeFmtOk fmt }
+{
+    fmt == 1
+        || fmt == 2
+        || fmt == 6
+        || fmt == 7
+        || fmt == 8
+        || fmt == 9
+        || fmt == 10
+        || fmt == 11
+}
+
+/// HEIF/AVIF declared-dimension validation (1..8192).
+#[total]
+pub fn heif_dims_ok(width: u32, height: u32) -> bool
+    ensures { result ≡ heifDimsOk width height }
+{
+    width >= 1 && width <= 8192 && height >= 1 && height <= 8192
+}
+
+/// Raw probe-field predicate: valid primary/gainmap dims, gainmap channel count
+/// 1 or 3, metadata size 1..65536.
+#[total]
+pub fn heif_probe_ok(
+    width: u32,
+    height: u32,
+    gainmap_width: u32,
+    gainmap_height: u32,
+    gainmap_components: u32,
+    metadata_size: u32,
+) -> bool
+    ensures {
+        result ≡ heifProbeOk
+            width height gainmap_width gainmap_height gainmap_components metadata_size
+    }
+{
+    heif_dims_ok(width, height)
+        && heif_dims_ok(gainmap_width, gainmap_height)
+        && (gainmap_components == 1 || gainmap_components == 3)
+        && metadata_size >= 1
+        && metadata_size <= 65536
+}
