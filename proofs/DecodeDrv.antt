@@ -1,0 +1,153 @@
+-- Proofs and concrete vectors for the decoder header stage
+-- (specs/DecodeDrv.antt, src/decodedrv.rt): MPF segment location, image range
+-- extraction, and metadata selection from the secondary image's XMP/ISO APP
+-- payloads.
+
+from RattleGenerated.Prelude use ThisTarget
+mod DecodeDrv ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, true, false
+from std.Option use none, some
+from std.Path use refl
+from Rattle.uhdr.specs.DecodeDrv use decodeHeaderSpec, decodeHeaderHas, metaOfRange, metaOfRangeHas, markerPayload
+from Rattle.uhdr.specs.Container use kIsoNamespace, kXmpNamespace, jpegSeg, isoGainmapApp2, xmpApp1
+from Rattle.uhdr.specs.Mpf use kMpfSig, mpfApp2Be
+from Rattle.uhdr.specs.Meta use metaRealOf
+from Rattle.uhdr.specs.Xmp use xmpStdResult
+from Rattle.uhdr.specs.XmpSem use xmpAttrsOfXml
+from Rattle.uhdr.crate.proofs.MpfInfo use goodBytes, badVersionBytes
+from Rattle.uhdr.crate.proofs.Vectors use threeEqual, threeEqualBytes
+from Rattle.uhdr.crate.proofs.MetaSel use xmpStdXml
+
+-- Secondary gain-map image bytes: SOI + APP2 ISO segment carrying the
+-- three-channel ISO vector.  Segment length = 4 + (28 + 141) = 173, so the
+-- secondary image is 175 bytes long.
+abbrev pub secIso : List ℕ
+secIso = [ 0xFF, 0xD8 ] ++ isoGainmapApp2 threeEqualBytes
+
+-- Full container: SOI, 90-byte MPF APP2 segment at offset 2 (TIFF header at
+-- 10), then the 175-byte secondary image at offset 92.  MPF primary size 92,
+-- secondary size 175, secondary offset 82 (relative to TIFF header), total
+-- 267 bytes.
+abbrev pub fullIso : List ℕ
+fullIso = [ 0xFF, 0xD8 ] ++ mpfApp2Be 92 175 82 ++ secIso
+
+-- Header vector with ISO metadata in the secondary image: ranges {
+-- primary [0,92), secondary [92,267) } and metadata selected from the ISO
+-- payload (metaRealOf threeEqual).
+pub decodeHeaderSpec_iso :
+    decodeHeaderSpec fullIso ≡
+      some (record {
+        ranges = record {
+          primary_begin = 0;
+          primary_size = 92;
+          secondary_begin = 92;
+          secondary_size = 175
+        };
+        meta = some (metaRealOf threeEqual)
+      })
+decodeHeaderSpec_iso = refl
+
+pub metaOfRange_iso : metaOfRange fullIso 92 175 ≡ some (metaRealOf threeEqual)
+metaOfRange_iso = refl
+
+pub decodeHeaderHas_iso : decodeHeaderHas fullIso ≡ true
+decodeHeaderHas_iso = refl
+
+-- Secondary-only metadata scan: the payload found is the ISO namespace plus
+-- the 141-byte fraction vector.
+pub markerPayload_iso :
+    markerPayload secIso 226 kIsoNamespace ≡ some (kIsoNamespace ++ threeEqualBytes)
+markerPayload_iso = refl
+
+-- Secondary XMP-only image: SOI + APP1 XMP segment (29-byte namespace + the
+-- 73-byte standard XML, segment length 4 + 102 = 106, secondary size 108).
+abbrev pub secXmp : List ℕ
+secXmp = [ 0xFF, 0xD8 ] ++ xmpApp1 xmpStdXml
+
+abbrev pub fullXmp : List ℕ
+fullXmp = [ 0xFF, 0xD8 ] ++ mpfApp2Be 92 108 82 ++ secXmp
+
+-- With no ISO payload, selection strips the XMP namespace and evaluates the
+-- standard XMP branch on the XML packet.
+pub decodeHeaderSpec_xmp :
+    decodeHeaderSpec fullXmp ≡
+      some (record {
+        ranges = record {
+          primary_begin = 0;
+          primary_size = 92;
+          secondary_begin = 92;
+          secondary_size = 108
+        };
+        meta = xmpStdResult (xmpAttrsOfXml xmpStdXml)
+      })
+decodeHeaderSpec_xmp = refl
+
+-- Valid MPF association with a 4-byte non-SOI secondary tail: ranges parse,
+-- metadata scan finds neither XMP nor ISO and selects none.
+abbrev pub noMetaFull : List ℕ
+noMetaFull = [ 0xFF, 0xD8 ] ++ goodBytes
+
+pub decodeHeaderSpec_no_meta :
+    decodeHeaderSpec noMetaFull ≡
+      some (record {
+        ranges = record {
+          primary_begin = 0;
+          primary_size = 90;
+          secondary_begin = 92;
+          secondary_size = 4
+        };
+        meta = none
+      })
+decodeHeaderSpec_no_meta = refl
+
+pub metaOfRangeHas_no_meta : metaOfRangeHas noMetaFull 92 4 ≡ false
+metaOfRangeHas_no_meta = refl
+
+-- No MPF segment (SOI only): header stage returns none.
+pub decodeHeaderSpec_no_mpf : decodeHeaderSpec [ 0xFF, 0xD8 ] ≡ none
+decodeHeaderSpec_no_mpf = refl
+
+pub decodeHeaderHas_no_mpf : decodeHeaderHas [ 0xFF, 0xD8 ] ≡ false
+decodeHeaderHas_no_mpf = refl
+
+-- MPF prefix payload equal to the 4-byte signature is not strictly longer than
+-- the prefix, so no MPF segment is found.
+abbrev pub exactMpfSig : List ℕ
+exactMpfSig = [ 0xFF, 0xD8 ] ++ jpegSeg 226 kMpfSig
+
+pub decodeHeaderSpec_exact_mpf_sig : decodeHeaderSpec exactMpfSig ≡ none
+decodeHeaderSpec_exact_mpf_sig = refl
+
+-- MPF tags reject a bad version ("0200"): ranges fail, header is none.
+abbrev pub badVersionFull : List ℕ
+badVersionFull = [ 0xFF, 0xD8 ] ++ badVersionBytes
+
+pub decodeHeaderSpec_bad_version : decodeHeaderSpec badVersionFull ≡ none
+decodeHeaderSpec_bad_version = refl
+
+-- Secondary range overflowing the input data: ranges reject, header is none.
+abbrev pub overflowFull : List ℕ
+overflowFull = [ 0xFF, 0xD8 ] ++ mpfApp2Be 92 5 82 ++ [ 1, 2, 3, 4 ]
+
+pub decodeHeaderSpec_overflow : decodeHeaderSpec overflowFull ≡ none
+decodeHeaderSpec_overflow = refl
+
+-- Metadata in the primary image's XMP APP1 is not used: the writer's primary
+-- ISO block is a placeholder and decode parses the gain-map image's buffers.
+-- Here a primary XMP segment precedes the MPF segment while the secondary tail
+-- carries no metadata, so the header's meta is none.
+abbrev pub primaryXmpFull : List ℕ
+primaryXmpFull = [ 0xFF, 0xD8 ] ++ xmpApp1 xmpStdXml ++ mpfApp2Be 198 4 82 ++ [ 1, 2, 3, 4 ]
+
+pub decodeHeaderSpec_primary_xmp_ignored :
+    decodeHeaderSpec primaryXmpFull ≡
+      some (record {
+        ranges = record {
+          primary_begin = 0;
+          primary_size = 198;
+          secondary_begin = 198;
+          secondary_size = 4
+        };
+        meta = none
+      })
+decodeHeaderSpec_primary_xmp_ignored = refl
