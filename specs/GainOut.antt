@@ -1,0 +1,129 @@
+-- Float-level (deterministic IEEE binary32) view of the apply-output encoding
+-- branches before the transfer OETF (lib/src/jpegr.cpp:1951-1989;
+-- notes/gainmap-math.md §5.3.3).
+--
+-- These predicates compose the Float-level views of colour/gamut transforms
+-- (specs/ColorF.antt), pixel packing (specs/PixWrF.antt), half-float packing
+-- (specs/Half.antt) and the nits constants (specs/GainFlow.antt).  The
+-- transfer OETF/OOTF powers (hlgInverseOotfApprox, hlgOetf, pqOetf) are not
+-- included here; HLG/PQ predicates stop at the clamped pre-OETF colour.
+
+from Prim.Native.Nat use ℕ
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Arithmetic use mul, div
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from std.Path use ◌≡◌
+from Rattle.uhdr.types use color-Color as Color32
+from Rattle.uhdr.specs.ColorF use
+    clampPixelFloatColorF, clampPixelFloatLinearColorF,
+    bt709ToP3F, bt709ToBt2100F, p3ToBt709F, p3ToBt2100F,
+    bt2100ToBt709F, bt2100ToP3F
+from Rattle.uhdr.specs.GainFlow use kSdrWhiteNitsF
+from Rattle.uhdr.specs.PixWrF use
+    quantU8f, quant1023f, pack8888F, pack1010102F
+from Rattle.uhdr.specs.Half use floatToHalfBits, packRgbaF16Bits
+
+-- ---- Exact f32 constants introduced by the apply-output branches ----------
+
+-- kHlgMaxNits = 1000.0f (0x447a0000, bits 1148846080)
+abbrev pub kHlgMaxNitsF : Float
+kHlgMaxNitsF = of_bits binary32 1148846080
+
+-- kPqMaxNits = 10000.0f (0x461c4000, bits 1176256512)
+abbrev pub kPqMaxNitsF : Float
+kPqMaxNitsF = of_bits binary32 1176256512
+
+-- ---- Canonical colour (identity gamut conversion with canonical NaN) ------
+
+abbrev pub canonColorF : Color32 → Color32
+canonColorF c =
+    record {
+      r = forget_nan_bits c.r;
+      g = forget_nan_bits c.g;
+      b = forget_nan_bits c.b
+    }
+
+-- ---- getGamutConversionFn(dst, src) for the RGB gamuts --------------------
+-- Codes: 0 = BT.709, 1 = Display P3, 2 = BT.2100, matching the public C enum.
+-- Diagonal pairs are identity; the six off-diagonal pairs use the matrices of
+-- ColorF.  The C++ selector returns nullptr for UNSPECIFIED; callers
+-- validate both gamuts before the apply loop, so the code preconditions are
+-- src_cg < 3 and dst_cg < 3.
+
+abbrev pub gamutConvertF : (src dst : ℕ) → Color32 → Color32
+gamutConvertF src dst c =
+    cond (eqb src 0)
+      (cond (eqb dst 0) (canonColorF c)
+        (cond (eqb dst 1) (bt709ToP3F c) (bt709ToBt2100F c)))
+      (cond (eqb src 1)
+        (cond (eqb dst 0) (p3ToBt709F c)
+          (cond (eqb dst 1) (canonColorF c) (p3ToBt2100F c)))
+        (cond (eqb dst 0) (bt2100ToBt709F c)
+          (cond (eqb dst 1) (bt2100ToP3F c) (canonColorF c))))
+
+-- ---- HLG / PQ normalised-domain scaling -----------------------------------
+
+-- jpegr.cpp:1965 `rgb_hdr = rgb_hdr * kSdrWhiteNits / kHlgMaxNits`:
+-- per-channel C++ `operator*` then `operator/`, (r * 203.0f) / 1000.0f.
+abbrev pub scaleHlgColorF : Color32 → Color32
+scaleHlgColorF c =
+    record {
+      r = div binary32 (mul binary32 c.r kSdrWhiteNitsF) kHlgMaxNitsF;
+      g = div binary32 (mul binary32 c.g kSdrWhiteNitsF) kHlgMaxNitsF;
+      b = div binary32 (mul binary32 c.b kSdrWhiteNitsF) kHlgMaxNitsF
+    }
+
+-- jpegr.cpp:1981 `rgb_hdr = rgb_hdr * kSdrWhiteNits / kPqMaxNits`:
+-- per-channel (r * 203.0f) / 10000.0f.
+abbrev pub scalePqColorF : Color32 → Color32
+scalePqColorF c =
+    record {
+      r = div binary32 (mul binary32 c.r kSdrWhiteNitsF) kPqMaxNitsF;
+      g = div binary32 (mul binary32 c.g kSdrWhiteNitsF) kPqMaxNitsF;
+      b = div binary32 (mul binary32 c.b kSdrWhiteNitsF) kPqMaxNitsF
+    }
+
+-- ---- Pre-transfer branches ------------------------------------------------
+
+-- UHDR_CT_LINEAR up to packing (jpegr.cpp:1952-1954):
+-- hdrGamutConversionFn then clampPixelFloatLinear [0, 10000/203].
+abbrev pub outputLinearPreF : (src dst : ℕ) → Color32 → Color32
+outputLinearPreF src dst c =
+    clampPixelFloatLinearColorF (gamutConvertF src dst c)
+
+-- UHDR_CT_HLG before hlgInverseOotfApprox/hlgOetf (jpegr.cpp:1965-1968):
+-- scale 203/1000, hdrGamutConversionFn, clampPixelFloat [0,1].
+abbrev pub outputHlgPreF : (src dst : ℕ) → Color32 → Color32
+outputHlgPreF src dst c =
+    clampPixelFloatColorF (gamutConvertF src dst (scaleHlgColorF c))
+
+-- UHDR_CT_PQ before pqOetf (jpegr.cpp:1981-1983):
+-- scale 203/10000, hdrGamutConversionFn, clampPixelFloat [0,1].
+abbrev pub outputPqPreF : (src dst : ℕ) → Color32 → Color32
+outputPqPreF src dst c =
+    clampPixelFloatColorF (gamutConvertF src dst (scalePqColorF c))
+
+-- ---- Output packing -------------------------------------------------------
+
+-- Complete UHDR_CT_LINEAR branch (jpegr.cpp:1952-1956): gamut conversion,
+-- clampPixelFloatLinear, colorToRgbaF16.
+abbrev pub outputRgbaF16F : (src dst : ℕ) → Color32 → ℕ
+outputRgbaF16F src dst c =
+    let q = outputLinearPreF src dst c in
+    packRgbaF16Bits
+      (floatToHalfBits (to_bits binary32 q.r))
+      (floatToHalfBits (to_bits binary32 q.g))
+      (floatToHalfBits (to_bits binary32 q.b))
+
+-- colorToRgba1010102 on an already OETF-encoded color (jpegr.cpp:1970, 1985).
+abbrev pub outputRgba1010102F : Color32 → ℕ
+outputRgba1010102F c =
+    pack1010102F (quant1023f c.r) (quant1023f c.g) (quant1023f c.b)
+
+-- putRgba8888Pixel on an already transfer-encoded color (shared RGB8 writer).
+abbrev pub outputRgba8888F : Color32 → ℕ
+outputRgba8888F c =
+    pack8888F (quantU8f c.r) (quantU8f c.g) (quantU8f c.b)

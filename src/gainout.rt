@@ -1,0 +1,272 @@
+//! Apply-output encoding branches before the transfer OETF
+//! (libultrahdr jpegr.cpp:1951-1989; notes/gainmap-math.md §5.3.3).
+//!
+//! Given a base-linear `Color` after `applyGain`, the apply loop encodes the
+//! output in three branches:
+//!   * `UHDR_CT_LINEAR`: hdrGamutConversionFn, clampPixelFloatLinear, RGBAF16.
+//!   * `UHDR_CT_HLG`:  scale by kSdrWhiteNits/kHlgMaxNits, gamut, clamp [0,1],
+//!                     then hlgInverseOotfApprox + hlgOetf (transfer OETF).
+//!   * `UHDR_CT_PQ`:   scale by kSdrWhiteNits/kPqMaxNits, gamut, clamp [0,1],
+//!                     then pqOetf (transfer OETF).
+//!
+//! This module mirrors every step up to (and not including) the power-based
+//! transfer/OOTF stage: gamut dispatch, norm scale, range clamp and packing.
+//! The final `hlgInverseOotfApprox`/`hlgOetf`/`pqOetf` powers are deferred to
+//! the transfer module.  Packing composes `src/pixwr.rt` and `src/half.rt`;
+//! gamut conversion composes `src/color.rt`.  `Float-level` specs and
+//! concrete vectors live in `specs/GainOut.antt` and `proofs/GainOut.antt`.
+
+use crate::color::{
+    Color, clamp_pixel_float_color, clamp_pixel_float_linear_color,
+    bt709_to_p3, bt709_to_bt2100, p3_to_bt709, p3_to_bt2100,
+    bt2100_to_bt709, bt2100_to_p3,
+};
+use crate::half::pack_rgba_f16;
+use crate::pixwr::{write_rgba1010102, write_rgba8888};
+use core::num::MaybeNan;
+
+ghost {
+    from Rattle.uhdr.specs.GainOut use
+        gamutConvertF, scaleHlgColorF, scalePqColorF,
+        outputLinearPreF, outputHlgPreF, outputPqPreF,
+        outputRgbaF16F, outputRgba1010102F, outputRgba8888F
+};
+ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits };
+ghost { from RattleIeee.Arithmetic use mul, div };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from RattleSep.Proofs.Ieee.Class use IsFinite };
+
+// ---- Canonical binary32 helpers -------------------------------------------
+// The C++ computes on plain binary32; Rattle's plain f32 operators need a
+// no-NaN proof.  As in src/gain.rt, the same IEEE operations run through
+// MaybeNan<f32> and are unpacked with NaN normalised to RattleIeee's
+// canonical NaN (0x7fc00000), matching the Float-level specs.
+
+/// Unpack a `MaybeNan<f32>` as an `f32` with canonical NaN.
+#[total]
+fn canon_bits(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forget_nan_bits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// Canonicalise a plain f32 channel (Canonicalise NaN payloads).
+#[total]
+fn canon_f32(x: f32) -> f32
+    ensures { result ≡ forget_nan_bits x }
+{
+    let m: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    canon_bits(m)
+}
+
+/// Canonicalise a color's three channels.
+#[total]
+fn canon_color(c: Color) -> Color
+    ensures {
+        result.r ≡ forget_nan_bits c.r
+      × result.g ≡ forget_nan_bits c.g
+      × result.b ≡ forget_nan_bits c.b
+    }
+{
+    Color { r: canon_f32(c.r), g: canon_f32(c.g), b: canon_f32(c.b) }
+}
+
+/// `mul binary32 x y` on arbitrary f32s.
+#[total]
+fn mul_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm * ym)
+}
+
+/// `div binary32 x y` on arbitrary f32s.
+#[total]
+fn div_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm / ym)
+}
+
+// ---- Output gamut conversion (getGamutConversionFn) ------------------------
+
+/// `getGamutConversionFn(dst_gamut, src_gamut)` for the RGB output gamuts:
+/// codes 0 = BT.709, 1 = Display P3, 2 = BT.2100.  The C++ returns `nullptr`
+/// for `UNSPECIFIED`; `applyGainMap` rejects that before the pixel loop, so
+/// the precondition here is that both codes are a supported gamut.
+/// Composes the `src/color.rt` matrix transforms; diagonal pairs are identity.
+#[total]
+pub fn gamut_convert(c: Color, src_cg: u32, dst_cg: u32) -> Color
+    requires src_valid { src_cg < 3 }
+    requires dst_valid { dst_cg < 3 }
+    ensures {
+        result.r ≡ (gamutConvertF src_cg dst_cg c).r
+      × result.g ≡ (gamutConvertF src_cg dst_cg c).g
+      × result.b ≡ (gamutConvertF src_cg dst_cg c).b
+    }
+{
+    if src_cg == 0 {
+        if dst_cg == 0 {
+            canon_color(c)
+        } else if dst_cg == 1 {
+            canon_color(bt709_to_p3(c))
+        } else {
+            canon_color(bt709_to_bt2100(c))
+        }
+    } else if src_cg == 1 {
+        if dst_cg == 0 {
+            canon_color(p3_to_bt709(c))
+        } else if dst_cg == 1 {
+            canon_color(c)
+        } else {
+            canon_color(p3_to_bt2100(c))
+        }
+    } else {
+        if dst_cg == 0 {
+            canon_color(bt2100_to_bt709(c))
+        } else if dst_cg == 1 {
+            canon_color(bt2100_to_p3(c))
+        } else {
+            canon_color(c)
+        }
+    }
+}
+
+// ---- HLG / PQ normalised-domain scaling -----------------------------------
+
+/// `rgb_hdr = rgb_hdr * kSdrWhiteNits / kHlgMaxNits` (jpegr.cpp:1965):
+/// per-channel binary32 multiply then divide, `(c * 203.0f) / 1000.0f`.
+#[total]
+fn scale_hlg(c: Color) -> Color
+    ensures {
+        result.r ≡ (scaleHlgColorF c).r
+      × result.g ≡ (scaleHlgColorF c).g
+      × result.b ≡ (scaleHlgColorF c).b
+    }
+{
+    Color {
+        r: div_f32(mul_f32(c.r, 203.0), 1000.0),
+        g: div_f32(mul_f32(c.g, 203.0), 1000.0),
+        b: div_f32(mul_f32(c.b, 203.0), 1000.0),
+    }
+}
+
+/// `rgb_hdr = rgb_hdr * kSdrWhiteNits / kPqMaxNits` (jpegr.cpp:1981):
+/// per-channel binary32 multiply then divide, `(c * 203.0f) / 10000.0f`.
+#[total]
+fn scale_pq(c: Color) -> Color
+    ensures {
+        result.r ≡ (scalePqColorF c).r
+      × result.g ≡ (scalePqColorF c).g
+      × result.b ≡ (scalePqColorF c).b
+    }
+{
+    Color {
+        r: div_f32(mul_f32(c.r, 203.0), 10000.0),
+        g: div_f32(mul_f32(c.g, 203.0), 10000.0),
+        b: div_f32(mul_f32(c.b, 203.0), 10000.0),
+    }
+}
+
+// ---- Pre-transfer branches ------------------------------------------------
+
+/// `UHDR_CT_LINEAR` up to packing (jpegr.cpp:1952-1955):
+/// hdrGamutConversionFn then clampPixelFloatLinear -> [0, 10000/203].
+#[total]
+pub fn output_linear_pre(c: Color, src_cg: u32, dst_cg: u32) -> Color
+    requires src_valid { src_cg < 3 }
+    requires dst_valid { dst_cg < 3 }
+    ensures {
+        result.r ≡ (outputLinearPreF src_cg dst_cg c).r
+      × result.g ≡ (outputLinearPreF src_cg dst_cg c).g
+      × result.b ≡ (outputLinearPreF src_cg dst_cg c).b
+    }
+{
+    let g = gamut_convert(c, src_cg, dst_cg);
+    clamp_pixel_float_linear_color(g)
+}
+
+/// `UHDR_CT_HLG` up to (and excluding) the transfer stage
+/// (jpegr.cpp:1965-1968): scale 203/1000, hdrGamutConversionFn, clamp [0,1].
+/// The following `hlgInverseOotfApprox` (powf(., 5/6)) and `hlgOetf` are
+/// deferred to the transfer module.
+#[total]
+pub fn output_hlg_pre(c: Color, src_cg: u32, dst_cg: u32) -> Color
+    requires src_valid { src_cg < 3 }
+    requires dst_valid { dst_cg < 3 }
+    ensures {
+        result.r ≡ (outputHlgPreF src_cg dst_cg c).r
+      × result.g ≡ (outputHlgPreF src_cg dst_cg c).g
+      × result.b ≡ (outputHlgPreF src_cg dst_cg c).b
+    }
+{
+    let sc = scale_hlg(c);
+    let g = gamut_convert(sc, src_cg, dst_cg);
+    clamp_pixel_float_color(g)
+}
+
+/// `UHDR_CT_PQ` up to (and excluding) `pqOetf` (jpegr.cpp:1981-1983):
+/// scale 203/10000, hdrGamutConversionFn, clamp [0,1].
+#[total]
+pub fn output_pq_pre(c: Color, src_cg: u32, dst_cg: u32) -> Color
+    requires src_valid { src_cg < 3 }
+    requires dst_valid { dst_cg < 3 }
+    ensures {
+        result.r ≡ (outputPqPreF src_cg dst_cg c).r
+      × result.g ≡ (outputPqPreF src_cg dst_cg c).g
+      × result.b ≡ (outputPqPreF src_cg dst_cg c).b
+    }
+{
+    let sc = scale_pq(c);
+    let g = gamut_convert(sc, src_cg, dst_cg);
+    clamp_pixel_float_color(g)
+}
+
+// ---- Output packing -------------------------------------------------------
+
+/// Complete `UHDR_CT_LINEAR` branch (jpegr.cpp:1952-1956): gamut conversion,
+/// clampPixelFloatLinear, and `colorToRgbaF16` packing (alpha = 0x3c00).
+#[total]
+pub fn output_rgba_f16(c: Color, src_cg: u32, dst_cg: u32) -> u64
+    requires src_valid { src_cg < 3 }
+    requires dst_valid { dst_cg < 3 }
+    ensures { result ≡ outputRgbaF16F src_cg dst_cg c }
+{
+    let q = output_linear_pre(c, src_cg, dst_cg);
+    pack_rgba_f16(q.r, q.g, q.b)
+}
+
+/// `colorToRgba1010102` on an already transfer-encoded color (jpegr.cpp:1970,
+/// 1985): `src/pixwr.rt` quantisation + packing.  For HLG/PQ the caller runs
+/// the deferred OETF first; this function itself has no power stage.
+#[total]
+pub fn output_rgba1010102(c: Color) -> u32
+    requires finite_r { IsFinite c.r }
+    requires finite_g { IsFinite c.g }
+    requires finite_b { IsFinite c.b }
+    ensures { result ≡ outputRgba1010102F c }
+{
+    write_rgba1010102(c.r, c.g, c.b)
+}
+
+/// `putRgba8888Pixel` on an already transfer-encoded color: `src/pixwr.rt`
+/// quantisation + packing.  This is not a reachable `applyGainMap` output
+/// format (validation allows LINEAR -> HalfFloat, HLG/PQ -> 1010102); it is
+/// the shared RGBA8888 writer used by the SDR tone-map/encode output path.
+#[total]
+pub fn output_rgba8888(c: Color) -> u32
+    requires finite_r { IsFinite c.r }
+    requires finite_g { IsFinite c.g }
+    requires finite_b { IsFinite c.b }
+    ensures { result ≡ outputRgba8888F c }
+{
+    write_rgba8888(c.r, c.g, c.b)
+}
