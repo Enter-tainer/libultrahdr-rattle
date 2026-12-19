@@ -34,6 +34,7 @@ from Rattle.uhdr.specs.Meta use MetaReal
 from Rattle.uhdr.specs.Xmp use
     kAppleGainMapVersion, kAppleGainMapHeadroom, kOneR, kZeroR, xmpAppleMeta
 from Rattle.uhdr.specs.XmpParse use findAttrValueRange, attrFloat
+from Rattle.uhdr.specs.XmpElem use findElemRangeInDesc, elemFloat
 from Rattle.uhdr.specs.ExifApple use exifAppleMakers, applePowModelOf
 
 -- ── Apple marker detection ───────────────────────────────────────────────────────────────────
@@ -46,7 +47,26 @@ xmpIsApple bs =
       | none ↦ false
     ]
 
--- ── Headroom attribute and EXIF fallback boost ───────────────────────────────────────────────
+-- ── C++ element semantics (jpegrutils.cpp:127-176,215-243,736-770) ───────────────────────────
+-- The real Apple packet uses child elements such as
+-- `<HDRGainMap:HDRGainMapVersion>65536</HDRGainMap:HDRGainMapVersion>` and
+-- `<HDRGainMap:HDRGainMapHeadroom>1.0</HDRGainMap:HDRGainMapHeadroom>` inside
+-- rdf:Description (never attributes).  `isApple` is set when the version
+-- element's non-empty content token is delivered; headroom is parsed from the
+-- HDRGainMapHeadroom element's content text.  Version is forced to the Apple
+-- constant by the C++ branch, so the version content only triggers isApple.
+
+abbrev pub xmpIsAppleElem : List ℕ → Bool
+xmpIsAppleElem bs =
+    elim (findElemRangeInDesc bs kAppleGainMapVersion) [
+      | some _ ↦ true
+      | none ↦ false
+    ]
+
+abbrev pub xmpHeadroomElem : List ℕ → Option Float
+xmpHeadroomElem bs = elemFloat bs kAppleGainMapHeadroom
+
+-- ── Headroom attribute and EXIF fallback boost ───────────────────────────────
 
 -- Parsed binary32 headroom value (log2 of the max boost) from the attribute text.
 abbrev pub xmpHeadroomAttr : List ℕ → Option Float
@@ -164,6 +184,30 @@ xmpAppleExifResult exif =
       | some b ↦ some (xmpAppleBoostMeta (real b))
       | none ↦ none
     ]
+
+-- Element-semantics owning-metadata predicate and complete result (element
+-- branch first, EXIF fallback second), mirroring jpegrutils.cpp:736-770.
+abbrev pub xmpAppleHasMetaElem : (xml exif : List ℕ) → Bool
+xmpAppleHasMetaElem xml exif =
+    cond (xmpIsAppleElem xml)
+      (elim (xmpHeadroomElem xml) [
+        | some _ ↦ true
+        | none ↦
+            elim (xmpAppleExifBoost exif) [
+              | some _ ↦ true
+              | none ↦ false
+            ]
+      ])
+      false
+
+abbrev pub xmpAppleResultElem : (xml exif : List ℕ) → Option MetaReal
+xmpAppleResultElem xml exif =
+    cond (xmpIsAppleElem xml)
+      (elim (xmpHeadroomElem xml) [
+        | some h ↦ some (xmpAppleMeta (real h))
+        | none ↦ xmpAppleExifResult exif
+      ])
+      none
 
 -- Complete Apple-branch result: none when the marker is absent, otherwise
 -- attribute headroom first, then the EXIF fallback, else none.
