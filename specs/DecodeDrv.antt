@@ -1,0 +1,121 @@
+-- Decoder header stage from a complete JPEGR byte stream: locate the MPF APP2
+-- segment, extract the primary/secondary image ranges from its MPF entries
+-- (`jpegrRanges`, specs/Extract.antt, jpegr.cpp:2032-2153), then select the
+-- gain-map metadata from the secondary (gain-map) image's XMP/ISO APP payloads
+-- (`metaFromBuffersSpec`, specs/MetaSel.antt, jpegr.cpp:1569-1603).
+--
+-- The metadata lives in the secondary image: the writer puts only a 4-byte ISO
+-- version placeholder in the primary image (notes/formats-metadata.md §3.1-3.2),
+-- and `decodeJPEGR` parses metadata from the gain-map JPEG decoder's ISO/XMP
+-- buffers (`lib/src/jpegr.cpp:1633-1639`).  The full-image MPF segment is found
+-- by the prefix scanner (`findMarkerPrefix`), the payload offset/length are
+-- converted back to the segment range `[payload - 4, payload + length)`, and the
+-- secondary range is sliced before scanning its XMP APP1 / ISO APP2 payloads.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop
+from std.Option use Option, none, some
+from Rattle.uhdr.types use extract-ImageRanges as ImageRanges
+from Rattle.uhdr.specs.Container use kMarkerApp1, kMarkerApp2, kXmpNamespace, kIsoNamespace
+from Rattle.uhdr.specs.Mpf use kMpfSig
+from Rattle.uhdr.specs.Markerext use findMarkerPrefix, prefixAt
+from Rattle.uhdr.specs.Extract use jpegrRanges
+from Rattle.uhdr.specs.JpegReord use segBytes
+from Rattle.uhdr.specs.MetaSel use metaFromBuffersSpec, metaSelHas
+from Rattle.uhdr.specs.Meta use MetaReal
+
+-- Convert the full-image MPF APP2 prefix match `(payloadOffset, payloadLength)`
+-- into the segment range `(mpfBegin, mpfEnd)` expected by `jpegrRanges`:
+-- mpfBegin = payloadOffset - 4 (FF E2 + 2-byte length field), mpfEnd =
+-- payloadOffset + payloadLength.  Guarded so the subtraction and end are safe.
+abbrev pub mpfSegment : List ℕ → Option (ℕ × ℕ)
+mpfSegment bs =
+    elim (findMarkerPrefix bs kMarkerApp2 kMpfSig) [
+      | none ↦ none
+      | some p ↦
+          cond (leb 4 p.0 && leb (p.0 + p.1) (length bs))
+            (some (p.0 - 4, p.0 + p.1))
+            none
+    ]
+
+-- First marker segment of `marker` inside `bs` whose payload is strictly
+-- longer than `prefix` and starts with it, returning the payload byte list.
+-- `bs` must start with SOI for `findMarkerPrefix` to scan at all.
+abbrev pub markerPayload : (bs : List ℕ) → (marker : ℕ) → (prefix : List ℕ) → Option (List ℕ)
+markerPayload bs marker prefix =
+    elim (findMarkerPrefix bs marker prefix) [
+      | none ↦ none
+      | some p ↦
+          cond (leb p.0 (length bs) && leb p.1 (length bs - p.0))
+            (some (segBytes bs p.0 p.1))
+            none
+    ]
+
+-- An absent payload buffer is the empty byte list (same as C++ empty vector).
+abbrev pub optPayload : Option (List ℕ) → List ℕ
+optPayload none = []
+optPayload (some p) = p
+
+-- The ISO APP2 and XMP APP1 payload byte lists selected from a JPEG slice.
+abbrev pub metaPayloadIso : List ℕ → List ℕ
+metaPayloadIso b = optPayload (markerPayload b kMarkerApp2 kIsoNamespace)
+
+abbrev pub metaPayloadXmp : List ℕ → List ℕ
+metaPayloadXmp b = optPayload (markerPayload b kMarkerApp1 kXmpNamespace)
+
+-- Metadata selection from the XMP/ISO APP segments inside the byte range
+-- `[begin, begin + size)` of `bs`.  The range is sliced first; absent XMP or
+-- ISO segments become empty buffers, and `metaFromBuffersSpec` applies ISO-over-
+-- XMP precedence (including the no-fallback rule on a non-empty ISO buffer).
+abbrev pub metaOfRange : (bs : List ℕ) → (begin size : ℕ) → Option MetaReal
+metaOfRange bs begin size =
+    let sub = segBytes bs begin size in
+    metaFromBuffersSpec (metaPayloadIso sub) (metaPayloadXmp sub)
+
+-- Presence of metadata selection for the byte range as a Bool.
+abbrev pub metaOfRangeHas : (bs : List ℕ) → (begin size : ℕ) → Bool
+metaOfRangeHas bs begin size =
+    let sub = segBytes bs begin size in
+    metaSelHas (metaPayloadIso sub) (metaPayloadXmp sub)
+
+-- Spec header record: the extracted image ranges and (optional) gain-map
+-- metadata selected from the secondary image's metadata buffers.
+pub record DecodeHeaderSpec : Type 1 where
+  pub ranges : ImageRanges
+  pub meta : Option MetaReal
+
+-- Complete decoder header stage over the whole input byte list: locate the MPF
+-- segment, extract the primary/secondary ranges, then select the metadata from
+-- the secondary range.  None when no MPF segment or no valid MPF entry pair is
+-- found; otherwise the ranges with the optional selected metadata.
+abbrev pub decodeHeaderSpec : List ℕ → Option DecodeHeaderSpec
+decodeHeaderSpec bs =
+    elim (mpfSegment bs) [
+      | none ↦ none
+      | some p ↦
+          let mpfBegin = p.0 in
+          let mpfEnd = p.1 in
+          elim (jpegrRanges bs (length bs) mpfBegin mpfEnd) [
+            | none ↦ none
+            | some ranges ↦
+                cond (leb ranges.secondary_begin (length bs)
+                      && leb ranges.secondary_size (length bs - ranges.secondary_begin))
+                  (some (record {
+                    ranges = ranges;
+                    meta = metaOfRange bs ranges.secondary_begin ranges.secondary_size
+                  }))
+                  none
+          ]
+    ]
+
+-- Presence of the spec result as a Bool (contract shape helper).
+abbrev pub decodeHeaderHas : List ℕ → Bool
+decodeHeaderHas bs =
+    elim (decodeHeaderSpec bs) [
+      | some _ ↦ true
+      | none ↦ false
+    ]

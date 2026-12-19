@@ -1,0 +1,194 @@
+//! Decoder header stage from complete JPEGR bytes: locate the MPF APP2 segment,
+//! extract the primary/secondary image byte ranges (`jpegr_ranges`), then select
+//! the gain-map metadata from the secondary (gain-map) image's XMP/ISO payloads
+//! (`metadata_from_buffers`).  Mirrors the JPEG header probing and decode path:
+//! `JpegR::getJPEGRInfo` / `extractPrimaryImageAndGainMap` (`lib/src/jpegr.cpp:1551-1567`,
+//! `:2157-2234`) and `JpegR::decodeJPEGR`'s metadata parse from the gain-map JPEG
+//! decoder's buffers (`lib/src/jpegr.cpp:1633-1639`; notes/formats-metadata.md §3.1-3.2,
+//! §5.3).  The primary image's ISO APP2 block is a 4-byte placeholder, so metadata
+//! selection runs on the secondary range.
+
+ghost { from Rattle.uhdr.specs.DecodeDrv use decodeHeaderSpec, decodeHeaderHas, markerPayload, mpfSegment, optPayload, metaOfRange, metaOfRangeHas, metaPayloadIso, metaPayloadXmp };
+ghost { from Rattle.uhdr.specs.MetaSel use metaFromBuffersSpec, metaSelHas, xmpXmlOf, xmpPacketOk, kXmpPrefix };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoDecode };
+ghost { from Rattle.uhdr.specs.Meta use fracDiv32, natDiv32 };
+ghost { from Rattle.uhdr.specs.FracValid use fracChecked };
+ghost { from Rattle.uhdr.specs.Xmp use xmpStdOk, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmVersion, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.XmpSem use xmpAttrsOfXml, xmpExp2Attr, xmpGammaF, xmpOffsetSdrF, xmpOffsetHdrF };
+ghost { from Rattle.uhdr.specs.Container use kMarkerApp1, kMarkerApp2, kXmpNamespace, kIsoNamespace };
+ghost { from Rattle.uhdr.specs.Mpf use kMpfSig };
+ghost { from Rattle.uhdr.specs.Extract use jpegrRanges };
+ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, prefixAt };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from std.Option use none, some };
+
+use crate::extract::{jpegr_ranges, ImageRanges};
+use crate::metasel::metadata_from_buffers;
+use crate::scan::find_marker_prefix;
+use crate::GainMapMetaReal;
+
+const MPF_PREFIX: &[u8] = b"MPF\0";
+const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+const ISO_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+
+/// Decoder header result: absolute primary/secondary image ranges and the
+/// optional gain-map metadata selected from the secondary image's buffers.
+#[derive(Clone, Copy)]
+pub struct DecHeader {
+    pub ranges: ImageRanges,
+    pub meta: Option<GainMapMetaReal>,
+}
+
+/// First marker segment of `marker` in `bytes` whose payload starts with
+/// `prefix` (and is strictly longer), returning the payload bytes.
+#[total]
+fn marker_payload(bytes: &[u8], marker: u8, prefix: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ markerPayload bytes.now marker prefix.now }
+{
+    let Some((poff, plen)) = find_marker_prefix(bytes, marker, prefix) else {
+        return None;
+    };
+    if poff > bytes.len() {
+        return None;
+    }
+    if plen > bytes.len() - poff {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.extend_from_bytes(&bytes[poff..poff + plen]);
+    Some(out)
+}
+
+/// Select gain-map metadata from one image's byte slice: locate its XMP APP1
+/// payload and ISO APP2 payload (empty when absent), then run the precedence
+/// selection (`ISO` preferred; no XMP fallback on a failing non-empty ISO).
+#[total]
+fn scan_metadata(region: &[u8]) -> Option<GainMapMetaReal>
+    ensures {
+        elim result [
+          | Some r ↦
+                elim (metaOfRange region.now 0 (length region.now)) [
+                  | some mr ↦
+                      cond (not (ltb 0 (length (metaPayloadIso region.now)))) ⊤
+                        (elim (isoDecode (metaPayloadIso region.now)) [
+                          | some m ↦
+                              cond (fracChecked m)
+                                ( Near32 (elemExp2 (fracDiv32 m.c0.max_n m.c0.max_d)) r.max_content_boost.0
+                                × Near32 (elemExp2 (fracDiv32 m.c1.max_n m.c1.max_d)) r.max_content_boost.1
+                                × Near32 (elemExp2 (fracDiv32 m.c2.max_n m.c2.max_d)) r.max_content_boost.2
+                                × Near32 (elemExp2 (fracDiv32 m.c0.min_n m.c0.min_d)) r.min_content_boost.0
+                                × Near32 (elemExp2 (fracDiv32 m.c1.min_n m.c1.min_d)) r.min_content_boost.1
+                                × Near32 (elemExp2 (fracDiv32 m.c2.min_n m.c2.min_d)) r.min_content_boost.2
+                                × (r.gamma.0 ≡ natDiv32 m.c0.gamma_n m.c0.gamma_d)
+                                × (r.gamma.1 ≡ natDiv32 m.c1.gamma_n m.c1.gamma_d)
+                                × (r.gamma.2 ≡ natDiv32 m.c2.gamma_n m.c2.gamma_d)
+                                × (r.offset_sdr.0 ≡ fracDiv32 m.c0.base_off_n m.c0.base_off_d)
+                                × (r.offset_sdr.1 ≡ fracDiv32 m.c1.base_off_n m.c1.base_off_d)
+                                × (r.offset_sdr.2 ≡ fracDiv32 m.c2.base_off_n m.c2.base_off_d)
+                                × (r.offset_hdr.0 ≡ fracDiv32 m.c0.alt_off_n m.c0.alt_off_d)
+                                × (r.offset_hdr.1 ≡ fracDiv32 m.c1.alt_off_n m.c1.alt_off_d)
+                                × (r.offset_hdr.2 ≡ fracDiv32 m.c2.alt_off_n m.c2.alt_off_d)
+                                × Near32 (elemExp2 (natDiv32 m.hr.alt_n m.hr.alt_d)) r.hdr_capacity_max
+                                × Near32 (elemExp2 (natDiv32 m.hr.base_n m.hr.base_d)) r.hdr_capacity_min
+                                × (r.use_base_cg ≡ m.use_base_cg)
+                                )
+                                ⊤
+                          | none ↦ ⊤
+                        ])
+                  | none ↦ ⊤
+                ]
+          | None ↦ ⊤
+        ]
+    }
+    ensures {
+        elim result [
+          | Some r ↦
+                cond (ltb 0 (length (metaPayloadIso region.now))) ⊤
+                  (elim (xmpXmlOf (metaPayloadXmp region.now)) [
+                    | some xml ↦
+                        cond (xmpStdOk (xmpAttrsOfXml xml))
+                          ( Near32 (xmpExp2Attr xml kHdrgmGainMapMax) r.max_content_boost.0
+                          × Near32 (xmpExp2Attr xml kHdrgmGainMapMax) r.max_content_boost.1
+                          × Near32 (xmpExp2Attr xml kHdrgmGainMapMax) r.max_content_boost.2
+                          × Near32 (xmpExp2Attr xml kHdrgmGainMapMin) r.min_content_boost.0
+                          × Near32 (xmpExp2Attr xml kHdrgmGainMapMin) r.min_content_boost.1
+                          × Near32 (xmpExp2Attr xml kHdrgmGainMapMin) r.min_content_boost.2
+                          × (r.gamma.0 ≡ xmpGammaF xml)
+                          × (r.gamma.1 ≡ xmpGammaF xml)
+                          × (r.gamma.2 ≡ xmpGammaF xml)
+                          × (r.offset_sdr.0 ≡ xmpOffsetSdrF xml)
+                          × (r.offset_sdr.1 ≡ xmpOffsetSdrF xml)
+                          × (r.offset_sdr.2 ≡ xmpOffsetSdrF xml)
+                          × (r.offset_hdr.0 ≡ xmpOffsetHdrF xml)
+                          × (r.offset_hdr.1 ≡ xmpOffsetHdrF xml)
+                          × (r.offset_hdr.2 ≡ xmpOffsetHdrF xml)
+                          × Near32 (xmpExp2Attr xml kHdrgmHdrCapacityMax) r.hdr_capacity_max
+                          × Near32 (xmpExp2Attr xml kHdrgmHdrCapacityMin) r.hdr_capacity_min
+                          × (r.use_base_cg ≡ true)
+                          )
+                          ⊤
+                    | none ↦ ⊤
+                  ])
+          | None ↦ ⊤
+        ]
+    }
+{
+    let iso = match marker_payload(region, 0xE2, ISO_PREFIX) {
+        Some(p) => p,
+        None => Vec::new(),
+    };
+    let xmp = match marker_payload(region, 0xE1, XMP_PREFIX) {
+        Some(p) => p,
+        None => Vec::new(),
+    };
+    metadata_from_buffers(&iso, &xmp)
+}
+
+/// Decoder header stage: find the MPF APP2 segment, extract the primary and
+/// secondary image ranges, then select metadata from the secondary image.
+/// Returns `None` when the MPF prefix, segment bounds, or MPF association fail;
+/// on success `meta` is the optional metadata selected from the secondary
+/// bytes.  Total and bounds-safe.
+#[total]
+pub fn decode_header(bytes: &[u8]) -> Option<DecHeader>
+    ensures {
+        elim result [
+          | Some _ ↦ decodeHeaderHas bytes.now ≡ true
+          | None ↦ decodeHeaderHas bytes.now ≡ false
+        ]
+    }
+    ensures {
+        elim result [
+          | Some h ↦
+              elim (decodeHeaderSpec bytes.now) [
+                | some s ↦ h.ranges ≡ s.ranges
+                | none ↦ ⊤
+              ]
+          | None ↦ ⊤
+        ]
+    }
+{
+    let Some((poff, plen)) = find_marker_prefix(bytes, 0xE2, MPF_PREFIX) else {
+        return None;
+    };
+    if poff < 4 || poff > bytes.len() {
+        return None;
+    }
+    if plen > bytes.len() - poff {
+        return None;
+    }
+    let mpf_begin = poff - 4;
+    let mpf_end = poff + plen;
+    let Some(ranges) = jpegr_ranges(bytes, bytes.len(), mpf_begin, mpf_end) else {
+        return None;
+    };
+    if ranges.secondary_begin > bytes.len() {
+        return None;
+    }
+    if ranges.secondary_size > bytes.len() - ranges.secondary_begin {
+        return None;
+    }
+    let region = &bytes[ranges.secondary_begin..ranges.secondary_begin + ranges.secondary_size];
+    let meta = scan_metadata(region);
+    Some(DecHeader { ranges, meta })
+}
