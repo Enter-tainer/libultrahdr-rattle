@@ -1,0 +1,356 @@
+# Native execution & performance baseline plan
+
+Status date: 2026-12-19, branch `nativebench`, main crate HEAD `ce82964`.
+No files under `src/`, `specs/`, or `proofs/` were changed. The benchmark lives in a separate
+Bazel package `bench/` and is deliberately unproved; `//:uhdr` remains a proved library target.
+
+## 0. What actually ran (short answer)
+
+- Native execution is real and cheap to build: Rattle's backend emits an x86-64 Linux ELF
+  directly (static-pie executable, no C/Rust transpile step). Both the direct compiler CLI
+  (`/home/mgt/projects/rattle/rattle/build/rattle build --unproved ...`) and a separate Bazel
+  `rattle_binary` target (`//bench:bench`, `proved = False`) built and ran.
+- A benchmark harness for two representative hot functions now exists:
+  `bench/src/main.rt` (Rattle, unproved binary) and `bench/cpp/{sample,apply}_bench.cpp` (C++
+  baselines). It measures `pixloop::sample_rgba8888` over a 512x512 RGBA8888 buffer and
+  `imapply::apply_gainmap_rgba8888` over a 512x512 base + 256x256 gain map.
+- Real wall-clock numbers were recorded (section 5). Rattle O3 whole-program is ~1.7x slower than
+  C++ on the bit-identical `sampleRgba8888` microbenchmark (3.60 vs 2.10 ns/px median); the scalar
+  single-thread apply path is ~109 ns/px versus a C++ 4-thread LUT path at ~16 ns/px wall
+  (~64 ns/px per-core equivalent; formats/threading differ, see caveats).
+- `~/projects/libultrahdr` has no build tree and its CMake configure currently fails here because
+  libjpeg (turbo) development headers are not installed. Existing prebuilt static artifacts from
+  the `libultrahdr-rs` vendored v2.0.2 checkout (`libuhdr.a`, turbojpeg headers/`libjpeg.a`) were
+  used for the C++ microbenchmarks; instructions for a local build are included below.
+
+## 1. Rattle execution model: native code, entry point, tests
+
+### 1.1 Compilation path
+
+- Rattle source (`.rt`, or `.rs` in the Rust dialect) is elaborated to MIR and lowered by
+  Rattle's own backend to x86-64 machine code and a Linux ELF executable. The binary is
+  `static-pie linked`; code runs natively on the CPU (no interpreter, no generated C).
+- Only x86-64 Linux is supported (`#![targets("x86_64-linux")]` in our library root). The default
+  proof processor target is `x86-64-v3` (AVX2); `--processor` can select
+  `x86-64-v4+vbmi2+vnni+vpopcntdq` for `asm fn` verdicts.
+- Two compilation/verification modes (`rattle --help`, `docs/REFERENCE.md`):
+  - `rattle build --unproved` / Bazel `proved = False`: compiles and links native code, skipping
+    proofs. It prints `note: this build checks no proof, so no theorem covers it`. This is the
+    right mode for a timing harness; it does **not** weaken the proved `//:uhdr` library build.
+  - Proved build (`rattle verdict ...`, Bazel `proved = True`): AnTT checks the MIR against the
+    contracts and the verdict compiles that verified MIR whole-program. `bazel build //:uhdr`
+    stays in this mode.
+- `rattle build` CLI (one process, no proofs) accepts source crates directly or already-built
+  crates as `NAME=path/to/name.rti`; each crate is `NAME=ROOT[,DEPENDENCY]...`, dependencies
+  must be listed before dependents, and the `--library-crates core,os,access,heap,global,alloc,std`
+  list tells the compiler which crates are the standard library. It needs `--unproved` for
+  `build`/`link`. `--threads N` controls compiler workers. `-O3` enables all optimization passes;
+  `--whole-program` (requires `-O3`) optimizes all crates together; default is a dev build
+  (fuel-budgeted specialization/inlining). `--baseline` selects the baseline generator.
+- Already-built dependency artifact roles:
+  - `.rti`: interface (signatures/types) that dependents type-check against; also the root passed
+    as `NAME=.../name.rti`.
+  - `.rtc`: codegen interface (type layouts) beside `.rti`.
+  - `.rtb`: MIR bodies (used for O3/whole-program compilation).
+  - `.rtg`: exports of generic and inline bodies (used by dev builds when linking).
+  - `.rts`: dev object; `rattle build` default level reads `.rts` + `.rtg`.
+  - `.rto`: baseline object (in Bazel rattle rules, for ordinary libraries such as `//:uhdr`,
+    `objects` = baseline `.rto`, `o3_objects` = `.crates.rts`, `whole_program_object` =
+    `.program.rts`, `dev_objects` = `.rts`; for crates under `@rattle//library/<std crate>`,
+    rules ship the std library at O3 and `.rts` is a symlink to the O3 `.rto`, with a separate
+    `.baseline.rto`). The direct CLI command used here avoids depending on any prebuilt library
+    object files by passing every crate's source root.
+  - `.rtm`: MIR for the interpreter (`rattle interpret`).
+- FFI / C ABI route (not needed here, documented for completeness): `rattle_exports(name, crate)`
+  builds a C-callable library from exported names; `rattle_join` links it with a foreign image and
+  produces an executable **not covered by a verdict**. `rattle_binary` with `cc_deps`/`rust_deps`
+  starts from a foreign `main` and gets only a conditional verdict. For a normal executable,
+  using a binary crate with `fn main` is simpler and is what the harness does.
+- Interpreter: `rattle interpret MIR...` runs MIR with the step interpreter. It is useful for
+  semantic debugging (program-test `_interpreter_test` targets) but not for native timing.
+
+### 1.2 `main` entry support
+
+- A library crate root is `src/lib.rt`; it has no process entry point.
+- A binary crate root is `src/main.rt` and must define `main`. In our unproved Rust-dialect binary
+  `fn main()` works (also `-> u8` exit status; a `Result` main is supported, see
+  `tests/main/*.rt` and `tests/first_programs/bank/src/main.rt`). Without a clause in a
+  Rust-dialect crate, `main` is unconfined and may do IO/print; in a proved plain-Rattle crate
+  `main` needs appropriate `io` clauses or `#[unconfined]`.
+- A program starts at `main`; the executable has no types/functions exported to C unless the
+  FFI exports path above is used.
+
+### 1.3 How `#[test]` and `rattle_test` actually work
+
+There is **no standalone `rattle_test` binary/CLI** in the Rattle repo; `rattle_test` is a Bazel
+macro in `bazel/rules.bzl` (`tests/runner/README.md`, example `tests/runner/stack/BUILD.bazel`).
+It:
+
+1. Declares `NAME.tests`, a copy of the crate built with `--tests` (tests retained).
+2. Declares two harness binaries with `rattle_binary`: `NAME_harness` from
+   `bazel/harness/plain.rt` (tests with no `io` clauses) and `NAME_io_harness` from
+   `bazel/harness/with_io.rt` (tests with `io` clauses). The harness is a Rust-dialect program
+   whose `main` invokes `builtin # with_tests` via `with_tests!(run_requested)`; the protocol in
+   `bazel/harness/protocol.rt` takes a hex test id as `argv[1]` and returns:
+   `50` after a test returns, `51` if a test result is `Err`/nonzero `u8`, `52` if the id is
+   absent. Panics abort with SIGILL (`132`), stack/heap/table exhaustion with SIGTRAP (`133`).
+3. Declares a test target whose script runs `bazel/run_tests.sh NAME_harness NAME_io_harness
+   NAME.test-list`: the list comes from the `test-list` step (id, name, expected outcome,
+   expected panic text); `run_tests.sh` runs each test in its own process via `timeout 60
+   "$executable" "$id" < /dev/null` and checks status/message (`--tests` supplies `ForTests.antt`
+   contracts for the test crate).
+4. `rattle_test` requires `proved = False` when the crate is unproved or has unproved test
+   modules; a proved crate's `#[test]` functions are proved by every build unless listed in
+   `unproved_tests`. The harness uses `std`, so it cannot test code inside `std`.
+
+For performance work `#[test]`/`rattle_test` is the wrong measurement vehicle: it spawns one
+process per test and adds the harness dispatch; it is useful for correctness assertions and
+would work for a fixed functional sanity test if desired (`#[test] fn ...` + `rattle_test`,
+`proved = False`). The benchmark uses a plain `rattle_binary` with `main` instead.
+
+## 2. Exact native execution recipe used for the harness
+
+Layout: the main crate's `src/lib.rt` is a library crate in package root (`//:uhdr`), so it cannot
+also hold `main`. A separate package `bench/` has its own `src/main.rt` and `BUILD.bazel`, and
+depends on `//:uhdr`; Rattle crates are named after their Bazel target (`bench`, `uhdr`).
+
+`bench/BUILD.bazel`:
+
+```python
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "bench",
+    deps = ["//:uhdr", "@rattle//library/std"],
+    o3 = True,
+    whole_program = True,
+    proved = False,
+)
+rattle_binary(
+    name = "bench_dev",
+    deps = ["//:uhdr", "@rattle//library/std"],
+    proved = False,
+)
+```
+
+Bazel commands (must use the workspace's bazel invocation; here `--jobs=1` was used under a
+memory-min scope to match the repo's convention):
+
+```bash
+cd /home/mgt/projects/libultrahdr-nativebench
+bazel build //bench:bench //bench:bench_dev --jobs=1
+# executables: bazel-bin/bench/bench  (O3 whole-program), bazel-bin/bench/bench_dev (dev)
+./bazel-bin/bench/bench
+```
+
+Verified result: both targets build with no proofs for the bench crate (`//:uhdr` code/interface
+steps run unproved as a dependency; no proof target is requested), and both execute. This did
+not alter `//:uhdr`'s sources/specs/proofs; `bazel build --nobuild //:uhdr` still analyzes.
+
+Direct CLI equivalent (used for timing without Bazel; compiles std and `uhdr` from source in the
+requested level, so it needs no prebuilt `.rts`/`.rto` artifacts):
+
+```bash
+cd /home/mgt/projects/rattle/rattle
+./build/rattle build --unproved [--fuel N | -O3 --whole-program] \
+  --crate-name bench --output /path/to/bench_bin --threads 4 \
+  --library-crates core,os,access,heap,global,alloc,std \
+  core=library/core/src/lib.rt \
+  os=library/os/src/lib.rt,core \
+  access=library/access/src/lib.rt,core,os \
+  heap=library/heap/src/lib.rt,core,access,os \
+  global=library/global/src/lib.rt,core \
+  alloc=library/alloc/src/lib.rt,core,global \
+  std=library/std/src/lib.rt,core,access,alloc,global,heap,os \
+  uhdr=/home/mgt/projects/libultrahdr-nativebench/src/lib.rt,core,std \
+  bench=/home/mgt/projects/libultrahdr-nativebench/bench/src/main.rt,core,std,uhdr
+```
+
+Observed build times in this machine (fresh source compile, `--threads 4`):
+dev ~0.45 s -> ~145 KB ELF; `-O3 --whole-program` ~0.57 s -> ~165 KB ELF (Bazel O3 copy ~200 KB).
+(Output of `file`: `ELF 64-bit LSB pie executable, x86-64, ..., static-pie linked, not stripped`.)
+
+If instead passing prebuilt crates as `.rti` roots, each such dependency needs its adjacent
+`.rti`/`.rtc` and the matching `.rts`+`.rtg` (dev), `.rto` (baseline), or `.rtb` (O3) files; e.g.
+the Rattle README's `build/bank` example does this for the standard library after
+`bazel build --output_groups=code //library/{core,os,access,heap,global,alloc,std}`.
+
+Input preconditions honored by the harness (matching the contracts; unproved build does not check
+them at runtime, so they are fixed deliberately):
+- `sample_rgba8888`: 512x512 buffer (length `512*512*4`), `s=8`, `x,y in 0..64`, so
+  `(x+1)*s <= 512`, `(y+1)*s <= 512`, `s*s < 2^24`.
+- `apply_gainmap_rgba8888`: base length `512*512*4`, gain map length `256*256`, width/height 512,
+  gm_w/gm_h 256, `src_cg=dst_cg=0`, `weight=1.0`, metadata max=4/min=1/gamma=1/offsets=0,
+  capacities 4/1, `use_base_cg=true`. Output length is `512*512*4` (1,048,576 bytes).
+- Synthetic bytes: `byte[i] = (i * 37 + 11) mod 256` in both Rattle and C++ benchmarks.
+
+## 3. Native execution limitations / gotchas to keep in mind
+
+- `proved = False` / `--unproved` skips the theorem: safe code can still have UB in such builds;
+  the produced binary makes no claim. Use it for measurement, not correctness evidence.
+- A proved binary can only depend on proved crates; an unproved binary may depend on the proved
+  `//:uhdr` library (as here) without re-proving it. Keep proof and benchmark targets separate.
+  If a proved benchmark binary is desired later, either (a) keep its `main` tiny with explicit
+  contracts + `logic`/`axioms` matching the lib, proving the call preconditions (synthetic fixed
+  sizes make this tractable but requires AnTT work), or (b) use `rattle_exports` / `rattle_join`
+  with a C driver (no verdict covers the joined executable). A separate crate that `bazel_dep`s
+  the proof library is the recommended shape; do not put benchmark code into `//:uhdr`'s
+  `src/specs/proofs` contract just to time it.
+- Backend/runtime limits: `panic!` aborts with SIGILL (no unwind/destructors); stack overflow
+  aborts with SIGTRAP; generic-code tables reserve 256 MiB of address space by default
+  (`--table-space`, may abort if filled; `ulimit -v` below it can SIGSEGV); stack size default 8
+  MiB with `--stack-size` for large `ulimit -s`; type nesting limit `--max-type-depth` (128);
+  executables have function names but no line/unwind debug info, and O3 inlines can erase names
+  (`--fuel 0` disables inlining). No `static mut`, `repr(packed/C)`, `asm!`, `core::arch`, proc
+  macros, build scripts, package manager, or process spawning; no `mmap`/`mprotect` in `os::linux`.
+- `main` returning a nonzero status is an easy way to signal failure; printing diagnostics from an
+  unproved/Rust-dialect crate is supported (`println!` via `std`). In a plain proved crate printing
+  requires `io` clauses; `rattle_test` tests that do IO use the `with_io` harness.
+
+## 4. Representative benchmark harness files
+
+- `bench/BUILD.bazel` — `bench` (O3 whole-program) and `bench_dev` (dev), both `proved=False`,
+  both depend on `//:uhdr` + `@rattle//library/std`.
+- `bench/src/main.rt` — Rust-dialect unproved `main`; wraps each timed region in
+  `std::time::Instant`, does one warmup call per function, and prints a parseable line with
+  iteration count, pixel count, checksum/bytes, `ns`, and `ns_per_px`.
+  - `sample_rgba8888`: 10 iterations × 4096 blocks (64×64) over 512×512 = 262,144 px/iter.
+  - `apply_gainmap_rgba8888`: 5 iterations over 512×512 = 262,144 px/iter; consumes `out.len()`
+    and first/last bytes for checksum.
+  - Observed checksums: sample sum `61357.9052734375`; apply `warm_len=1048576`,
+    `bytes_out=5242880`, `checksum=1280`.
+- `bench/cpp/sample_bench.cpp` — exact C++ counterpart `ultrahdr::sampleRgba8888` (from
+  `lib/src/gainmapmath.cpp:518-552`, internal header `ultrahdr/gainmapmath.h`) over the same
+  synthetic buffer, s=8, 10 iterations.
+- `bench/cpp/apply_bench.cpp` — C++ `UltraHdr::applyGainMap`
+  (`lib/src/jpegr.cpp:1714-2023`) on the same base/gain map sizes and metadata, `output_ct=LINEAR`,
+  `dest` RGBAHalfFloat (required by C++ validation), using libultrahdr's LUTs and up to 4 worker
+  threads. This is an approximate (not bit-identical) baseline for our RGBA8888 scalar
+  `apply_gainmap_rgba8888`.
+
+## 5. Measured numbers on this machine (2026-12-19)
+
+Machine: 12 vCPUs, x86-64 Linux `6.8.0-155-generic`; other workloads were active (load average
+~4-6 during measurement), so absolute numbers are noisy. Values below are min / median of 12
+interleaved runs of each executable (best-of-N reduces scheduler/frequency outliers; medians give
+the typical all-core result). `ns/px` is wall time divided by pixels actually processed per
+iteration (262,144 for both functions).
+
+| Implementation | Build | Function | min ns/px | median ns/px | derived per-iteration time (median) |
+|---|---|---:|---:|---:|---:|
+| Rattle `bench` (direct CLI, `--unproved`, default dev) | dev (fuel) | `sample_rgba8888` | 5.504 | 5.692 | ~1.49 ms / 262,144 px |
+| Rattle `bench` (direct CLI, `--unproved -O3 --whole-program --threads 4`) | O3 whole-program | `sample_rgba8888` | 3.464 | 3.604 | ~0.94 ms / 262,144 px |
+| Rattle `bench` (direct CLI, default dev) | dev | `apply_gainmap_rgba8888` | 112.638 | 122.628 | ~32.1 ms / 262,144 px |
+| Rattle `bench` (direct CLI, `-O3 --whole-program`) | O3 whole-program | `apply_gainmap_rgba8888` | 108.961 | 109.969 | ~28.8 ms / 262,144 px |
+| Rattle `bazel-bin/bench/bench` (Bazel, `o3=True, whole_program=True, proved=False`) | O3 whole-program | both | same as CLI O3: ~3.5 / ~109 | — | confirmed several runs match direct O3 |
+| C++ `sample_cpp` (`g++ -O3`, prebuilt `libuhdr.a` v2.0.2) | Release `/O3` via CMake | `ultrahdr::sampleRgba8888` | 2.025 | 2.095 | ~0.55 ms / 262,144 px |
+| C++ `apply_cpp` (`g++ -O3`, prebuilt `libuhdr.a`, 4 worker threads, LUTs) | Release `/O3` | `UltraHdr::applyGainMap` (LINEAR→RGBAHalfFloat) | 14.421 | 16.137 | ~4.23 ms wall / 262,144 px |
+
+Interpretation:
+
+- `sample_rgba8888`: Rattle O3 is about **1.7x slower** than C++ (`3.604 / 2.095` median; `3.464 /
+  2.025` best). The sample checksum is identical to the C++ sum at printed precision
+  (`61357.9052734375` Rattle vs `61357.90527344` C++), so this is a clean apples-to-apples
+  function-level gap; Rattle's dev build is ~2.7x slower than C++ O3 and O3 buys ~1.6x.
+- `apply_gainmap_rgba8888`: Rattle scalar single-thread O3 is ~109 ns/px; C++ wall is ~16 ns/px
+  using 4 threads and LUTs, i.e. ~6.8x faster wall-clock. Per-core-equivalent C++ work is
+  ~16×4 ≈ 64 ns/px, still ~1.7x faster than Rattle's single core. Caveats: C++ writes
+  RGBAHalfFloat (not RGBA8888), uses precomputed sRGB/apply-gain LUTs, and is multithreaded;
+  Rattle's O3 barely helps this path (109.97 vs 113.47 dev median), which is expected for
+  scalar `pow/ln/exp` calls (libm) and recursion. This is the main optimization target (LUTs,
+  SIMD via `Simd<T,N>`, avoiding libm in hot loops, then threading/comparison).
+- Shared-host noise was significant (individual runs could double on a busy core); collect
+  min/median over repeated interleaved runs or use an isolated CPU/cgroup for final claims.
+
+## 6. C++ baseline build instructions
+
+### 6.1 State of `~/projects/libultrahdr` now
+
+`~/projects/libultrahdr` (snapshot `e9d95e2`, version 2.0.2) has no build directory and no
+prebuilt binary. Attempting a local CMake configure without extra packages fails:
+
+```bash
+cd /home/mgt/projects/libultrahdr
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DUHDR_BUILD_EXAMPLES=ON -DUHDR_ENABLE_HEIF=OFF
+# CMake Error: Could NOT find JPEG (missing: JPEG_LIBRARIES JPEG_INCLUDE_DIRS) ...
+```
+
+Reasons/options: runtime libjpeg libraries exist, but `jpeglib.h`/dev package is missing. Choose
+one:
+1. Install the dev package (needs sudo/network): `sudo apt-get install libjpeg-turbo8-dev`
+   (or `libjpeg-dev`), then re-run CMake.
+2. Build dependencies from source with `-DUHDR_BUILD_DEPS=1` (ExternalProject clones
+   libjpeg-turbo; libheif can stay off via `-DUHDR_ENABLE_HEIF=OFF`; slower and needs network).
+
+A local static build for microbenchmarks (gives `build/libuhdr.a`, `build/libcore.a`, and the
+sample app):
+
+```bash
+cmake -S ~/projects/libultrahdr -B ~/projects/libultrahdr/build \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+  -DUHDR_BUILD_EXAMPLES=ON -DUHDR_ENABLE_HEIF=OFF -DUHDR_ENABLE_INSTALL=OFF
+cmake --build ~/projects/libultrahdr/build --target uhdr ultrahdr_app -j"$(nproc)"
+```
+
+`ultrahdr_app` is the C++ sample/CLI. Decode mode example (from `examples/ultrahdr_app.cpp`
+usage): `./build/ultrahdr_app -m 1 -j tests/data/minnie-320x240-yuv-icc.jpg`; encode example:
+`./build/ultrahdr_app -m 0 -p <hdr.raw> -y <sdr.raw> -w W -h H -q 97 -a 0`. For timing, use
+`external time`/`hyperfine` or add a block in `benchmark/benchmark_test.cpp` (its CMake option
+`UHDR_BUILD_BENCHMARK=ON` needs Google Benchmark fetched; not built here). Existing fixtures are
+in `tests/data/` (4.8 MB; e.g. `minnie-320x240-yuv-icc.jpg`, `jpeg_image.jpg`).
+
+### 6.2 C++ microbenchmark compile/run commands actually used
+
+There was already a complete prebuilt Release static library from the `libultrahdr-rs` vendored
+v2.0.2 build (same public version; `samplePixels`/`getRgba8888Pixel` code matches the snapshot):
+
+```bash
+LIBROOT=/home/mgt/projects/libultrahdr-rs/target/release/build/ultrahdr-sys-cffea3421254f499/out
+# (find the exact hash dir with glob: target/release/build/ultrahdr-sys-*/out)
+g++ -O3 -std=c++17 -fno-omit-frame-pointer \
+  -I/home/mgt/projects/libultrahdr -I/home/mgt/projects/libultrahdr/lib/include \
+  -I"$LIBROOT/libultrahdr-src/third_party/turbojpeg/src" \
+  -I"$LIBROOT/build/turbojpeg/src/turbojpeg-build" \
+  bench/cpp/sample_bench.cpp \
+  "$LIBROOT/build/libuhdr.a" "$LIBROOT/build/turbojpeg/src/turbojpeg-build/libjpeg.a" \
+  -lpthread -o /tmp/sample_cpp
+
+g++ -O3 -std=c++17 -fno-omit-frame-pointer \
+  -I/home/mgt/projects/libultrahdr -I/home/mgt/projects/libultrahdr/lib/include \
+  -I"$LIBROOT/libultrahdr-src/third_party/turbojpeg/src" \
+  -I"$LIBROOT/build/turbojpeg/src/turbojpeg-build" \
+  bench/cpp/apply_bench.cpp \
+  "$LIBROOT/build/libuhdr.a" "$LIBROOT/build/turbojpeg/src/turbojpeg-build/libjpeg.a" \
+  -lpthread -o /tmp/apply_cpp
+
+/tmp/sample_cpp
+/tmp/apply_cpp
+```
+
+If building locally from `~/projects/libultrahdr` instead (after resolving JPEG headers):
+compile the same `bench/cpp/*.cpp` with `-I~/projects/libultrahdr -I~/projects/libultrahdr/lib/include`
+and link `~/projects/libultrahdr/build/libuhdr.a -ljpeg -lpthread` (or the CMake build's
+turbojpeg include/library paths when using `-DUHDR_BUILD_DEPS=1`). `sample_bench.cpp` uses the
+internal header `ultrahdr/gainmapmath.h`, which transitively includes `jpeglib.h` via
+`jpegr.h`/`jpegdecoderhelper.h`, hence the JPEG include path is required.
+
+## 7. Recommended next steps
+
+1. Keep `bench/` unproved and separate; use direct CLI or `//bench:bench` for quick timing and
+   `//:uhdr` proved build for correctness. Add a small proved/functional test only if needed for
+   regression checking, not for performance numbers.
+2. Make the benchmark protocol canonical: fixed N, one warmup, repeat R≥10 interleaved, record
+   min and median with CPU model/load; later pin/isolate CPU if final numbers are compared to
+   upstream claims. Extend output with a machine-readable line (or JSON) once the benchmark set
+   grows beyond these two functions.
+3. Build a true single-thread C++ scalar apply counterpart (same RGBA8888 output, same sampler
+   coordinate convention, LUTs disabled via `USE_*_LUT 0`/copy) if an apples-to-apples apply
+   metric is required; current `apply_bench.cpp` is a directional 4-thread LUT baseline.
+4. Once `libultrahdr` is buildable locally, add end-to-end `ultrahdr_app` encode/decode timings
+   on `tests/data/` fixtures (and later the 12 MP synthetic scenes from `benchmark/benchmark_test.cpp`)
+   as the top-level comparison against Google libultrahdr.
+5. Optimize the Rattle hot path in order: LUTs for sRGB inverse OETF / apply gain; SIMD
+   (`Simd<T,N>`, AVX2) for row loops; avoid scalar libm `pow/ln/exp` in per-pixel code; then
+   multithreading (Rattle `std::thread` with proved IO/effects contracts or first unproved bench
+   to measure scaling).

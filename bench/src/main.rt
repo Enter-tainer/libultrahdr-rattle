@@ -1,0 +1,101 @@
+//! Native microbenchmark for two hot libultrahdr functions in this crate.
+//!
+//! Build/run without proofs (see notes/perf-plan.md):
+//!   rattle build --unproved [--fuel N | -O3 --whole-program] \
+//!     --crate-name bench --output <exe> --library-crates core,os,access,heap,global,alloc,std \
+//!     core=.../library/core/src/lib.rt ... uhdr=<repo>/src/lib.rt,core,std bench=bench/src/main.rt,core,std,uhdr
+//! or via Bazel: `bazel build //bench:bench` (O3 whole-program).
+//!
+//! The crate is in the Rust dialect and unproved, so ordinary Rust `Vec`,
+//! `println!` and `Instant` are available.  Inputs are generated identically
+//! to the C++ microbenchmarks in `bench/cpp/`:
+//!   byte[i] = (i * 37 + 11) mod 256
+//! Outputs print checksums so the compiler cannot drop the work.
+
+#![dialect(Rust)]
+
+use std::time::Instant;
+use uhdr::GainMapMetaReal;
+use uhdr::imapply::apply_gainmap_rgba8888;
+use uhdr::pixloop::sample_rgba8888;
+
+const W: usize = 512;
+const H: usize = 512;
+const GM_W: usize = 256;
+const GM_H: usize = 256;
+
+fn fill(bytes: &mut Vec<u8>, n: usize) {
+    for i in 0..n {
+        bytes.push(((i * 37 + 11) % 256) as u8);
+    }
+}
+
+fn main() {
+    // ---- sample_rgba8888: full 512x512 image, s=8 box average ----
+    let mut base: Vec<u8> = Vec::with_capacity(W * H * 4);
+    fill(&mut base, W * H * 4);
+
+    let warm = sample_rgba8888(&base, W, H, 8, 0, 0);
+    let warm_sum = warm.r + warm.g + warm.b;
+
+    let s_iters: usize = 10;
+    let start = Instant::now();
+    let mut sample_sum = 0.0f64;
+    for _ in 0..s_iters {
+        let mut sum = 0.0f32;
+        for by in 0..(H / 8) {
+            for bx in 0..(W / 8) {
+                let c = sample_rgba8888(&base, W, H, 8, bx, by);
+                sum += c.r + c.g + c.b;
+            }
+        }
+        sample_sum += sum as f64;
+    }
+    let sample_ns = start.elapsed().as_nanos();
+    println!(
+        "sample_rgba8888 it={} calls_per_iter={} px_per_iter={} warm={} sum={} ns={} ns_per_px={}",
+        s_iters,
+        (W / 8) * (H / 8),
+        W * H,
+        warm_sum,
+        sample_sum,
+        sample_ns,
+        sample_ns as f64 / (s_iters as f64 * (W * H) as f64)
+    );
+
+    // ---- apply_gainmap_rgba8888: 512x512 base, 256x256 mono gain map ----
+    let mut gm: Vec<u8> = Vec::with_capacity(GM_W * GM_H);
+    fill(&mut gm, GM_W * GM_H);
+    let meta = GainMapMetaReal {
+        max_content_boost: (4.0, 4.0, 4.0),
+        min_content_boost: (1.0, 1.0, 1.0),
+        gamma: (1.0, 1.0, 1.0),
+        offset_sdr: (0.0, 0.0, 0.0),
+        offset_hdr: (0.0, 0.0, 0.0),
+        hdr_capacity_max: 4.0,
+        hdr_capacity_min: 1.0,
+        use_base_cg: true,
+    };
+
+    let warm_out = apply_gainmap_rgba8888(&base, &gm, W, H, GM_W, GM_H, &meta, 0, 0, 1.0);
+    let a_iters: usize = 5;
+    let start_apply = Instant::now();
+    let mut bytes_out: usize = 0;
+    let mut checksum: usize = 0;
+    for _ in 0..a_iters {
+        let out = apply_gainmap_rgba8888(&base, &gm, W, H, GM_W, GM_H, &meta, 0, 0, 1.0);
+        bytes_out += out.len();
+        checksum += out[0] as usize + out[out.len() - 1] as usize;
+    }
+    let apply_ns = start_apply.elapsed().as_nanos();
+    println!(
+        "apply_gainmap_rgba8888 it={} px_per_iter={} warm_len={} bytes_out={} checksum={} ns={} ns_per_px={}",
+        a_iters,
+        W * H,
+        warm_out.len(),
+        bytes_out,
+        checksum,
+        apply_ns,
+        apply_ns as f64 / (a_iters as f64 * (W * H) as f64)
+    );
+}
