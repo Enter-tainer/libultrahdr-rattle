@@ -8,17 +8,22 @@
 -- A Color value is the flat triple (r, g, b) of Float channels (y,u,v for YUV).
 
 use Prim.Native.Nat as N
-from Prim.Native.Nat use ℕ, suc, zero, bit_and, ◌+◌, ◌*◌, ◌-◌
+from Prim.Native.Nat use ℕ, suc, zero, bit_and, ◌+◌, ◌*◌, ◌-◌, ◌/◌
 from RattleIeee.Float use Float, binary32
 from RattleIeee.Bits use of_bits
 from RattleIeee.Arithmetic use add, div
 from RattleIeee.Convert use of_int
 from RattleIntegers.Integer use pos
+from std.Bool use Bool, cond
+from native.Bool use leb
 from std.List use List
 from std.Path use ◌≡◌
 from Rattle.uhdr.specs.Meta use rd8
-from Rattle.uhdr.specs.MpfParse use rd32Le
-from Rattle.uhdr.specs.PixelF use rgba8888f, rgba1010102f, yuv8f
+from Rattle.uhdr.specs.MpfParse use rd32Le, rd16Le
+from Rattle.uhdr.specs.PixelF use rgba8888f, rgba1010102f, yuv8f, yuv10f
+from Rattle.uhdr.specs.Pixel use p010Raw, p010Avail, p010UIdx, p010VIdx
+from Rattle.uhdr.specs.Half use halfToFloatF
+from Rattle.uhdr.specs.ColorF use sanitizeChannelF
 
 -- ---- Exact binary32 constants and helpers ---------------------------------
 
@@ -148,4 +153,184 @@ sampleYuv444F ys us vs s ls cs rs x y =
     let eu0 = (y * s) * cs + x * s in
     let ev0 = (y * s) * rs + x * s in
     let acc = yuv444RowsF ys us vs s ls cs rs ey0 eu0 ev0 s kZeroF kZeroF kZeroF in
+    boxAvgTripleF acc s
+
+-- ---- YUV 4:2:2 / 4:2:0 8-bit box sampling (gainmapmath.cpp:367-400, 518-560) --
+
+-- 4:2:2 pixel at global luma column X and row Y: chroma column floor(X/2),
+-- chroma row Y (v_factor = 1), independent plane row strides.
+abbrev pub yuv422RowF :
+    (ys us vs : List ℕ) → (ls cs rs : ℕ) → (x y : ℕ) → (n : ℕ)
+  → (a b c : Float) → Float × Float × Float
+yuv422RowF ys us vs ls cs rs x y zero a b c = (a, b, c)
+yuv422RowF ys us vs ls cs rs x y (suc n) a b c =
+    let ey = x + y * ls in
+    let eu = x / 2 + y * cs in
+    let ev = x / 2 + y * rs in
+    let p = yuv8PixAt ys us vs ey eu ev in
+    yuv422RowF ys us vs ls cs rs (x + 1) y n
+      (add binary32 a p.0) (add binary32 b p.1) (add binary32 c p.2)
+
+abbrev pub yuv422RowsF :
+    (ys us vs : List ℕ) → (s ls cs rs : ℕ) → (x0 y0 : ℕ) → (n : ℕ)
+  → (a b c : Float) → Float × Float × Float
+yuv422RowsF ys us vs s ls cs rs x0 y0 zero a b c = (a, b, c)
+yuv422RowsF ys us vs s ls cs rs x0 y0 (suc n) a b c =
+    let row = yuv422RowF ys us vs ls cs rs x0 y0 s a b c in
+    yuv422RowsF ys us vs s ls cs rs x0 (y0 + 1) n row.0 row.1 row.2
+
+abbrev pub sampleYuv422F :
+    (ys us vs : List ℕ) → (s ls cs rs x y : ℕ) → Float × Float × Float
+sampleYuv422F ys us vs s ls cs rs x y =
+    let acc = yuv422RowsF ys us vs s ls cs rs (x * s) (y * s) s kZeroF kZeroF kZeroF in
+    boxAvgTripleF acc s
+
+-- 4:2:0 pixel at global luma column X and row Y: chroma column floor(X/2),
+-- chroma row floor(Y/2) (h_factor = 2, v_factor = 2).
+abbrev pub yuv420RowF :
+    (ys us vs : List ℕ) → (ls cs rs : ℕ) → (x y : ℕ) → (n : ℕ)
+  → (a b c : Float) → Float × Float × Float
+yuv420RowF ys us vs ls cs rs x y zero a b c = (a, b, c)
+yuv420RowF ys us vs ls cs rs x y (suc n) a b c =
+    let ey = x + y * ls in
+    let eu = x / 2 + (y / 2) * cs in
+    let ev = x / 2 + (y / 2) * rs in
+    let p = yuv8PixAt ys us vs ey eu ev in
+    yuv420RowF ys us vs ls cs rs (x + 1) y n
+      (add binary32 a p.0) (add binary32 b p.1) (add binary32 c p.2)
+
+abbrev pub yuv420RowsF :
+    (ys us vs : List ℕ) → (s ls cs rs : ℕ) → (x0 y0 : ℕ) → (n : ℕ)
+  → (a b c : Float) → Float × Float × Float
+yuv420RowsF ys us vs s ls cs rs x0 y0 zero a b c = (a, b, c)
+yuv420RowsF ys us vs s ls cs rs x0 y0 (suc n) a b c =
+    let row = yuv420RowF ys us vs ls cs rs x0 y0 s a b c in
+    yuv420RowsF ys us vs s ls cs rs x0 (y0 + 1) n row.0 row.1 row.2
+
+abbrev pub sampleYuv420F :
+    (ys us vs : List ℕ) → (s ls cs rs x y : ℕ) → Float × Float × Float
+sampleYuv420F ys us vs s ls cs rs x y =
+    let acc = yuv420RowsF ys us vs s ls cs rs (x * s) (y * s) s kZeroF kZeroF kZeroF in
+    boxAvgTripleF acc s
+
+-- ---- YUV 4:4:4 10-bit box sampling (gainmapmath.cpp:411-436, 518-560) -------
+
+-- 10-bit plane sample at element offset e is a little-endian uint16 in the
+-- byte slice; full = true is UHDR_CR_FULL_RANGE, false is LIMITED.
+abbrev pub yuv10PixAt :
+    (full : Bool) → (ys us vs : List ℕ) → (ey eu ev : ℕ)
+  → Float × Float × Float
+yuv10PixAt full ys us vs ey eu ev =
+    yuv10f full
+      (rd16Le ys (ey * 2))
+      (rd16Le us (eu * 2))
+      (rd16Le vs (ev * 2))
+
+abbrev pub yuv444Row10F :
+    (full : Bool) → (ys us vs : List ℕ) → (ey eu ev : ℕ) → (n : ℕ)
+  → (a b c : Float) → Float × Float × Float
+yuv444Row10F full ys us vs ey eu ev zero a b c = (a, b, c)
+yuv444Row10F full ys us vs ey eu ev (suc n) a b c =
+    let p = yuv10PixAt full ys us vs ey eu ev in
+    yuv444Row10F full ys us vs (ey + 1) (eu + 1) (ev + 1) n
+      (add binary32 a p.0) (add binary32 b p.1) (add binary32 c p.2)
+
+abbrev pub yuv444Rows10F :
+    (full : Bool) → (ys us vs : List ℕ) → (s ls cs rs : ℕ)
+  → (ey eu ev : ℕ) → (n : ℕ) → (a b c : Float) → Float × Float × Float
+yuv444Rows10F full ys us vs s ls cs rs ey eu ev zero a b c = (a, b, c)
+yuv444Rows10F full ys us vs s ls cs rs ey eu ev (suc n) a b c =
+    let row = yuv444Row10F full ys us vs ey eu ev s a b c in
+    yuv444Rows10F full ys us vs s ls cs rs (ey + ls) (eu + cs) (ev + rs) n
+      row.0 row.1 row.2
+
+abbrev pub sampleYuv44410F :
+    (full : Bool) → (ys us vs : List ℕ) → (s ls cs rs x y : ℕ)
+  → Float × Float × Float
+sampleYuv44410F full ys us vs s ls cs rs x y =
+    let ey0 = (y * s) * ls + x * s in
+    let eu0 = (y * s) * cs + x * s in
+    let ev0 = (y * s) * rs + x * s in
+    let acc =
+      yuv444Rows10F full ys us vs s ls cs rs ey0 eu0 ev0 s kZeroF kZeroF kZeroF in
+    boxAvgTripleF acc s
+
+-- ---- P010 box sampling (gainmapmath.cpp:438-472, 518-560) ------------------
+
+-- P010 pixel at global (x,y): luma[y*ls+x] >> 6; interleaved UV pair from
+-- p010UIdx/p010VIdx when available >= 2, else neutral 512, normalised as
+-- 10-bit yuv10f (Pixel.antt p010Pixel).
+abbrev pub p010PixAt :
+    (full : Bool) → (avail : ℕ) → (ys ch : List ℕ) → (x y ls cs : ℕ)
+  → Float × Float × Float
+p010PixAt full avail ys ch x y ls cs =
+    let y_idx = x + y * ls in
+    let u_idx = p010UIdx x y cs avail in
+    let v_idx = p010VIdx x y cs avail in
+    let y_raw = p010Raw (rd16Le ys (y_idx * 2)) in
+    cond (leb 2 avail)
+      (yuv10f full y_raw
+        (p010Raw (rd16Le ch (u_idx * 2)))
+        (p010Raw (rd16Le ch (v_idx * 2))))
+      (yuv10f full y_raw 512 512)
+
+abbrev pub p010RowF :
+    (full : Bool) → (avail : ℕ) → (ys ch : List ℕ) → (ls cs : ℕ)
+  → (x y : ℕ) → (n : ℕ) → (a b c : Float) → Float × Float × Float
+p010RowF full avail ys ch ls cs x y zero a b c = (a, b, c)
+p010RowF full avail ys ch ls cs x y (suc n) a b c =
+    let p = p010PixAt full avail ys ch x y ls cs in
+    p010RowF full avail ys ch ls cs (x + 1) y n
+      (add binary32 a p.0) (add binary32 b p.1) (add binary32 c p.2)
+
+abbrev pub p010RowsF :
+    (full : Bool) → (avail : ℕ) → (ys ch : List ℕ) → (s ls cs : ℕ)
+  → (x0 y0 : ℕ) → (n : ℕ) → (a b c : Float) → Float × Float × Float
+p010RowsF full avail ys ch s ls cs x0 y0 zero a b c = (a, b, c)
+p010RowsF full avail ys ch s ls cs x0 y0 (suc n) a b c =
+    let row = p010RowF full avail ys ch ls cs x0 y0 s a b c in
+    p010RowsF full avail ys ch s ls cs x0 (y0 + 1) n row.0 row.1 row.2
+
+abbrev pub sampleP010F :
+    (full : Bool) → (ys ch : List ℕ) → (width ls cs s x y : ℕ)
+  → Float × Float × Float
+sampleP010F full ys ch width ls cs s x y =
+    let avail = p010Avail width cs in
+    let acc =
+      p010RowsF full avail ys ch s ls cs (x * s) (y * s) s kZeroF kZeroF kZeroF in
+    boxAvgTripleF acc s
+
+-- ---- RGBAF16 box sampling (gainmapmath.cpp:507-516, 518-560) --------------
+
+-- RGBAF16 pixel at byte offset e: lanes R=[15:0], G=[31:16], B=[47:32]
+-- (little-endian uint16), halfToFloatF then sanitizeChannelF.
+abbrev pub rgbaF16PixAt : (bs : List ℕ) → (e : ℕ) → Float × Float × Float
+rgbaF16PixAt bs e =
+    ( sanitizeChannelF (halfToFloatF (rd16Le bs e))
+    , sanitizeChannelF (halfToFloatF (rd16Le bs (e + 2)))
+    , sanitizeChannelF (halfToFloatF (rd16Le bs (e + 4))))
+
+abbrev pub rgbaF16RowF :
+    (bs : List ℕ) → (e : ℕ) → (n : ℕ) → (a b c : Float)
+  → Float × Float × Float
+rgbaF16RowF bs e zero a b c = (a, b, c)
+rgbaF16RowF bs e (suc n) a b c =
+    let p = rgbaF16PixAt bs e in
+    rgbaF16RowF bs (e + 8) n
+      (add binary32 a p.0) (add binary32 b p.1) (add binary32 c p.2)
+
+abbrev pub rgbaF16RowsF :
+    (bs : List ℕ) → (s row_bytes : ℕ) → (e : ℕ) → (n : ℕ)
+  → (a b c : Float) → Float × Float × Float
+rgbaF16RowsF bs s row_bytes e zero a b c = (a, b, c)
+rgbaF16RowsF bs s row_bytes e (suc n) a b c =
+    let row = rgbaF16RowF bs e s a b c in
+    rgbaF16RowsF bs s row_bytes (e + row_bytes) n row.0 row.1 row.2
+
+abbrev pub sampleRgbaF16F :
+    (bs : List ℕ) → (width s x y : ℕ) → Float × Float × Float
+sampleRgbaF16F bs width s x y =
+    let row_bytes = width * 8 in
+    let e0 = (y * s) * row_bytes + (x * s) * 8 in
+    let acc = rgbaF16RowsF bs s row_bytes e0 s kZeroF kZeroF kZeroF in
     boxAvgTripleF acc s
