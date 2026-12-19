@@ -2,10 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod ApplyFull ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, length, ◌+◌, false, true, cond
-from Prim.Native.Nat use suc, min, ◌+◌ as ◌+ℕ◌, ◌*◌, ◌-◌, ◌≤◌, ◌<◌
+from Prim.Native.Nat use zero, suc, min, ◌+◌ as ◌+ℕ◌, ◌*◌, ◌-◌, ◌≤◌, ◌<◌
 from RattleIeee.Float use Float, binary32
 from RattleIeee.Bits use of_bits
-from RattleIeee.Arithmetic use add, mul, sub, div
+from RattleIeee.Arithmetic use add, mul, sub, div, sqrt
 from RattleIntegers.Integer use pos
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
 from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
@@ -18,7 +18,7 @@ from Rattle.uhdr.specs.GainOut use
     outputLinearPreF, outputHlgPreF, outputPqPreF, outputRgba8888F
 from Rattle.uhdr.specs.PixWrF use
     quantU8f, quant1023f, pack8888F, pack1010102F
-from Rattle.core.specs.Numbers.Elementary use Near32, Gives as ElemGives, log2 as elemLog2, exp2 as elemExp2, powf as elemPowf, logarithm, growing
+from Rattle.core.specs.Numbers.Elementary use Near32, Gives as ElemGives, log2 as elemLog2, exp2 as elemExp2, powf as elemPowf, ln as elemLn, logarithm, growing
 from Rattle.core.specs.Numbers.Elementary.Functions use log2 as funcLog2, exp2 as funcExp2, ln_2, ln_2-pos
 from Rattle.core.specs.Lemmas.Numbers.Elementary.Powers use log2-mul, ln-one
 from reals.Analysis.Exp use exp, exp-zero
@@ -39,21 +39,34 @@ from RattleFloats.Value use val
 from reals.Rational.Rat use ℚ, 𝟘 as ℚ𝟘, 𝟙 as ℚ𝟙, computes
 from Rattle.uhdr.specs.TransferF use
     SrgbInvOetfColorOut, SrgbInvOetfOut, SrgbOetfColorOut, SrgbOetfOut,
+    HlgOetfOut, hlgSqrtArgF, kThreeF, kTwelveF, kHlgAF, kHlgBF, kHlgCF, kHlgThreshF,
     kSrgbThreshInF, kSrgbThreshOutF, kSrgb1292F, srgbInvLinearF, srgbOetfLinearF
 from Rattle.uhdr.specs.ImApply use
-    baseColorAtF, sampleGainF, le32BytesF
+    baseColorAtF, sampleGainF, le32BytesF,
+    SrgbLutOut, SrgbLutAppendOut, NormLutOut, NormLutAppendOut, SrgbWordOut
 from Rattle.uhdr.specs.ApplyFull use
     FullBranchOut, ApplyFullPixelWordOut, ApplyFullRowOut, ApplyFullRowAppendOut,
-    ApplyFullMapOut, ApplyFullMapAppendOut
+    ApplyFullMapOut, ApplyFullMapAppendOut, TfPreOut, SrgbInvExp24Out, OotfInvGammaOut
 from Rattle.uhdr.specs.GainSample use bilinearIndexF, bilinearNextIndexF
 from native.Nat use min-le_right, mul-le-mul_right, mul_comm, add-mul
+from native.List use get_elem?
+from std.Option use some, none
 from std.List use append-nil, append_assoc
 from std.Path use refl, sym, ap, subst, ◌∙◌
 from Rattle.uhdr.crate.needs use
     imapply2-sample_gain-byte_at-3-requires-goal,
     imapply2-apply_pixel-returns-goal,
+    imapply2-apply_pixel_pre-returns-goal,
     imapply2-apply_row-returns-goal,
-    imapply2-apply_rows-returns-goal
+    imapply2-apply_rows-returns-goal,
+    imapply2-fill_srgb_lut-returns-goal,
+    imapply2-fill_norm_lut-returns-goal,
+    imapply2-srgb_lut_at-returns-goal,
+    imapply2-norm_lut_at-returns-goal,
+    imapply2-hlg_oetf_pre-returns-goal,
+    imapply2-apply_row_pre-returns-goal,
+    imapply2-apply_rows_pre-returns-goal,
+    imapply2-apply_rows_pre-returns-clause-unnamed-2-goal
 
 -- ---- Index bounds -----------------------------------------------------------
 
@@ -437,6 +450,356 @@ vec_apply_gain =
 
 pub probe_baseColor_idx : baseColorAtF vecBase ((0 * 1 + 0) * 4) ≡ cZero
 probe_baseColor_idx = refl
+
+-- ---- Precomputed transfer-helper lemmas ------------------------------------
+
+-- srgbOetf of a zero channel is zero (used by the 1x1 vector probes below).
+
+-- ---- Precomputed table build / lookup -------------------------------------
+
+pub imapply2-fill_srgb_lut-returns {𝓁} : imapply2-fill_srgb_lut-returns-goal {𝓁}
+unfolding SrgbLutAppendOut SrgbLutOut
+imapply2-fill_srgb_lut-returns known =
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) =
+    omega only known.if-rem-eq0.is in
+  let v : Float = known.srgb_inv_oetf-v.result in
+  let bEq : known.b.result ≡ known.args.idx = known.b.is in
+  let nEq : known.norm_y8.result ≡ normY8f known.b.result =
+    known.norm_y8.ensures.value in
+  let eEq : known.norm_y8.result ≡ normY8f known.args.idx =
+    nEq ∙ ap normY8f bEq in
+  let pred0 : SrgbInvOetfOut known.norm_y8.result v =
+    known.srgb_inv_oetf-v.ensures.value in
+  let pred : SrgbInvOetfOut (normY8f known.args.idx) v =
+    subst (λ e. SrgbInvOetfOut e v) eEq pred0 in
+  let pushEq : known.borrow-push.new ≡ known.args.out.old ++ [ v ] =
+    known.push.ensures.value in
+  let recApp : SrgbLutAppendOut (known.args.idx + 1) (rem - 1)
+      known.borrow-push.new known.args.out.new =
+    known.fill_srgb_lut.ensures.value in
+  let (row', eqr, prow') = recApp in
+  let eqGoal : known.args.out.new ≡ known.args.out.old ++ (v ∷ row') =
+    eqr ∙ ap (λ l. l ++ row') pushEq
+      ∙ append_assoc known.args.out.old [ v ] row' in
+  let prow : SrgbLutOut known.args.idx (suc (rem - 1)) (v ∷ row') =
+    (v, row', pred, refl, prow') in
+  (v ∷ row', eqGoal, rw rs prow)
+
+pub imapply2-fill_norm_lut-returns {𝓁} : imapply2-fill_norm_lut-returns-goal {𝓁}
+unfolding NormLutAppendOut NormLutOut
+imapply2-fill_norm_lut-returns known =
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) =
+    omega only known.if-rem-eq0.is in
+  let v : Float = known.norm_y8.result in
+  let bEq : known.b.result ≡ known.args.idx = known.b.is in
+  let nEq : v ≡ normY8f known.b.result = known.norm_y8.ensures.value in
+  let nv : v ≡ normY8f known.args.idx = nEq ∙ ap normY8f bEq in
+  let pushEq : known.borrow-push.new ≡ known.args.out.old ++ [ v ] =
+    known.push.ensures.value in
+  let recApp : NormLutAppendOut (known.args.idx + 1) (rem - 1)
+      known.borrow-push.new known.args.out.new =
+    known.fill_norm_lut.ensures.value in
+  let (row', eqr, prow') = recApp in
+  let eqGoal : known.args.out.new ≡ known.args.out.old ++ (v ∷ row') =
+    eqr ∙ ap (λ l. l ++ row') pushEq
+      ∙ append_assoc known.args.out.old [ v ] row' in
+  let prow : NormLutOut known.args.idx (suc (rem - 1)) (v ∷ row') =
+    (v, row', nv, refl, prow') in
+  (v ∷ row', eqGoal, rw rs prow)
+
+pub SrgbLutOut_at :
+    (idx rem : ℕ) → (out : List Float) → (k : ℕ) → (v : Float) →
+    SrgbLutOut idx rem out → get_elem? out k ≡ some v → k < rem →
+    SrgbInvOetfOut (normY8f (idx + k)) v
+unfolding SrgbLutOut get_elem?
+SrgbLutOut_at idx zero out k v h g hk =
+  let eq : out ≡ [] = h in
+  let ge : get_elem? [] k ≡ some v =
+    subst (λ l. get_elem? l k ≡ some v) eq g in
+  grind only (ge)
+SrgbLutOut_at idx (suc n) out zero v h g hk =
+  let (v0, rest, pred, eqout, rec) = h in
+  let gc : get_elem? (v0 ∷ rest) zero ≡ some v =
+    subst (λ l. get_elem? l zero ≡ some v) eqout g in
+  let vEq : v0 ≡ v = grind only (gc) in
+  let predV : SrgbInvOetfOut (normY8f idx) v =
+    subst (λ x. SrgbInvOetfOut (normY8f idx) x) vEq pred in
+  let z : idx + 0 ≡ idx = omega in
+  subst (λ a. SrgbInvOetfOut (normY8f a) v) (sym z) predV
+SrgbLutOut_at idx (suc n) out (suc m) v h g hk =
+  let (v0, rest, pred, eqout, rec) = h in
+  let gc : get_elem? (v0 ∷ rest) (suc m) ≡ some v =
+    subst (λ l. get_elem? l (suc m) ≡ some v) eqout g in
+  let gr : get_elem? rest m ≡ some v = grind only (gc) in
+  let hk' : m < n = omega only hk in
+  let r = SrgbLutOut_at (idx + 1) n rest m v rec gr hk' in
+  let z : (idx + 1) + m ≡ idx + suc m = omega in
+  subst (λ a. SrgbInvOetfOut (normY8f a) v) z r
+
+pub NormLutOut_at :
+    (idx rem : ℕ) → (out : List Float) → (k : ℕ) → (v : Float) →
+    NormLutOut idx rem out → get_elem? out k ≡ some v → k < rem →
+    v ≡ normY8f (idx + k)
+unfolding NormLutOut get_elem?
+NormLutOut_at idx zero out k v h g hk =
+  let eq : out ≡ [] = h in
+  let ge : get_elem? [] k ≡ some v =
+    subst (λ l. get_elem? l k ≡ some v) eq g in
+  grind only (ge)
+NormLutOut_at idx (suc n) out zero v h g hk =
+  let (v0, rest, nEq, eqout, rec) = h in
+  let gc : get_elem? (v0 ∷ rest) zero ≡ some v =
+    subst (λ l. get_elem? l zero ≡ some v) eqout g in
+  let vEq : v0 ≡ v = grind only (gc) in
+  let nv : v ≡ normY8f idx = sym vEq ∙ nEq in
+  let z : idx + 0 ≡ idx = omega in
+  nv ∙ ap normY8f (sym z)
+NormLutOut_at idx (suc n) out (suc m) v h g hk =
+  let (v0, rest, nEq, eqout, rec) = h in
+  let gc : get_elem? (v0 ∷ rest) (suc m) ≡ some v =
+    subst (λ l. get_elem? l (suc m) ≡ some v) eqout g in
+  let gr : get_elem? rest m ≡ some v = grind only (gc) in
+  let hk' : m < n = omega only hk in
+  let r = NormLutOut_at (idx + 1) n rest m v rec gr hk' in
+  let z : (idx + 1) + m ≡ idx + suc m = omega in
+  r ∙ ap normY8f z
+
+pub imapply2-srgb_lut_at-returns {𝓁} : imapply2-srgb_lut_at-returns-goal {𝓁}
+imapply2-srgb_lut_at-returns known =
+  let h = known.requires.srgb_lut in
+  let g = known.element-lut.is in
+  let hk : known.args.idx < 256 = known.requires.idx_in in
+  let r = SrgbLutOut_at 0 256 known.args.lut.now known.args.idx
+      known.element-lut.value h g hk in
+  let z : 0 + known.args.idx ≡ known.args.idx = omega in
+  subst (λ a. SrgbInvOetfOut (normY8f a) known.element-lut.value) z r
+
+pub imapply2-norm_lut_at-returns {𝓁} : imapply2-norm_lut_at-returns-goal {𝓁}
+imapply2-norm_lut_at-returns known =
+  let h = known.requires.norm_lut in
+  let g = known.element-nlut.is in
+  let hk : known.args.idx < 256 = known.requires.idx_in in
+  let r = NormLutOut_at 0 256 known.args.nlut.now known.args.idx
+      known.element-nlut.value h g hk in
+  let z : 0 + known.args.idx ≡ known.args.idx = omega in
+  r ∙ ap normY8f z
+
+pub imapply2-apply_row_pre-returns {𝓁} : imapply2-apply_row_pre-returns-goal {𝓁}
+unfolding ApplyFullRowAppendOut ApplyFullRowOut
+imapply2-apply_row_pre-returns known =
+  elim known.if-rem-eq0.branch [
+    | inl way ↦
+        let eq0 : known.args.out.new ≡ known.args.out.old = way.end-out in
+        let rz : known.args.rem ≡ 0 = way.if-rem-eq0.is in
+        ([], rw (eq0) (sym (append-nil known.args.out.old)), rw (rz) refl)
+    | inr way ↦
+        let rs : known.args.rem ≡ suc (known.args.rem - 1) =
+            omega only way.if-rem-eq0.is in
+        let p : ApplyFullPixelWordOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.x known.args.y known.args.meta.now
+            known.args.src_cg known.args.dst_cg known.args.weight
+            known.args.out_tf way.apply_pixel_pre-word.result =
+            way.apply_pixel_pre-word.ensures.value in
+        let pushEq : way.borrow-push_le32.new ≡
+            known.args.out.old ++ le32BytesF way.apply_pixel_pre-word.result =
+            way.push_le32.ensures.value in
+        let recApp : ApplyFullRowAppendOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y (known.args.x + 1) (known.args.rem - 1)
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            known.args.out_tf way.borrow-push_le32.new known.args.out.new =
+            way.apply_row_pre.ensures.value in
+        let (row', eqr, prow') = recApp in
+        let eqGoal : known.args.out.new ≡ known.args.out.old ++
+            (le32BytesF way.apply_pixel_pre-word.result ++ row') =
+            eqr ∙ ap (λ l. l ++ row') pushEq ∙ append_assoc known.args.out.old (le32BytesF way.apply_pixel_pre-word.result) row' in
+        let prowGoal : ApplyFullRowOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y known.args.x known.args.rem
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            known.args.out_tf (le32BytesF way.apply_pixel_pre-word.result ++ row') =
+            rw rs (way.apply_pixel_pre-word.result, row', refl, p, prow') in
+        (le32BytesF way.apply_pixel_pre-word.result ++ row', eqGoal, prowGoal)
+  ]
+
+pub imapply2-apply_rows_pre-returns {𝓁} : imapply2-apply_rows_pre-returns-goal {𝓁}
+unfolding ApplyFullMapAppendOut ApplyFullMapOut
+imapply2-apply_rows_pre-returns known =
+  elim known.if-rem-eq0.branch [
+    | inl way ↦
+        let eq0 : known.args.out.new ≡ known.args.out.old = way.end-out in
+        let rz : known.args.rem ≡ 0 = way.if-rem-eq0.is in
+        ([], rw (eq0) (sym (append-nil known.args.out.old)), rw (rz) refl)
+    | inr way ↦
+        let rs : known.args.rem ≡ suc (known.args.rem - 1) =
+            omega only way.if-rem-eq0.is in
+        let rowApp : ApplyFullRowAppendOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y 0 known.args.width
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            known.args.out_tf known.args.out.old way.borrow-apply_row_pre.new =
+            way.apply_row_pre.ensures.value in
+        let (row, eqrow, prow) = rowApp in
+        let recApp : ApplyFullMapAppendOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            (known.args.y + 1) (known.args.rem - 1)
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            known.args.out_tf way.borrow-apply_row_pre.new known.args.out.new =
+            way.apply_rows_pre.ensures.value in
+        let (rows', eqrows, pmap') = recApp in
+        let eqGoal : known.args.out.new ≡
+            known.args.out.old ++ (row ++ rows') =
+            eqrows ∙ ap (λ l. l ++ rows') eqrow ∙ append_assoc known.args.out.old row rows' in
+        let pmapGoal : ApplyFullMapOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y known.args.rem
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            known.args.out_tf (row ++ rows') =
+            rw rs (row, rows', refl, prow, pmap') in
+        (row ++ rows', eqGoal, pmapGoal)
+  ]
+
+pub imapply2-apply_rows_pre-returns-clause-unnamed-2 {𝓁} :
+    imapply2-apply_rows_pre-returns-clause-unnamed-2-goal {𝓁}
+imapply2-apply_rows_pre-returns-clause-unnamed-2 known =
+  elim known.if-rem-eq0.branch [
+    | inl way ↦
+        let eq0 : known.args.out.new ≡ known.args.out.old = way.end-out in
+        let rz : known.args.rem ≡ 0 = way.if-rem-eq0.is in
+        let rhs0 : length known.args.out.old ≡
+            length known.args.out.old + 0 * known.args.width * 4 = omega in
+        rw rz (ap length eq0 ∙ rhs0)
+    | inr way ↦
+        let rs : known.args.rem ≡ suc (known.args.rem - 1) =
+            omega only way.if-rem-eq0.is in
+        let rowLen : length way.borrow-apply_row_pre.new ≡
+            length known.args.out.old + known.args.width * 4 =
+            way.apply_row_pre.ensures.unnamed-2 in
+        let recLen : length known.args.out.new ≡
+            length way.borrow-apply_row_pre.new
+              + (known.args.rem - 1) * known.args.width * 4 =
+            way.apply_rows_pre.ensures.unnamed-2 in
+        let total : length known.args.out.new ≡
+            length known.args.out.old + known.args.rem * known.args.width * 4 =
+            recLen
+            ∙ ap (λ l. l + (known.args.rem - 1) * known.args.width * 4) rowLen
+            ∙ (grind only (rs)) in
+        total
+  ]
+
+-- ---- Precomputed output-branch pixel return -------------------------------
+
+pub lin_from_word_ok :
+    (base : List ℕ) → (off target w : ℕ) → (lin : Color32) →
+    off ≡ target
+    → w ≡ rd32Le base off
+    → SrgbWordOut w lin.r lin.g lin.b
+    → SrgbInvOetfColorOut (baseColorAtF base target).r (baseColorAtF base target).g
+        (baseColorAtF base target).b lin.r lin.g lin.b
+unfolding baseColorAtF SrgbWordOut SrgbInvOetfColorOut rgba8888f
+lin_from_word_ok base off target w lin offEq weq h =
+  let h1 = subst (λ z. SrgbWordOut z lin.r lin.g lin.b) weq h in
+  let h2 = subst (λ e. SrgbWordOut (rd32Le base e) lin.r lin.g lin.b) offEq h1 in
+  h2
+
+pub imapply2-hlg_oetf_pre-returns {𝓁} : imapply2-hlg_oetf_pre-returns-goal {𝓁}
+unfolding HlgOetfOut hlgSqrtArgF
+imapply2-hlg_oetf_pre-returns known =
+  elim known.if-e-le.branch [
+    | inl way ↦
+        let argEq : way.canon_f32-arg.result ≡
+            mul binary32 kThreeF known.args.e =
+            way.canon_f32-arg.ensures.value ∙ way.mul_raw.ensures.value in
+        let sqrtEq : way.sqrt_f32.result ≡
+            sqrt binary32 (mul binary32 kThreeF known.args.e) =
+            way.sqrt_f32.ensures.value ∙ ap (λ a. sqrt binary32 a) argEq in
+        let valueEq : known.if-e-le.value ≡
+            sqrt binary32 (mul binary32 kThreeF known.args.e) =
+            way.value-is ∙ sqrtEq in
+        rw way.if-e-le.is valueEq
+    | inr way ↦
+        let p = way.ln_f32-p.result in
+        let argEq : way.canon_f32-arg-else-e-le.result ≡
+            sub binary32 (mul binary32 kTwelveF known.args.e) kHlgBF =
+            grind only (way.canon_f32-arg-else-e-le.ensures.value,
+              way.sub_raw.ensures.value, way.mul_raw-else-e-le.ensures.value) in
+        let near0 : Near32 (elemLn way.canon_f32-arg-else-e-le.result) p =
+            way.ln_f32-p.ensures.near in
+        let near : Near32
+            (elemLn (sub binary32 (mul binary32 kTwelveF known.args.e) kHlgBF)) p =
+            subst (λ a. Near32 (elemLn a) p) argEq near0 in
+        let valueEq : known.if-e-le.value ≡
+            add binary32 (mul binary32 kHlgAF p) kHlgCF =
+            grind only (way.value-is, way.canon_f32.ensures.value,
+              way.add_raw.ensures.value, way.mul_raw-scaled.ensures.value) in
+        rw way.if-e-le.is (p, near, valueEq)
+  ]
+
+pub imapply2-apply_pixel_pre-returns {𝓁} : imapply2-apply_pixel_pre-returns-goal {𝓁}
+unfolding ApplyFullPixelWordOut FullBranchOut SrgbWordOut SrgbInvOetfColorOut
+imapply2-apply_pixel_pre-returns known =
+  let offR = known.off.result in
+  let target = (known.args.y * known.args.width + known.args.x) * 4 in
+  let linC = known.linear_from_word-lin.result in
+  let wR = known.rd32_le-w.result in
+  let linOk : SrgbInvOetfColorOut (baseColorAtF known.args.base.now target).r
+      (baseColorAtF known.args.base.now target).g
+      (baseColorAtF known.args.base.now target).b linC.r linC.g linC.b =
+      lin_from_word_ok known.args.base.now offR target wR linC known.off.is
+        known.rd32_le-w.ensures.value known.linear_from_word-lin.ensures.value in
+  let gR = known.sample_gain_row-g.result in
+  let gOk : gR ≡ sampleGainF known.args.gm.now known.args.width known.args.height
+      known.args.gm_w known.args.gm_h known.args.x known.args.y =
+      known.sample_gain_row-g.ensures.value in
+  let resC = known.apply_gain_pre-res.result in
+  let resOk : ApplyGainPixelOut linC gR
+      known.args.meta.now.gamma.0 known.args.meta.now.min_content_boost.0
+      known.args.meta.now.max_content_boost.0 known.args.meta.now.offset_sdr.0
+      known.args.meta.now.offset_hdr.0 known.args.weight resC.r resC.g resC.b =
+      grind only (known.apply_gain_pre-res.ensures.value, known.requires.gain_pre) in
+  elim known.if-out_tf-eq0.branch [
+    | inl way ↦
+        grind only (way.if-out_tf-eq0.is, way.output_linear_pre-q.ensures.value,
+          way.write_rgba8888_pre.ensures.value, way.value-is,
+          linOk, gOk, resOk)
+    | inr way ↦
+        (elim way.if-out_tf-eq1.branch [
+          | inl way1 ↦
+              grind only (way1.if-out_tf-eq1.is,
+                way.if-out_tf-eq0.is,
+                way1.value-is, way.value-is,
+                way1.output_linear_pre-q-then-out_tf-eq1.ensures.value,
+                way1.srgb_oetf_color_pre-o.ensures.value,
+                way1.write_rgba8888_pre-then-out_tf-eq1.ensures.value,
+                linOk, gOk, resOk)
+          | inr way1 ↦
+              (elim way1.if-out_tf-eq2.branch [
+                | inl way2 ↦
+                    grind only (way2.if-out_tf-eq2.is,
+                      way2.value-is, way1.value-is, way.value-is,
+                      way2.output_hlg_pre_fast-q.ensures.value,
+                      way2.hlg_inverse_ootf_approx_pre-l.ensures.value,
+                      way2.hlg_oetf_color_pre-o.ensures.value,
+                      way2.write_rgba1010102_pre.ensures.value,
+                      linOk, gOk, resOk)
+                | inr way2 ↦
+                    let eq3 : known.args.out_tf ≡ 3 =
+                        omega only (way2.if-out_tf-eq2.is, way1.if-out_tf-eq1.is,
+                          way.if-out_tf-eq0.is, known.requires.tf_valid) in
+                    grind only (eq3,
+                      way2.if-out_tf-eq2.is,
+                      way1.if-out_tf-eq1.is, way.if-out_tf-eq0.is,
+                      way2.value-is, way1.value-is, way.value-is,
+                      way2.output_pq_pre_fast-q.ensures.value,
+                      way2.pq_oetf_color_pre-o.ensures.value,
+                      way2.write_rgba1010102_pre-else-out_tf-eq2.ensures.value,
+                      linOk, gOk, resOk)
+              ])
+        ])
+  ]
 
 pub wave_srgb_pixel :
     ApplyFullPixelWordOut vecBase vecGm 1 1 1 1 0 0 vecMeta 0 0 oneF 1 4278190080
