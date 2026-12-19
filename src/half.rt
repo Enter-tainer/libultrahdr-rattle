@@ -1,0 +1,86 @@
+//! Half-float (binary16) <-> binary32 conversions and RGBAF16 packing
+//! (libultrahdr gainmapmath.h:160-216, gainmapmath.cpp:1375-1378,
+//! notes/gainmap-math.md §2.1.1).  These are the exact C++ bit algorithms:
+//! floatToHalf rounds with the +0x1000 rounding bit and exponent branches;
+//! halfToFloat is Skia's expansion with the 126<<23 subnormal magic.
+
+ghost { from Rattle.uhdr.specs.Half use floatToHalfBits, halfBitsToFloatBits, halfToFloatF, halfReal, packRgbaF16Bits, kHalfOneBits };
+ghost { from RattleIeee.Bits use to_bits };
+ghost { from RattleIeee.Float use binary32 };
+
+// ---- floatToHalf (gainmapmath.h:160-173) -----------------------------------
+
+/// C++ `floatToHalf(float f)`: binary32 bits + 0x1000 rounding bit, exponent
+/// e selects normalized, denormalized or saturated binary16 output.
+#[total]
+pub fn float_to_half(x: f32) -> u16
+    ensures { result ≡ floatToHalfBits (to_bits binary32 x) }
+{
+    let b: u32 = x.to_bits().wrapping_add(0x00001000);
+    let e: u32 = (b & 0x7F800000) >> 23;
+    let m: u32 = b & 0x007FFFFF;
+    let sign: u32 = (b & 0x80000000) >> 16;
+    let norm: u32 = if e > 112 {
+        (((e - 112) << 10) & 0x7C00) | (m >> 13)
+    } else {
+        0
+    };
+    let denorm: u32 = if (e < 113) && (e > 101) {
+        (((0x007FF000 + m) >> (125 - e)) + 1) >> 1
+    } else {
+        0
+    };
+    let sat: u32 = if e > 143 { 0x7FFF } else { 0 };
+    (sign | norm | denorm | sat) as u16
+}
+
+// ---- halfToFloat (gainmapmath.h:187-216) -----------------------------------
+
+/// C++ `halfToFloat(uint16_t bits)` (non-Android Skia/Fabien Giesen branch).
+/// Exponent 0 uses the 126<<23 (= 0.5f) magic subtraction; 0x1f is Inf/NaN;
+/// other exponents re-bias by 127-15; sign is ORed into bit 31.
+#[total]
+pub fn half_to_float(h: u16) -> f32
+    ensures { result ≡ halfToFloatF h }
+{
+    let ex: u16 = (h >> 10) & 0x1F;
+    let ma: u16 = h & 0x3FF;
+    let sg: u16 = h >> 15;
+    if ex == 0 {
+        let magic: f32 = f32::from_bits(126u32 << 23);
+        let v: f32 = f32::from_bits((126u32 << 23) + (ma as u32));
+        let d: f32 = v - magic;
+        if sg == 0 {
+            d
+        } else {
+            -d
+        }
+    } else {
+        let mut bits: u32 = (ma as u32) << 13;
+        if ex == 0x1F {
+            bits = bits | (255u32 << 23);
+        } else {
+            bits = bits | ((127 - 15 + (ex as u32)) << 23);
+        }
+        let out_bits: u32 = bits | ((sg as u32) << 31);
+        f32::from_bits(out_bits)
+    }
+}
+
+// ---- RGBAF16 packing (gainmapmath.cpp:1375-1378) ----------------------------
+
+/// `colorToRgbaF16` word: three `floatToHalf` lanes and alpha = 0x3C00.
+#[total]
+pub fn pack_rgba_f16(r: f32, g: f32, b: f32) -> u64
+    ensures {
+        result ≡ packRgbaF16Bits
+          (floatToHalfBits (to_bits binary32 r))
+          (floatToHalfBits (to_bits binary32 g))
+          (floatToHalfBits (to_bits binary32 b))
+    }
+{
+    let hr: u64 = float_to_half(r) as u64;
+    let hg: u64 = float_to_half(g) as u64;
+    let hb: u64 = float_to_half(b) as u64;
+    (hr | (hg << 16) | (hb << 32) | (15360u64 << 48))
+}
