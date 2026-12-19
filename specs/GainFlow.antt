@@ -1,0 +1,112 @@
+-- Float-level (deterministic IEEE binary32) view of libultrahdr's per-pixel
+-- scalar gain-map generation and application flows
+-- (jpegr.cpp:858-1130, 1905-1947; notes/gainmap-math.md §5.2-5.3).
+--
+-- These predicates compose the existing GainF / ColorF / ToneF Float-level
+-- views with the relational Near32 witnesses of the three elementary calls
+-- (log2 / powf / exp2) through ComputeGainOut, AffineMapOut, EncodeGainScaledOut
+-- and ApplyGainScalarOut, exactly as the wrappers in src/gainflow.rt expose
+-- them.
+
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use add, sub, mul, div
+from Rattle.core.specs.Numbers.F64.Plain use greatest
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits
+from Rattle.uhdr.types use color-Color as Color32
+from Rattle.uhdr.specs.ColorF use srgbLuminanceF
+from Rattle.uhdr.specs.GainF use
+    kZeroF, kHalfF, kOneF, kTwoF, kTwoPoint3F, k255F, kThreshF,
+    ComputeGainOut, computeGainRatioF, AffineMapOut,
+    EncodeGainScaledOut, ApplyGainScalarOut
+from std.Bool use Bool, cond
+from std.Path use ◌≡◌
+
+-- ---- Exact binary32 constants (C++ f32 literals) ---------------------------
+
+-- kSdrWhiteNits = 203.0f (0x434b0000, bits 1128988672)
+abbrev pub kSdrWhiteNitsF : Float
+kSdrWhiteNitsF = of_bits binary32 1128988672
+
+-- kSdrOffset = kHdrOffset = 1.0f / 64.0f (0x3c800000, bits 1015021568)
+abbrev pub kSdrOffsetF : Float
+kSdrOffsetF = of_bits binary32 1015021568
+
+abbrev pub kHdrOffsetF : Float
+kHdrOffsetF = of_bits binary32 1015021568
+
+-- ---- Per-pixel luma selection (jpegr.cpp:905-910, 1025-1030) ----------------
+
+-- max of r,g,b mirroring C++ fmax(r, fmax(g, b)); core f32::max semantics
+-- (`greatest`) ignores a NaN operand and yields the non-NaN one.
+abbrev pub maxChannelF : Float → Float → Float → Float
+maxChannelF r g b = greatest r (greatest g b)
+
+-- The scalar luma choice: sRGB luminance when use_luminance, max channel otherwise.
+-- The max branch is canonicalised (`forget_nan_bits`) so a NaN operand yields the
+-- canonical NaN; the downstream `mul_f32` canonicalises its inputs the same way.
+abbrev pub gainLumaF : Color32 → Bool → Float
+gainLumaF c useLuma =
+    cond useLuma (srgbLuminanceF c) (forget_nan_bits (maxChannelF c.r c.g c.b))
+
+-- Luma in nits: luminanceFn(rgb) * factor (203 for SDR, hdr_sample_nits for HDR).
+abbrev pub gainLumaNitsF : Color32 → Bool → Float → Float
+gainLumaNitsF c useLuma factor = mul binary32 (gainLumaF c useLuma) factor
+
+-- C++ two-pass offset in nits: metadata offset (1/64) * kSdrWhiteNits (203).
+abbrev pub offsetNitsF : Float → Float
+offsetNitsF off = mul binary32 off kSdrWhiteNitsF
+
+-- ---- Two-pass scalar generation (jpegr.cpp:1006-1040, 1102-1129) -----------
+
+-- Per-pixel luma gain: sdr/hdr luma in nits and offsets in nits, then
+-- computeGain(sdr_y_nits, hdr_y_nits, sdr_offset_nits, hdr_offset_nits).
+abbrev pub GenerateGainLog2Out :
+    (sdr : Color32) → (hdr : Color32) → (useLuma : Bool)
+    → (hdrFactor : Float) → (offSdr : Float) → (offHdr : Float)
+    → (result : Float) → Type 0
+GenerateGainLog2Out sdr hdr useLuma hdrFactor offSdr offHdr result =
+    (ys : Float) × (yh : Float) × (so : Float) × (ho : Float)
+  × (ys ≡ gainLumaNitsF sdr useLuma kSdrWhiteNitsF)
+  × (yh ≡ gainLumaNitsF hdr useLuma hdrFactor)
+  × (so ≡ offsetNitsF offSdr)
+  × (ho ≡ offsetNitsF offHdr)
+  × ComputeGainOut ys yh so ho result
+
+-- Per-pixel gain-map value: computeGain(...) then
+-- affineMapGain(gainlog2, mingainlog2, maxgainlog2, gamma).
+abbrev pub GenerateGainScalarOut :
+    (sdr : Color32) → (hdr : Color32) → (useLuma : Bool)
+    → (minLog2 : Float) → (maxLog2 : Float) → (gamma : Float)
+    → (offSdr : Float) → (offHdr : Float) → (hdrFactor : Float)
+    → (result : Float) → Type 0
+GenerateGainScalarOut sdr hdr useLuma minLog2 maxLog2 gamma offSdr offHdr hdrFactor result =
+    (gl : Float)
+  × GenerateGainLog2Out sdr hdr useLuma hdrFactor offSdr offHdr gl
+  × AffineMapOut gl minLog2 maxLog2 gamma result
+
+-- ---- One-pass realtime scalar generation (jpegr.cpp:889-917) ---------------
+
+-- Per-pixel encodeGain on nits luma, returned as the scaled
+-- gain_normalized_gamma * 255.0f value (before the C++ uint8 truncation).
+abbrev pub GenerateGainEncodedOut :
+    (sdr : Color32) → (hdr : Color32) → (useLuma : Bool)
+    → (minBoost : Float) → (maxBoost : Float) → (gamma : Float)
+    → (hdrFactor : Float) → (result : Float) → Type 0
+GenerateGainEncodedOut sdr hdr useLuma minBoost maxBoost gamma hdrFactor result =
+    (ys : Float) × (yh : Float)
+  × (ys ≡ gainLumaNitsF sdr useLuma kSdrWhiteNitsF)
+  × (yh ≡ gainLumaNitsF hdr useLuma hdrFactor)
+  × EncodeGainScaledOut ys yh minBoost maxBoost gamma result
+
+-- ---- Scalar application per pixel (jpegr.cpp:1931-1947) ---------------------
+
+-- applyGain(e, gain, metadata, gainmap_weight): one shared gain factor for
+-- r/g/b, channel-0 offsets, offset_sdr/offset_hdr in normalized units.
+abbrev pub ApplyGainPixelOut :
+    (e : Color32) → (g : Float) → (gamma : Float)
+    → (minB : Float) → (maxB : Float)
+    → (offSdr : Float) → (offHdr : Float) → (weight : Float)
+    → (rr : Float) → (rg : Float) → (rb : Float) → Type 0
+ApplyGainPixelOut e g gamma minB maxB offSdr offHdr weight rr rg rb =
+    ApplyGainScalarOut e.r e.g e.b g gamma minB maxB offSdr offHdr weight rr rg rb
