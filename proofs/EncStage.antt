@@ -1,0 +1,425 @@
+-- Proofs for the pre-codec encode preparation stage (specs/EncStage.antt,
+-- src/encstage.rt): the two-pass scalar map loop goals (row/map recursion and
+-- length) and concrete tiny vectors / witnesses.
+
+from RattleGenerated.Prelude use ThisTarget
+mod EncStage ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌-◌, Bool, true, false, cond, ◌&&◌
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌*◌, ◌/◌, ◌≤◌, ◌<◌, ◌^◌
+from native.List use length, length-append
+from native.Nat use
+    suc-mul, add-mul, mul_assoc, mul_comm, mul-zero, add_comm, mul-suc,
+    mul-le-mul_right, le_trans, pos_of_ne-zero
+from Rattle.uhdr.specs.PixLoop use sampleRgba8888F
+from std.Path use refl, sym, ap, subst, ◌∙◌
+from std.List use append-nil, append_assoc
+from std.Option use none, some
+from Rattle.uhdr.crate.needs use
+    encstage-gen2_row-returns-goal,
+    encstage-gen2_rows-gen2_row-requires-goal,
+    encstage-gen_gainmap_two_pass_rgba8888-returns-clause-len-goal
+from Rattle.uhdr.specs.EncStage use
+    TwoPassPixelByteOut, TwoPassRowOut, TwoPassRowAppendOut,
+    TwoPassMapOut, TwoPassMapAppendOut,
+    stagePreOkF, stageHdrFactorF, StageOneOut, StageTwoOut
+from Rattle.uhdr.specs.ImgGen use
+    GenPixelByteOut, GenRowOut, GenMapOut,
+    sampleRgba8888ColorF, quantByteF, mapWidthF, mapHeightF, mapCountF
+from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2, exp2 as elemExp2
+from Rattle.uhdr.specs.GenMeta use
+    gmkSdrWhiteNitsF, gmkSdrOffsetF, gmkHdrOffsetF,
+    gmCalibrateRangeOut, gmMetaFromExtremesOut, gmMetaOnePassF,
+    gmkOneF, gmkPointOneF, gmkNegOneF, gmkFltMinF, gmkFltMaxF,
+    gmClipGainLog2F, gmAbsF, gmAbsLtEpsF,
+    gmInMin0F, gmInMin1F, gmInMin2F, gmInMax0F, gmInMax1F, gmInMax2F,
+    gmMergeActiveF, gmMergedMinF, gmMergedMaxF, gmMinStepF, gmMaxStepF, gmCapMaxF
+from Rattle.uhdr.specs.ApiValid use metaDescriptorOk
+from Rattle.uhdr.specs.GainFlow use GenerateGainScalarOut
+from Rattle.uhdr.crate.proofs.ApplyFull use elemExp2_zero_one, zeroF, oneF
+from Rattle.uhdr.crate.proofs.GenMeta use onePassMetaVec
+
+-- Records with equal fields are equal (record eta/components).
+pub color-box : (c : Color32) (r g b : Float)
+    → c.r ≡ r → c.g ≡ g → c.b ≡ b
+    → c ≡ record { r = r; g = g; b = b }
+color-box c r g b hr hg hb = grind only (hr, hg, hb)
+
+-- ---- Arithmetic helpers for the row sampling bounds ------------------------
+
+pub row_expr_eq : (y s width : ℕ)
+    → (y * s) * (width * 4) + s * (width * 4) ≡ (y + 1) * s * (width * 4)
+row_expr_eq y s width =
+  let W = width * 4 in
+  let y1 : y + 1 ≡ suc y = omega in
+  let e1 : suc y * s ≡ y * s + s = suc-mul y s in
+  let ch1 : (y * s) * W + s * W ≡ (y * s + s) * W =
+    sym (add-mul (y * s) s W) in
+  let ch2 : (y * s + s) * W ≡ (suc y * s) * W =
+    ap (λ a. a * W) (sym e1) in
+  let ch3 : (suc y * s) * W ≡ ((y + 1) * s) * W =
+    ap (λ a. (a * s) * W) (sym y1) in
+  ch1 ∙ ch2 ∙ ch3
+
+pub row_len_le : (y s width height mh : ℕ)
+    → y + 1 ≤ mh → mh * s ≤ height
+    → (y * s) * (width * 4) + s * (width * 4) ≤ width * height * 4
+row_len_le y s width height mh hle hm =
+  let W = width * 4 in
+  let ex : (y * s) * W + s * W ≡ (y + 1) * s * W = row_expr_eq y s width in
+  let m1 : ((y + 1) * s) * W ≤ (mh * s) * W =
+    mul-le-mul_right W (mul-le-mul_right s hle) in
+  let m2 : (mh * s) * W ≤ height * W = mul-le-mul_right W hm in
+  let p1 : (y * s) * W + s * W ≤ (mh * s) * W =
+    subst (λ a. a ≤ (mh * s) * W) (sym ex) m1 in
+  let p2 : (y * s) * W + s * W ≤ height * W = le_trans p1 m2 in
+  let eqH : height * W ≡ width * height * 4 =
+    sym (mul_assoc height width 4) ∙ ap (λ a. a * 4) (mul_comm height width) in
+  subst (λ a. (y * s) * W + s * W ≤ a) eqH p2
+
+-- ---- Spec length lemmas ---------------------------------------------------
+
+pub TwoPassRowOut_length :
+    (sdr hdr : List ℕ) (width s y x n : ℕ)
+    → (useLuma : Bool)
+    → (minLog2 maxLog2 gamma offSdr offHdr hdrFactor : Float)
+    → (out : List ℕ)
+    → TwoPassRowOut sdr hdr width s y x n useLuma minLog2 maxLog2 gamma
+        offSdr offHdr hdrFactor out
+    → length out ≡ n
+TwoPassRowOut_length sdr hdr width s y x zero useLuma minLog2 maxLog2 gamma
+    offSdr offHdr hdrFactor out h =
+  rw h refl
+TwoPassRowOut_length sdr hdr width s y x (suc n) useLuma minLog2 maxLog2 gamma
+    offSdr offHdr hdrFactor out h =
+  let outEq : out ≡ h.0 ∷ h.1 = h.2 in
+  let restH : TwoPassRowOut sdr hdr width s y (x + 1) n useLuma minLog2 maxLog2
+      gamma offSdr offHdr hdrFactor h.1 = h.4 in
+  let rec : length h.1 ≡ n =
+    TwoPassRowOut_length sdr hdr width s y (x + 1) n useLuma minLog2 maxLog2
+      gamma offSdr offHdr hdrFactor h.1 restH in
+  rw outEq (ap suc rec)
+
+pub TwoPassMapOut_length :
+    (sdr hdr : List ℕ) (width s mw y n : ℕ)
+    → (useLuma : Bool)
+    → (minLog2 maxLog2 gamma offSdr offHdr hdrFactor : Float)
+    → (out : List ℕ)
+    → TwoPassMapOut sdr hdr width s mw y n useLuma minLog2 maxLog2 gamma
+        offSdr offHdr hdrFactor out
+    → length out ≡ mw * n
+TwoPassMapOut_length sdr hdr width s mw y zero useLuma minLog2 maxLog2 gamma
+    offSdr offHdr hdrFactor out h =
+  rw h (sym (mul-zero mw))
+TwoPassMapOut_length sdr hdr width s mw y (suc n) useLuma minLog2 maxLog2 gamma
+    offSdr offHdr hdrFactor out h =
+  let outEq : out ≡ h.0 ++ h.1 = h.2 in
+  let rowH : TwoPassRowOut sdr hdr width s y 0 mw useLuma minLog2 maxLog2 gamma
+      offSdr offHdr hdrFactor h.0 = h.3 in
+  let restH : TwoPassMapOut sdr hdr width s mw (y + 1) n useLuma minLog2 maxLog2
+      gamma offSdr offHdr hdrFactor h.1 = h.4 in
+  let lrow : length h.0 ≡ mw =
+    TwoPassRowOut_length sdr hdr width s y 0 mw useLuma minLog2 maxLog2 gamma
+      offSdr offHdr hdrFactor h.0 rowH in
+  let lrest : length h.1 ≡ mw * n =
+    TwoPassMapOut_length sdr hdr width s mw (y + 1) n useLuma minLog2 maxLog2
+      gamma offSdr offHdr hdrFactor h.1 restH in
+  let eLen : length (h.0 ++ h.1) ≡ mw * suc n =
+    length-append h.0 h.1
+    ∙ ap (λ a. a + length h.1) lrow
+    ∙ ap (λ b. mw + b) lrest
+    ∙ add_comm mw (mw * n)
+    ∙ sym (mul-suc mw n) in
+  rw outEq eLen
+
+-- ---- Goal answers ---------------------------------------------------------
+
+pub encstage-gen2_row-returns {𝓁} : encstage-gen2_row-returns-goal {𝓁}
+encstage-gen2_row-returns known =
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
+  let b = known.gen2_pixel-b.result in
+  let rows = known.gen2_row.ensures.value.0 in
+  let newEq : known.args.out.new ≡ known.borrow-push.new ++ rows =
+    known.gen2_row.ensures.value.1 in
+  let restG : TwoPassRowOut known.args.sdr.now known.args.hdr.now known.args.width
+      known.args.s known.args.y (known.args.x + 1) (known.args.rem - 1)
+      known.args.use_luminance known.args.min_log2 known.args.max_log2
+      known.args.gamma known.args.off_sdr known.args.off_hdr known.args.hdr_nits rows =
+    known.gen2_row.ensures.value.2 in
+  let pushEq : known.borrow-push.new ≡ known.args.out.old ++ [ b ] =
+    known.push.ensures.value in
+  let outEq : known.args.out.new ≡ known.args.out.old ++ (b ∷ rows) =
+    newEq ∙ ap (λ l. l ++ rows) pushEq
+      ∙ append_assoc known.args.out.old [ b ] rows in
+  let sdrEq : known.sample_rgba8888-sdr_px.result
+      ≡ sampleRgba8888ColorF known.args.sdr.now known.args.width known.args.s
+          known.args.x known.args.y =
+    color-box known.sample_rgba8888-sdr_px.result
+      (sampleRgba8888F known.args.sdr.now known.args.width known.args.s known.args.x known.args.y).0
+      (sampleRgba8888F known.args.sdr.now known.args.width known.args.s known.args.x known.args.y).1
+      (sampleRgba8888F known.args.sdr.now known.args.width known.args.s known.args.x known.args.y).2
+      known.sample_rgba8888-sdr_px.ensures.value.0
+      known.sample_rgba8888-sdr_px.ensures.value.1
+      known.sample_rgba8888-sdr_px.ensures.value.2 in
+  let hdrEq : known.sample_rgba8888-hdr_px.result
+      ≡ sampleRgba8888ColorF known.args.hdr.now known.args.width known.args.s
+          known.args.x known.args.y =
+    color-box known.sample_rgba8888-hdr_px.result
+      (sampleRgba8888F known.args.hdr.now known.args.width known.args.s known.args.x known.args.y).0
+      (sampleRgba8888F known.args.hdr.now known.args.width known.args.s known.args.x known.args.y).1
+      (sampleRgba8888F known.args.hdr.now known.args.width known.args.s known.args.x known.args.y).2
+      known.sample_rgba8888-hdr_px.ensures.value.0
+      known.sample_rgba8888-hdr_px.ensures.value.1
+      known.sample_rgba8888-hdr_px.ensures.value.2 in
+  let pix0 : TwoPassPixelByteOut known.sample_rgba8888-sdr_px.result
+      known.sample_rgba8888-hdr_px.result known.args.use_luminance
+      known.args.min_log2 known.args.max_log2 known.args.gamma
+      known.args.off_sdr known.args.off_hdr known.args.hdr_nits b =
+    known.gen2_pixel-b.ensures.value in
+  let pix1 : TwoPassPixelByteOut
+      (sampleRgba8888ColorF known.args.sdr.now known.args.width known.args.s known.args.x known.args.y)
+      known.sample_rgba8888-hdr_px.result known.args.use_luminance
+      known.args.min_log2 known.args.max_log2 known.args.gamma
+      known.args.off_sdr known.args.off_hdr known.args.hdr_nits b =
+    subst (λ c. TwoPassPixelByteOut c known.sample_rgba8888-hdr_px.result
+        known.args.use_luminance known.args.min_log2 known.args.max_log2
+        known.args.gamma known.args.off_sdr known.args.off_hdr known.args.hdr_nits b) sdrEq pix0 in
+  let pix : TwoPassPixelByteOut
+      (sampleRgba8888ColorF known.args.sdr.now known.args.width known.args.s known.args.x known.args.y)
+      (sampleRgba8888ColorF known.args.hdr.now known.args.width known.args.s known.args.x known.args.y)
+      known.args.use_luminance known.args.min_log2 known.args.max_log2
+      known.args.gamma known.args.off_sdr known.args.off_hdr known.args.hdr_nits b =
+    subst (λ c. TwoPassPixelByteOut
+        (sampleRgba8888ColorF known.args.sdr.now known.args.width known.args.s known.args.x known.args.y)
+        c known.args.use_luminance known.args.min_log2 known.args.max_log2
+        known.args.gamma known.args.off_sdr known.args.off_hdr known.args.hdr_nits b) hdrEq pix1 in
+  let rowProof : TwoPassRowOut known.args.sdr.now known.args.hdr.now known.args.width
+      known.args.s known.args.y known.args.x (suc (rem - 1))
+      known.args.use_luminance known.args.min_log2 known.args.max_log2
+      known.args.gamma known.args.off_sdr known.args.off_hdr known.args.hdr_nits (b ∷ rows) =
+    (b, rows, refl, pix, restG) in
+  let rowProof' : TwoPassRowOut known.args.sdr.now known.args.hdr.now known.args.width
+      known.args.s known.args.y known.args.x rem
+      known.args.use_luminance known.args.min_log2 known.args.max_log2
+      known.args.gamma known.args.off_sdr known.args.off_hdr known.args.hdr_nits (b ∷ rows) =
+    subst (λ n. TwoPassRowOut known.args.sdr.now known.args.hdr.now known.args.width
+        known.args.s known.args.y known.args.x n known.args.use_luminance
+        known.args.min_log2 known.args.max_log2 known.args.gamma known.args.off_sdr
+        known.args.off_hdr known.args.hdr_nits (b ∷ rows)) (sym rs) rowProof in
+  (b ∷ rows, outEq, rowProof')
+
+pub encstage-gen2_rows-gen2_row-requires {𝓁} : encstage-gen2_rows-gen2_row-requires-goal {𝓁}
+encstage-gen2_rows-gen2_row-requires known =
+  let mw = known.args.mw in
+  let mh = known.args.mh in
+  let y = known.args.y in
+  let s = known.args.s in
+  let rem = known.args.rem in
+  let hrem : 0 < rem = pos_of_ne-zero known.if-rem-eq0.is in
+  let hy : y + 1 ≤ mh = omega only (known.requires.unnamed-3, hrem) in
+  let poly : 0 + mw ≡ mw = omega in
+  let p2 : (0 + mw) * s ≤ known.args.width =
+    subst (λ a. a * s ≤ known.args.width) (sym poly) known.requires.unnamed-5 in
+  let p3 : (y + 1) * s ≤ known.args.height =
+    le_trans (mul-le-mul_right s hy) known.requires.unnamed-4 in
+  let p4 : (y * s) * (known.args.width * 4) + s * (known.args.width * 4)
+      ≤ length known.args.sdr.now =
+    le_trans
+      (row_len_le y s known.args.width known.args.height mh hy known.requires.unnamed-4)
+      known.requires.unnamed-6 in
+  let p5 : (y * s) * (known.args.width * 4) + s * (known.args.width * 4)
+      ≤ length known.args.hdr.now =
+    le_trans
+      (row_len_le y s known.args.width known.args.height mh hy known.requires.unnamed-4)
+      known.requires.unnamed-7 in
+  record {
+    unnamed-1 = known.requires.unnamed-1;
+    unnamed-2 = known.requires.unnamed-2;
+    unnamed-3 = p2;
+    unnamed-4 = p3;
+    unnamed-5 = p4;
+    unnamed-6 = p5
+  }
+
+pub encstage-gen_gainmap_two_pass_rgba8888-returns-clause-len {𝓁} :
+    encstage-gen_gainmap_two_pass_rgba8888-returns-clause-len-goal {𝓁}
+encstage-gen_gainmap_two_pass_rgba8888-returns-clause-len known =
+  let rows = known.gen2_rows.ensures.value.0 in
+  let newEq : known.borrow-gen2_rows.new ≡ known.new-out.result ++ rows =
+    known.gen2_rows.ensures.value.1 in
+  let mapOut : TwoPassMapOut known.args.sdr.now known.args.hdr.now known.args.width
+      known.args.s known.mw.result 0 known.mh.result known.args.use_luminance
+      known.args.min_log2 known.args.max_log2 known.args.gamma
+      known.args.off_sdr known.args.off_hdr known.args.hdr_sample_nits rows =
+    known.gen2_rows.ensures.value.2 in
+  let nilEq : [] ++ rows ≡ rows = refl in
+  let outEq : known.borrow-gen2_rows.new ≡ rows =
+    newEq ∙ ap (λ l. l ++ rows) known.new-out.ensures.value ∙ nilEq in
+  let lenRows : length rows ≡ known.mw.result * known.mh.result =
+    TwoPassMapOut_length known.args.sdr.now known.args.hdr.now known.args.width
+      known.args.s known.mw.result 0 known.mh.result known.args.use_luminance
+      known.args.min_log2 known.args.max_log2 known.args.gamma
+      known.args.off_sdr known.args.off_hdr known.args.hdr_sample_nits rows mapOut in
+  let lenRes : length known.borrow-gen2_rows.new ≡ known.mw.result * known.mh.result =
+    ap length outEq ∙ lenRows in
+  let rhsEq : known.mw.result * known.mh.result
+      ≡ (known.args.width / known.args.s) * (known.args.height / known.args.s) =
+    ap (λ a. a * known.mh.result) known.mw.is
+    ∙ ap (λ b. (known.args.width / known.args.s) * b) known.mh.is in
+  lenRes ∙ rhsEq
+
+-- ---- Concrete tiny vectors (2x2 RGBA8888 image, s = 2 => 1 map pixel) -----
+
+-- Four RGBA8888 pixels (little-endian r,g,b,a = 255,0,0,255 repeated).
+abbrev pub tinyRgba : List ℕ
+tinyRgba = [ 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255 ]
+
+-- The dimension/slice guard accepts the 2x2 image at s=2 (map width/height 1).
+pub tiny_pre_ok : stagePreOkF tinyRgba tinyRgba 2 2 2 ≡ true
+tiny_pre_ok = refl
+
+-- s=3 > width 2 would make map_width zero; the guard rejects it.
+pub tiny_pre_bad_scale : stagePreOkF tinyRgba tinyRgba 2 2 3 ≡ false
+tiny_pre_bad_scale = refl
+
+-- 2/2 = 1 map width, 1 map height, 1 output byte.
+pub tiny_map_dims : mapWidthF 2 2 ≡ 1 × mapHeightF 2 2 ≡ 1
+tiny_map_dims = (refl, refl)
+
+pub tiny_map_count : mapCountF 2 2 2 ≡ 1
+tiny_map_count = refl
+
+-- Derived HDR sample-to-nits factor: LINEAR => 203, non-linear => reference.
+pub hdrFactor_linear : stageHdrFactorF true (of_bits binary32 1148846080) ≡ gmkSdrWhiteNitsF
+hdrFactor_linear = refl
+
+pub hdrFactor_hlg : stageHdrFactorF false (of_bits binary32 1148846080)
+    ≡ of_bits binary32 1148846080
+hdrFactor_hlg = refl
+
+-- One-pass fixed metadata (1000-nit HDR white, no target peak, gamma 1,
+-- use_base_cg) folds to the deterministic record; the descriptor is valid.
+pub metaOnePass_tiny :
+    gmMetaOnePassF (of_bits binary32 1148846080) gmkNegOneF gmkOneF true
+    ≡ onePassMetaVec
+metaOnePass_tiny = refl
+
+pub metaOnePass_tiny_valid : metaDescriptorOk onePassMetaVec ≡ true
+metaOnePass_tiny_valid = refl
+
+-- ---- Tiny one-pass map composition witnesses ------------------------------
+
+-- A per-pixel witness byte `b` (its log2/powf stages are the relational
+-- GenerateGainEncodedOut contract) composes to the one-pixel row and map for
+-- the one-pass StageOneOut metadata constants.
+pub tiny_gen_row_from_pixel : (b : ℕ)
+    → GenPixelByteOut (sampleRgba8888ColorF tinyRgba 2 2 0 0)
+        (sampleRgba8888ColorF tinyRgba 2 2 0 0) false
+        gmkOneF (of_bits binary32 1084072622) gmkOneF gmkSdrWhiteNitsF b
+    → GenRowOut tinyRgba tinyRgba 2 2 0 0 1 false
+        gmkOneF (of_bits binary32 1084072622) gmkOneF gmkSdrWhiteNitsF [ b ]
+tiny_gen_row_from_pixel b pix =
+  (b, [], refl, pix, refl)
+
+pub tiny_one_map_from_pixel : (b : ℕ)
+    → GenPixelByteOut (sampleRgba8888ColorF tinyRgba 2 2 0 0)
+        (sampleRgba8888ColorF tinyRgba 2 2 0 0) false
+        gmkOneF (of_bits binary32 1084072622) gmkOneF gmkSdrWhiteNitsF b
+    → GenMapOut tinyRgba tinyRgba 2 2 1 0 1 false
+        gmkOneF (of_bits binary32 1084072622) gmkOneF gmkSdrWhiteNitsF [ b ]
+tiny_one_map_from_pixel b pix =
+  let row : GenRowOut tinyRgba tinyRgba 2 2 0 0 1 false
+      gmkOneF (of_bits binary32 1084072622) gmkOneF gmkSdrWhiteNitsF [ b ] =
+    tiny_gen_row_from_pixel b pix in
+  let eq : [ b ] ≡ [ b ] ++ [] = sym (append-nil [ b ]) in
+  ([ b ], [], eq, row, refl)
+
+-- Full StageOneOut composition witness for the 2x2 s=2 image: deterministic
+-- metadata folds by `metaOnePass_tiny`/`metaOnePass_tiny_valid`; the map
+-- carries the relational encodeGain pixel witness `b`.
+pub tiny_stage_one_witness : (b : ℕ)
+    → GenPixelByteOut (sampleRgba8888ColorF tinyRgba 2 2 0 0)
+        (sampleRgba8888ColorF tinyRgba 2 2 0 0) false
+        gmkOneF (of_bits binary32 1084072622) gmkOneF gmkSdrWhiteNitsF b
+    → StageOneOut tinyRgba tinyRgba 2 2 2 false
+        gmkOneF (of_bits binary32 1148846080) gmkNegOneF true true
+        onePassMetaVec [ b ]
+tiny_stage_one_witness b pix =
+  let metaEq : onePassMetaVec
+      ≡ gmMetaOnePassF (of_bits binary32 1148846080) gmkNegOneF gmkOneF true =
+    sym metaOnePass_tiny in
+  let valid : metaDescriptorOk
+      (gmMetaOnePassF (of_bits binary32 1148846080) gmkNegOneF gmkOneF true)
+      ≡ true =
+    subst (λ m. metaDescriptorOk m ≡ true) (sym metaOnePass_tiny)
+      metaOnePass_tiny_valid in
+  let mapW : GenMapOut tinyRgba tinyRgba 2 2 1 0 1 false
+      gmkOneF (of_bits binary32 1084072622) gmkOneF gmkSdrWhiteNitsF [ b ] =
+    tiny_one_map_from_pixel b pix in
+  (metaEq, valid, mapW)
+
+-- Empty-prefix composition witnesses for zero-length scans.
+pub tiny_empty_two_row :
+    TwoPassRowOut tinyRgba tinyRgba 2 2 0 0 0 false
+      zeroF gmkPointOneF gmkOneF gmkSdrOffsetF gmkHdrOffsetF gmkSdrWhiteNitsF []
+tiny_empty_two_row = refl
+
+pub tiny_empty_two_map :
+    TwoPassMapOut tinyRgba tinyRgba 2 2 1 0 0 false
+      zeroF gmkPointOneF gmkOneF gmkSdrOffsetF gmkHdrOffsetF gmkSdrWhiteNitsF []
+tiny_empty_two_map = refl
+
+-- ---- Two-pass metadata exp2 witnesses -------------------------------------
+
+-- Metadata record for the extreme choice min_log2 = max_log2 = 0 with unset
+-- boost recommendations: calibration collapses to min 0.0f / max 0.1f
+-- (epsilon guard), exp2(0) = 1.0f (proved via `elemExp2_zero_one`) and
+-- exp2(0.1f) is supplied as the relational Near32 witness `e0M`.
+abbrev pub twoMetaVec : (e0M : Float) → GainMapMetaReal
+twoMetaVec e0M = record {
+    max_content_boost = (e0M, e0M, e0M);
+    min_content_boost = (gmkOneF, gmkOneF, gmkOneF);
+    gamma = (gmkOneF, gmkOneF, gmkOneF);
+    offset_sdr = (gmkSdrOffsetF, gmkSdrOffsetF, gmkSdrOffsetF);
+    offset_hdr = (gmkHdrOffsetF, gmkHdrOffsetF, gmkHdrOffsetF);
+    hdr_capacity_max = of_bits binary32 1084072622;
+    hdr_capacity_min = gmkOneF;
+    use_base_cg = true
+}
+
+-- Calibration of a zero-width observed range at [0, 0]: clamp 0/0, no boost
+-- recommendation (sentinels), overlap succeeds, then fabs(0) < FLT_EPSILON
+-- grows the max by 0.1f.  No log2/exp2 stage is involved here.
+pub calibrate_zero_zero :
+    gmCalibrateRangeOut zeroF zeroF gmkFltMinF gmkFltMaxF zeroF gmkPointOneF
+unfolding gmCalibrateRangeOut gmClipGainLog2F gmAbsF gmAbsLtEpsF
+calibrate_zero_zero =
+  (zeroF, zeroF, zeroF, zeroF, refl, refl, refl, refl, (refl, refl))
+
+-- Meta relation composition for the zero-extrema choice: given a Near32
+-- witness for exp2(0.1f), the two-pass metadata relation holds with the
+-- deterministic fields folding by refl.
+pub two_meta_witness : (e0M : Float)
+    → Near32 (elemExp2 gmkPointOneF) e0M
+    → gmMetaFromExtremesOut false false
+        zeroF zeroF zeroF zeroF zeroF zeroF
+        gmkFltMinF gmkFltMaxF gmkOneF (of_bits binary32 1148846080)
+        gmkNegOneF true (twoMetaVec e0M)
+unfolding gmMetaFromExtremesOut gmCalibrateRangeOut
+  gmInMin0F gmInMin1F gmInMin2F gmInMax0F gmInMax1F gmInMax2F
+  gmMergeActiveF gmMergedMinF gmMergedMaxF gmMinStepF gmMaxStepF gmCapMaxF
+two_meta_witness e0M near =
+  let p0 = calibrate_zero_zero in
+  (zeroF, gmkPointOneF, zeroF, gmkPointOneF, zeroF, gmkPointOneF,
+   p0, (refl, refl, refl, refl),
+   gmkOneF, e0M,
+   elemExp2_zero_one, near,
+   (refl, refl, refl, refl, refl, refl),
+   refl, refl, refl,
+   refl, refl, refl,
+   refl, refl, refl,
+   refl, refl, refl)
