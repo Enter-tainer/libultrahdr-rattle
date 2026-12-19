@@ -1,0 +1,734 @@
+-- Real-level refinement bounds for simple arithmetic sub-pieces of the new f32
+-- colour / pixel modules (srgb luminance, rgb->yuv chroma, pixel normalisers).
+--
+-- Proved here:
+--   * exact values of the f32 constants k255F, k128F, k1023F;
+--   * normY8: HasVal = nearest rounding of exact y/255, and the real error
+--     bounds <= 2^-24*|y/255| + 2^-150 (all y<=255), sharpening to
+--     <= 2^-24*|y/255| for 0<y (no underflow term);
+--   * srgbLuminanceF row: |real result - literal exact linear form| <=
+--     12*2^-24 + 5*2^-150 on |channel|<=1 inputs, plus constant divergence
+--     against specs/Color.antt (3*2^-26) giving the spec-level bound
+--     12*2^-24 + 5*2^-150 + 3*2^-26.
+--
+-- Open (not proved here):
+--   * normC8: (b-128)/255 needs exactness of the integer subtraction
+--     (split at b=128/negative) before the same division rounding argument;
+--   * normY10Full /1023 and rgba1010102 components: same shape as normY8
+--     (k1023F exactness is already proved, so a divisor-shift copy suffices);
+--   * srgbRgbToYuvF U/V: division after (channel - y) subtraction needs a
+--     composed perturbation bound using srgbLuminance_spec and the constant
+--     divergence kSrgbCbF vs kSrgbCb (and kSrgbCrF vs kSrgbCr);
+--   * matApplyF rows: direct generalisation of the srgbLuminance row bound.
+
+from RattleGenerated.Prelude use ThisTarget
+mod RefineOps ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, ℤ, ◌≡◌, ◌⊎◌, true, false, cond, not
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌, ◌-◌, ◌<◌ as ◌<ℕ◌, ◌≤◌ as ◌≤ℕ◌
+from RattleIeee.Float use Float, Format, binary32, fin, inf, nan
+from RattleIntegers.Integer use pos, negsuc, magnitude
+from RattleIeee.Arithmetic use add, mul, div, sub
+from RattleIeee.Convert use of_int
+from RattleFloats.Ieee use fits, of_bits, of_fields
+from RattleFloats.Value use val, IsFinite as VIsFinite, fl, largest, step, HasVal, unit_error, underflow_error, least_normal, grid_of
+from RattleFloats.Proofs.FloatOps use InRange, Gives, round_gives, add_val, mul_val, div_val, neg_val, val-zero
+from RattleFloats.Proofs.RoundRat use round_rat-//, round_rat-neg-//, same_val, round_rat-fits, val-round_rat, HasVal-round_rat, fl-nat
+from RattleFloats.Proofs.Rounding use fl_of_steps, fl_mono, fl_of_nonneg, fl-neg, fl_error, fl_error_normal, fl_of_abs, fl-fl, grid_of-//, abs-fl
+from RattleFloats.Proofs.Rounds use bounds_of_Within
+from RattleFloats.Proofs.Fractions use //_pos, //_same, //_le_iff, zero-//, //_mono, nat-mul-//
+from RattleFloats.Rounds use Rounds, RoundsWithin, Within, bit, real, round_rat
+from RattleFloats.Proofs.Real use rat-add, rat-mul, rat-sub, rat_mono, rat_reflects, ℝ_algebra, rat_nonneg, rat_pos, of_abs_le, abs_le, ≤_trans
+from RattleFloats.Proofs.Whole use int
+from RattleFloats.Proofs.Sizes use rat-abs
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, alike, ring as ringℚ
+from RattleFloats.Solve.Real use atom as atomℝ, follows as followsℝ, lin as linℝ, ◌&◌ as ◌&ℝ◌, ◌✕◌ as ◌✕ℝ◌
+from Rattle.uhdr.specs.PixelF use normY8f, normC8f, normY10Full, k255F, k128F, k1023F, k64F, k876F, k896F, k512F
+from Rattle.uhdr.specs.ColorF use
+    kSrgbRF, kSrgbGF, kSrgbBF, kSrgbCbF, kSrgbCrF,
+    srgbLuminanceF, srgbRgbToYuvF, rowF
+from Rattle.uhdr.specs.Pixel use byte01, normC8, natR, kInv255, kInv1023, k128, k64, kHalf, ten01
+from Rattle.uhdr.specs.Color use
+    Color, color, kSrgbR, kSrgbG, kSrgbB, kSrgbCb, kSrgbCr, srgbLuminance, srgbRgbToYuv
+from Rattle.uhdr.crate.proofs.Refine use
+    of_int_hasval, of_int_den_pos, of_int_den_ne, in_range_int, in_range_rat33,
+    least_normal_le_one, fl_normal_abs, fl_one_normal, fl_any_abs, abs_tri3, qle_of_lt,
+    qnotzero_of_pos, qdiv_abs, qinv_mul, nat_pos_z,
+    unit_error32, underflow_error32, least_normal32, fl_zero32
+from reals.Rational.RatFacts use inv-pos, mul-inv_of_pos
+from native.Nat use eq-zero-or-pos, mul-pos, one-mul, mul-one
+from RattleFloats.Support.Numbers use pow_pos, pow_mono, pow-add
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use
+    rat, neg, abs, inv, min, max, whole, 𝟘 as ℝ𝟘, 𝟙 as ℝ𝟙, ◌*◌, ◌+◌, ◌-◌ as ◌-ℝ◌, ◌<◌ as ◌<ℝ◌, ◌≤◌ as ◌≤ℝ◌
+from reals.Rational.Rat use
+    nat, neg as qneg, ℚ, 𝟘 as ℚ𝟘, 𝟙 as ℚ𝟙, ◌//◌, ◌/◌, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌<◌, ◌≤◌, abs as qabs, computes, inv as qinv
+from reals.Rational.RatLaws use //_nonneg, //-mul, nat-mul, nat-add, nat_mono, mul_comm, ℚ_algebra, ≤_dec, total
+use reals.Rational.RatLaws as QL
+use reals.Field.FieldLaws as FL
+use reals.Solver.Linear as Lin
+from reals.Solver.Order use abs_nonneg, abs-neg, abs_of_nonneg, abs_of_nonpos, neg-neg, neg_anti, ≤-abs, neg-≤-abs, abs-≤, abs-add, abs-mul, mul_mono, mul_mono₂, add-le-add, mul_cancel
+from reals.Field.FieldLaws use rat-pos, ≤_prop, ≤_of_<, <_irrefl, ≤_refl, rat-lt, not-≤_of_<, <_of_<_of_≤
+from std.Bool use Bool, cond, false, true, not
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, sym, subst, subst₂, ◌∙◌, ◌≡◌
+from Rattle.uhdr.types use color-Color as Color32
+
+-- The f32 constant 255.0f (0x437f0000) has exact value 255.
+pub val_k255F : val k255F ≡ nat 255
+unfolding val computes
+val_k255F = refl
+
+-- The f32 constant 128.0f (0x43000000) has exact value 128.
+pub val_k128F : val k128F ≡ nat 128
+unfolding val computes
+val_k128F = refl
+
+-- The f32 constant 1023.0f (0x447fc000) has exact value 1023.
+pub val_k1023F : val k1023F ≡ nat 1023
+unfolding val computes
+val_k1023F = refl
+
+-- ---- Exact-rounding of the 8-bit luma normaliser y/255 --------------------
+
+-- 2^-126 <= 1/255: every positive y/255 is normal, so its rounding error is
+-- bounded without the absolute underflow term.
+pub least_normal_le_inv255 : least_normal binary32 ≤ qinv (nat 255)
+unfolding bit computes
+least_normal_le_inv255 =
+    let h : bit 126 ≤ qinv (nat 255) = tt in
+    subst (λ z. z ≤ qinv (nat 255)) (sym least_normal32) h
+
+-- The f32 division y/255 is the nearest binary32 rounding of the exact rational y/255.
+pub normY8_hasval : (b : ℕ) → ◌≤ℕ◌ b 255 →
+    HasVal (normY8f b) (fl binary32 (nat b / nat 255))
+normY8_hasval b h =
+    let Hn_raw = of_int_hasval (pos b) (omega only h) in
+    let flb : fl binary32 (nat b) ≡ nat b = fl-nat binary32 b (omega only h) in
+    let Hn : HasVal (of_int binary32 (pos b)) (nat b) = (Hn_raw.0, Hn_raw.1 ∙ flb) in
+    let Hk : HasVal k255F (nat 255) = (tt, val_k255F) in
+    let q : ℚ = nat b / nat 255 in
+    let pos255 : ℚ𝟘 < nat 255 = nat_pos_z 254 in
+    let qabs_step : qabs q ≡ qabs (nat b) / nat 255 =
+        qdiv_abs (nat b) (nat 255) pos255 in
+    let qabs_step2 : qabs (nat b) / nat 255 ≡ nat b / nat 255 =
+        ap (λ z. z / nat 255) (abs_of_nonneg ℚ_algebra (nat b) (//_nonneg b 1)) in
+    let qabs_prod : qabs q ≡ nat b *ℚ qinv (nat 255) =
+        qabs_step ∙ qabs_step2 ∙ (ringℚ (reify atom) unfold alike in tt) in
+    let inv_nn : ℚ𝟘 ≤ qinv (nat 255) = qle_of_lt ℚ𝟘 _ (inv-pos (nat 255) pos255) in
+    let inv_nz : ¬ (nat 255 ≡ ℚ𝟘) = qnotzero_of_pos (nat 255) pos255 in
+    let mul_inv255 : nat 255 *ℚ qinv (nat 255) ≡ ℚ𝟙 =
+        QL.mul_comm (nat 255) (qinv (nat 255)) ∙ qinv_mul (nat 255) inv_nz in
+    let b_le : nat b ≤ nat 255 = nat_mono b 255 h in
+    let prod_le : nat b *ℚ qinv (nat 255) ≤ nat 255 *ℚ qinv (nat 255) =
+        mul_mono ℚ_algebra (nat b) (nat 255) (qinv (nat 255)) inv_nn b_le in
+    let qabs_le1_raw : qabs q ≤ nat 255 *ℚ qinv (nat 255) =
+        subst (λ z. z ≤ nat 255 *ℚ qinv (nat 255)) (sym qabs_prod) prod_le in
+    let qabs_le1 : qabs q ≤ ℚ𝟙 =
+        subst (λ z. qabs q ≤ z) mul_inv255 qabs_le1_raw in
+    let qle33 : qabs q ≤ nat (2 ^ 33) =
+        QL.≤_trans (qabs q) ℚ𝟙 (nat (2 ^ 33)) qabs_le1 (nat_mono 1 (2 ^ 33) omega) in
+    let range : InRange binary32 q = in_range_rat33 q qle33 in
+    let arg_eq : val (of_int binary32 (pos b)) / val k255F ≡ nat b / nat 255 =
+        ap₂ (λ x y. x / y) Hn.1 Hk.1 in
+    let range0 : InRange binary32 (val (of_int binary32 (pos b)) / val k255F) =
+        subst (InRange binary32) (sym arg_eq) range in
+    let val255pos : ℚ𝟘 < val k255F =
+        subst (λ z. ℚ𝟘 < z) (sym val_k255F) (nat_pos_z 254) in
+    let nz : ¬ (val k255F ≡ ℚ𝟘) = qnotzero_of_pos (val k255F) val255pos in
+    let H = div_val binary32 (of_int binary32 (pos b)) k255F Hn.0 Hk.0 nz range0 in
+    let val_eq : val (div binary32 (of_int binary32 (pos b)) k255F)
+        ≡ fl binary32 (nat b / nat 255) =
+        H.1 ∙ ap (fl binary32) arg_eq in
+    (H.0, val_eq)
+
+-- ---- Rational rounding error converted to a real-valued inequality ---------
+
+-- Any q (including 0): |fl(q) - q| <= 2^-24 |q| + 2^-150 as a real inequality.
+pub fl_real_abs_bound_any : (q : ℚ) →
+    abs (rat {R = ℝ} (fl binary32 q) -ℝ rat {R = ℝ} q)
+      ≤ℝ rat {R = ℝ} (bit 24) * abs (rat {R = ℝ} q) + rat {R = ℝ} (bit 150)
+fl_real_abs_bound_any q =
+    let hq : qabs (fl binary32 q -ℚ q) ≤ bit 24 *ℚ qabs q +ℚ bit 150 =
+        fl_any_abs q in
+    let hrat : rat {R = ℝ} (qabs (fl binary32 q -ℚ q))
+        ≤ℝ rat {R = ℝ} (bit 24 *ℚ qabs q +ℚ bit 150) =
+        rat_mono (qabs (fl binary32 q -ℚ q)) (bit 24 *ℚ qabs q +ℚ bit 150) hq in
+    let lhs_eq : rat {R = ℝ} (qabs (fl binary32 q -ℚ q))
+        ≡ abs (rat {R = ℝ} (fl binary32 q) -ℝ rat {R = ℝ} q) =
+        rat-abs ℝ_algebra (fl binary32 q -ℚ q)
+        ∙ ap abs (rat-sub (fl binary32 q) q) in
+    let h1 : abs (rat {R = ℝ} (fl binary32 q) -ℝ rat {R = ℝ} q)
+        ≤ℝ rat {R = ℝ} (bit 24 *ℚ qabs q +ℚ bit 150) =
+        subst (λ z. z ≤ℝ rat {R = ℝ} (bit 24 *ℚ qabs q +ℚ bit 150)) lhs_eq hrat in
+    let rhs_eq : rat {R = ℝ} (bit 24 *ℚ qabs q +ℚ bit 150)
+        ≡ rat {R = ℝ} (bit 24) * abs (rat {R = ℝ} q) + rat {R = ℝ} (bit 150) =
+        rat-add (bit 24 *ℚ qabs q) (bit 150)
+        ∙ ap₂ (λ a b. a + b)
+            (rat-mul (bit 24) (qabs q)
+              ∙ ap (λ z. rat {R = ℝ} (bit 24) * z) (rat-abs ℝ_algebra q))
+            refl in
+    subst (λ z. abs (rat {R = ℝ} (fl binary32 q) -ℝ rat {R = ℝ} q) ≤ℝ z) rhs_eq h1
+
+-- In the normal range the absolute underflow term is absorbed into the
+-- relative term: |fl(q) - q| <= 2^-24 |q|.
+pub fl_real_abs_bound : (q : ℚ) → least_normal binary32 ≤ qabs q →
+    abs (rat {R = ℝ} (fl binary32 q) -ℝ rat {R = ℝ} q)
+      ≤ℝ rat {R = ℝ} (bit 24) * abs (rat {R = ℝ} q)
+fl_real_abs_bound q normal =
+    let hq : qabs (fl binary32 q -ℚ q) ≤ bit 24 *ℚ qabs q =
+        fl_normal_abs q normal in
+    let hrat : rat {R = ℝ} (qabs (fl binary32 q -ℚ q))
+        ≤ℝ rat {R = ℝ} (bit 24 *ℚ qabs q) =
+        rat_mono (qabs (fl binary32 q -ℚ q)) (bit 24 *ℚ qabs q) hq in
+    let lhs_eq : rat {R = ℝ} (qabs (fl binary32 q -ℚ q))
+        ≡ abs (rat {R = ℝ} (fl binary32 q) -ℝ rat {R = ℝ} q) =
+        rat-abs ℝ_algebra (fl binary32 q -ℚ q)
+        ∙ ap abs (rat-sub (fl binary32 q) q) in
+    let h1 : abs (rat {R = ℝ} (fl binary32 q) -ℝ rat {R = ℝ} q)
+        ≤ℝ rat {R = ℝ} (bit 24 *ℚ qabs q) =
+        subst (λ z. z ≤ℝ rat {R = ℝ} (bit 24 *ℚ qabs q)) lhs_eq hrat in
+    let rhs_eq : rat {R = ℝ} (bit 24 *ℚ qabs q)
+        ≡ rat {R = ℝ} (bit 24) * abs (rat {R = ℝ} q) =
+        rat-mul (bit 24) (qabs q)
+        ∙ ap (λ z. rat {R = ℝ} (bit 24) * z) (rat-abs ℝ_algebra q) in
+    subst (λ z. abs (rat {R = ℝ} (fl binary32 q) -ℝ rat {R = ℝ} q) ≤ℝ z) rhs_eq h1
+
+-- qabs(y/255) = y * qinv(255) for 8-bit y.
+pub qabs_normY8 : (b : ℕ) → qabs (nat b / nat 255) ≡ nat b *ℚ qinv (nat 255)
+qabs_normY8 b =
+    let pos255 : ℚ𝟘 < nat 255 = nat_pos_z 254 in
+    let qabs_step : qabs (nat b / nat 255) ≡ qabs (nat b) / nat 255 =
+        qdiv_abs (nat b) (nat 255) pos255 in
+    let qabs_step2 : qabs (nat b) / nat 255 ≡ nat b / nat 255 =
+        ap (λ z. z / nat 255) (abs_of_nonneg ℚ_algebra (nat b) (//_nonneg b 1)) in
+    qabs_step ∙ qabs_step2 ∙ (ringℚ (reify atom) unfold alike in tt)
+
+-- Positive y/255 lies in the normal range of binary32.
+pub normY8_normal : (b : ℕ) → ◌<ℕ◌ 0 b → ◌≤ℕ◌ b 255 →
+    least_normal binary32 ≤ qabs (nat b / nat 255)
+normY8_normal b positive h =
+    let inv255 : ℚ = qinv (nat 255) in
+    let pos255 : ℚ𝟘 < nat 255 = nat_pos_z 254 in
+    let inv_nn : ℚ𝟘 ≤ inv255 = qle_of_lt ℚ𝟘 inv255 (inv-pos (nat 255) pos255) in
+    let one_le_b : ℚ𝟙 ≤ nat b = nat_mono 1 b positive in
+    let prod_le : ℚ𝟙 *ℚ inv255 ≤ nat b *ℚ inv255 =
+        mul_mono ℚ_algebra ℚ𝟙 (nat b) inv255 inv_nn one_le_b in
+    let hstep : least_normal binary32 ≤ ℚ𝟙 *ℚ inv255 =
+        let one_mul_eq : ℚ𝟙 *ℚ inv255 ≡ inv255 =
+            QL.mul_comm ℚ𝟙 inv255 ∙ QL.mul-one inv255 in
+        subst (λ z. least_normal binary32 ≤ z) (sym one_mul_eq) least_normal_le_inv255 in
+    let hprod : least_normal binary32 ≤ nat b *ℚ inv255 =
+        QL.≤_trans (least_normal binary32) (ℚ𝟙 *ℚ inv255) (nat b *ℚ inv255) hstep prod_le in
+    subst (λ z. least_normal binary32 ≤ z) (sym (qabs_normY8 b)) hprod
+
+-- The rounded y/255 differs from y/255 by at most 2^-24*(y/255) + 2^-150.
+pub normY8_error : (b : ℕ) → ◌≤ℕ◌ b 255 →
+    abs (real (normY8f b) -ℝ rat {R = ℝ} (nat b / nat 255))
+      ≤ℝ rat {R = ℝ} (bit 24) * abs (rat {R = ℝ} (nat b / nat 255)) + rat {R = ℝ} (bit 150)
+normY8_error b h =
+    let H = normY8_hasval b h in
+    let q : ℚ = nat b / nat 255 in
+    let h0 = fl_real_abs_bound_any q in
+    let real_eq : real (normY8f b) ≡ rat {R = ℝ} (fl binary32 q) = ap rat H.1 in
+    subst (λ z. abs (z -ℝ rat {R = ℝ} q)
+              ≤ℝ rat {R = ℝ} (bit 24) * abs (rat {R = ℝ} q) + rat {R = ℝ} (bit 150))
+      (sym real_eq) h0
+
+-- For a positive 8-bit sample the underflow term is not needed:
+-- |result - y/255| <= 2^-24 * (y/255).
+pub normY8_error_normal : (b : ℕ) → ◌<ℕ◌ 0 b → ◌≤ℕ◌ b 255 →
+    abs (real (normY8f b) -ℝ rat {R = ℝ} (nat b / nat 255))
+      ≤ℝ rat {R = ℝ} (bit 24) * abs (rat {R = ℝ} (nat b / nat 255))
+normY8_error_normal b positive h =
+    let H = normY8_hasval b h in
+    let q : ℚ = nat b / nat 255 in
+    let h0 = fl_real_abs_bound q (normY8_normal b positive h) in
+    let real_eq : real (normY8f b) ≡ rat {R = ℝ} (fl binary32 q) = ap rat H.1 in
+    subst (λ z. abs (z -ℝ rat {R = ℝ} q)
+              ≤ℝ rat {R = ℝ} (bit 24) * abs (rat {R = ℝ} q))
+      (sym real_eq) h0
+
+-- ---- Concrete binary32 constants and bounds --------------------------------
+
+pub bit24_nn : ℚ𝟘 ≤ bit 24
+bit24_nn = //_nonneg 1 (2 ^ 24)
+
+pub bit24_plus_bit150_le_one : bit 24 +ℚ bit 150 ≤ ℚ𝟙
+unfolding bit computes
+bit24_plus_bit150_le_one = tt
+
+pub two_ue_le_one : (bit 24 +ℚ bit 150) +ℚ (bit 24 +ℚ bit 150) ≤ ℚ𝟙
+unfolding bit computes
+two_ue_le_one = tt
+
+pub three_u_e_le_one : nat 3 *ℚ bit 24 +ℚ bit 150 ≤ ℚ𝟙
+unfolding bit computes
+three_u_e_le_one = tt
+
+pub six_u_e_le_one : nat 6 *ℚ bit 24 +ℚ bit 150 ≤ ℚ𝟙
+unfolding bit computes
+six_u_e_le_one = tt
+
+-- The exact binary32 literals lie in [0,1].
+pub abs_kSrgbRF_le : qabs (val kSrgbRF) ≤ ℚ𝟙
+unfolding val computes
+abs_kSrgbRF_le = tt
+
+pub abs_kSrgbGF_le : qabs (val kSrgbGF) ≤ ℚ𝟙
+unfolding val computes
+abs_kSrgbGF_le = tt
+
+pub abs_kSrgbBF_le : qabs (val kSrgbBF) ≤ ℚ𝟙
+unfolding val computes
+abs_kSrgbBF_le = tt
+
+-- Constant divergence from the rational spec constants is at most 2^-26.
+pub kSrgbR_lit_diff : qabs (val kSrgbRF -ℚ (212639 // 1000000)) ≤ bit 26
+unfolding val bit computes
+kSrgbR_lit_diff = tt
+
+pub kSrgbG_lit_diff : qabs (val kSrgbGF -ℚ (715169 // 1000000)) ≤ bit 26
+unfolding val bit computes
+kSrgbG_lit_diff = tt
+
+pub kSrgbB_lit_diff : qabs (val kSrgbBF -ℚ (1128 // 15625)) ≤ bit 26
+unfolding val bit computes
+kSrgbB_lit_diff = tt
+
+-- ---- Small rational inequality helpers -------------------------------------
+
+pub qabs_mul_le_one : (a b : ℚ) → qabs a ≤ ℚ𝟙 → qabs b ≤ ℚ𝟙 →
+    qabs (a *ℚ b) ≤ ℚ𝟙
+qabs_mul_le_one a b ha hb =
+    let am : qabs (a *ℚ b) ≡ qabs a *ℚ qabs b = abs-mul ℚ_algebra a b in
+    let le_prod : qabs a *ℚ qabs b ≤ ℚ𝟙 *ℚ ℚ𝟙 =
+        mul_mono₂ ℚ_algebra (qabs a) ℚ𝟙 (qabs b) ℚ𝟙
+          (abs_nonneg ℚ_algebra a) (abs_nonneg ℚ_algebra b) ha hb in
+    let one_eq : ℚ𝟙 *ℚ ℚ𝟙 ≡ ℚ𝟙 = ringℚ (reify atom) unfold alike in tt in
+    let hprod : qabs a *ℚ qabs b ≤ ℚ𝟙 =
+        subst (λ z. qabs a *ℚ qabs b ≤ z) one_eq le_prod in
+    subst (λ z. z ≤ ℚ𝟙) (sym am) hprod
+
+pub qabs_le1_le_pow33 : (q : ℚ) → qabs q ≤ ℚ𝟙 → qabs q ≤ nat (2 ^ 33)
+qabs_le1_le_pow33 q h =
+    QL.≤_trans (qabs q) ℚ𝟙 (nat (2 ^ 33)) h (nat_mono 1 (2 ^ 33) omega)
+
+pub inRange_le1 : (q : ℚ) → qabs q ≤ ℚ𝟙 → InRange binary32 q
+inRange_le1 q h = in_range_rat33 q (qabs_le1_le_pow33 q h)
+
+pub q_abs_le_split : (a b : ℚ) → qabs a ≤ qabs b +ℚ qabs (a -ℚ b)
+q_abs_le_split a b =
+    let split : a ≡ b +ℚ (a -ℚ b) = ringℚ (reify atom) unfold alike in tt in
+    subst (λ z. qabs z ≤ qabs b +ℚ qabs (a -ℚ b)) (sym split)
+      (abs-add ℚ_algebra b (a -ℚ b))
+
+pub abs_sum5_le : (a b c d e : ℚ) →
+    qabs (a +ℚ b +ℚ c +ℚ d +ℚ e)
+      ≤ qabs a +ℚ qabs b +ℚ qabs c +ℚ qabs d +ℚ qabs e
+abs_sum5_le a b c d e =
+    let f1 : qabs (a +ℚ b) ≤ qabs a +ℚ qabs b = abs-add ℚ_algebra a b in
+    let f2 : qabs (a +ℚ b +ℚ c) ≤ qabs (a +ℚ b) +ℚ qabs c =
+        abs-add ℚ_algebra (a +ℚ b) c in
+    let f3 : qabs (a +ℚ b +ℚ c +ℚ d) ≤ qabs (a +ℚ b +ℚ c) +ℚ qabs d =
+        abs-add ℚ_algebra (a +ℚ b +ℚ c) d in
+    let f4 : qabs (a +ℚ b +ℚ c +ℚ d +ℚ e) ≤ qabs (a +ℚ b +ℚ c +ℚ d) +ℚ qabs e =
+        abs-add ℚ_algebra (a +ℚ b +ℚ c +ℚ d) e in
+    lin (f1 & f2 & f3 & f4) (reify atom) unfold follows in tt
+
+-- Multiplication and addition by finite f32 operands: the rounded value differs
+-- from the exact rational operation by the standard unit-roundoff bound.
+pub mul_q_err : (x y : Float) → VIsFinite x → VIsFinite y →
+    InRange binary32 (val x *ℚ val y) →
+    qabs (val (mul binary32 x y) -ℚ (val x *ℚ val y))
+      ≤ bit 24 *ℚ qabs (val x *ℚ val y) +ℚ bit 150
+mul_q_err x y xfin yfin range =
+    let H : HasVal (mul binary32 x y) (fl binary32 (val x *ℚ val y)) =
+        mul_val binary32 x y xfin yfin range in
+    let h0 = fl_any_abs (val x *ℚ val y) in
+    subst (λ z. qabs (z -ℚ (val x *ℚ val y))
+              ≤ bit 24 *ℚ qabs (val x *ℚ val y) +ℚ bit 150)
+      (sym H.1) h0
+
+pub add_q_err : (x y : Float) → VIsFinite x → VIsFinite y →
+    InRange binary32 (val x +ℚ val y) →
+    qabs (val (add binary32 x y) -ℚ (val x +ℚ val y))
+      ≤ bit 24 *ℚ qabs (val x +ℚ val y) +ℚ bit 150
+add_q_err x y xfin yfin range =
+    let H : HasVal (add binary32 x y) (fl binary32 (val x +ℚ val y)) =
+        add_val binary32 x y xfin yfin range in
+    let h0 = fl_any_abs (val x +ℚ val y) in
+    subst (λ z. qabs (z -ℚ (val x +ℚ val y))
+              ≤ bit 24 *ℚ qabs (val x +ℚ val y) +ℚ bit 150)
+      (sym H.1) h0
+
+-- ---- sRGB luminance as a 3-term linear combination --------------------------
+
+-- Relative to the exact real values of the f32 literals (and of the input
+-- channels), the f32 row is within 12*2^-24 + 5*2^-150 of the exact linear form.
+pub srgbLuminance_literal_q :
+    (c : Color32)
+    → VIsFinite c.r → VIsFinite c.g → VIsFinite c.b
+    → qabs (val c.r) ≤ ℚ𝟙 → qabs (val c.g) ≤ ℚ𝟙 → qabs (val c.b) ≤ ℚ𝟙
+    → qabs (val (srgbLuminanceF c)
+        -ℚ (val kSrgbRF *ℚ val c.r +ℚ val kSrgbGF *ℚ val c.g
+            +ℚ val kSrgbBF *ℚ val c.b))
+      ≤ nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150
+srgbLuminance_literal_q c rfin gfin bfin hx hy hz =
+    let R : ℚ = val kSrgbRF in
+    let G : ℚ = val kSrgbGF in
+    let B : ℚ = val kSrgbBF in
+    let X : ℚ = val c.r in
+    let Y : ℚ = val c.g in
+    let Z : ℚ = val c.b in
+    let p : Float = mul binary32 kSrgbRF c.r in
+    let q : Float = mul binary32 kSrgbGF c.g in
+    let s : Float = add binary32 p q in
+    let t : Float = mul binary32 kSrgbBF c.b in
+    let res : Float = add binary32 s t in
+    let row_eq : srgbLuminanceF c ≡ res = refl in
+    let cR_fin : VIsFinite kSrgbRF = tt in
+    let cG_fin : VIsFinite kSrgbGF = tt in
+    let cB_fin : VIsFinite kSrgbBF = tt in
+
+    -- p = fl(R*X)
+    let hRX : qabs (R *ℚ X) ≤ ℚ𝟙 = qabs_mul_le_one R X abs_kSrgbRF_le hx in
+    let rangeRX : InRange binary32 (R *ℚ X) = inRange_le1 (R *ℚ X) hRX in
+    let Hp : HasVal p (fl binary32 (R *ℚ X)) =
+        mul_val binary32 kSrgbRF c.r cR_fin rfin rangeRX in
+    let ep_raw : qabs (val p -ℚ R *ℚ X)
+        ≤ bit 24 *ℚ qabs (R *ℚ X) +ℚ bit 150 =
+        mul_q_err kSrgbRF c.r cR_fin rfin rangeRX in
+    let ep_b : qabs (val p -ℚ R *ℚ X) ≤ bit 24 +ℚ bit 150 =
+        let le_mul : bit 24 *ℚ qabs (R *ℚ X) ≤ bit 24 *ℚ ℚ𝟙 =
+            mul_mono₂ ℚ_algebra (bit 24) (bit 24) (qabs (R *ℚ X)) ℚ𝟙
+              bit24_nn (abs_nonneg ℚ_algebra (R *ℚ X))
+              (Lin.≤_of_≡ ℚ_algebra _ _ refl) hRX in
+        let le_mul1 : bit 24 *ℚ qabs (R *ℚ X) ≤ bit 24 =
+            subst (λ z. bit 24 *ℚ qabs (R *ℚ X) ≤ z) (QL.mul-one (bit 24)) le_mul in
+        let add_le : bit 24 *ℚ qabs (R *ℚ X) +ℚ bit 150 ≤ bit 24 +ℚ bit 150 =
+            add-le-add ℚ_algebra (bit 24 *ℚ qabs (R *ℚ X)) (bit 24)
+              (bit 150) (bit 150) le_mul1
+              (Lin.≤_of_≡ ℚ_algebra (bit 150) (bit 150) refl) in
+        QL.≤_trans (qabs (val p -ℚ R *ℚ X))
+          (bit 24 *ℚ qabs (R *ℚ X) +ℚ bit 150) (bit 24 +ℚ bit 150) ep_raw add_le in
+    let p_hi : qabs (val p) ≤ ℚ𝟙 +ℚ (bit 24 +ℚ bit 150) =
+        let tri : qabs (val p) ≤ qabs (R *ℚ X) +ℚ qabs (val p -ℚ R *ℚ X) =
+            q_abs_le_split (val p) (R *ℚ X) in
+        lin (tri & hRX & ep_b) (reify atom) unfold follows in tt in
+    let p_le2 : qabs (val p) ≤ nat 2 =
+        lin (p_hi & bit24_plus_bit150_le_one) (reify atom) unfold follows in tt in
+
+    -- q = fl(G*Y)
+    let hGY : qabs (G *ℚ Y) ≤ ℚ𝟙 = qabs_mul_le_one G Y abs_kSrgbGF_le hy in
+    let rangeGY : InRange binary32 (G *ℚ Y) = inRange_le1 (G *ℚ Y) hGY in
+    let Hq : HasVal q (fl binary32 (G *ℚ Y)) =
+        mul_val binary32 kSrgbGF c.g cG_fin gfin rangeGY in
+    let eq_raw : qabs (val q -ℚ G *ℚ Y)
+        ≤ bit 24 *ℚ qabs (G *ℚ Y) +ℚ bit 150 =
+        mul_q_err kSrgbGF c.g cG_fin gfin rangeGY in
+    let eq_b : qabs (val q -ℚ G *ℚ Y) ≤ bit 24 +ℚ bit 150 =
+        let le_mul : bit 24 *ℚ qabs (G *ℚ Y) ≤ bit 24 *ℚ ℚ𝟙 =
+            mul_mono₂ ℚ_algebra (bit 24) (bit 24) (qabs (G *ℚ Y)) ℚ𝟙
+              bit24_nn (abs_nonneg ℚ_algebra (G *ℚ Y))
+              (Lin.≤_of_≡ ℚ_algebra _ _ refl) hGY in
+        let le_mul1 : bit 24 *ℚ qabs (G *ℚ Y) ≤ bit 24 =
+            subst (λ z. bit 24 *ℚ qabs (G *ℚ Y) ≤ z) (QL.mul-one (bit 24)) le_mul in
+        let add_le : bit 24 *ℚ qabs (G *ℚ Y) +ℚ bit 150 ≤ bit 24 +ℚ bit 150 =
+            add-le-add ℚ_algebra (bit 24 *ℚ qabs (G *ℚ Y)) (bit 24)
+              (bit 150) (bit 150) le_mul1
+              (Lin.≤_of_≡ ℚ_algebra (bit 150) (bit 150) refl) in
+        QL.≤_trans (qabs (val q -ℚ G *ℚ Y))
+          (bit 24 *ℚ qabs (G *ℚ Y) +ℚ bit 150) (bit 24 +ℚ bit 150) eq_raw add_le in
+    let q_hi : qabs (val q) ≤ ℚ𝟙 +ℚ (bit 24 +ℚ bit 150) =
+        let tri : qabs (val q) ≤ qabs (G *ℚ Y) +ℚ qabs (val q -ℚ G *ℚ Y) =
+            q_abs_le_split (val q) (G *ℚ Y) in
+        lin (tri & hGY & eq_b) (reify atom) unfold follows in tt in
+    let q_le2 : qabs (val q) ≤ nat 2 =
+        lin (q_hi & bit24_plus_bit150_le_one) (reify atom) unfold follows in tt in
+
+    -- t = fl(B*Z)
+    let hBZ : qabs (B *ℚ Z) ≤ ℚ𝟙 = qabs_mul_le_one B Z abs_kSrgbBF_le hz in
+    let rangeBZ : InRange binary32 (B *ℚ Z) = inRange_le1 (B *ℚ Z) hBZ in
+    let Ht : HasVal t (fl binary32 (B *ℚ Z)) =
+        mul_val binary32 kSrgbBF c.b cB_fin bfin rangeBZ in
+    let et_raw : qabs (val t -ℚ B *ℚ Z)
+        ≤ bit 24 *ℚ qabs (B *ℚ Z) +ℚ bit 150 =
+        mul_q_err kSrgbBF c.b cB_fin bfin rangeBZ in
+    let et_b : qabs (val t -ℚ B *ℚ Z) ≤ bit 24 +ℚ bit 150 =
+        let le_mul : bit 24 *ℚ qabs (B *ℚ Z) ≤ bit 24 *ℚ ℚ𝟙 =
+            mul_mono₂ ℚ_algebra (bit 24) (bit 24) (qabs (B *ℚ Z)) ℚ𝟙
+              bit24_nn (abs_nonneg ℚ_algebra (B *ℚ Z))
+              (Lin.≤_of_≡ ℚ_algebra _ _ refl) hBZ in
+        let le_mul1 : bit 24 *ℚ qabs (B *ℚ Z) ≤ bit 24 =
+            subst (λ z. bit 24 *ℚ qabs (B *ℚ Z) ≤ z) (QL.mul-one (bit 24)) le_mul in
+        let add_le : bit 24 *ℚ qabs (B *ℚ Z) +ℚ bit 150 ≤ bit 24 +ℚ bit 150 =
+            add-le-add ℚ_algebra (bit 24 *ℚ qabs (B *ℚ Z)) (bit 24)
+              (bit 150) (bit 150) le_mul1
+              (Lin.≤_of_≡ ℚ_algebra (bit 150) (bit 150) refl) in
+        QL.≤_trans (qabs (val t -ℚ B *ℚ Z))
+          (bit 24 *ℚ qabs (B *ℚ Z) +ℚ bit 150) (bit 24 +ℚ bit 150) et_raw add_le in
+    let t_hi : qabs (val t) ≤ ℚ𝟙 +ℚ (bit 24 +ℚ bit 150) =
+        let tri : qabs (val t) ≤ qabs (B *ℚ Z) +ℚ qabs (val t -ℚ B *ℚ Z) =
+            q_abs_le_split (val t) (B *ℚ Z) in
+        lin (tri & hBZ & et_b) (reify atom) unfold follows in tt in
+    let t_le2 : qabs (val t) ≤ nat 2 =
+        lin (t_hi & bit24_plus_bit150_le_one) (reify atom) unfold follows in tt in
+
+    -- s = fl(val p + val q)
+    let hPQ : qabs (val p +ℚ val q) ≤ nat 3 =
+        let tri : qabs (val p +ℚ val q) ≤ qabs (val p) +ℚ qabs (val q) =
+            abs-add ℚ_algebra (val p) (val q) in
+        lin (tri & p_hi & q_hi & two_ue_le_one) (reify atom) unfold follows in tt in
+    let rangePQ33 : qabs (val p +ℚ val q) ≤ nat (2 ^ 33) =
+        QL.≤_trans (qabs (val p +ℚ val q)) (nat 3) (nat (2 ^ 33)) hPQ
+          (nat_mono 3 (2 ^ 33) omega) in
+    let rangeS : InRange binary32 (val p +ℚ val q) =
+        in_range_rat33 (val p +ℚ val q) rangePQ33 in
+    let Hs : HasVal s (fl binary32 (val p +ℚ val q)) =
+        add_val binary32 p q Hp.0 Hq.0 rangeS in
+    let es_raw : qabs (val s -ℚ (val p +ℚ val q))
+        ≤ bit 24 *ℚ qabs (val p +ℚ val q) +ℚ bit 150 =
+        add_q_err p q Hp.0 Hq.0 rangeS in
+    let es_b : qabs (val s -ℚ (val p +ℚ val q)) ≤ nat 3 *ℚ bit 24 +ℚ bit 150 =
+        let le_mul : bit 24 *ℚ qabs (val p +ℚ val q) ≤ bit 24 *ℚ nat 3 =
+            mul_mono₂ ℚ_algebra (bit 24) (bit 24) (qabs (val p +ℚ val q)) (nat 3)
+              bit24_nn (abs_nonneg ℚ_algebra (val p +ℚ val q))
+              (Lin.≤_of_≡ ℚ_algebra _ _ refl) hPQ in
+        let le_mul3 : bit 24 *ℚ qabs (val p +ℚ val q) ≤ nat 3 *ℚ bit 24 =
+            subst (λ z. bit 24 *ℚ qabs (val p +ℚ val q) ≤ z)
+              (QL.mul_comm (bit 24) (nat 3)) le_mul in
+        let add_le : bit 24 *ℚ qabs (val p +ℚ val q) +ℚ bit 150
+            ≤ nat 3 *ℚ bit 24 +ℚ bit 150 =
+            add-le-add ℚ_algebra (bit 24 *ℚ qabs (val p +ℚ val q)) (nat 3 *ℚ bit 24)
+              (bit 150) (bit 150) le_mul3
+              (Lin.≤_of_≡ ℚ_algebra (bit 150) (bit 150) refl) in
+        QL.≤_trans (qabs (val s -ℚ (val p +ℚ val q)))
+          (bit 24 *ℚ qabs (val p +ℚ val q) +ℚ bit 150)
+          (nat 3 *ℚ bit 24 +ℚ bit 150) es_raw add_le in
+    let S_hi : qabs (val s) ≤ nat 3 +ℚ (nat 3 *ℚ bit 24 +ℚ bit 150) =
+        let tri : qabs (val s) ≤ qabs (val p +ℚ val q) +ℚ qabs (val s -ℚ (val p +ℚ val q)) =
+            q_abs_le_split (val s) (val p +ℚ val q) in
+        lin (tri & hPQ & es_b) (reify atom) unfold follows in tt in
+    let S_le4 : qabs (val s) ≤ nat 4 =
+        lin (S_hi & three_u_e_le_one) (reify atom) unfold follows in tt in
+
+    -- res = fl(val s + val t)
+    let hST : qabs (val s +ℚ val t) ≤ nat 6 =
+        let tri : qabs (val s +ℚ val t) ≤ qabs (val s) +ℚ qabs (val t) =
+            abs-add ℚ_algebra (val s) (val t) in
+        lin (tri & S_le4 & t_le2) (reify atom) unfold follows in tt in
+    let rangeST33 : qabs (val s +ℚ val t) ≤ nat (2 ^ 33) =
+        QL.≤_trans (qabs (val s +ℚ val t)) (nat 6) (nat (2 ^ 33)) hST
+          (nat_mono 6 (2 ^ 33) omega) in
+    let rangeST : InRange binary32 (val s +ℚ val t) =
+        in_range_rat33 (val s +ℚ val t) rangeST33 in
+    let Hst : HasVal res (fl binary32 (val s +ℚ val t)) =
+        add_val binary32 s t Hs.0 Ht.0 rangeST in
+    let er_raw : qabs (val res -ℚ (val s +ℚ val t))
+        ≤ bit 24 *ℚ qabs (val s +ℚ val t) +ℚ bit 150 =
+        add_q_err s t Hs.0 Ht.0 rangeST in
+    let er_b : qabs (val res -ℚ (val s +ℚ val t)) ≤ nat 6 *ℚ bit 24 +ℚ bit 150 =
+        let le_mul : bit 24 *ℚ qabs (val s +ℚ val t) ≤ bit 24 *ℚ nat 6 =
+            mul_mono₂ ℚ_algebra (bit 24) (bit 24) (qabs (val s +ℚ val t)) (nat 6)
+              bit24_nn (abs_nonneg ℚ_algebra (val s +ℚ val t))
+              (Lin.≤_of_≡ ℚ_algebra _ _ refl) hST in
+        let le_mul6 : bit 24 *ℚ qabs (val s +ℚ val t) ≤ nat 6 *ℚ bit 24 =
+            subst (λ z. bit 24 *ℚ qabs (val s +ℚ val t) ≤ z)
+              (QL.mul_comm (bit 24) (nat 6)) le_mul in
+        let add_le : bit 24 *ℚ qabs (val s +ℚ val t) +ℚ bit 150
+            ≤ nat 6 *ℚ bit 24 +ℚ bit 150 =
+            add-le-add ℚ_algebra (bit 24 *ℚ qabs (val s +ℚ val t)) (nat 6 *ℚ bit 24)
+              (bit 150) (bit 150) le_mul6
+              (Lin.≤_of_≡ ℚ_algebra (bit 150) (bit 150) refl) in
+        QL.≤_trans (qabs (val res -ℚ (val s +ℚ val t)))
+          (bit 24 *ℚ qabs (val s +ℚ val t) +ℚ bit 150)
+          (nat 6 *ℚ bit 24 +ℚ bit 150) er_raw add_le in
+
+    -- assemble the five error contributions
+    let dp : ℚ = val p -ℚ R *ℚ X in
+    let dq : ℚ = val q -ℚ G *ℚ Y in
+    let ds : ℚ = val s -ℚ (val p +ℚ val q) in
+    let dt : ℚ = val t -ℚ B *ℚ Z in
+    let dr : ℚ = val res -ℚ (val s +ℚ val t) in
+    let L : ℚ = R *ℚ X +ℚ G *ℚ Y +ℚ B *ℚ Z in
+    let ring_eq : val res -ℚ L ≡ dr +ℚ ds +ℚ dp +ℚ dq +ℚ dt =
+        ringℚ (reify atom) unfold alike in tt in
+    let h_decomp : qabs (val res -ℚ L)
+        ≤ qabs dr +ℚ qabs ds +ℚ qabs dp +ℚ qabs dq +ℚ qabs dt =
+        subst (λ z. qabs z ≤ qabs dr +ℚ qabs ds +ℚ qabs dp +ℚ qabs dq +ℚ qabs dt)
+          (sym ring_eq) (abs_sum5_le dr ds dp dq dt) in
+    let total : qabs (val res -ℚ L) ≤ nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 =
+        lin (h_decomp & er_b & es_b & ep_b & eq_b & et_b)
+          (reify atom) unfold follows in tt in
+    let val_eq : val (srgbLuminanceF c) ≡ val res = ap val row_eq in
+    subst (λ z. qabs (z -ℚ L) ≤ nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150)
+      (sym val_eq) total
+
+-- ---- Constant-divergence and real-form theorem statements ------------------
+
+pub abs_sum3_le : (a b c : ℚ) →
+    qabs (a +ℚ b +ℚ c) ≤ qabs a +ℚ qabs b +ℚ qabs c
+abs_sum3_le a b c =
+    let f1 : qabs (a +ℚ b) ≤ qabs a +ℚ qabs b = abs-add ℚ_algebra a b in
+    let f2 : qabs (a +ℚ b +ℚ c) ≤ qabs (a +ℚ b) +ℚ qabs c =
+        abs-add ℚ_algebra (a +ℚ b) c in
+    lin (f1 & f2) (reify atom) unfold follows in tt
+
+pub qabs_mul_le_left : (a b u : ℚ) → qabs a ≤ u → qabs b ≤ ℚ𝟙 →
+    qabs (a *ℚ b) ≤ u
+qabs_mul_le_left a b u ha hb =
+    let am : qabs (a *ℚ b) ≡ qabs a *ℚ qabs b = abs-mul ℚ_algebra a b in
+    let le : qabs a *ℚ qabs b ≤ u *ℚ ℚ𝟙 =
+        mul_mono₂ ℚ_algebra (qabs a) u (qabs b) ℚ𝟙
+          (abs_nonneg ℚ_algebra a) (abs_nonneg ℚ_algebra b) ha hb in
+    let le1 : qabs a *ℚ qabs b ≤ u =
+        subst (λ z. qabs a *ℚ qabs b ≤ z) (QL.mul-one u) le in
+    subst (λ z. z ≤ u) (sym am) le1
+
+pub bit26_nn : ℚ𝟘 ≤ bit 26
+bit26_nn = //_nonneg 1 (2 ^ 26)
+
+-- | (literal R X + literal G Y + literal B Z) - (spec R X + spec G Y + spec B Z) |
+-- is at most 3 * 2^-26 on inputs of magnitude at most 1.
+pub srgbLuminance_const_diff_q :
+    (c : Color32)
+    → qabs (val c.r) ≤ ℚ𝟙 → qabs (val c.g) ≤ ℚ𝟙 → qabs (val c.b) ≤ ℚ𝟙
+    → qabs ((val kSrgbRF *ℚ val c.r +ℚ val kSrgbGF *ℚ val c.g
+              +ℚ val kSrgbBF *ℚ val c.b)
+          -ℚ ((212639 // 1000000) *ℚ val c.r +ℚ (715169 // 1000000) *ℚ val c.g
+              +ℚ (1128 // 15625) *ℚ val c.b))
+      ≤ nat 3 *ℚ bit 26
+srgbLuminance_const_diff_q c hx hy hz =
+    let R : ℚ = val kSrgbRF in
+    let G : ℚ = val kSrgbGF in
+    let B : ℚ = val kSrgbBF in
+    let X : ℚ = val c.r in
+    let Y : ℚ = val c.g in
+    let Z : ℚ = val c.b in
+    let kR : ℚ = 212639 // 1000000 in
+    let kG : ℚ = 715169 // 1000000 in
+    let kB : ℚ = 1128 // 15625 in
+    let dR : ℚ = R -ℚ kR in
+    let dG : ℚ = G -ℚ kG in
+    let dB : ℚ = B -ℚ kB in
+    let Llit : ℚ = R *ℚ X +ℚ G *ℚ Y +ℚ B *ℚ Z in
+    let Lspec : ℚ = kR *ℚ X +ℚ kG *ℚ Y +ℚ kB *ℚ Z in
+    let ring_eq : Llit -ℚ Lspec ≡ dR *ℚ X +ℚ dG *ℚ Y +ℚ dB *ℚ Z =
+        ringℚ (reify atom) unfold alike in tt in
+    let h1 : qabs (dR *ℚ X) ≤ bit 26 = qabs_mul_le_left dR X (bit 26) kSrgbR_lit_diff hx in
+    let h2 : qabs (dG *ℚ Y) ≤ bit 26 = qabs_mul_le_left dG Y (bit 26) kSrgbG_lit_diff hy in
+    let h3 : qabs (dB *ℚ Z) ≤ bit 26 = qabs_mul_le_left dB Z (bit 26) kSrgbB_lit_diff hz in
+    let hsum : qabs (dR *ℚ X +ℚ dG *ℚ Y +ℚ dB *ℚ Z) ≤ nat 3 *ℚ bit 26 =
+        let tri : qabs (dR *ℚ X +ℚ dG *ℚ Y +ℚ dB *ℚ Z)
+            ≤ qabs (dR *ℚ X) +ℚ qabs (dG *ℚ Y) +ℚ qabs (dB *ℚ Z) =
+            abs_sum3_le (dR *ℚ X) (dG *ℚ Y) (dB *ℚ Z) in
+        lin (tri & h1 & h2 & h3) (reify atom) unfold follows in tt in
+    subst (λ z. qabs z ≤ nat 3 *ℚ bit 26) (sym ring_eq) hsum
+
+pub srgbLuminance_spec_q :
+    (c : Color32)
+    → VIsFinite c.r → VIsFinite c.g → VIsFinite c.b
+    → qabs (val c.r) ≤ ℚ𝟙 → qabs (val c.g) ≤ ℚ𝟙 → qabs (val c.b) ≤ ℚ𝟙
+    → qabs (val (srgbLuminanceF c)
+        -ℚ ((212639 // 1000000) *ℚ val c.r +ℚ (715169 // 1000000) *ℚ val c.g
+            +ℚ (1128 // 15625) *ℚ val c.b))
+      ≤ nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ nat 3 *ℚ bit 26
+srgbLuminance_spec_q c rfin gfin bfin hx hy hz =
+    let R : ℚ = val kSrgbRF in
+    let G : ℚ = val kSrgbGF in
+    let B : ℚ = val kSrgbBF in
+    let X : ℚ = val c.r in
+    let Y : ℚ = val c.g in
+    let Z : ℚ = val c.b in
+    let Llit : ℚ = R *ℚ X +ℚ G *ℚ Y +ℚ B *ℚ Z in
+    let Lspec : ℚ = (212639 // 1000000) *ℚ X +ℚ (715169 // 1000000) *ℚ Y
+        +ℚ (1128 // 15625) *ℚ Z in
+    let hlit = srgbLuminance_literal_q c rfin gfin bfin hx hy hz in
+    let hdiff = srgbLuminance_const_diff_q c hx hy hz in
+    let tri : qabs (val (srgbLuminanceF c) -ℚ Lspec)
+        ≤ qabs (val (srgbLuminanceF c) -ℚ Llit) +ℚ qabs (Llit -ℚ Lspec) =
+        let split : val (srgbLuminanceF c) -ℚ Lspec
+            ≡ (val (srgbLuminanceF c) -ℚ Llit) +ℚ (Llit -ℚ Lspec) =
+            ringℚ (reify atom) unfold alike in tt in
+        subst (λ z. qabs z ≤ qabs (val (srgbLuminanceF c) -ℚ Llit)
+                  +ℚ qabs (Llit -ℚ Lspec)) (sym split)
+          (abs-add ℚ_algebra (val (srgbLuminanceF c) -ℚ Llit) (Llit -ℚ Lspec)) in
+    lin (tri & hlit & hdiff) (reify atom) unfold follows in tt
+
+-- Rational absolute difference converted to a real absolute inequality.
+pub rat_abs_le_real : (a b z : ℚ) → qabs (a -ℚ b) ≤ z →
+    abs (rat {R = ℝ} a -ℝ rat {R = ℝ} b) ≤ℝ rat {R = ℝ} z
+rat_abs_le_real a b z h =
+    let hrat : rat {R = ℝ} (qabs (a -ℚ b)) ≤ℝ rat {R = ℝ} z =
+        rat_mono (qabs (a -ℚ b)) z h in
+    let lhs_eq : rat {R = ℝ} (qabs (a -ℚ b))
+        ≡ abs (rat {R = ℝ} a -ℝ rat {R = ℝ} b) =
+        rat-abs ℝ_algebra (a -ℚ b) ∙ ap abs (rat-sub a b) in
+    subst (λ w. w ≤ℝ rat {R = ℝ} z) lhs_eq hrat
+
+-- Luminance bound relative to the exact real values of the binary32 literals.
+pub srgbLuminance_literal :
+    (c : Color32)
+    → VIsFinite c.r → VIsFinite c.g → VIsFinite c.b
+    → qabs (val c.r) ≤ ℚ𝟙 → qabs (val c.g) ≤ ℚ𝟙 → qabs (val c.b) ≤ ℚ𝟙
+    → abs (real (srgbLuminanceF c)
+        -ℝ (real kSrgbRF * real c.r + real kSrgbGF * real c.g
+            + real kSrgbBF * real c.b))
+      ≤ℝ rat {R = ℝ} (nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150)
+srgbLuminance_literal c rfin gfin bfin hx hy hz =
+    let R : ℚ = val kSrgbRF in
+    let G : ℚ = val kSrgbGF in
+    let B : ℚ = val kSrgbBF in
+    let X : ℚ = val c.r in
+    let Y : ℚ = val c.g in
+    let Z : ℚ = val c.b in
+    let Llit : ℚ = R *ℚ X +ℚ G *ℚ Y +ℚ B *ℚ Z in
+    let rhsQ : ℚ = nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 in
+    let hq = srgbLuminance_literal_q c rfin gfin bfin hx hy hz in
+    let h1 : abs (rat {R = ℝ} (val (srgbLuminanceF c)) -ℝ rat {R = ℝ} Llit)
+        ≤ℝ rat {R = ℝ} rhsQ =
+        rat_abs_le_real (val (srgbLuminanceF c)) Llit rhsQ hq in
+    let sum_eq : rat {R = ℝ} Llit
+        ≡ rat {R = ℝ} R * rat {R = ℝ} X + rat {R = ℝ} G * rat {R = ℝ} Y
+          + rat {R = ℝ} B * rat {R = ℝ} Z =
+        rat-add (R *ℚ X +ℚ G *ℚ Y) (B *ℚ Z)
+        ∙ ap₂ (λ a b. a + b)
+            (rat-add (R *ℚ X) (G *ℚ Y)
+              ∙ ap₂ (λ a b. a + b) (rat-mul R X) (rat-mul G Y))
+            (rat-mul B Z) in
+    subst (λ z. abs (rat {R = ℝ} (val (srgbLuminanceF c)) -ℝ z)
+              ≤ℝ rat {R = ℝ} rhsQ) sum_eq h1
+
+-- Luminance bound against the exact-rational spec formula of specs/Color.antt.
+pub srgbLuminance_spec :
+    (c : Color32)
+    → VIsFinite c.r → VIsFinite c.g → VIsFinite c.b
+    → qabs (val c.r) ≤ ℚ𝟙 → qabs (val c.g) ≤ ℚ𝟙 → qabs (val c.b) ≤ ℚ𝟙
+    → abs (real (srgbLuminanceF c)
+        -ℝ (kSrgbR * real c.r + kSrgbG * real c.g + kSrgbB * real c.b))
+      ≤ℝ rat {R = ℝ} (nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ nat 3 *ℚ bit 26)
+srgbLuminance_spec c rfin gfin bfin hx hy hz =
+    let X : ℚ = val c.r in
+    let Y : ℚ = val c.g in
+    let Z : ℚ = val c.b in
+    let Lspec : ℚ = (212639 // 1000000) *ℚ X +ℚ (715169 // 1000000) *ℚ Y
+        +ℚ (1128 // 15625) *ℚ Z in
+    let kR : ℚ = 212639 // 1000000 in
+    let kG : ℚ = 715169 // 1000000 in
+    let kB : ℚ = 1128 // 15625 in
+    let rhsQ : ℚ = nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ nat 3 *ℚ bit 26 in
+    let hq = srgbLuminance_spec_q c rfin gfin bfin hx hy hz in
+    let h1 : abs (rat {R = ℝ} (val (srgbLuminanceF c)) -ℝ rat {R = ℝ} Lspec)
+        ≤ℝ rat {R = ℝ} rhsQ =
+        rat_abs_le_real (val (srgbLuminanceF c)) Lspec rhsQ hq in
+    let sum_eq : rat {R = ℝ} Lspec
+        ≡ rat {R = ℝ} kR * rat {R = ℝ} X + rat {R = ℝ} kG * rat {R = ℝ} Y
+          + rat {R = ℝ} kB * rat {R = ℝ} Z =
+        rat-add (kR *ℚ X +ℚ kG *ℚ Y) (kB *ℚ Z)
+        ∙ ap₂ (λ a b. a + b)
+            (rat-add (kR *ℚ X) (kG *ℚ Y)
+              ∙ ap₂ (λ a b. a + b) (rat-mul kR X) (rat-mul kG Y))
+            (rat-mul kB Z) in
+    subst (λ z. abs (rat {R = ℝ} (val (srgbLuminanceF c)) -ℝ z)
+              ≤ℝ rat {R = ℝ} rhsQ) sum_eq h1
