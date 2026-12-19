@@ -1,0 +1,78 @@
+-- Proofs and concrete vectors for the MPF parsed-details extractor
+-- (specs/MpfInfo.antt, src/mpf.rt).
+
+from RattleGenerated.Prelude use ThisTarget
+mod MpfInfo ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, true, false
+from std.Option use none, some
+from native.List use take, drop
+from std.Path use refl
+from Rattle.uhdr.specs.Mpf use mpfApp2Be
+from Rattle.uhdr.specs.MpfInfo use mpfAssocDetails, mpfSecondaryRange
+from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc
+
+-- Synthetic APP2 segment: 4-byte segment header + the 86-byte big-endian MPF
+-- block (primary size 90, secondary size 4, secondary offset 82 relative to
+-- the TIFF header at byte 8), followed by four secondary image bytes.
+-- 4 + 86 = 90 bytes of MPF segment; TIFF header + 82 = byte 90 is the start of
+-- the secondary image, which occupies bytes [90, 94).
+abbrev pub goodBytes : List ℕ
+goodBytes = mpfApp2Be 90 4 82 ++ [ 1, 2, 3, 4 ]
+
+-- Details of the well-formed block: absolute secondary begin 90, size 4.
+pub mpfAssocDetails_good :
+    mpfAssocDetails goodBytes 94 0 90 ≡ some (90, 4)
+mpfAssocDetails_good = refl
+
+-- Full secondary range within the 94 data bytes: [90, 94).
+pub mpfSecondaryRange_good :
+    mpfSecondaryRange goodBytes 94 0 90 ≡ some (90, 94)
+mpfSecondaryRange_good = refl
+
+-- The same block associates exactly with that secondary range in the
+-- boolean validator (relation to hasValidMpfAssoc on the concrete vector).
+pub hasValidMpfAssoc_good :
+    hasValidMpfAssoc goodBytes 94 0 90 90 4 ≡ true
+hasValidMpfAssoc_good = refl
+
+-- A range that differs from the parsed details is rejected by the boolean
+-- validator even though the details themselves parse.
+pub hasValidMpfAssoc_range_mismatch :
+    hasValidMpfAssoc goodBytes 94 0 90 91 4 ≡ false
+hasValidMpfAssoc_range_mismatch = refl
+
+-- The details parse independently of the final range check, so a shortened
+-- data size (92) still yields the entry, but the full range overflows it.
+pub mpfAssocDetails_short_data :
+    mpfAssocDetails goodBytes 92 0 90 ≡ some (90, 4)
+mpfAssocDetails_short_data = refl
+
+pub mpfSecondaryRange_short_data :
+    mpfSecondaryRange goodBytes 92 0 90 ≡ none
+mpfSecondaryRange_short_data = refl
+
+-- Secondary offset beyond the data size: details fail and range is none.
+abbrev pub badOffsetBytes : List ℕ
+badOffsetBytes = mpfApp2Be 90 4 95 ++ [ 1, 2, 3, 4 ]
+
+pub mpfAssocDetails_bad_offset :
+    mpfAssocDetails badOffsetBytes 94 0 90 ≡ none
+mpfAssocDetails_bad_offset = refl
+
+pub mpfSecondaryRange_bad_offset :
+    mpfSecondaryRange badOffsetBytes 94 0 90 ≡ none
+mpfSecondaryRange_bad_offset = refl
+
+-- Segment end beyond data_sz: rejected before any tag scan.
+pub mpfAssocDetails_end_beyond_data :
+    mpfAssocDetails goodBytes 89 0 90 ≡ none
+mpfAssocDetails_end_beyond_data = refl
+
+-- Version tag value "0200" instead of "0100": rejected by the tag scan.
+abbrev pub badVersionBytes : List ℕ
+badVersionBytes =
+    take 26 (mpfApp2Be 90 4 82) ++ [ 0x32 ] ++ drop 27 (mpfApp2Be 90 4 82) ++ [ 1, 2, 3, 4 ]
+
+pub mpfAssocDetails_bad_version :
+    mpfAssocDetails badVersionBytes 94 0 90 ≡ none
+mpfAssocDetails_bad_version = refl

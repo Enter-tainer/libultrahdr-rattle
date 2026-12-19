@@ -1,0 +1,123 @@
+-- Multi-Picture Format (MPF) parsed details: the maths of a
+-- `hasValidMpfAssociation`-style parser that returns the secondary image
+-- location instead of just a boolean (notes/formats-metadata.md §5.3,
+-- lib/src/jpegr.cpp:2053-2153).
+--
+-- `mpfAssocDetails` runs the same checks and bounds guards as
+-- `hasValidMpfAssoc` up to the secondary-entry bounds check, omitting only the
+-- comparison with an already-known image range.  On success it returns
+-- `(secondaryBegin, secondarySize)`, where `secondaryBegin` is an ABSOLUTE
+-- byte offset into `bs`: the MP entry stores the offset relative to the TIFF
+-- header (`tiff = mpfBegin + 8`), and the parser adds `tiff` (jpegr.cpp:2151).
+-- It is `none` whenever any check fails.
+--
+-- `mpfSecondaryRange` additionally checks that the whole secondary image
+-- `[secondaryBegin, secondaryBegin + secondarySize)` lies within `dataSz`
+-- bytes, and returns `(secondaryBegin, secondaryEnd)` as absolute byte offsets.
+
+from Prim.Native.Nat use ℕ, zero, suc, bit_and, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from native.Bool use eqb, leb
+from native.List use length
+from Rattle.uhdr.specs.Meta use rd8, rd16, rd32
+from Rattle.uhdr.specs.Mpf use
+    kVersionTag, kNumberOfImagesTag, kMPEntryTag, kNumPictures,
+    kMPEntryAttributeFormatJpeg, kMPEntryAttributeTypePrimary
+from Rattle.uhdr.specs.MpfParse use
+    kMpfFormatAndTypeMask, kMpfEntriesSize,
+    rd16End, rd32End, mpfSigOk, beMarker, leMarker, versionValueOk,
+    versionTagOk, imageTagOk, entryTagOk
+
+-- Final checks once the tag table is exhausted (jpegr.cpp:2125-2152), but
+-- returning the parsed secondary entry details:
+-- `(secondaryBegin, secondarySize)` with absolute secondary begin, or none.
+abbrev pub detailsFinalOk :
+    (bs : List ℕ) → (dataSz mpfEnd tiff : ℕ) → (be : Bool)
+  → (seenV seenI seenE : Bool)
+  → (imageCount entriesOff entriesSize : ℕ) → Option (ℕ × ℕ)
+detailsFinalOk bs dataSz mpfEnd tiff be seenV seenI seenE imageCount entriesOff entriesSize =
+    cond (seenV && seenI && seenE
+          && eqb imageCount kNumPictures
+          && eqb entriesSize kMpfEntriesSize
+          && leb (tiff + entriesOff) mpfEnd
+          && leb (tiff + entriesOff + entriesSize) mpfEnd)
+      (let pa = rd32End be bs (tiff + entriesOff) in
+       let po = rd32End be bs (tiff + entriesOff + 8) in
+       let sa = rd32End be bs (tiff + entriesOff + 16) in
+       let ss = rd32End be bs (tiff + entriesOff + 20) in
+       let so = rd32End be bs (tiff + entriesOff + 24) in
+       cond (eqb (bit_and pa kMpfFormatAndTypeMask) kMPEntryAttributeTypePrimary
+             && eqb (bit_and sa kMpfFormatAndTypeMask) kMPEntryAttributeFormatJpeg
+             && eqb po 0
+             && leb (tiff + so) dataSz)
+         (some (tiff + so, ss))
+         none)
+      none
+
+-- The tag-table scan returning parsed details (jpegr.cpp:2090-2124): `n` tag
+-- entries remain starting at byte `tag`; each entry must lie inside `mpfEnd`
+-- and must not repeat a tag seen before.  On n = 0 the final checks run.
+abbrev pub scanDetails :
+    (bs : List ℕ) → (dataSz mpfEnd tiff : ℕ) → (be : Bool)
+  → (tag : ℕ) → (n : ℕ) → (seenV seenI seenE : Bool)
+  → (imageCount entriesOff entriesSize : ℕ) → Option (ℕ × ℕ)
+scanDetails bs dataSz mpfEnd tiff be tag zero seenV seenI seenE imageCount entriesOff entriesSize =
+    detailsFinalOk bs dataSz mpfEnd tiff be seenV seenI seenE imageCount entriesOff entriesSize
+scanDetails bs dataSz mpfEnd tiff be tag (suc rest) seenV seenI seenE imageCount entriesOff entriesSize =
+    cond (not (leb (tag + 12) mpfEnd)) none
+    (cond (eqb (rd16End be bs tag) kVersionTag)
+      (cond (versionTagOk seenV (rd16End be bs (tag + 2)) (rd32End be bs (tag + 4)) bs tag)
+        (scanDetails bs dataSz mpfEnd tiff be (tag + 12) rest
+          true seenI seenE imageCount entriesOff entriesSize)
+        none)
+      (cond (eqb (rd16End be bs tag) kNumberOfImagesTag)
+        (cond (imageTagOk seenI (rd16End be bs (tag + 2)) (rd32End be bs (tag + 4)))
+          (scanDetails bs dataSz mpfEnd tiff be (tag + 12) rest
+            seenV true seenE (rd32End be bs (tag + 8)) entriesOff entriesSize)
+          none)
+        (cond (eqb (rd16End be bs tag) kMPEntryTag)
+          (cond (entryTagOk seenE (rd16End be bs (tag + 2)) (rd32End be bs (tag + 4)))
+            (scanDetails bs dataSz mpfEnd tiff be (tag + 12) rest
+              seenV seenI true imageCount (rd32End be bs (tag + 8)) (rd32End be bs (tag + 4)))
+            none)
+          (scanDetails bs dataSz mpfEnd tiff be (tag + 12) rest
+            seenV seenI seenE imageCount entriesOff entriesSize))))
+
+-- The association parser's checks up to (and including) the secondary entry's
+-- bounds check (jpegr.cpp:2058-2147), returning `(secondaryBegin, secondarySize)`
+-- with absolute `secondaryBegin`, or none when any check fails.
+-- Relation to `hasValidMpfAssoc`: for any `secBegin secSize`,
+--   `hasValidMpfAssoc bs dataSz mpfBegin mpfEnd secBegin secSize ≡ true`
+-- holds exactly when `mpfAssocDetails` returns `some (secBegin, secSize)`
+-- (the remaining association check compares the returned pair with the range).
+abbrev pub mpfAssocDetails :
+    (bs : List ℕ) → (dataSz mpfBegin mpfEnd : ℕ) → Option (ℕ × ℕ)
+mpfAssocDetails bs dataSz mpfBegin mpfEnd =
+    cond (not (leb dataSz (length bs))) none
+    (cond (not (leb mpfEnd dataSz) || not (leb mpfBegin mpfEnd)) none
+    (cond (not (leb (mpfBegin + 8) mpfEnd)) none
+    (cond (not (mpfSigOk bs (mpfBegin + 4))) none
+    (cond (not (leb (mpfBegin + 16) mpfEnd)) none
+    (cond (not (beMarker bs (mpfBegin + 8) || leMarker bs (mpfBegin + 8))) none
+    (cond (not (leb (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12)) mpfEnd)) none
+    (cond (not (leb (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12) + 2) mpfEnd)) none
+    (cond (not (leb (rd16End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12))) 64)) none
+      (scanDetails bs dataSz mpfEnd (mpfBegin + 8)
+        (beMarker bs (mpfBegin + 8))
+        (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12) + 2)
+        (rd16End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12)))
+        false false false 0 0 0)))))))))
+
+-- Secondary image byte range, absolute `(begin, end)`, when the association
+-- details parse and the whole `[begin, end)` lies within the first `dataSz`
+-- bytes.  None otherwise.
+abbrev pub mpfSecondaryRange :
+    (bs : List ℕ) → (dataSz mpfBegin mpfEnd : ℕ) → Option (ℕ × ℕ)
+mpfSecondaryRange bs dataSz mpfBegin mpfEnd =
+    elim (mpfAssocDetails bs dataSz mpfBegin mpfEnd) [
+      | none ↦ none
+      | some p ↦ cond (leb (p.0 + p.1) dataSz) (some (p.0, p.0 + p.1)) none
+    ]
