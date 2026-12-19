@@ -1,0 +1,418 @@
+from RattleGenerated.Prelude use ThisTarget
+mod GainLut ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, List, [], ◌≡◌, inl, inr, ◌∷◌, ◌++◌, true, false
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.List use length
+from native.Nat use min-le_left
+from std.Bool use cond
+from std.List use append-nil, append_assoc
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits, to_bits
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.uhdr.specs.GainF use kZeroF, kHalfF, kOneF
+from Rattle.uhdr.specs.GainLut use
+    kGainFactorNumEntries, kGainFactorLastIndex, k1023F,
+    lutValueF, lutGammaInvF, lutBoostF, lutScaleF, lutRoundedF, lutIndexF,
+    LutEntryOut, LutRowOut, LutRowAppendOut, channelsIdentical,
+    LutChannelParamsOut, LutBuildOut
+from Rattle.uhdr.crate.needs use
+    gainlut-fill_lut_row-returns-goal,
+    gainlut-build_gain_lut-returns-goal,
+    gainlut-build_gain_lut-returns-clause-unnamed-2-goal,
+    gainlut-build_gain_lut-returns-clause-unnamed-3-goal,
+    gainlut-build_gain_lut-returns-clause-unnamed-4-goal
+from Rattle.uhdr.crate.proofs.XmpParse use bool_true_false
+
+-- ---- Concrete binary32 vectors (refl checks of the spec arithmetic) --------
+-- 0.25 = 0x3e800000 (1048576000), 0.5 = 0x3f000000 (1056964608),
+-- 0.625 = 0x3f200000 (1059061760), 0.75 = 0x3f400000 (1061158912),
+-- 1.0 = 0x3f800000 (1065353216), 1.25 = 0x3fa00000 (1067450368),
+-- 2.0 = 0x40000000 (1073741824), 1023.0 = 0x447fc000 (1149222912).
+
+-- Entry value at index 0: 0 / 1023 = 0.0f.
+pub lutValueF_zero : lutValueF 0 ≡ kZeroF
+lutValueF_zero = refl
+
+-- Entry value at index 1: 1 / 1023 = 0.0009775171056389809f (bits 981475336).
+pub lutValueF_one : lutValueF 1 ≡ of_bits binary32 981475336
+lutValueF_one = refl
+
+-- Entry value at index 512: 512 / 1023 = 0.5004887580871582f (bits 1056972808).
+pub lutValueF_mid : lutValueF 512 ≡ of_bits binary32 1056972808
+lutValueF_mid = refl
+
+-- Entry value at index 1022: 1022 / 1023 = 0.9990224838256836f (bits 1065336816).
+pub lutValueF_prev : lutValueF 1022 ≡ of_bits binary32 1065336816
+lutValueF_prev = refl
+
+-- Entry value at index 1023: 1023 / 1023 = 1.0f.
+pub lutValueF_last : lutValueF 1023 ≡ kOneF
+lutValueF_last = refl
+
+-- gamma inverse: 1 / 2 = 0.5f, 1 / 4 = 0.25f, 1 / 1 = 1.0f.
+pub lutGammaInvF_two : lutGammaInvF (of_bits binary32 1073741824) ≡ kHalfF
+lutGammaInvF_two = refl
+
+pub lutGammaInvF_four : lutGammaInvF (of_bits binary32 1082130432) ≡ of_bits binary32 1048576000
+lutGammaInvF_four = refl
+
+pub lutGammaInvF_one : lutGammaInvF kOneF ≡ kOneF
+lutGammaInvF_one = refl
+
+-- log2 interpolation arithmetic (after the log2 witnesses):
+-- min=0, max=2, value=0.5 -> 0*(1-0.5) + 2*0.5 = 1.0f.
+pub lutBoostF_half :
+    lutBoostF kZeroF (of_bits binary32 1073741824) kHalfF ≡ kOneF
+lutBoostF_half = refl
+
+-- min=1, max=2, value=0.25 -> 1*0.75 + 2*0.25 = 1.25f (bits 1067450368).
+pub lutBoostF_quarter :
+    lutBoostF kOneF (of_bits binary32 1073741824) (of_bits binary32 1048576000)
+      ≡ of_bits binary32 1067450368
+lutBoostF_quarter = refl
+
+-- display weighting arithmetic: 1.25 * 0.5 = 0.625f (bits 1059061760).
+pub lutScaleF_quarter :
+    lutScaleF (of_bits binary32 1067450368) kHalfF ≡ of_bits binary32 1059061760
+lutScaleF_quarter = refl
+
+-- Lookup rounding: 0.5 * 1023 + 0.5 = 511.5 + 0.5 = 512.0f (bits 1140850688).
+pub lutRoundedF_half : lutRoundedF kHalfF ≡ of_bits binary32 1140850688
+lutRoundedF_half = refl
+
+-- ---- Lookup index vectors and bounds ---------------------------------------
+
+-- gain 0 -> 0*1023 + 0.5 = 0.5 -> trunc 0 -> index 0.
+pub lutIndexF_zero : lutIndexF kZeroF ≡ 0
+lutIndexF_zero = refl
+
+-- gain 0.25 -> 255.75 + 0.5 = 256.25 -> trunc 256.
+pub lutIndexF_quarter : lutIndexF (of_bits binary32 1048576000) ≡ 256
+lutIndexF_quarter = refl
+
+-- gain 0.5 -> 511.5 + 0.5 = 512.0 -> index 512.
+pub lutIndexF_half : lutIndexF kHalfF ≡ 512
+lutIndexF_half = refl
+
+-- gain 1.0 -> 1023.0 + 0.5 = 1023.5 -> trunc 1023.
+pub lutIndexF_one : lutIndexF kOneF ≡ 1023
+lutIndexF_one = refl
+
+-- gain 2.0 -> 2046.5 -> saturating trunc 2046 -> min 1023 -> 1023.
+pub lutIndexF_two : lutIndexF (of_bits binary32 1073741824) ≡ 1023
+lutIndexF_two = refl
+
+-- gain -1.0 -> -1022.5 -> saturating unsigned trunc 0 -> index 0.
+pub lutIndexF_neg : lutIndexF (of_bits binary32 3212836864) ≡ 0
+lutIndexF_neg = refl
+
+-- Every lookup index lies in [0, 1023].
+pub lutIndexF_le : (p : Float) → lutIndexF p ≤ kGainFactorLastIndex
+unfolding lutIndexF
+lutIndexF_le p = min-le_left kGainFactorLastIndex (float_as_unsigned 32 (lutRoundedF p))
+
+-- ---- Proof obligations of src/gainlut.rt ----------------------------------
+
+-- `fill_lut_row` builds a row by pushing one entry bit pattern per iteration;
+-- the recursive append form composes the push contract with the induction
+-- hypothesis via append associativity.
+pub gainlut-fill_lut_row-returns {𝓁} : gainlut-fill_lut_row-returns-goal {𝓁}
+unfolding LutRowAppendOut LutRowOut
+gainlut-fill_lut_row-returns known =
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) =
+      omega only known.if-rem-eq0.is in
+  let entry : Float = known.lut_entry-entry.result in
+  let entryOut : LutEntryOut known.args.weight known.args.min_b
+      known.args.max_b known.args.idx entry =
+      known.lut_entry-entry.ensures.value in
+  let bits : ℕ = known.to_bits-bits.result in
+  let bitsEq : bits ≡ to_bits binary32 entry =
+      known.to_bits-bits.ensures.value in
+  let pushEq : known.borrow-push.new ≡ known.args.out.old ++ [ bits ] =
+      known.push.ensures.value in
+  let recApp : LutRowAppendOut known.args.weight known.args.min_b
+      known.args.max_b (known.args.idx + 1) (known.args.rem - 1)
+      known.borrow-push.new known.args.out.new =
+      known.fill_lut_row.ensures.value in
+  let (row', eqr, prow') = recApp in
+  let eqGoal : known.args.out.new ≡
+      known.args.out.old ++ (bits ∷ row') =
+      eqr ∙ ap (λ l. l ++ row') pushEq
+        ∙ append_assoc known.args.out.old [ bits ] row' in
+  let rowProof : LutRowOut known.args.weight known.args.min_b
+      known.args.max_b known.args.idx (suc (known.args.rem - 1))
+      (bits ∷ row') =
+      (entry, row', entryOut, ap (λ b. b ∷ row') bitsEq, prow') in
+  (bits ∷ row', eqGoal, rw rs rowProof)
+
+-- An empty row with rem = 0 is the empty list.
+pub LutRowOut_zero : (w minB maxB : Float) (idx : ℕ)
+    → LutRowOut w minB maxB idx 0 []
+LutRowOut_zero w minB maxB idx = refl
+
+-- A row of `n` entries has exactly `n` stored bit patterns.
+pub LutRowOut_length :
+    (w minB maxB : Float) (idx n : ℕ) (out : List ℕ)
+    → LutRowOut w minB maxB idx n out
+    → length out ≡ n
+LutRowOut_length w minB maxB idx zero out h =
+  let outEq : out ≡ [] = h in
+  rw outEq refl
+LutRowOut_length w minB maxB idx (suc n) out h =
+  let entry = h.0 in
+  let rest = h.1 in
+  let outEq : out ≡ to_bits binary32 entry ∷ rest = h.3 in
+  let recH : LutRowOut w minB maxB (idx + 1) n rest = h.4 in
+  let recLen : length rest ≡ n =
+    LutRowOut_length w minB maxB (idx + 1) n rest recH in
+  rw outEq (ap suc recLen)
+
+-- A built table with rem = kGainFactorNumEntries has 1024 entries.
+pub lut_table_length :
+    (w minB maxB : Float) (tbl : List ℕ)
+    → LutRowOut w minB maxB 0 kGainFactorNumEntries tbl
+    → length tbl ≡ kGainFactorNumEntries
+lut_table_length w minB maxB tbl h =
+  LutRowOut_length w minB maxB 0 kGainFactorNumEntries tbl h
+
+-- A row appended to the empty list is the row itself.
+pub row_of_empty_append :
+    (w minB maxB : Float) (idx rem : ℕ) (new : List ℕ)
+    → LutRowAppendOut w minB maxB idx rem [] new
+    → LutRowOut w minB maxB idx rem new
+row_of_empty_append w minB maxB idx rem new h =
+  let (row, eqNew, rowOut) = h in
+  let nilEq : [] ++ row ≡ row = refl in
+  let newIs : new ≡ row = eqNew ∙ nilEq in
+  subst (λ l. LutRowOut w minB maxB idx rem l) (sym newIs) rowOut
+
+-- ---- Goal answers for build_gain_lut --------------------------------------
+
+pub gainlut-build_gain_lut-returns {𝓁} :
+    gainlut-build_gain_lut-returns-goal {𝓁}
+unfolding LutBuildOut
+gainlut-build_gain_lut-returns known =
+  let meta = known.args.meta.now in
+  let weight = known.args.weight in
+  let s = known.channels_identical-single.result in
+  let sEq : s ≡ channelsIdentical meta = known.channels_identical-single.ensures.value in
+  let p = known.lut_channel_params-p.result in
+  let pEns = known.lut_channel_params-p.ensures.value in
+  let t0 = known.borrow-fill_lut_row.new in
+  let t1 = known.borrow-fill_lut_row-2.new in
+  let t2 = known.borrow-fill_lut_row-3.new in
+  let gi0 = known.gamma_inv-gi0.result in
+  let gi1 = known.gamma_inv-gi1.result in
+  let gi2 = known.gamma_inv-gi2.result in
+  let app0 : LutRowAppendOut weight p.0 p.1 0 1024
+      known.new-table0.result t0 = known.fill_lut_row.ensures.value in
+  let app0' : LutRowAppendOut weight p.0 p.1 0 1024 [] t0 =
+    subst (λ l. LutRowAppendOut weight p.0 p.1 0 1024 l t0)
+      known.new-table0.ensures.value app0 in
+  let row0 : LutRowOut weight p.0 p.1 0 1024 t0 =
+    row_of_empty_append weight p.0 p.1 0 1024 t0 app0' in
+  let app1 : LutRowAppendOut weight p.3 p.4 0 1024
+      known.new-table1.result t1 = known.fill_lut_row-2.ensures.value in
+  let app1' : LutRowAppendOut weight p.3 p.4 0 1024 [] t1 =
+    subst (λ l. LutRowAppendOut weight p.3 p.4 0 1024 l t1)
+      known.new-table1.ensures.value app1 in
+  let row1 : LutRowOut weight p.3 p.4 0 1024 t1 =
+    row_of_empty_append weight p.3 p.4 0 1024 t1 app1' in
+  let app2 : LutRowAppendOut weight p.6 p.7 0 1024
+      known.new-table2.result t2 = known.fill_lut_row-3.ensures.value in
+  let app2' : LutRowAppendOut weight p.6 p.7 0 1024 [] t2 =
+    subst (λ l. LutRowAppendOut weight p.6 p.7 0 1024 l t2)
+      known.new-table2.ensures.value app2 in
+  let row2 : LutRowOut weight p.6 p.7 0 1024 t2 =
+    row_of_empty_append weight p.6 p.7 0 1024 t2 app2' in
+  let g0Eq : gi0 ≡ lutGammaInvF p.2 = known.gamma_inv-gi0.ensures.value in
+  let g1Eq : gi1 ≡ lutGammaInvF p.5 = known.gamma_inv-gi1.ensures.value in
+  let g2Eq : gi2 ≡ lutGammaInvF p.8 = known.gamma_inv-gi2.ensures.value in
+  elim (bool_true_false s) [
+    | inl hs ↦
+        let pEq : p ≡ ( meta.min_content_boost.0, meta.max_content_boost.0, meta.gamma.0,
+                        meta.min_content_boost.0, meta.max_content_boost.0, meta.gamma.0,
+                        meta.min_content_boost.0, meta.max_content_boost.0, meta.gamma.0 ) =
+          subst (λ b. LutChannelParamsOut meta b p) hs pEns in
+        let row0S : LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 1024 t0 =
+          subst (λ t. LutRowOut weight t.0 t.1 0 1024 t0) pEq row0 in
+        let row1S : LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 1024 t1 =
+          subst (λ t. LutRowOut weight t.3 t.4 0 1024 t1) pEq row1 in
+        let row2S : LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 1024 t2 =
+          subst (λ t. LutRowOut weight t.6 t.7 0 1024 t2) pEq row2 in
+        let p2 : p.2 ≡ meta.gamma.0 = ap (λ t. t.2) pEq in
+        let p5 : p.5 ≡ meta.gamma.0 = ap (λ t. t.5) pEq in
+        let p8 : p.8 ≡ meta.gamma.0 = ap (λ t. t.8) pEq in
+        let gi0S : gi0 ≡ lutGammaInvF meta.gamma.0 =
+          g0Eq ∙ ap lutGammaInvF p2 in
+        let gi1S : gi1 ≡ lutGammaInvF meta.gamma.0 =
+          g1Eq ∙ ap lutGammaInvF p5 in
+        let gi2S : gi2 ≡ lutGammaInvF meta.gamma.0 =
+          g2Eq ∙ ap lutGammaInvF p8 in
+        let singleBranch :
+            LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+          × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t1
+          × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t2
+          × (gi0 ≡ lutGammaInvF meta.gamma.0)
+          × (gi1 ≡ lutGammaInvF meta.gamma.0)
+          × (gi2 ≡ lutGammaInvF meta.gamma.0) =
+          (row0S, row1S, row2S, gi0S, gi1S, gi2S) in
+        let condS : cond s
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.0)
+           × (gi2 ≡ lutGammaInvF meta.gamma.0))
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.1 meta.max_content_boost.1 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.2 meta.max_content_boost.2 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.1)
+           × (gi2 ≡ lutGammaInvF meta.gamma.2)) =
+          subst (λ b. cond b
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.0)
+           × (gi2 ≡ lutGammaInvF meta.gamma.0))
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.1 meta.max_content_boost.1 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.2 meta.max_content_boost.2 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.1)
+           × (gi2 ≡ lutGammaInvF meta.gamma.2)))
+            (sym hs) singleBranch in
+        subst (λ b. cond b
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.0)
+           × (gi2 ≡ lutGammaInvF meta.gamma.0))
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.1 meta.max_content_boost.1 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.2 meta.max_content_boost.2 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.1)
+           × (gi2 ≡ lutGammaInvF meta.gamma.2)))
+            sEq condS
+    | inr hs ↦
+        let pEq : p ≡ ( meta.min_content_boost.0, meta.max_content_boost.0, meta.gamma.0,
+                        meta.min_content_boost.1, meta.max_content_boost.1, meta.gamma.1,
+                        meta.min_content_boost.2, meta.max_content_boost.2, meta.gamma.2 ) =
+          subst (λ b. LutChannelParamsOut meta b p) hs pEns in
+        let row0M : LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 1024 t0 =
+          subst (λ t. LutRowOut weight t.0 t.1 0 1024 t0) pEq row0 in
+        let row1M : LutRowOut weight meta.min_content_boost.1 meta.max_content_boost.1 0 1024 t1 =
+          subst (λ t. LutRowOut weight t.3 t.4 0 1024 t1) pEq row1 in
+        let row2M : LutRowOut weight meta.min_content_boost.2 meta.max_content_boost.2 0 1024 t2 =
+          subst (λ t. LutRowOut weight t.6 t.7 0 1024 t2) pEq row2 in
+        let p2 : p.2 ≡ meta.gamma.0 = ap (λ t. t.2) pEq in
+        let p5 : p.5 ≡ meta.gamma.1 = ap (λ t. t.5) pEq in
+        let p8 : p.8 ≡ meta.gamma.2 = ap (λ t. t.8) pEq in
+        let gi0M : gi0 ≡ lutGammaInvF meta.gamma.0 =
+          g0Eq ∙ ap lutGammaInvF p2 in
+        let gi1M : gi1 ≡ lutGammaInvF meta.gamma.1 =
+          g1Eq ∙ ap lutGammaInvF p5 in
+        let gi2M : gi2 ≡ lutGammaInvF meta.gamma.2 =
+          g2Eq ∙ ap lutGammaInvF p8 in
+        let multiBranch :
+            LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+          × LutRowOut weight meta.min_content_boost.1 meta.max_content_boost.1 0 kGainFactorNumEntries t1
+          × LutRowOut weight meta.min_content_boost.2 meta.max_content_boost.2 0 kGainFactorNumEntries t2
+          × (gi0 ≡ lutGammaInvF meta.gamma.0)
+          × (gi1 ≡ lutGammaInvF meta.gamma.1)
+          × (gi2 ≡ lutGammaInvF meta.gamma.2) =
+          (row0M, row1M, row2M, gi0M, gi1M, gi2M) in
+        let condS : cond s
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.0)
+           × (gi2 ≡ lutGammaInvF meta.gamma.0))
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.1 meta.max_content_boost.1 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.2 meta.max_content_boost.2 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.1)
+           × (gi2 ≡ lutGammaInvF meta.gamma.2)) =
+          subst (λ b. cond b
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.0)
+           × (gi2 ≡ lutGammaInvF meta.gamma.0))
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.1 meta.max_content_boost.1 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.2 meta.max_content_boost.2 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.1)
+           × (gi2 ≡ lutGammaInvF meta.gamma.2)))
+            (sym hs) multiBranch in
+        subst (λ b. cond b
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.0)
+           × (gi2 ≡ lutGammaInvF meta.gamma.0))
+            (LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+           × LutRowOut weight meta.min_content_boost.1 meta.max_content_boost.1 0 kGainFactorNumEntries t1
+           × LutRowOut weight meta.min_content_boost.2 meta.max_content_boost.2 0 kGainFactorNumEntries t2
+           × (gi0 ≡ lutGammaInvF meta.gamma.0)
+           × (gi1 ≡ lutGammaInvF meta.gamma.1)
+           × (gi2 ≡ lutGammaInvF meta.gamma.2)))
+            sEq condS
+  ]
+
+pub gainlut-build_gain_lut-returns-clause-unnamed-2 {𝓁} :
+    gainlut-build_gain_lut-returns-clause-unnamed-2-goal {𝓁}
+gainlut-build_gain_lut-returns-clause-unnamed-2 known =
+  let weight = known.args.weight in
+  let p = known.lut_channel_params-p.result in
+  let t0 = known.borrow-fill_lut_row.new in
+  let app0 : LutRowAppendOut weight p.0 p.1 0 1024
+      known.new-table0.result t0 = known.fill_lut_row.ensures.value in
+  let app0' : LutRowAppendOut weight p.0 p.1 0 1024 [] t0 =
+    subst (λ l. LutRowAppendOut weight p.0 p.1 0 1024 l t0)
+      known.new-table0.ensures.value app0 in
+  let row0 : LutRowOut weight p.0 p.1 0 1024 t0 =
+    row_of_empty_append weight p.0 p.1 0 1024 t0 app0' in
+  lut_table_length weight p.0 p.1 t0 row0
+
+pub gainlut-build_gain_lut-returns-clause-unnamed-3 {𝓁} :
+    gainlut-build_gain_lut-returns-clause-unnamed-3-goal {𝓁}
+gainlut-build_gain_lut-returns-clause-unnamed-3 known =
+  let weight = known.args.weight in
+  let p = known.lut_channel_params-p.result in
+  let t1 = known.borrow-fill_lut_row-2.new in
+  let app1 : LutRowAppendOut weight p.3 p.4 0 1024
+      known.new-table1.result t1 = known.fill_lut_row-2.ensures.value in
+  let app1' : LutRowAppendOut weight p.3 p.4 0 1024 [] t1 =
+    subst (λ l. LutRowAppendOut weight p.3 p.4 0 1024 l t1)
+      known.new-table1.ensures.value app1 in
+  let row1 : LutRowOut weight p.3 p.4 0 1024 t1 =
+    row_of_empty_append weight p.3 p.4 0 1024 t1 app1' in
+  lut_table_length weight p.3 p.4 t1 row1
+
+pub gainlut-build_gain_lut-returns-clause-unnamed-4 {𝓁} :
+    gainlut-build_gain_lut-returns-clause-unnamed-4-goal {𝓁}
+gainlut-build_gain_lut-returns-clause-unnamed-4 known =
+  let weight = known.args.weight in
+  let p = known.lut_channel_params-p.result in
+  let t2 = known.borrow-fill_lut_row-3.new in
+  let app2 : LutRowAppendOut weight p.6 p.7 0 1024
+      known.new-table2.result t2 = known.fill_lut_row-3.ensures.value in
+  let app2' : LutRowAppendOut weight p.6 p.7 0 1024 [] t2 =
+    subst (λ l. LutRowAppendOut weight p.6 p.7 0 1024 l t2)
+      known.new-table2.ensures.value app2 in
+  let row2 : LutRowOut weight p.6 p.7 0 1024 t2 =
+    row_of_empty_append weight p.6 p.7 0 1024 t2 app2' in
+  lut_table_length weight p.6 p.7 t2 row2
