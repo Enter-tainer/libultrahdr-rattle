@@ -1,0 +1,216 @@
+//! Apple XMP branch of `getMetadataFromXMP` (lib/src/jpegrutils.cpp:736-770;
+//! notes/formats-metadata.md §4.4-4.5).
+//!
+//! Approximation: the C++ XML handler reads `HDRGainMapVersion` and
+//! `HDRGainMapHeadroom` as element names and element content.  This crate's
+//! XMP scanner is attribute-based, so this module detects them as attributes
+//! (`HDRGainMapVersion="..."`, `HDRGainMapHeadroom="..."`).
+//!
+//! The attribute value is log2 headroom, so max boost is `exp2(headroom)`
+//! via `exp2_f32`.  The EXIF fallback `get_exif_apple_headroom` already
+//! returns `pow(2.0, stops)` (the boost itself, binary64 in C++), so it is
+//! narrowed to binary32 with the bit-level nearest-even helper `f64_to_f32`
+//! (Rattle's `as f32` requires an exact conversion) and is not exponentiated a
+//! second time.
+
+ghost { from Rattle.uhdr.specs.XmpApple use xmpIsApple, xmpHeadroomAttr, xmpAppleExifBoost, xmpAppleHasMeta, xmpNarrowF, kAppleOneF, kAppleZeroF, xmpAppleResult };
+ghost { from Rattle.uhdr.specs.Xmp use kAppleGainMapVersion, kAppleGainMapHeadroom };
+ghost { from Rattle.uhdr.specs.XmpParse use findAttrValueRange, attrFloat };
+ghost { from Rattle.uhdr.specs.ExifApple use exifAppleMakers, applePowModelOf };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from RattleIeee.Bits use to_bits };
+ghost { from RattleIeee.Float use binary32, binary64 };
+ghost { from Rattle.core.specs.Numbers.F64.Plain use is_finite };
+ghost { from std.Option use some, none };
+
+use crate::exp2_f32;
+use crate::find_attr_value;
+use crate::get_exif_apple_headroom;
+use crate::parse_attr_f32;
+use crate::GainMapMetaReal;
+
+/// Round a binary64 value to the nearest binary32 (ties to even), returning
+/// `f32::from_bits` of the narrowed word.  Rattle's `as f32` requires exact
+/// conversion, so the EXIF fallback path uses this bit routine instead:
+/// sign/exponent/mantissa extraction, subnormal right shift with round-to-
+/// nearest-even, normal 29-bit right shift with carry into the exponent,
+/// overflow to infinity and NaN to the canonical quiet NaN.
+#[total]
+fn f64_to_f32(x: f64) -> f32
+    ensures { result ≡ xmpNarrowF x }
+{
+    let bits: u64 = x.to_bits();
+    let sign: u64 = (bits >> 63) & 1;
+    let exp: u64 = (bits >> 52) & 0x7FF;
+    let mant: u64 = bits & 0x000F_FFFF_FFFF_FFFF;
+    let sign_out: u64 = sign << 31;
+    if exp == 0x7FF {
+        if mant != 0 {
+            return f32::from_bits(0x7FC0_0000);
+        }
+        return f32::from_bits((sign_out | 0x7F80_0000) as u32);
+    }
+    if exp == 0 {
+        return f32::from_bits(sign_out as u32);
+    }
+    if exp <= 896 {
+        let k: u64 = 926 - exp;
+        if k >= 54 {
+            return f32::from_bits(sign_out as u32);
+        }
+        let sig: u64 = 0x0010_0000_0000_0000 + mant;
+        let trunc: u64 = sig >> k;
+        let rem: u64 = sig & ((1u64 << k) - 1);
+        let half: u64 = 1u64 << (k - 1);
+        let inc: u64 = if rem > half {
+            1
+        } else if rem == half {
+            trunc & 1
+        } else {
+            0
+        };
+        let q: u64 = trunc + inc;
+        return f32::from_bits((sign_out | q) as u32);
+    }
+    if exp >= 1151 {
+        return f32::from_bits((sign_out | 0x7F80_0000) as u32);
+    }
+    let sig: u64 = 0x0010_0000_0000_0000 + mant;
+    let trunc: u64 = sig >> 29;
+    let rem: u64 = sig & 0x1FFF_FFFF;
+    let half: u64 = 0x1000_0000;
+    let inc: u64 = if rem > half {
+        1
+    } else if rem == half {
+        trunc & 1
+    } else {
+        0
+    };
+    let q: u64 = trunc + inc;
+    let carry: bool = q == 0x0100_0000;
+    let q2: u64 = if carry { 0x0080_0000 } else { q };
+    let e: u64 = exp - 896;
+    let e2: u64 = if carry { e + 1 } else { e };
+    if e2 >= 255 {
+        return f32::from_bits((sign_out | 0x7F80_0000) as u32);
+    }
+    let out: u64 = sign_out | ((e2 << 23) | (q2 & 0x007F_FFFF));
+    f32::from_bits(out as u32)
+}
+
+/// Apple marker detection: a well-formed `HDRGainMapVersion` attribute is
+/// present in the XMP XML buffer.  (C++ detects the element name/content; the
+/// scanner only models attributes, see the module note.)
+#[total]
+pub fn xmp_is_apple(xml: &[u8]) -> bool
+    ensures { result ≡ xmpIsApple xml.now }
+{
+    match find_attr_value(xml, b"HDRGainMapVersion") {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Parse the `HDRGainMapHeadroom` attribute value as binary32 log2 headroom.
+/// C++ reads an element's content instead of an attribute value; the parsed
+/// float representation is the same `stringstream >> float` / FloatText
+/// binary32 reading.
+#[total]
+pub fn xmp_headroom_attr(xml: &[u8]) -> Option<f32>
+    ensures { result ≡ xmpHeadroomAttr xml.now }
+{
+    parse_attr_f32(xml, b"HDRGainMapHeadroom")
+}
+
+/// Apple-branch metadata: `None` when the Apple marker is absent, or when
+/// headroom is absent both as an attribute and as an EXIF fallback.  Otherwise
+/// boosts and capacity max are the attribute `exp2(headroom)` or the
+/// narrowed EXIF fallback boost; min boost / gamma / capacity min are 1,
+/// offsets are 0, and `use_base_cg` is true.
+#[total]
+pub fn xmp_apple_meta(xml: &[u8], exif_payload: &[u8]) -> Option<GainMapMetaReal>
+    ensures {
+        elim result [
+          | Some _ ↦ xmpAppleHasMeta xml.now exif_payload.now ≡ true
+          | None ↦ xmpAppleHasMeta xml.now exif_payload.now ≡ false
+        ]
+    }
+    ensures {
+        elim result [
+          | Some m ↦
+                cond (xmpIsApple xml.now)
+                  (elim (xmpHeadroomAttr xml.now) [
+                    | some h ↦
+                          Near32 (elemExp2 h) m.max_content_boost.0
+                        × Near32 (elemExp2 h) m.max_content_boost.1
+                        × Near32 (elemExp2 h) m.max_content_boost.2
+                        × Near32 (elemExp2 h) m.hdr_capacity_max
+                        × (m.min_content_boost.0 ≡ kAppleOneF)
+                        × (m.min_content_boost.1 ≡ kAppleOneF)
+                        × (m.min_content_boost.2 ≡ kAppleOneF)
+                        × (m.gamma.0 ≡ kAppleOneF)
+                        × (m.gamma.1 ≡ kAppleOneF)
+                        × (m.gamma.2 ≡ kAppleOneF)
+                        × (m.offset_sdr.0 ≡ kAppleZeroF)
+                        × (m.offset_sdr.1 ≡ kAppleZeroF)
+                        × (m.offset_sdr.2 ≡ kAppleZeroF)
+                        × (m.offset_hdr.0 ≡ kAppleZeroF)
+                        × (m.offset_hdr.1 ≡ kAppleZeroF)
+                        × (m.offset_hdr.2 ≡ kAppleZeroF)
+                        × (m.hdr_capacity_min ≡ kAppleOneF)
+                        × (m.use_base_cg ≡ true)
+                    | none ↦
+                        elim (xmpAppleExifBoost exif_payload.now) [
+                          | some _ ↦
+                                (m.max_content_boost.0 ≡ m.max_content_boost.1)
+                              × (m.max_content_boost.0 ≡ m.max_content_boost.2)
+                              × (m.hdr_capacity_max ≡ m.max_content_boost.0)
+                              × (m.min_content_boost.0 ≡ kAppleOneF)
+                              × (m.min_content_boost.1 ≡ kAppleOneF)
+                              × (m.min_content_boost.2 ≡ kAppleOneF)
+                              × (m.gamma.0 ≡ kAppleOneF)
+                              × (m.gamma.1 ≡ kAppleOneF)
+                              × (m.gamma.2 ≡ kAppleOneF)
+                              × (m.offset_sdr.0 ≡ kAppleZeroF)
+                              × (m.offset_sdr.1 ≡ kAppleZeroF)
+                              × (m.offset_sdr.2 ≡ kAppleZeroF)
+                              × (m.offset_hdr.0 ≡ kAppleZeroF)
+                              × (m.offset_hdr.1 ≡ kAppleZeroF)
+                              × (m.offset_hdr.2 ≡ kAppleZeroF)
+                              × (m.hdr_capacity_min ≡ kAppleOneF)
+                              × (m.use_base_cg ≡ true)
+                          | none ↦ ⊤
+                        ]
+                  ])
+                  ⊤
+          | None ↦ ⊤
+        ]
+    }
+{
+    if !xmp_is_apple(xml) {
+        return None;
+    }
+    let boost: f32;
+    match xmp_headroom_attr(xml) {
+        Some(h) => {
+            boost = exp2_f32(h);
+        }
+        None => {
+            let Some(b64) = get_exif_apple_headroom(exif_payload) else {
+                return None;
+            };
+            boost = f64_to_f32(b64);
+        }
+    }
+    Some(GainMapMetaReal {
+        max_content_boost: (boost, boost, boost),
+        min_content_boost: (1.0, 1.0, 1.0),
+        gamma: (1.0, 1.0, 1.0),
+        offset_sdr: (0.0, 0.0, 0.0),
+        offset_hdr: (0.0, 0.0, 0.0),
+        hdr_capacity_max: boost,
+        hdr_capacity_min: 1.0,
+        use_base_cg: true,
+    })
+}

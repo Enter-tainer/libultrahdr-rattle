@@ -1,0 +1,264 @@
+from RattleGenerated.Prelude use ThisTarget
+mod XmpApple ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ◌<◌, ◌≤◌, ◌≥◌, inl, inr
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from std.Option use Option, some, none
+from std.Bool use cond, not
+from native.Bool use eqb, leb, eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-true_iff, leb-eq-false_iff
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, bit_and, bit_or
+from native.Nat use mod-eq_of_lt, one-mul, pow-add, div-lt_iff_lt-mul
+from native.Bits use bit_and-le_right, bit_or-lt-two-pow, two-pow-le-two-pow, two-pow-pos, two-pow-lt-two-pow
+from Rattle.uhdr.crate.needs use
+    xmpapple-f64_to_f32-overflow_sub-rem-goal,
+    xmpapple-f64_to_f32-cast-result-then-exp-le896-goal,
+    xmpapple-f64_to_f32-returns-then-exp-le896-goal,
+    xmpapple-f64_to_f32-cast-result-then-e2-ge255-goal,
+    xmpapple-f64_to_f32-cast-result-2-goal,
+    xmpapple-xmp_apple_meta-returns-clause-unnamed-2-goal
+from Rattle.uhdr.specs.XmpApple use
+    xmpIsApple, xmpHeadroomAttr, xmpAppleExifBoost, xmpAppleHasMeta,
+    xmpNarrowF, xmpNarrowF64Bits, kAppleOneF, kAppleZeroF
+from Rattle.uhdr.specs.XmpParse use findAttrValueRange, attrFloat
+from Rattle.uhdr.specs.ExifApple use exifAppleMakers, applePowModelOf, locateTiff, findTiffFrom
+from Rattle.uhdr.specs.Xmp use kAppleGainMapVersion, kAppleGainMapHeadroom
+from RattleIeee.Float use Float, binary32, binary64
+from RattleIeee.Bits use of_bits, to_bits
+from Rattle.core.specs.Numbers.Bits use to_f32
+from Rattle.core.specs.Numbers.FloatText use float_of, nearest
+from RattleFloats.Rounds use real
+from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits, narrowed
+
+-- ---- f64_to_f32 helper goals -------------------------------------------------
+
+pub xmpapple-f64_to_f32-overflow_sub-rem {𝓁} :
+    xmpapple-f64_to_f32-overflow_sub-rem-goal {𝓁}
+xmpapple-f64_to_f32-overflow_sub-rem known =
+  let k = known.k.result in
+  let k_lt : k < 54 = known.if-k-ge54.is in
+  let pow_lt : 2 ^ k < 2 ^ 64 = two-pow-lt-two-pow k 64 (omega only k_lt) in
+  let shift_eq : (1 * 2 ^ k) % (2 ^ 64) ≡ 2 ^ k =
+      ap (λ z. z % (2 ^ 64)) (one-mul (2 ^ k)) ∙ mod-eq_of_lt pow_lt in
+  subst (λ z. 1 ≤ z) (sym shift_eq) (two-pow-pos k)
+
+pub xmpapple-f64_to_f32-cast-result-then-exp-le896 {𝓁} :
+    xmpapple-f64_to_f32-cast-result-then-exp-le896-goal {𝓁}
+xmpapple-f64_to_f32-cast-result-then-exp-le896 known =
+    let sraw = known.to_bits-bits.result / (2 ^ 63) in
+    let s_le : known.sign.result ≤ 1 =
+        subst (λ z. z ≤ 1) (sym known.sign.is) (bit_and-le_right sraw 1) in
+    let prod_le : known.sign.result * (2 ^ 31) ≤ 2 ^ 31 = omega only (s_le) in
+    let prod_lt64 : known.sign.result * (2 ^ 31) < 2 ^ 64 =
+        omega only (prod_le) in
+    let so_eq : known.sign_out.result ≡ known.sign.result * (2 ^ 31) =
+        rw known.sign_out.is (mod-eq_of_lt prod_lt64) in
+    let so_lt : known.sign_out.result < 2 ^ 32 =
+        subst (λ z. z < 2 ^ 32) (sym so_eq) (omega only (prod_le)) in
+    let exp = known.exp.result in
+    let k = known.k.result in
+    let exp_le : exp ≤ 896 = known.if-exp-le896.is in
+    let k_lt : k < 54 = known.if-k-ge54.is in
+    let k_ge30 : 30 ≤ k = omega only (known.k.is, exp_le) in
+    let sig_lt : known.sig.result < 2 ^ 53 =
+        let m_le : known.mant.result ≤ 4503599627370495 =
+            subst (λ z. z ≤ 4503599627370495) (sym known.mant.is)
+              (bit_and-le_right known.to_bits-bits.result 4503599627370495) in
+        omega only (known.sig.is, m_le) in
+    let sig_lt2 : known.sig.result < 2 ^ 23 * 2 ^ k =
+        let p : 2 ^ 23 * 2 ^ k ≡ 2 ^ (23 + k) = sym (pow-add 2 23 k) in
+        let e_ge : 23 + k ≥ 53 = omega only (k_ge30) in
+        let p_ge : 2 ^ 53 ≤ 2 ^ (23 + k) = two-pow-le-two-pow 53 (23 + k) e_ge in
+        rw p (omega only (sig_lt, p_ge)) in
+    let trunc_lt : known.trunc.result < 2 ^ 23 =
+        subst (λ z. z < 2 ^ 23) (sym known.trunc.is)
+          ((div-lt_iff_lt-mul {k = 2 ^ k} {x = known.sig.result} {y = 2 ^ 23}
+              (two-pow-pos k)).1 sig_lt2) in
+    let inc_le : known.if-rem-half.inc ≤ 1 =
+        elim known.if-rem-half.branch [
+          | inl way ↦ subst (λ z. z ≤ 1) (sym way.inc-is) (omega)
+          | inr way ↦
+              elim way.if-rem-half-else-rem-half.branch [
+                | inl w2 ↦
+                    let le : w2.inc.result ≤ 1 =
+                        subst (λ z. z ≤ 1) (sym w2.inc.is)
+                          (bit_and-le_right known.trunc.result 1) in
+                    subst (λ z. z ≤ 1) (sym (way.inc-is ∙ w2.inc-is)) le
+                | inr w2 ↦
+                    let eq0 : way.if-rem-half-else-rem-half.inc ≡ 0 = w2.inc-is in
+                    subst (λ z. z ≤ 1) (sym (way.inc-is ∙ eq0)) (omega)
+              ]
+        ] in
+    let q_lt : known.q.result < 2 ^ 32 =
+        rw known.q.is (omega only (trunc_lt, inc_le)) in
+    bit_or-lt-two-pow 32 known.sign_out.result known.q.result so_lt q_lt
+
+pub xmpapple-f64_to_f32-cast-result-then-e2-ge255 {𝓁} :
+    xmpapple-f64_to_f32-cast-result-then-e2-ge255-goal {𝓁}
+xmpapple-f64_to_f32-cast-result-then-e2-ge255 known =
+    let sraw = known.to_bits-bits.result / (2 ^ 63) in
+    let s_le : known.sign.result ≤ 1 =
+        subst (λ z. z ≤ 1) (sym known.sign.is) (bit_and-le_right sraw 1) in
+    let prod_le : known.sign.result * (2 ^ 31) ≤ 2 ^ 31 = omega only (s_le) in
+    let prod_lt64 : known.sign.result * (2 ^ 31) < 2 ^ 64 = omega only (prod_le) in
+    let so_eq : known.sign_out.result ≡ known.sign.result * (2 ^ 31) =
+        rw known.sign_out.is (mod-eq_of_lt prod_lt64) in
+    let so_lt : known.sign_out.result < 2 ^ 32 =
+        subst (λ z. z < 2 ^ 32) (sym so_eq) (omega only (prod_le)) in
+    let c_lt : 2139095040 < 2 ^ 32 = omega in
+    bit_or-lt-two-pow 32 known.sign_out.result 2139095040 so_lt c_lt
+
+pub xmpapple-f64_to_f32-cast-result-2 {𝓁} :
+    xmpapple-f64_to_f32-cast-result-2-goal {𝓁}
+xmpapple-f64_to_f32-cast-result-2 known =
+    let sraw = known.to_bits-bits.result / (2 ^ 63) in
+    let s_le : known.sign.result ≤ 1 =
+        subst (λ z. z ≤ 1) (sym known.sign.is) (bit_and-le_right sraw 1) in
+    let prod_le : known.sign.result * (2 ^ 31) ≤ 2 ^ 31 = omega only (s_le) in
+    let prod_lt64 : known.sign.result * (2 ^ 31) < 2 ^ 64 = omega only (prod_le) in
+    let so_eq : known.sign_out.result ≡ known.sign.result * (2 ^ 31) =
+        rw known.sign_out.is (mod-eq_of_lt prod_lt64) in
+    let so_lt : known.sign_out.result < 2 ^ 32 =
+        subst (λ z. z < 2 ^ 32) (sym so_eq) (omega only (prod_le)) in
+    let e2_lt : known.if-carry-2.e2 < 255 = known.if-e2-ge255.is in
+    let e2_prod_lt : (known.if-carry-2.e2 * (2 ^ 23)) % (2 ^ 64) < 2 ^ 32 =
+        let p_le : known.if-carry-2.e2 * (2 ^ 23) ≤ 254 * (2 ^ 23) =
+            omega only (e2_lt) in
+        omega only (p_le) in
+    let q2_mask_le : bit_and known.if-carry.q2 8388607 ≤ 8388607 =
+        bit_and-le_right known.if-carry.q2 8388607 in
+    let q2_lt : bit_and known.if-carry.q2 8388607 < 2 ^ 23 =
+        omega only (q2_mask_le) in
+    let inner_lt : bit_or ((known.if-carry-2.e2 * (2 ^ 23)) % (2 ^ 64))
+        (bit_and known.if-carry.q2 8388607) < 2 ^ 32 =
+        bit_or-lt-two-pow 32 _ _ e2_prod_lt (omega only q2_lt) in
+    let out_lt : known.out.result < 2 ^ 32 =
+        subst (λ z. z < 2 ^ 32) (sym known.out.is)
+          (bit_or-lt-two-pow 32 known.sign_out.result
+            (bit_or ((known.if-carry-2.e2 * (2 ^ 23)) % (2 ^ 64))
+               (bit_and known.if-carry.q2 8388607))
+            so_lt inner_lt) in
+    out_lt
+
+pub xmpapple-f64_to_f32-returns-then-exp-le896 {𝓁} :
+    xmpapple-f64_to_f32-returns-then-exp-le896-goal {𝓁}
+unfolding xmpNarrowF xmpNarrowF64Bits Rattle.core.specs.Numbers.F64.to_bits
+xmpapple-f64_to_f32-returns-then-exp-le896 known =
+  let tobits_eq : to_bits binary64 known.args.x ≡ known.to_bits-bits.result =
+      sym known.to_bits-bits.ensures.value in
+  let sign_eq : bit_and (to_bits binary64 known.args.x / (2 ^ 63)) 1 ≡ known.sign.result =
+      ap (λ w. bit_and (w / (2 ^ 63)) 1) tobits_eq ∙ sym known.sign.is in
+  let exp_eq : bit_and (to_bits binary64 known.args.x / (2 ^ 52)) 2047 ≡ known.exp.result =
+      ap (λ w. bit_and (w / (2 ^ 52)) 2047) tobits_eq ∙ sym known.exp.is in
+  let mant_eq : bit_and (to_bits binary64 known.args.x) 4503599627370495 ≡ known.mant.result =
+      ap (λ w. bit_and w 4503599627370495) tobits_eq ∙ sym known.mant.is in
+  let s_le : known.sign.result ≤ 1 =
+      subst (λ z. z ≤ 1) (sym known.sign.is)
+        (bit_and-le_right (known.to_bits-bits.result / (2 ^ 63)) 1) in
+  let prod_lt64 : known.sign.result * (2 ^ 31) < 2 ^ 64 =
+      omega only (s_le) in
+  let sout_eq : known.sign.result * (2 ^ 31) ≡ known.sign_out.result =
+      sym (known.sign_out.is ∙ mod-eq_of_lt prod_lt64) in
+  let eq2047 : eqb known.exp.result 2047 ≡ false =
+      (eqb-eq-false_iff known.exp.result 2047).1 known.if-exp-eq2047.is in
+  let leb_le : leb known.exp.result 896 ≡ true =
+      (leb-eq-true_iff known.exp.result 896).1 known.if-exp-le896.is in
+  let k_eq : 926 - known.exp.result ≡ known.k.result = sym known.k.is in
+  let k_lt : known.k.result < 54 = known.if-k-ge54.is in
+  let k_ge30 : 30 ≤ known.k.result = omega only (known.k.is, known.if-exp-le896.is) in
+  let leb54 : leb 54 known.k.result ≡ false =
+      (leb-eq-false_iff 54 known.k.result).1 (omega only k_lt) in
+  let sig_eq : 4503599627370496 + known.mant.result ≡ known.sig.result =
+      sym known.sig.is in
+  let trunc_eq : known.sig.result / (2 ^ known.k.result) ≡ known.trunc.result =
+      sym known.trunc.is in
+  let pow_lt : 2 ^ known.k.result < 2 ^ 64 =
+      two-pow-lt-two-pow known.k.result 64 (omega only k_lt) in
+  let prod_lt : (1 * 2 ^ known.k.result) < 2 ^ 64 =
+      rw (one-mul (2 ^ known.k.result)) pow_lt in
+  let shift_eq : ((1 * 2 ^ known.k.result) % (2 ^ 64)) ≡ 2 ^ known.k.result =
+      ap (λ z. z % (2 ^ 64)) (one-mul (2 ^ known.k.result))
+        ∙ mod-eq_of_lt pow_lt in
+  let rem_eq : bit_and known.sig.result ((2 ^ known.k.result) - 1) ≡ known.rem.result =
+      sym (ap (λ z. bit_and known.sig.result (z - 1)) shift_eq) ∙ sym known.rem.is in
+  let halfpow_lt : 2 ^ (known.k.result - 1) < 2 ^ 64 =
+      two-pow-lt-two-pow (known.k.result - 1) 64 (omega only k_lt) in
+  let halfprod_lt : (1 * 2 ^ (known.k.result - 1)) < 2 ^ 64 =
+      rw (one-mul (2 ^ (known.k.result - 1))) halfpow_lt in
+  let halfmod_eq : ((1 * 2 ^ (known.k.result - 1)) % (2 ^ 64)) ≡ 2 ^ (known.k.result - 1) =
+      ap (λ z. z % (2 ^ 64)) (one-mul (2 ^ (known.k.result - 1)))
+        ∙ mod-eq_of_lt halfpow_lt in
+  let half_eq : 2 ^ (known.k.result - 1) ≡ known.half.result =
+      sym (known.half.is ∙ halfmod_eq) in
+  let inc_eq : known.if-rem-half.inc ≡
+      cond (leb known.half.result known.rem.result)
+        (cond (eqb known.rem.result known.half.result)
+          (bit_and known.trunc.result 1) 1) 0 =
+      grind (known.if-rem-half.branch, known.rem.is, known.half.is,
+        known.rem.result, eqb-eq-false_iff, eqb-eq-true_iff,
+        leb-eq-true_iff, leb-eq-false_iff) in
+  let q_eq : known.trunc.result + known.if-rem-half.inc ≡ known.q.result =
+      sym known.q.is in
+  let spec_eq : xmpNarrowF64Bits (to_bits binary64 known.args.x) ≡
+      bit_or known.sign_out.result known.q.result =
+      rw (sign_eq, exp_eq, mant_eq, sout_eq, eq2047, leb_le,
+          k_eq, leb54, sig_eq, trunc_eq, rem_eq, half_eq, sym inc_eq, q_eq) refl in
+  let tf_eq : to_f32 (bit_or known.sign_out.result known.q.result) ≡
+      of_bits binary32 (bit_or known.sign_out.result known.q.result) = refl in
+  known.from_bits-then-exp-le896.ensures.value ∙ tf_eq
+    ∙ sym (ap (λ z. of_bits binary32 z) spec_eq)
+
+pub xmpapple-xmp_apple_meta-returns-clause-unnamed-2 {𝓁} :
+    xmpapple-xmp_apple_meta-returns-clause-unnamed-2-goal {𝓁}
+unfolding xmpAppleExifBoost xmpAppleHasMeta xmpHeadroomAttr
+xmpapple-xmp_apple_meta-returns-clause-unnamed-2 known = grind_qf
+
+-- ---- Concrete vectors -----------------------------------------------------
+
+-- `<rdf:Description HDRGainMapVersion="1.0" HDRGainMapHeadroom="2.0" />`
+abbrev pub appleXml : List ℕ
+appleXml =
+    [ 60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112, 116, 105,
+      111, 110, 32 ]
+  ++ kAppleGainMapVersion ++ [ 61, 34, 49, 46, 48, 34, 32 ]
+  ++ kAppleGainMapHeadroom ++ [ 61, 34, 50, 46, 48, 34, 32, 47, 62 ]
+
+pub xmp_is_apple_attr : xmpIsApple appleXml ≡ true
+xmp_is_apple_attr = refl
+
+pub xmp_headroom_attr_two :
+    xmpHeadroomAttr appleXml ≡ some (to_f32 1073741824)
+unfolding attrFloat float_of nearest
+xmp_headroom_attr_two = refl
+
+-- Same header without any Apple attribute: not an Apple packet.
+abbrev pub notAppleXml : List ℕ
+notAppleXml =
+    [ 60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112, 116, 105,
+      111, 110, 32 ]
+  ++ kAppleGainMapHeadroom ++ [ 61, 34, 50, 46, 48, 34, 32, 47, 62 ]
+
+pub xmp_not_apple : xmpIsApple notAppleXml ≡ false
+xmp_not_apple = refl
+
+-- Apple marker with neither headroom attribute nor EXIF fallback: no meta.
+abbrev pub appleNoHeadroomXml : List ℕ
+appleNoHeadroomXml =
+    [ 60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112, 116, 105,
+      111, 110, 32 ]
+  ++ kAppleGainMapVersion ++ [ 61, 34, 49, 46, 48, 34, 32, 47, 62 ]
+
+pub apple_no_headroom_hasMeta :
+    xmpAppleHasMeta appleNoHeadroomXml [] ≡ false
+unfolding xmpAppleHasMeta xmpIsApple xmpHeadroomAttr xmpAppleExifBoost attrFloat findAttrValueRange locateTiff exifAppleMakers findTiffFrom
+apple_no_headroom_hasMeta = refl
+
+pub apple_has_meta :
+    xmpAppleHasMeta appleXml [] ≡ true
+unfolding xmpAppleHasMeta xmpIsApple xmpHeadroomAttr xmpAppleExifBoost attrFloat findAttrValueRange float_of nearest locateTiff exifAppleMakers findTiffFrom
+apple_has_meta = refl
+
+-- EXIF-only empty payload yields no boost (fallback fails).
+pub apple_exif_empty :
+    xmpAppleExifBoost [] ≡ none
+unfolding xmpAppleExifBoost locateTiff exifAppleMakers findTiffFrom
+apple_exif_empty = refl
