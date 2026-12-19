@@ -1,0 +1,154 @@
+-- Half-float (binary16) <-> binary32 bit algorithms of libultrahdr
+-- (lib/include/ultrahdr/gainmapmath.h:160-216, notes/gainmap-math.md §2.1.1).
+--
+-- floatToHalf: uint32 add of the rounding bit 0x1000, then exponent e of the
+-- sum selects normalized, denormalized or saturated output (C++ return ORs
+-- the four masked terms).
+-- halfToFloat (non-Android Skia/Fabien Giesen): exponent-zero subnormal magic
+-- `(126 << 23) + mantissa` minus `(float)(126 << 23)`; Inf/NaN keeps the
+-- binary16 mantissa shifted into binary32's mantissa field; normal rebiases
+-- the exponent by 127 - 15; sign is ORed into bit 31.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, bit_and, bit_or, log2
+from RattleIeee.Float use Float, binary32, neg
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Arithmetic use sub
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, true, false, ◌&&◌, not
+from std.Path use ◌≡◌
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use neg as rneg, rat, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from reals.Rational.Rat use ◌//◌
+
+-- ---- floatToHalf (gainmapmath.h:160-173) ----------------------------------
+
+-- uint32 arithmetic wraps modulo 2^32.
+abbrev pub u32Wrap : ℕ → ℕ
+u32Wrap x = N.◌%◌ x 4294967296
+
+-- The bit function of C++ `floatToHalf(float f)` on f's binary32 bits.
+-- Constants: 0x00001000 = 4096 rounding bit; 0x7F800000 = 2139095040 exponent
+-- mask; 0x007FFFFF = 8388607 mantissa mask; 0x80000000 = 2147483648 sign;
+-- 0x7C00 = 31744 half exponent field; 0x007FF000 = 8384512 denormal helper;
+-- 0x7FFF = 32767 positive-infinity/NaN saturation.
+abbrev pub floatToHalfBits : ℕ → ℕ
+floatToHalfBits bits =
+    let b = u32Wrap (N.◌+◌ bits 4096) in
+    let e = N.◌/◌ (bit_and b 2139095040) (N.◌^◌ 2 23) in
+    let m = bit_and b 8388607 in
+    let sign = N.◌/◌ (bit_and b 2147483648) (N.◌^◌ 2 16) in
+    let norm =
+        cond (ltb 112 e)
+          (bit_or
+            (bit_and (N.◌*◌ (N.◌-◌ e 112) (N.◌^◌ 2 10)) 31744)
+            (N.◌/◌ m (N.◌^◌ 2 13)))
+          0 in
+    let denorm =
+        cond ((ltb e 113) && (ltb 101 e))
+          (N.◌/◌ (N.◌+◌ (N.◌/◌ (N.◌+◌ 8384512 m) (N.◌^◌ 2 (N.◌-◌ 125 e))) 1) 2)
+          0 in
+    let sat = cond (ltb 143 e) 32767 0 in
+    bit_or (bit_or (bit_or sign norm) denorm) sat
+
+-- ---- halfToFloat (gainmapmath.h:187-216) ----------------------------------
+
+-- halfSign = h >> 15, halfExponent = (h >> 10) & 31, halfMantissa = h & 1023.
+abbrev pub halfSign : ℕ → ℕ
+halfSign h = N.◌/◌ h (N.◌^◌ 2 15)
+
+abbrev pub halfExponent : ℕ → ℕ
+halfExponent h = bit_and (N.◌/◌ h (N.◌^◌ 2 10)) 31
+
+abbrev pub halfMantissa : ℕ → ℕ
+halfMantissa h = bit_and h 1023
+
+-- Exponent-zero (zero / subnormal) branch of Skia's magic subtraction.
+-- With m > 0, m * 2^-24 normalizes to exponent field 103 + log2(m) and a
+-- mantissa field (m * 2^(23 - log2 m)) - 2^23; m = 0 gives signed zero.
+abbrev pub halfSubFloatBits : (sg ma : ℕ) → ℕ
+halfSubFloatBits sg ma =
+    bit_or (N.◌*◌ sg (N.◌^◌ 2 31))
+      (cond (eqb ma 0) 0
+        (N.◌+◌
+          (N.◌*◌ (N.◌+◌ 103 (log2 ma)) (N.◌^◌ 2 23))
+          (N.◌-◌ (N.◌*◌ ma (N.◌^◌ 2 (N.◌-◌ 23 (log2 ma)))) (N.◌^◌ 2 23))))
+
+-- Nonzero-exponent branch: mantissa << 13, exponent (112 + e) << 23 except
+-- e = 31 -> 255 << 23 (Inf/NaN), then sign << 31.
+abbrev pub halfNormFloatBits : (sg ex ma : ℕ) → ℕ
+halfNormFloatBits sg ex ma =
+    bit_or
+      (bit_or
+        (N.◌*◌ ma (N.◌^◌ 2 13))
+        (cond (eqb ex 31)
+          (N.◌*◌ 255 (N.◌^◌ 2 23))
+          (N.◌*◌ (N.◌+◌ 112 ex) (N.◌^◌ 2 23))))
+      (N.◌*◌ sg (N.◌^◌ 2 31))
+
+-- Exact bit result of C++ `halfToFloat(uint16_t bits)` (Skia branch).
+abbrev pub halfBitsToFloatBits : ℕ → ℕ
+halfBitsToFloatBits h =
+    let ex = halfExponent h in
+    let ma = halfMantissa h in
+    let sg = halfSign h in
+    cond (eqb ex 0)
+      (halfSubFloatBits sg ma)
+      (halfNormFloatBits sg ex ma)
+
+-- Float-level spec: exponent-zero uses the C++ magic subtraction (then signs
+-- the resulting float), other branches reinterpret the bit word via of_bits.
+-- The magic is 126 << 23 = 0x3F000000 = 0.5f (bits 1056964608).
+abbrev pub kHalfMagicBits : ℕ
+kHalfMagicBits = 1056964608
+
+abbrev pub halfSubF : (sg ma : ℕ) → Float
+halfSubF sg ma =
+    let d = sub binary32
+      (of_bits binary32 (N.◌+◌ 1056964608 ma))
+      (of_bits binary32 1056964608) in
+    cond (eqb sg 0) d (neg d)
+
+abbrev pub halfToFloatF : ℕ → Float
+halfToFloatF h =
+    let ex = halfExponent h in
+    let ma = halfMantissa h in
+    let sg = halfSign h in
+    cond (eqb ex 0)
+      (halfSubF sg ma)
+      (of_bits binary32 (halfNormFloatBits sg ex ma))
+
+-- Real value of a binary16 word (same as specs/Pixel.antt halfReal):
+--   e = 0:        m * 2^-24
+--   1 <= e <= 30: (1024 + m) * 2^(e-25)
+--   e = 31:       Inf/NaN has no real value; mapped to 0 (sanitizePixel handles it).
+abbrev pub halfAbsR : (e m : ℕ) → ℝ
+halfAbsR e m =
+    cond (eqb e 0)
+      (rat (m // N.◌^◌ 2 24))
+      (cond (leb e 25)
+        (rat (N.◌+◌ 1024 m // N.◌^◌ 2 (N.◌-◌ 25 e)))
+        (rat (N.◌*◌ (N.◌+◌ 1024 m) (N.◌^◌ 2 (N.◌-◌ e 25)) // 1)))
+
+abbrev pub halfReal : ℕ → ℝ
+halfReal h =
+    let e = halfExponent h in
+    let m = halfMantissa h in
+    let v = halfAbsR e m in
+    cond (eqb (halfSign h) 1) (rneg v) v
+
+-- ---- RGBAF16 packing (gainmapmath.cpp:1375-1378) ---------------------------
+
+-- R=[15:0], G=[31:16], B=[47:32], alpha = floatToHalf(1.0) = 0x3C00 in [63:48].
+abbrev pub kHalfOneBits : ℕ
+kHalfOneBits = 15360
+
+abbrev pub packRgbaF16Bits : (hr hg hb : ℕ) → ℕ
+packRgbaF16Bits hr hg hb =
+    bit_or
+      (bit_or
+        (bit_or (N.◌%◌ hr 65536)
+          (N.◌%◌ (N.◌*◌ hg (N.◌^◌ 2 16)) (N.◌^◌ 2 64)))
+        (N.◌%◌ (N.◌*◌ hb (N.◌^◌ 2 32)) (N.◌^◌ 2 64)))
+      (N.◌%◌ (N.◌*◌ 15360 (N.◌^◌ 2 48)) (N.◌^◌ 2 64))
