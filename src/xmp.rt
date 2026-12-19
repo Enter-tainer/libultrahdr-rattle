@@ -1,0 +1,268 @@
+//! XMP (GContainer / hdrgm) attribute scanner and parser.
+
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, u32Cast32, fracDiv32, natDiv32, rd16, chanAt, chanAtB, chanDenOk, decodeOk, decodeOkB, decodeBytesA, decodeBytesB, decodeBytes, chanSame, allSame, flagsByte, u32Bytes, s32Bytes, chanBytes, encodeBytes, rd8, rd32, rdS32, headOf, headOfB, metaOf, metaOfB, chansOf, needLen, needLenB, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy, denNonzero };
+ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
+ghost { from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc, scanTags, finalOk, entriesFieldsOk, versionValueOk, beMarker, leMarker, mpfSigOk, rd16End, rd32End, rd16Le, rd32Le };
+ghost { from Rattle.uhdr.specs.JpegScan use findMarkerPayload, scanFrom, skipFill, payloadEqFrom };
+ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, scanPrefixFrom, prefixAt };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoBody, isoDecode };
+ghost { from Rattle.uhdr.specs.FracValid use chanFracOk, headFracOk, fracChecked };
+ghost { from Rattle.uhdr.specs.Icc use iccGamut, iccGamutProfile, iccScan, iccFromTags, iccMatrixGamut, tagMatches, tagsMatchSrgb, tagsMatchDisplayP3, tagsMatchRec2020, fixedMatch, cicpGamut, iccSigOk, iccChunk };
+ghost { from Rattle.uhdr.specs.JpegReord use baseSegments, copyFrom, skipFF, skipApp0, segBytes, prependSeg };
+ghost { from Rattle.uhdr.specs.JpegR use appendGainMap, appendGainMapCore, gainMapPre, app0Bytes };
+ghost { from Rattle.uhdr.specs.XmpParse use kCharEquals, kCharDoubleQuote, kCharSingleQuote, ws?, isNameChar, nameBoundary, skipWs, findQuote, attrValueAfter, scanAttrFrom, findAttrValueRange, attrValueBytes, attrFloat, attrBool, bytesMatchAt, bytesAtIs, extractRawAttrs, kTrueBytes, kFalseBytes };
+ghost { from Rattle.uhdr.specs.Xmp use kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.ExifApple use kExifPrefix, kTiffLe, kTiffBe, kAppleHdr, kAppleHdrSize, kU32Max, rdS32Le, rdS32End, exifPrefixOk, tiffMarkerAt, findTiffFrom, locateTiff, exifFinish, walkFields, walkIfds, exifAppleMakers, appleHdrOk, appleTagCond, appleTagBounds, flt64, fle64, appleM33F, appleM48F, appleStopsOf, applePowOutcomeOf, applePowModelOf };
+ghost { from std.Option use none };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2, Near64 };
+ghost { from Rattle.uhdr.specs.Container use kMarkerPrefix, kMarkerSoi, kMarkerApp0, kMarkerApp1, kMarkerApp2, jpegSeg, exifApp1, xmpApp1, iccApp2, isoPrimaryApp2, isoGainmapApp2, kXmpNamespace, kIsoNamespace, primaryImageSize, secondaryImageOffset, secondaryImageSize };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+
+use std::str;
+use crate::misc::byte_at;
+use crate::scan::prefix_at;
+use crate::RawXmpAttrs;
+
+// ---- XMP (GContainer / hdrgm) attribute scanner (jpegrutils.cpp:659-890).
+
+/// XML whitespace byte: space, tab, line feed, carriage return.
+#[total]
+fn is_ws(b: u8) -> bool
+    ensures { result ≡ ws? b }
+{
+    b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+}
+
+/// XML name character for the attribute-name boundary check.
+#[total]
+fn is_name_char(b: u8) -> bool
+    ensures { result ≡ isNameChar b }
+{
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 58 || b == 95 || b == 45 || b == 46
+}
+
+/// The byte preceding `pos` is not a name character (or `pos` is 0).
+#[total]
+fn name_boundary(buf: &[u8], pos: usize) -> bool
+    ensures { result ≡ nameBoundary buf.now pos }
+{
+    if pos == 0 {
+        return true;
+    }
+    if pos > buf.len() {
+        return false;
+    }
+    !is_name_char(byte_at(buf, pos - 1))
+}
+
+/// Skip XML whitespace from `pos`, with `fuel` steps.
+#[total]
+fn skip_ws(fuel: usize, buf: &[u8], pos: usize) -> usize
+    ensures { result ≡ skipWs fuel buf.now pos }
+{
+    if fuel == 0 {
+        return pos;
+    }
+    if pos >= buf.len() {
+        return pos;
+    }
+    if is_ws(byte_at(buf, pos)) {
+        return skip_ws(fuel - 1, buf, pos + 1);
+    }
+    pos
+}
+
+/// First occurrence of byte `q` at or after `pos`, or `None`.
+#[total]
+fn find_quote(fuel: usize, buf: &[u8], pos: usize, q: u8) -> Option<usize>
+    ensures { result ≡ findQuote fuel buf.now pos q }
+    ensures {
+        elim result [
+          | Some c ↦ pos ≤ c × c < length buf.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if pos >= buf.len() {
+        return None;
+    }
+    if byte_at(buf, pos) == q {
+        return Some(pos);
+    }
+    find_quote(fuel - 1, buf, pos + 1, q)
+}
+
+/// Parse `ws* '=' ws* quote ... quote` after the attribute name, returning
+/// the (value offset, value length) range strictly between the quotes.
+#[total]
+fn attr_value_after(fuel: usize, buf: &[u8], after: usize) -> Option<(usize, usize)>
+    ensures { result ≡ attrValueAfter fuel buf.now after }
+    ensures {
+        elim result [
+          | Some r ↦ r.0 + r.1 ≤ length buf.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    let e = skip_ws(fuel, buf, after);
+    if e >= buf.len() {
+        return None;
+    }
+    if byte_at(buf, e) != 0x3D {
+        return None;
+    }
+    let v = skip_ws(fuel, buf, e + 1);
+    if v >= buf.len() {
+        return None;
+    }
+    let q = byte_at(buf, v);
+    if !(q == 0x22 || q == 0x27) {
+        return None;
+    }
+    let Some(c) = find_quote(fuel, buf, v + 1, q) else {
+        return None;
+    };
+    Some((v + 1, c - (v + 1)))
+}
+
+/// Scan for `name` from `pos`, trying at most `fuel` positions.
+#[total]
+fn scan_attr_from(fuel: usize, buf: &[u8], pos: usize, name: &[u8]) -> Option<(usize, usize)>
+    ensures { result ≡ scanAttrFrom fuel buf.now pos name.now }
+    ensures {
+        elim result [
+          | Some r ↦ r.0 + r.1 ≤ length buf.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if pos >= buf.len() {
+        return None;
+    }
+    if name_boundary(buf, pos) && prefix_at(buf, pos, name) {
+        match attr_value_after(fuel, buf, pos + name.len()) {
+            Some(r) => return Some(r),
+            None => return scan_attr_from(fuel - 1, buf, pos + 1, name),
+        }
+    }
+    scan_attr_from(fuel - 1, buf, pos + 1, name)
+}
+
+/// First `name = "value"` (or single-quoted) attribute in `buf`, returning
+/// the value's (offset, length) or `None`.  Total and bounds-safe.
+#[total]
+pub fn find_attr_value(buf: &[u8], name: &[u8]) -> Option<(usize, usize)>
+    ensures { result ≡ findAttrValueRange buf.now name.now }
+    ensures {
+        elim result [
+          | Some r ↦ r.0 + r.1 ≤ length buf.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    scan_attr_from(buf.len(), buf, 0, name)
+}
+
+/// Parse a numeric hdrgm attribute as binary32: `None` when absent, not
+/// valid UTF-8, or not a float; the exact decimal reading is core FloatText's
+/// `float_of binary32` (the `f32::from_str` ParsesFloat contract).
+#[total]
+pub fn parse_attr_f32(buf: &[u8], name: &[u8]) -> Option<f32>
+    ensures { result ≡ attrFloat buf.now name.now }
+{
+    let Some((off, len)) = find_attr_value(buf, name) else {
+        return None;
+    };
+    let value = &buf[off..off + len];
+    match str::from_utf8(value) {
+        Err(_) => None,
+        Ok(text) => match text.parse::<f32>() {
+            Ok(f) => Some(f),
+            Err(_) => None,
+        },
+    }
+}
+
+/// Compare `pat` from index `p` against `buf[off + p ..]` with `fuel` steps.
+#[total]
+fn bytes_match_at(fuel: usize, buf: &[u8], off: usize, pat: &[u8], p: usize) -> bool
+    requires { off + length pat.now ≤ length buf.now }
+    requires { p ≤ length pat.now }
+    ensures { result ≡ bytesMatchAt fuel buf.now off pat.now p }
+{
+    if fuel == 0 {
+        return true;
+    }
+    if p >= pat.len() {
+        return true;
+    }
+    if byte_at(buf, off + p) == byte_at(pat, p) {
+        return bytes_match_at(fuel - 1, buf, off, pat, p + 1);
+    }
+    false
+}
+
+/// Bytes `buf[off .. off + len)` equal `pat` in length and every byte.
+#[total]
+pub fn bytes_at_is(buf: &[u8], off: usize, len: usize, pat: &[u8]) -> bool
+    requires { off + len ≤ length buf.now }
+    ensures { result ≡ bytesAtIs buf.now off len pat.now }
+{
+    if len == pat.len() {
+        bytes_match_at(pat.len(), buf, off, pat, 0)
+    } else {
+        false
+    }
+}
+
+/// Parse a boolean attribute: exactly "True" or "False", else `None`.
+#[total]
+pub fn parse_attr_bool(buf: &[u8], name: &[u8]) -> Option<bool>
+    ensures { result ≡ attrBool buf.now name.now }
+{
+    let Some((off, len)) = find_attr_value(buf, name) else {
+        return None;
+    };
+    if bytes_at_is(buf, off, len, b"True") {
+        Some(true)
+    } else if bytes_at_is(buf, off, len, b"False") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Raw parsed hdrgm attributes: numeric values as binary32, boolean as bool;
+/// `None` means the attribute was absent or unparseable.
+
+
+/// Extract the nine hdrgm attributes from an XMP packet buffer.
+#[total]
+pub fn extract_attrs(buf: &[u8]) -> RawXmpAttrs
+    ensures { result ≡ extractRawAttrs buf.now }
+{
+    RawXmpAttrs {
+        ver: parse_attr_f32(buf, b"hdrgm:Version"),
+        min: parse_attr_f32(buf, b"hdrgm:GainMapMin"),
+        max: parse_attr_f32(buf, b"hdrgm:GainMapMax"),
+        gamma: parse_attr_f32(buf, b"hdrgm:Gamma"),
+        off_sdr: parse_attr_f32(buf, b"hdrgm:OffsetSDR"),
+        off_hdr: parse_attr_f32(buf, b"hdrgm:OffsetHDR"),
+        capmin: parse_attr_f32(buf, b"hdrgm:HDRCapacityMin"),
+        capmax: parse_attr_f32(buf, b"hdrgm:HDRCapacityMax"),
+        base_hdr: parse_attr_bool(buf, b"hdrgm:BaseRenditionIsHDR"),
+    }
+}

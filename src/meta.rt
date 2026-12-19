@@ -1,0 +1,331 @@
+//! ISO/IEC 21496-1 gain map metadata: fraction types, layout A/B codecs, and validity.
+
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, u32Cast32, fracDiv32, natDiv32, rd16, chanAt, chanAtB, chanDenOk, decodeOk, decodeOkB, decodeBytesA, decodeBytesB, decodeBytes, chanSame, allSame, flagsByte, u32Bytes, s32Bytes, chanBytes, encodeBytes, rd8, rd32, rdS32, headOf, headOfB, metaOf, metaOfB, chansOf, needLen, needLenB, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy, denNonzero };
+ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
+ghost { from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc, scanTags, finalOk, entriesFieldsOk, versionValueOk, beMarker, leMarker, mpfSigOk, rd16End, rd32End, rd16Le, rd32Le };
+ghost { from Rattle.uhdr.specs.JpegScan use findMarkerPayload, scanFrom, skipFill, payloadEqFrom };
+ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, scanPrefixFrom, prefixAt };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoBody, isoDecode };
+ghost { from Rattle.uhdr.specs.FracValid use chanFracOk, headFracOk, fracChecked };
+ghost { from Rattle.uhdr.specs.Icc use iccGamut, iccGamutProfile, iccScan, iccFromTags, iccMatrixGamut, tagMatches, tagsMatchSrgb, tagsMatchDisplayP3, tagsMatchRec2020, fixedMatch, cicpGamut, iccSigOk, iccChunk };
+ghost { from Rattle.uhdr.specs.JpegReord use baseSegments, copyFrom, skipFF, skipApp0, segBytes, prependSeg };
+ghost { from Rattle.uhdr.specs.JpegR use appendGainMap, appendGainMapCore, gainMapPre, app0Bytes };
+ghost { from Rattle.uhdr.specs.XmpParse use kCharEquals, kCharDoubleQuote, kCharSingleQuote, ws?, isNameChar, nameBoundary, skipWs, findQuote, attrValueAfter, scanAttrFrom, findAttrValueRange, attrValueBytes, attrFloat, attrBool, bytesMatchAt, bytesAtIs, extractRawAttrs, kTrueBytes, kFalseBytes };
+ghost { from Rattle.uhdr.specs.Xmp use kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.ExifApple use kExifPrefix, kTiffLe, kTiffBe, kAppleHdr, kAppleHdrSize, kU32Max, rdS32Le, rdS32End, exifPrefixOk, tiffMarkerAt, findTiffFrom, locateTiff, exifFinish, walkFields, walkIfds, exifAppleMakers, appleHdrOk, appleTagCond, appleTagBounds, flt64, fle64, appleM33F, appleM48F, appleStopsOf, applePowOutcomeOf, applePowModelOf };
+ghost { from std.Option use none };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2, Near64 };
+ghost { from Rattle.uhdr.specs.Container use kMarkerPrefix, kMarkerSoi, kMarkerApp0, kMarkerApp1, kMarkerApp2, jpegSeg, exifApp1, xmpApp1, iccApp2, isoPrimaryApp2, isoGainmapApp2, kXmpNamespace, kIsoNamespace, primaryImageSize, secondaryImageOffset, secondaryImageSize };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+
+use crate::{ChanFrac, HeadFrac, MetaFrac};
+use crate::misc::{byte_at, push_s32_be, push_u32_be, rd16_be, rd32_be, rdS32_be};
+
+// ---- ISO/IEC 21496-1 gain map metadata, fraction form (uhdr_gainmap_metadata_frac).
+
+
+/// Bytes of the ISO 21496-1 fraction stream: 21 header bytes plus 40 per channel.
+#[total]
+pub fn wire_len(channels: u8) -> u32
+    requires { channels ≡ 1 ⊎ channels ≡ 3 }
+    ensures { result ≡ 21 + 40 * channels }
+{
+    if channels == 1 { 61 } else { 141 }
+}
+// ---- ISO 21496-1 layout A encoder (gainmapmetadata.cpp:168-191).
+
+/// All 10 fields of two channels equal (chanSame in specs/Meta.antt).
+#[total]
+pub fn chan_same(a: &ChanFrac, b: &ChanFrac) -> bool
+    ensures { result ≡ chanSame a.now b.now }
+{
+    a.min_n == b.min_n && a.max_n == b.max_n && a.min_d == b.min_d && a.max_d == b.max_d
+        && a.gamma_n == b.gamma_n && a.gamma_d == b.gamma_d
+        && a.base_off_n == b.base_off_n && a.base_off_d == b.base_off_d
+        && a.alt_off_n == b.alt_off_n && a.alt_off_d == b.alt_off_d
+}
+
+#[total]
+pub fn all_same(m: &MetaFrac) -> bool
+    ensures { result ≡ allSame m.now }
+{
+    chan_same(&m.c0, &m.c1) && chan_same(&m.c0, &m.c2)
+}
+
+#[total]
+pub fn flags_byte(m: &MetaFrac) -> u8
+    ensures { result ≡ flagsByte m.now }
+{
+    let mut f: u8 = 0;
+    if !all_same(m) {
+        f = f + 128;
+    }
+    if m.use_base_cg {
+        f = f + 64;
+    }
+    if m.backward {
+        f = f + 4;
+    }
+    f
+}
+#[total]
+fn push_chan(out: &mut Vec<u8>, c: &ChanFrac)
+    ensures { out.new ≡ out.old ++ chanBytes c.now }
+{
+    push_s32_be(out, c.min_n);
+    push_u32_be(out, c.min_d);
+    push_s32_be(out, c.max_n);
+    push_u32_be(out, c.max_d);
+    push_u32_be(out, c.gamma_n);
+    push_u32_be(out, c.gamma_d);
+    push_s32_be(out, c.base_off_n);
+    push_u32_be(out, c.base_off_d);
+    push_s32_be(out, c.alt_off_n);
+    push_u32_be(out, c.alt_off_d);
+}
+
+/// Layout A: header (2+2+1 bytes), 16 headroom bytes, then 1 or 3 channel records of 40 bytes.
+#[total]
+pub fn encode_layout_a(m: &MetaFrac) -> Vec<u8>
+    requires { MetaValid m.now }
+    requires { m.now.backward ≡ false }
+    ensures { result ≡ encodeBytes m.now }
+{
+    let mut out = Vec::new();
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(flags_byte(m));
+    push_u32_be(&mut out, m.hr.base_n);
+    push_u32_be(&mut out, m.hr.base_d);
+    push_u32_be(&mut out, m.hr.alt_n);
+    push_u32_be(&mut out, m.hr.alt_d);
+    push_chan(&mut out, &m.c0);
+    if !all_same(m) {
+        push_chan(&mut out, &m.c1);
+        push_chan(&mut out, &m.c2);
+    }
+    out
+}
+// ---- ISO 21496-1 layout A decoder (gainmapmetadata.cpp:218-320).
+/// One 40-byte channel record at offset p (layout A).
+#[total]
+fn read_chan(bytes: &[u8], p: usize) -> ChanFrac
+    requires { p + 40 ≤ length bytes.now }
+    ensures { result ≡ chanAt bytes.now p }
+{
+    ChanFrac {
+        min_n: rdS32_be(bytes, p),
+        min_d: rd32_be(bytes, p + 4),
+        max_n: rdS32_be(bytes, p + 8),
+        max_d: rd32_be(bytes, p + 12),
+        gamma_n: rd32_be(bytes, p + 16),
+        gamma_d: rd32_be(bytes, p + 20),
+        base_off_n: rdS32_be(bytes, p + 24),
+        base_off_d: rd32_be(bytes, p + 28),
+        alt_off_n: rdS32_be(bytes, p + 32),
+        alt_off_d: rd32_be(bytes, p + 36),
+    }
+}
+
+/// The five denominators of a channel record are nonzero (chanDenOk in specs/Meta.antt).
+#[total]
+fn chan_den_ok(c: &ChanFrac) -> bool
+    ensures { result ≡ chanDenOk c.now }
+{
+    c.min_d != 0 && c.max_d != 0 && c.gamma_d != 0 && c.base_off_d != 0 && c.alt_off_d != 0
+}
+
+/// ISO/IEC 21496-1 layout A decoder: independent fraction pairs, big-endian.
+/// Accepts only min_version 0, bit 3 clear (layout A), enough bytes, nonzero denominators.
+#[total]
+pub fn decode_layout_a(bytes: &[u8]) -> Option<MetaFrac>
+    ensures { result ≡ decodeBytesA bytes.now }
+{
+    if bytes.len() < 21 {
+        return None;
+    }
+    let v = rd16_be(bytes, 0);
+    if v != 0 {
+        return None;
+    }
+    let flags = byte_at(bytes, 4);
+    if (flags / 8) % 2 == 1 {
+        return None;
+    }
+    let multi = (flags / 128) % 2 == 1;
+    let need: usize = if multi { 141 } else { 61 };
+    if bytes.len() < need {
+        return None;
+    }
+    let base_n = rd32_be(bytes, 5);
+    let base_d = rd32_be(bytes, 9);
+    let alt_n = rd32_be(bytes, 13);
+    let alt_d = rd32_be(bytes, 17);
+    let c0 = read_chan(bytes, 21);
+    if !chan_den_ok(&c0) {
+        return None;
+    }
+    let (c1, c2) = if multi {
+        let c1 = read_chan(bytes, 61);
+        let c2 = read_chan(bytes, 101);
+        if !chan_den_ok(&c1) {
+            return None;
+        }
+        if !chan_den_ok(&c2) {
+            return None;
+        }
+        (c1, c2)
+    } else {
+        (c0, c0)
+    };
+    if base_d == 0 {
+        return None;
+    }
+    if alt_d == 0 {
+        return None;
+    }
+    Some(MetaFrac {
+        c0,
+        c1,
+        c2,
+        hr: HeadFrac { base_n, base_d, alt_n, alt_d },
+        backward: (flags / 4) % 2 == 1,
+        use_base_cg: (flags / 64) % 2 == 1,
+    })
+}
+// ---- ISO 21496-1 layout B decoder (gainmapmetadata.cpp:236-264): legacy common denominator.
+/// One 20-byte channel record at offset p (layout B): numerators only, all denominators
+/// are the common denominator at byte offset 5.
+#[total]
+fn read_chan_b(bytes: &[u8], p: usize) -> ChanFrac
+    requires { 9 ≤ length bytes.now }
+    requires { p + 20 ≤ length bytes.now }
+    ensures { result ≡ chanAtB bytes.now p }
+{
+    let d = rd32_be(bytes, 5);
+    ChanFrac {
+        min_n: rdS32_be(bytes, p),
+        min_d: d,
+        max_n: rdS32_be(bytes, p + 4),
+        max_d: d,
+        gamma_n: rd32_be(bytes, p + 8),
+        gamma_d: d,
+        base_off_n: rdS32_be(bytes, p + 12),
+        base_off_d: d,
+        alt_off_n: rdS32_be(bytes, p + 16),
+        alt_off_d: d,
+    }
+}
+/// ISO/IEC 21496-1 layout B (legacy) decoder: flags bit 3 set, one common denominator.
+/// Accepts only min_version 0, enough bytes, nonzero common denominator.
+#[total]
+pub fn decode_layout_b(bytes: &[u8]) -> Option<MetaFrac>
+    ensures { result ≡ decodeBytesB bytes.now }
+{
+    if bytes.len() < 17 {
+        return None;
+    }
+    let flags = byte_at(bytes, 4);
+    let multi = (flags / 128) % 2 == 1;
+    let need: usize = if multi { 77 } else { 37 };
+    if bytes.len() < need {
+        return None;
+    }
+    let v = rd16_be(bytes, 0);
+    if v != 0 {
+        return None;
+    }
+    let common = rd32_be(bytes, 5);
+    if common == 0 {
+        return None;
+    }
+    let base_n = rd32_be(bytes, 9);
+    let alt_n = rd32_be(bytes, 13);
+    let c0 = read_chan_b(bytes, 17);
+    let (c1, c2) = if multi {
+        (read_chan_b(bytes, 37), read_chan_b(bytes, 57))
+    } else {
+        (c0, c0)
+    };
+    Some(MetaFrac {
+        c0,
+        c1,
+        c2,
+        hr: HeadFrac { base_n, base_d: common, alt_n, alt_d: common },
+        backward: (flags / 4) % 2 == 1,
+        use_base_cg: (flags / 64) % 2 == 1,
+    })
+}
+/// ISO/IEC 21496-1 metadata decoder routing on the legacy bit (flags & 8).
+#[total]
+pub fn decode_meta(bytes: &[u8]) -> Option<MetaFrac>
+    ensures { result ≡ decodeBytes bytes.now }
+{
+    if bytes.len() < 5 {
+        return None;
+    }
+    let flags = byte_at(bytes, 4);
+    if (flags / 8) % 2 == 1 {
+        decode_layout_b(bytes)
+    } else {
+        decode_layout_a(bytes)
+    }
+}
+
+/// Decode ISO/IEC 21496-1 gain map metadata from an ISO APP2 segment payload:
+/// reject a payload shorter than the 28-byte namespace, then decode the body
+/// bytes after the namespace (lib/src/jpegr.cpp:1569-1594).
+#[total]
+pub fn metadata_from_iso_payload(payload: &[u8]) -> Option<MetaFrac>
+    ensures { result ≡ isoDecode payload.now }
+{
+    if payload.len() < 28 {
+        return None;
+    }
+    decode_meta(&payload[28..])
+}
+// ---- Fraction validity (gainmapmetadata.cpp:342-371 + float metadata validator).
+
+/// Per-channel fraction checks: nonzero denominators, max boost >= min boost
+/// by int64 cross-multiplication, gamma > 0, offsets >= 0.
+#[total]
+fn chan_frac_ok(c: &ChanFrac) -> bool
+    ensures { result ≡ chanFracOk c.now }
+{
+    let max_prod: i64 = (c.max_n as i64) * (c.min_d as i64);
+    let min_prod: i64 = (c.min_n as i64) * (c.max_d as i64);
+    c.min_d != 0 && c.max_d != 0 && c.gamma_d != 0
+        && c.base_off_d != 0 && c.alt_off_d != 0
+        && !(max_prod < min_prod)
+        && c.gamma_n > 0
+        && c.base_off_n >= 0
+        && c.alt_off_n >= 0
+}
+
+/// Headroom checks: nonzero denominators, max capacity > min.
+#[total]
+fn head_frac_ok(h: &HeadFrac) -> bool
+    ensures { result ≡ headFracOk h.now }
+{
+    let base_prod: u64 = (h.base_n as u64) * (h.alt_d as u64);
+    let alt_prod: u64 = (h.alt_n as u64) * (h.base_d as u64);
+    h.base_d != 0 && h.alt_d != 0
+        && base_prod < alt_prod
+}
+
+/// The fraction metadata validity check: all channels, headroom, and no
+/// backward direction.
+#[total]
+pub fn frac_valid(m: &MetaFrac) -> bool
+    ensures { result ≡ fracChecked m.now }
+{
+    chan_frac_ok(&m.c0) && chan_frac_ok(&m.c1) && chan_frac_ok(&m.c2)
+        && head_frac_ok(&m.hr)
+        && !m.backward
+}

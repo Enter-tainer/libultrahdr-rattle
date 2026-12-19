@@ -1,0 +1,136 @@
+//! JPEG base-image segment reorder scan.
+
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, u32Cast32, fracDiv32, natDiv32, rd16, chanAt, chanAtB, chanDenOk, decodeOk, decodeOkB, decodeBytesA, decodeBytesB, decodeBytes, chanSame, allSame, flagsByte, u32Bytes, s32Bytes, chanBytes, encodeBytes, rd8, rd32, rdS32, headOf, headOfB, metaOf, metaOfB, chansOf, needLen, needLenB, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy, denNonzero };
+ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
+ghost { from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc, scanTags, finalOk, entriesFieldsOk, versionValueOk, beMarker, leMarker, mpfSigOk, rd16End, rd32End, rd16Le, rd32Le };
+ghost { from Rattle.uhdr.specs.JpegScan use findMarkerPayload, scanFrom, skipFill, payloadEqFrom };
+ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, scanPrefixFrom, prefixAt };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoBody, isoDecode };
+ghost { from Rattle.uhdr.specs.FracValid use chanFracOk, headFracOk, fracChecked };
+ghost { from Rattle.uhdr.specs.Icc use iccGamut, iccGamutProfile, iccScan, iccFromTags, iccMatrixGamut, tagMatches, tagsMatchSrgb, tagsMatchDisplayP3, tagsMatchRec2020, fixedMatch, cicpGamut, iccSigOk, iccChunk };
+ghost { from Rattle.uhdr.specs.JpegReord use baseSegments, copyFrom, skipFF, skipApp0, segBytes, prependSeg };
+ghost { from Rattle.uhdr.specs.JpegR use appendGainMap, appendGainMapCore, gainMapPre, app0Bytes };
+ghost { from Rattle.uhdr.specs.XmpParse use kCharEquals, kCharDoubleQuote, kCharSingleQuote, ws?, isNameChar, nameBoundary, skipWs, findQuote, attrValueAfter, scanAttrFrom, findAttrValueRange, attrValueBytes, attrFloat, attrBool, bytesMatchAt, bytesAtIs, extractRawAttrs, kTrueBytes, kFalseBytes };
+ghost { from Rattle.uhdr.specs.Xmp use kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.ExifApple use kExifPrefix, kTiffLe, kTiffBe, kAppleHdr, kAppleHdrSize, kU32Max, rdS32Le, rdS32End, exifPrefixOk, tiffMarkerAt, findTiffFrom, locateTiff, exifFinish, walkFields, walkIfds, exifAppleMakers, appleHdrOk, appleTagCond, appleTagBounds, flt64, fle64, appleM33F, appleM48F, appleStopsOf, applePowOutcomeOf, applePowModelOf };
+ghost { from std.Option use none };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2, Near64 };
+ghost { from Rattle.uhdr.specs.Container use kMarkerPrefix, kMarkerSoi, kMarkerApp0, kMarkerApp1, kMarkerApp2, jpegSeg, exifApp1, xmpApp1, iccApp2, isoPrimaryApp2, isoGainmapApp2, kXmpNamespace, kIsoNamespace, primaryImageSize, secondaryImageOffset, secondaryImageSize };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+
+use crate::misc::{byte_at, rd16_be};
+
+// ---- JPEG base-image segment reorder scan (jpegr.cpp:1409-1472).
+
+/// Skip repeated 0xFF fill bytes before a marker code.  `pos` is the start
+/// of the current 0xFF run; returns the position `p` of the final 0xFF, so
+/// the marker code sits at `p + 1` (jpegr.cpp:1436-1438).
+#[total]
+fn skip_ff(fuel: usize, base: &[u8], pos: usize) -> usize
+    requires { pos ≤ length base.now }
+    ensures { result ≡ skipFF fuel base.now pos }
+{
+    if fuel == 0 {
+        return pos;
+    }
+    if base.len() - pos > 2 && byte_at(base, pos + 1) == 0xFF {
+        return skip_ff(fuel - 1, base, pos + 1);
+    }
+    pos
+}
+
+/// Skip an APP0(JFIF) segment at offset 2 when present (jpegr.cpp:1422-1426).
+/// The length field is trusted without a bounds check, exactly as in C++.
+#[total]
+fn skip_app0(base: &[u8]) -> usize
+    ensures { result ≡ skipApp0 base.now }
+{
+    if base.len() >= 6 && byte_at(base, 2) == 0xFF && byte_at(base, 3) == 0xE0 {
+        return 4 + rd16_be(base, 4) as usize;
+    }
+    2
+}
+
+/// Walk base-image marker segments from `pos` with `fuel` steps
+/// (jpegr.cpp:1429-1460).  Returns (kept segment bytes in order, SOS offset)
+/// on SOS; any malformed / truncated / EOI path returns None.
+#[total]
+fn reord_from(fuel: usize, base: &[u8], pos: usize) -> Option<(Vec<u8>, usize)>
+    requires { pos ≤ length base.now }
+    ensures { result ≡ copyFrom fuel base.now pos }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if pos >= base.len() {
+        return None;
+    }
+    if byte_at(base, pos) != 0xFF {
+        return None;
+    }
+    if base.len() - pos < 2 {
+        return None;
+    }
+    let p = skip_ff(base.len(), base, pos);
+    if p >= base.len() {
+        return None;
+    }
+    if base.len() - p < 2 {
+        return None;
+    }
+    let marker = byte_at(base, p + 1);
+    if marker == 0xFF {
+        return None;
+    }
+    if marker == 0xDA {
+        return Some((Vec::new(), p));
+    }
+    if marker == 0x00 {
+        return reord_from(fuel - 1, base, p + 2);
+    }
+    if marker >= 0xD0 && marker <= 0xD7 {
+        return reord_from(fuel - 1, base, p + 2);
+    }
+    if marker == 0xD9 {
+        return None;
+    }
+    if base.len() - p < 4 {
+        return None;
+    }
+    let seglen = rd16_be(base, p + 2) as usize;
+    if seglen > base.len() - p - 2 {
+        return None;
+    }
+    let next = p + 2 + seglen;
+    if marker >= 0xE0 && marker <= 0xEF && marker != 0xED {
+        return reord_from(fuel - 1, base, next);
+    }
+    match reord_from(fuel - 1, base, next) {
+        None => None,
+        Some((rest, sos)) => {
+            let mut out = Vec::new();
+            out.extend_from_bytes(&base[p..next]);
+            out.extend_from_bytes(&rest);
+            Some((out, sos))
+        }
+    }
+}
+
+/// `JpegR::appendGainMap` base-segment reorder scan (jpegr.cpp:1409-1472):
+/// skip SOI and optional APP0(JFIF), then copy non-APPn marker segments up to
+/// SOS (dropping APPn except APP13).  Returns (copied bytes, SOS offset), or
+/// None when no SOS is reached.  Total and bounds-safe for any byte slice.
+#[total]
+pub fn base_segments(base: &[u8]) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ baseSegments base.now }
+{
+    let pos = skip_app0(base);
+    if pos >= base.len() {
+        return None;
+    }
+    reord_from(base.len(), base, pos)
+}

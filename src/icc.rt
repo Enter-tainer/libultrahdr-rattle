@@ -1,0 +1,301 @@
+//! ICC profile gamut reader and APP2 embedding chunk header.
+
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, u32Cast32, fracDiv32, natDiv32, rd16, chanAt, chanAtB, chanDenOk, decodeOk, decodeOkB, decodeBytesA, decodeBytesB, decodeBytes, chanSame, allSame, flagsByte, u32Bytes, s32Bytes, chanBytes, encodeBytes, rd8, rd32, rdS32, headOf, headOfB, metaOf, metaOfB, chansOf, needLen, needLenB, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy, denNonzero };
+ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
+ghost { from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc, scanTags, finalOk, entriesFieldsOk, versionValueOk, beMarker, leMarker, mpfSigOk, rd16End, rd32End, rd16Le, rd32Le };
+ghost { from Rattle.uhdr.specs.JpegScan use findMarkerPayload, scanFrom, skipFill, payloadEqFrom };
+ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, scanPrefixFrom, prefixAt };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoBody, isoDecode };
+ghost { from Rattle.uhdr.specs.FracValid use chanFracOk, headFracOk, fracChecked };
+ghost { from Rattle.uhdr.specs.Icc use iccGamut, iccGamutProfile, iccScan, iccFromTags, iccMatrixGamut, tagMatches, tagsMatchSrgb, tagsMatchDisplayP3, tagsMatchRec2020, fixedMatch, cicpGamut, iccSigOk, iccChunk };
+ghost { from Rattle.uhdr.specs.JpegReord use baseSegments, copyFrom, skipFF, skipApp0, segBytes, prependSeg };
+ghost { from Rattle.uhdr.specs.JpegR use appendGainMap, appendGainMapCore, gainMapPre, app0Bytes };
+ghost { from Rattle.uhdr.specs.XmpParse use kCharEquals, kCharDoubleQuote, kCharSingleQuote, ws?, isNameChar, nameBoundary, skipWs, findQuote, attrValueAfter, scanAttrFrom, findAttrValueRange, attrValueBytes, attrFloat, attrBool, bytesMatchAt, bytesAtIs, extractRawAttrs, kTrueBytes, kFalseBytes };
+ghost { from Rattle.uhdr.specs.Xmp use kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.ExifApple use kExifPrefix, kTiffLe, kTiffBe, kAppleHdr, kAppleHdrSize, kU32Max, rdS32Le, rdS32End, exifPrefixOk, tiffMarkerAt, findTiffFrom, locateTiff, exifFinish, walkFields, walkIfds, exifAppleMakers, appleHdrOk, appleTagCond, appleTagBounds, flt64, fle64, appleM33F, appleM48F, appleStopsOf, applePowOutcomeOf, applePowModelOf };
+ghost { from std.Option use none };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2, Near64 };
+ghost { from Rattle.uhdr.specs.Container use kMarkerPrefix, kMarkerSoi, kMarkerApp0, kMarkerApp1, kMarkerApp2, jpegSeg, exifApp1, xmpApp1, iccApp2, isoPrimaryApp2, isoGainmapApp2, kXmpNamespace, kIsoNamespace, primaryImageSize, secondaryImageOffset, secondaryImageSize };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+
+use crate::misc::{byte_at, rd32_be, rdS32_be};
+
+// ---- ICC profile gamut reader (icc.cpp:601-749, notes/formats-metadata.md §6.5).
+
+/// Compare one s15Fixed16 tag coordinate with an exact rational matrix entry
+/// (num/den) using |fixed/65536 - num/den| <= 1/1000, cross-multiplied in
+/// exact integers.  The returned gamut code matches uhdr_color_gamut_t as a
+/// two's-complement u8: 255 unspecified, 0 BT.709, 1 Display P3, 2 BT.2100.
+#[total]
+fn icc_fixed_match(fixed: i32, num: i32, den: u32) -> bool
+    ensures { result ≡ fixedMatch fixed num den }
+{
+    let f: i128 = fixed as i128;
+    let n: i128 = num as i128;
+    let d: i128 = den as i128;
+    let diff: i128 = f * d - (65536 as i128) * n;
+    let a: i128 = if diff < 0 { -diff } else { diff };
+    a * 1000 <= (65536 as i128) * d
+}
+
+/// Compare one 20-byte colourant tag's X/Y/Z coordinates at tag bytes 8/12/16.
+#[total]
+fn icc_tag_matches(
+    bytes: &[u8],
+    off: usize,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    den: u32,
+) -> bool
+    requires { off + 20 ≤ length bytes.now }
+    ensures { result ≡ tagMatches bytes.now off nx ny nz den }
+{
+    icc_fixed_match(rdS32_be(bytes, off + 8), nx, den)
+        && icc_fixed_match(rdS32_be(bytes, off + 12), ny, den)
+        && icc_fixed_match(rdS32_be(bytes, off + 16), nz, den)
+}
+
+/// kSRGB colourant tag comparison (icc.h:125-133).
+#[total]
+fn icc_tags_match_srgb(bytes: &[u8], ro: usize, go: usize, bo: usize) -> bool
+    requires { ro + 20 ≤ length bytes.now }
+    requires { go + 20 ≤ length bytes.now }
+    requires { bo + 20 ≤ length bytes.now }
+    ensures { result ≡ tagsMatchSrgb bytes.now ro go bo }
+{
+    icc_tag_matches(bytes, ro, 28578, 14581, 912, 65536)
+        && icc_tag_matches(bytes, go, 25241, 46981, 6362, 65536)
+        && icc_tag_matches(bytes, bo, 9376, 3972, 46799, 65536)
+}
+
+/// kDisplayP3 colourant tag comparison (icc.h:135-139).
+#[total]
+fn icc_tags_match_display_p3(bytes: &[u8], ro: usize, go: usize, bo: usize) -> bool
+    requires { ro + 20 ≤ length bytes.now }
+    requires { go + 20 ≤ length bytes.now }
+    requires { bo + 20 ≤ length bytes.now }
+    ensures { result ≡ tagsMatchDisplayP3 bytes.now ro go bo }
+{
+    icc_tag_matches(bytes, ro, 51510200, 24118200, -104941, 100000000)
+        && icc_tag_matches(bytes, go, 29196500, 69223600, 4188180, 100000000)
+        && icc_tag_matches(bytes, bo, 15715300, 6658190, 78437800, 100000000)
+}
+
+/// kRec2020 colourant tag comparison (icc.h:141-145).
+#[total]
+fn icc_tags_match_rec2020(bytes: &[u8], ro: usize, go: usize, bo: usize) -> bool
+    requires { ro + 20 ≤ length bytes.now }
+    requires { go + 20 ≤ length bytes.now }
+    requires { bo + 20 ≤ length bytes.now }
+    ensures { result ≡ tagsMatchRec2020 bytes.now ro go bo }
+{
+    icc_tag_matches(bytes, ro, 67345900, 27903300, -193139, 100000000)
+        && icc_tag_matches(bytes, go, 16566100, 67533800, 2997940, 100000000)
+        && icc_tag_matches(bytes, bo, 12510000, 4562880, 79716200, 100000000)
+}
+
+/// Map CICP colour primaries to a gamut code (icc.cpp:702-718).
+#[total]
+fn icc_cicp_gamut(prim: u8) -> u8
+    ensures { result ≡ cicpGamut prim }
+{
+    if prim == 1 {
+        return 0;
+    }
+    if prim == 12 {
+        return 1;
+    }
+    if prim == 9 {
+        return 2;
+    }
+    255
+}
+
+/// Matrix-tag gamut comparison (icc.cpp:720-748).
+#[total]
+fn icc_matrix_gamut(
+    p: &[u8],
+    ro: u32,
+    rs: u32,
+    go: u32,
+    gs: u32,
+    bo: u32,
+    bsz: u32,
+) -> u8
+    ensures { result ≡ iccMatrixGamut p.now ro rs go gs bo bsz }
+{
+    let plen = p.len();
+    if ro == 0 || rs != 20 || (ro as usize) > plen || (rs as usize) > plen - (ro as usize)
+        || go == 0 || gs != 20 || (go as usize) > plen || (gs as usize) > plen - (go as usize)
+        || bo == 0 || bsz != 20 || (bo as usize) > plen || (bsz as usize) > plen - (bo as usize)
+    {
+        return 255;
+    }
+    let r = ro as usize;
+    let g = go as usize;
+    let b = bo as usize;
+    if icc_tags_match_srgb(p, r, g, b) {
+        return 0;
+    }
+    if icc_tags_match_display_p3(p, r, g, b) {
+        return 1;
+    }
+    if icc_tags_match_rec2020(p, r, g, b) {
+        return 2;
+    }
+    255
+}
+
+/// Decision after tag scan: valid matching CICP wins; otherwise matrix tags.
+#[total]
+fn icc_from_tags(
+    p: &[u8],
+    ro: u32,
+    rs: u32,
+    go: u32,
+    gs: u32,
+    bo: u32,
+    bsz: u32,
+    co: u32,
+    cs: u32,
+) -> u8
+    ensures { result ≡ iccFromTags p.now ro rs go gs bo bsz co cs }
+{
+    let plen = p.len();
+    if co != 0 && cs == 12 && (co as usize) <= plen && (cs as usize) <= plen - (co as usize) {
+        let prim = byte_at(p, (co as usize) + 8);
+        let g = icc_cicp_gamut(prim);
+        if g != 255 {
+            return g;
+        }
+    }
+    icc_matrix_gamut(p, ro, rs, go, gs, bo, bsz)
+}
+
+/// Scan `n` 12-byte tag entries starting at profile offset `tag_pos`
+/// (icc.cpp:682-700).  Keeps the first match for each of rXYZ/gXYZ/bXYZ/cicp.
+#[total]
+fn icc_scan(
+    p: &[u8],
+    tag_pos: usize,
+    n: u32,
+    ro: u32,
+    rs: u32,
+    go: u32,
+    gs: u32,
+    bo: u32,
+    bsz: u32,
+    co: u32,
+    cs: u32,
+) -> u8
+    ensures { result ≡ iccScan p.now tag_pos n ro rs go gs bo bsz co cs }
+{
+    if n == 0 {
+        return icc_from_tags(p, ro, rs, go, gs, bo, bsz, co, cs);
+    }
+    if tag_pos > p.len() || p.len() - tag_pos < 12 {
+        return 255;
+    }
+    let sig = rd32_be(p, tag_pos);
+    let off = rd32_be(p, tag_pos + 4);
+    let sz = rd32_be(p, tag_pos + 8);
+    if ro == 0 && sig == 0x7258595A {
+        return icc_scan(p, tag_pos + 12, n - 1, off, sz, go, gs, bo, bsz, co, cs);
+    }
+    if go == 0 && sig == 0x6758595A {
+        return icc_scan(p, tag_pos + 12, n - 1, ro, rs, off, sz, bo, bsz, co, cs);
+    }
+    if bo == 0 && sig == 0x6258595A {
+        return icc_scan(p, tag_pos + 12, n - 1, ro, rs, go, gs, off, sz, co, cs);
+    }
+    if co == 0 && sig == 0x63696370 {
+        return icc_scan(p, tag_pos + 12, n - 1, ro, rs, go, gs, bo, bsz, off, sz);
+    }
+    icc_scan(p, tag_pos + 12, n - 1, ro, rs, go, gs, bo, bsz, co, cs)
+}
+
+/// Profile-level reader (icc.cpp:652-749).
+#[total]
+fn icc_gamut_profile(p: &[u8]) -> u8
+    ensures { result ≡ iccGamutProfile p.now }
+{
+    if p.len() < 132 {
+        return 255;
+    }
+    let max_tags = (p.len() - 132) / 12;
+    let tag_count = rd32_be(p, 128);
+    if (tag_count as usize) > max_tags {
+        return 255;
+    }
+    icc_scan(p, 132, tag_count, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+/// Check the first 12 payload bytes are `"ICC_PROFILE\0"`.
+#[total]
+fn icc_sig_ok(bytes: &[u8]) -> bool
+    ensures { result ≡ iccSigOk bytes.now }
+{
+    if bytes.len() < 12 {
+        return false;
+    }
+    byte_at(bytes, 0) == 73
+        && byte_at(bytes, 1) == 67
+        && byte_at(bytes, 2) == 67
+        && byte_at(bytes, 3) == 95
+        && byte_at(bytes, 4) == 80
+        && byte_at(bytes, 5) == 82
+        && byte_at(bytes, 6) == 79
+        && byte_at(bytes, 7) == 70
+        && byte_at(bytes, 8) == 73
+        && byte_at(bytes, 9) == 76
+        && byte_at(bytes, 10) == 69
+        && byte_at(bytes, 11) == 0
+}
+
+/// `IccHelper::readIccColorGamut` (icc.cpp:640-749): decode the gamut from an
+/// APP2 ICC payload (14-byte `"ICC_PROFILE\0"` + chunk header + profile).
+/// Total and bounds-safe on any input; returns the u8 gamut code (255
+/// unspecified, 0 BT.709, 1 Display P3, 2 BT.2100).
+#[total]
+pub fn read_icc_color_gamut(icc_data: &[u8]) -> u8
+    ensures { result ≡ iccGamut icc_data.now }
+{
+    if icc_data.len() < 146 {
+        return 255;
+    }
+    if !icc_sig_ok(icc_data) {
+        return 255;
+    }
+    let profile = &icc_data[14..];
+    icc_gamut_profile(profile)
+}
+
+/// Prefix an ICC profile with the APP2 embedding chunk header
+/// (`"ICC_PROFILE\0"` ++ [1, 1], icc.cpp:553-558).
+#[total]
+pub fn icc_chunk(profile: &[u8]) -> Vec<u8>
+    ensures { result ≡ iccChunk profile.now }
+{
+    let mut out = Vec::new();
+    out.push(0x49);
+    out.push(0x43);
+    out.push(0x43);
+    out.push(0x5F);
+    out.push(0x50);
+    out.push(0x52);
+    out.push(0x4F);
+    out.push(0x46);
+    out.push(0x49);
+    out.push(0x4C);
+    out.push(0x45);
+    out.push(0x00);
+    out.push(1);
+    out.push(1);
+    out.extend_from_bytes(profile);
+    out
+}

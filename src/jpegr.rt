@@ -1,0 +1,288 @@
+//! JPEGR container assembler (primary image + secondary gain map image).
+
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, u32Cast32, fracDiv32, natDiv32, rd16, chanAt, chanAtB, chanDenOk, decodeOk, decodeOkB, decodeBytesA, decodeBytesB, decodeBytes, chanSame, allSame, flagsByte, u32Bytes, s32Bytes, chanBytes, encodeBytes, rd8, rd32, rdS32, headOf, headOfB, metaOf, metaOfB, chansOf, needLen, needLenB, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy, denNonzero };
+ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
+ghost { from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc, scanTags, finalOk, entriesFieldsOk, versionValueOk, beMarker, leMarker, mpfSigOk, rd16End, rd32End, rd16Le, rd32Le };
+ghost { from Rattle.uhdr.specs.JpegScan use findMarkerPayload, scanFrom, skipFill, payloadEqFrom };
+ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, scanPrefixFrom, prefixAt };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoBody, isoDecode };
+ghost { from Rattle.uhdr.specs.FracValid use chanFracOk, headFracOk, fracChecked };
+ghost { from Rattle.uhdr.specs.Icc use iccGamut, iccGamutProfile, iccScan, iccFromTags, iccMatrixGamut, tagMatches, tagsMatchSrgb, tagsMatchDisplayP3, tagsMatchRec2020, fixedMatch, cicpGamut, iccSigOk, iccChunk };
+ghost { from Rattle.uhdr.specs.JpegReord use baseSegments, copyFrom, skipFF, skipApp0, segBytes, prependSeg };
+ghost { from Rattle.uhdr.specs.JpegR use appendGainMap, appendGainMapCore, gainMapPre, app0Bytes };
+ghost { from Rattle.uhdr.specs.XmpParse use kCharEquals, kCharDoubleQuote, kCharSingleQuote, ws?, isNameChar, nameBoundary, skipWs, findQuote, attrValueAfter, scanAttrFrom, findAttrValueRange, attrValueBytes, attrFloat, attrBool, bytesMatchAt, bytesAtIs, extractRawAttrs, kTrueBytes, kFalseBytes };
+ghost { from Rattle.uhdr.specs.Xmp use kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.ExifApple use kExifPrefix, kTiffLe, kTiffBe, kAppleHdr, kAppleHdrSize, kU32Max, rdS32Le, rdS32End, exifPrefixOk, tiffMarkerAt, findTiffFrom, locateTiff, exifFinish, walkFields, walkIfds, exifAppleMakers, appleHdrOk, appleTagCond, appleTagBounds, flt64, fle64, appleM33F, appleM48F, appleStopsOf, applePowOutcomeOf, applePowModelOf };
+ghost { from std.Option use none };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2, Near64 };
+ghost { from Rattle.uhdr.specs.Container use kMarkerPrefix, kMarkerSoi, kMarkerApp0, kMarkerApp1, kMarkerApp2, jpegSeg, exifApp1, xmpApp1, iccApp2, isoPrimaryApp2, isoGainmapApp2, kXmpNamespace, kIsoNamespace, primaryImageSize, secondaryImageOffset, secondaryImageSize };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+
+use crate::misc::{byte_at, rd16_be};
+use crate::mpf::mpf_block_be;
+use crate::reord::base_segments;
+
+// ---- JPEGR container assembler (jpegr.cpp:1219-1538, notes/formats-metadata.md §3.1).
+
+/// Copy the base JPEG's APP0(JFIF) segment (marker + length + payload) when it
+/// is present and fits in the slice (jpegr.cpp:1340-1352).
+#[total]
+fn app0_bytes(base: &[u8]) -> Vec<u8>
+    ensures { result ≡ app0Bytes base.now }
+{
+    if base.len() >= 6 && byte_at(base, 2) == 0xFF && byte_at(base, 3) == 0xE0 {
+        let jfif_len = rd16_be(base, 4) as usize;
+        if 4 + jfif_len <= base.len() {
+            let mut out = Vec::new();
+            out.extend_from_bytes(&base[2..4 + jfif_len]);
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+/// A JPEG marker segment: FF <marker> <BE16 length = 2 + payload.len()> <payload>.
+#[total]
+fn seg_bytes(marker: u8, payload: &[u8]) -> Vec<u8>
+    ensures { result ≡ jpegSeg marker payload.now }
+{
+    let mut out = Vec::new();
+    out.push(0xFF);
+    out.push(marker);
+    let l = payload.len().wrapping_add(2);
+    out.push(((l / 256) & 0xFF) as u8);
+    out.push((l & 0xFF) as u8);
+    out.extend_from_bytes(payload);
+    out
+}
+
+/// APP1 EXIF segment (raw payload; no prefix added).
+#[total]
+fn exif_seg(payload: &[u8]) -> Vec<u8>
+    ensures { result ≡ exifApp1 payload.now }
+{
+    seg_bytes(0xE1, payload)
+}
+
+/// APP2 ICC segment (raw payload; no prefix added).
+#[total]
+fn icc_seg(payload: &[u8]) -> Vec<u8>
+    ensures { result ≡ iccApp2 payload.now }
+{
+    seg_bytes(0xE2, payload)
+}
+
+/// XMP APP1 payload: 29-byte namespace followed by the XML packet.
+#[total]
+fn xmp_payload(xml: &[u8]) -> Vec<u8>
+    ensures { result ≡ kXmpNamespace ++ xml.now }
+{
+    let mut out = Vec::new();
+    out.push(104); out.push(116); out.push(116); out.push(112); out.push(58);
+    out.push(47); out.push(47); out.push(110); out.push(115); out.push(46);
+    out.push(97); out.push(100); out.push(111); out.push(98); out.push(101);
+    out.push(46); out.push(99); out.push(111); out.push(109); out.push(47);
+    out.push(120); out.push(97); out.push(112); out.push(47); out.push(49);
+    out.push(46); out.push(48); out.push(47); out.push(0);
+    out.extend_from_bytes(xml);
+    out
+}
+
+/// APP1 XMP segment: namespace prefix followed by the XML packet.
+#[total]
+fn xmp_seg(xml: &[u8]) -> Vec<u8>
+    ensures { result ≡ xmpApp1 xml.now }
+{
+    let p = xmp_payload(xml);
+    seg_bytes(0xE1, &p)
+}
+
+/// XMP segment when `write_xmp`, else no bytes.
+#[total]
+fn maybe_xmp_seg(write_xmp: bool, xml: &[u8]) -> Vec<u8>
+    ensures { result ≡ cond write_xmp (xmpApp1 xml.now) [] }
+    ensures { length result ≡ cond write_xmp (length (xmpApp1 xml.now)) 0 }
+{
+    if write_xmp {
+        xmp_seg(xml)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Primary ISO APP2 payload: 28-byte namespace followed by 00 00 00 00.
+#[total]
+fn iso_primary_payload() -> Vec<u8>
+    ensures { result ≡ kIsoNamespace ++ [ 0, 0, 0, 0 ] }
+{
+    let mut out = Vec::new();
+    out.push(117); out.push(114); out.push(110); out.push(58); out.push(105);
+    out.push(115); out.push(111); out.push(58); out.push(115); out.push(116);
+    out.push(100); out.push(58); out.push(105); out.push(115); out.push(111);
+    out.push(58); out.push(116); out.push(115); out.push(58); out.push(50);
+    out.push(49); out.push(52); out.push(57); out.push(54); out.push(58);
+    out.push(45); out.push(49); out.push(0);
+    out.push(0); out.push(0); out.push(0); out.push(0);
+    out
+}
+
+/// Primary-image ISO APP2 segment (namespace + 4 zero bytes).
+#[total]
+fn iso_primary_seg() -> Vec<u8>
+    ensures { result ≡ isoPrimaryApp2 }
+{
+    let p = iso_primary_payload();
+    seg_bytes(0xE2, &p)
+}
+
+/// Secondary ISO APP2 payload: 28-byte namespace followed by the fraction stream.
+#[total]
+fn iso_secondary_payload(body: &[u8]) -> Vec<u8>
+    ensures { result ≡ kIsoNamespace ++ body.now }
+{
+    let mut out = Vec::new();
+    out.push(117); out.push(114); out.push(110); out.push(58); out.push(105);
+    out.push(115); out.push(111); out.push(58); out.push(115); out.push(116);
+    out.push(100); out.push(58); out.push(105); out.push(115); out.push(111);
+    out.push(58); out.push(116); out.push(115); out.push(58); out.push(50);
+    out.push(49); out.push(52); out.push(57); out.push(54); out.push(58);
+    out.push(45); out.push(49); out.push(0);
+    out.extend_from_bytes(body);
+    out
+}
+
+/// Secondary-image ISO APP2 segment (namespace + full fraction stream).
+#[total]
+fn iso_gainmap_seg(body: &[u8]) -> Vec<u8>
+    ensures { result ≡ isoGainmapApp2 body.now }
+{
+    let p = iso_secondary_payload(body);
+    seg_bytes(0xE2, &p)
+}
+
+/// ISO gain-map segment when `write_iso`, else no bytes.
+#[total]
+fn maybe_iso_gainmap_seg(write_iso: bool, body: &[u8]) -> Vec<u8>
+    ensures { result ≡ cond write_iso (isoGainmapApp2 body.now) [] }
+    ensures { length result ≡ cond write_iso (length (isoGainmapApp2 body.now)) 0 }
+{
+    if write_iso {
+        iso_gainmap_seg(body)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Primary image bytes before the MPF segment: SOI, APP0 copy, optional
+/// EXIF/XMP/ICC/ISO-primary segments, and the kept base marker segments.
+#[total]
+fn primary_prefix(
+    base: &[u8], kept: &[u8], exif: &[u8], icc: &[u8], xmp_primary: &[u8],
+    write_xmp: bool, write_iso: bool,
+) -> Vec<u8>
+    ensures {
+        result ≡ gainMapPre base.now exif.now icc.now xmp_primary.now
+            write_xmp write_iso kept.now
+    }
+{
+    let mut out = Vec::new();
+    out.push(0xFF);
+    out.push(0xD8);
+    let a0 = app0_bytes(base);
+    out.extend_from_bytes(&a0);
+    if exif.len() > 0 {
+        let seg = exif_seg(exif);
+        out.extend_from_bytes(&seg);
+    }
+    if write_xmp {
+        let seg = xmp_seg(xmp_primary);
+        out.extend_from_bytes(&seg);
+    }
+    if icc.len() > 0 {
+        let seg = icc_seg(icc);
+        out.extend_from_bytes(&seg);
+    }
+    if write_iso {
+        let seg = iso_primary_seg();
+        out.extend_from_bytes(&seg);
+    }
+    out.extend_from_bytes(kept);
+    out
+}
+
+/// Bytes of `base` from `pos` to the end (`drop pos base.now`), [] when `pos`
+/// is past the end.
+#[total]
+fn tail_bytes(base: &[u8], pos: usize) -> Vec<u8>
+    ensures { result ≡ drop pos base.now }
+{
+    let mut out = Vec::new();
+    if pos < base.len() {
+        out.extend_from_bytes(&base[pos..]);
+    }
+    out
+}
+
+/// Assemble the primary+secondary JPEGR container, given the base JPEG's
+/// reorder scan result (`kept` segment bytes and the SOS offset `sos`).
+#[total]
+pub fn append_gain_map_core(
+    base: &[u8], kept: &[u8], sos: usize,
+    gm: &[u8], exif: &[u8], icc: &[u8],
+    xmp_primary: &[u8], xmp_secondary: &[u8], iso_secondary: &[u8],
+    write_xmp: bool, write_iso: bool,
+) -> Vec<u8>
+    requires { 2 ≤ length gm.now }
+    ensures { result ≡ appendGainMapCore base.now gm.now exif.now icc.now xmp_primary.now xmp_secondary.now iso_secondary.now write_xmp write_iso kept.now sos }
+{
+    let mut out = primary_prefix(base, kept, exif, icc, xmp_primary, write_xmp, write_iso);
+    let pos = out.len();
+    let xseg = maybe_xmp_seg(write_xmp, xmp_secondary);
+    let iseg = maybe_iso_gainmap_seg(write_iso, iso_secondary);
+    let tail = tail_bytes(base, sos);
+    let mask: usize = 0xFFFF_FFFF;
+    let tail_len = tail.len();
+    let pos32 = (pos & mask) as u32;
+    let tail32 = (tail_len & mask) as u32;
+    let prim: u32 = pos32.wrapping_add(2).wrapping_add(88).wrapping_add(tail32);
+    let sec: u32 = ((gm.len() & mask) as u32)
+        .wrapping_add((xseg.len() & mask) as u32)
+        .wrapping_add((iseg.len() & mask) as u32);
+    let off: u32 = tail32.wrapping_add(82);
+    let mpf = mpf_block_be(prim, sec, off);
+    let mpf_seg = seg_bytes(0xE2, &mpf);
+    out.extend_from_bytes(&mpf_seg);
+    out.extend_from_bytes(&tail);
+    out.push(0xFF);
+    out.push(0xD8);
+    out.extend_from_bytes(&xseg);
+    out.extend_from_bytes(&iseg);
+    out.extend_from_bytes(&gm[2..]);
+    out
+}
+
+/// `JpegR::appendGainMap` container assembler (jpegr.cpp:1219-1538).
+#[total]
+pub fn append_gain_map(
+    base: &[u8], gm: &[u8], exif: &[u8], icc: &[u8],
+    xmp_primary: &[u8], xmp_secondary: &[u8], iso_secondary: &[u8],
+    write_xmp: bool, write_iso: bool,
+) -> Option<Vec<u8>>
+    ensures { result ≡ appendGainMap base.now gm.now exif.now icc.now xmp_primary.now xmp_secondary.now iso_secondary.now write_xmp write_iso }
+{
+    if gm.len() < 2 {
+        return None;
+    }
+    let Some((kept, sos)) = base_segments(base) else {
+        return None;
+    };
+    let out = append_gain_map_core(
+        base, &kept, sos, gm, exif, icc, xmp_primary, xmp_secondary, iso_secondary,
+        write_xmp, write_iso,
+    );
+    Some(out)
+}
