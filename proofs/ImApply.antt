@@ -1,0 +1,394 @@
+from RattleGenerated.Prelude use ThisTarget
+mod ImApply ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, length, ◌+◌, false, true, cond
+from Prim.Native.Nat use suc, min, ◌+◌ as ◌+ℕ◌, ◌*◌, ◌-◌, ◌≤◌, ◌<◌
+from RattleIeee.Float use Float, binary32, fin
+from RattleIntegers.Integer use pos
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from RattleFloats.Value use val
+from reals.Rational.Rat use ℚ, 𝟘 as ℚ𝟘, 𝟙 as ℚ𝟙, computes
+from Rattle.core.specs.Numbers.Elementary use Near32, Gives as ElemGives, log2 as elemLog2, exp2 as elemExp2, powf as elemPowf, logarithm, growing
+from Rattle.core.specs.Numbers.Elementary.Functions use log2 as funcLog2, exp2 as funcExp2, ln_2, ln_2-pos
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Powers use log2-mul, ln-one
+from RattleIeee.Arithmetic use add, mul, sub, div
+from reals.Analysis.Exp use exp, exp-zero
+from reals.Field.CompleteField use inv, rat, 𝟘, 𝟙, ◌*◌ as mulR, ◌-◌ as subR, ◌≤◌ as leR
+from reals.Field.FieldLaws use mul_assoc, mul-one, mul-inv, mul-zero, zero-mul, ≤_refl
+from reals.Rational.RatLaws use ℚ_algebra
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Solver.Order use abs_of_nonneg
+use reals.Solver.Order as Ord
+from RattleFloats.Rounds use Within, RoundsWithin, bit, round_rat, real
+from RattleFloats.Proofs.Real use abs_le, ℝ_algebra
+from RattleFloats.Proofs.Results use RoundsWithin-of_Close
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌
+use RattleFloats.Solve.Real as S
+from RattleFloats.Solve.Real use of_≡ as of_≡R
+from RattleIeee.Bits use of_bits
+from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
+from Rattle.uhdr.specs.MpfParse use rd32Le
+from Rattle.uhdr.specs.PixelF use normY8f, rgba8888f
+from Rattle.uhdr.specs.GainSample use kOneF as gsOneF, kZeroF as gsZeroF
+from Rattle.uhdr.specs.GainF use applyGainWithFactorF, GainFactorOut, ApplyGainScalarOut, kOneF as gfOneF, kZeroF as gfZeroF, fne32
+from Rattle.uhdr.specs.GainFlow use ApplyGainPixelOut
+from Rattle.uhdr.specs.GainOut use outputLinearPreF, outputRgba8888F
+from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F
+from Rattle.uhdr.specs.TransferF use SrgbInvOetfColorOut, SrgbInvOetfOut, srgbInvLinearF
+from Rattle.uhdr.specs.ImApply use baseColorAtF, sampleGainF, le32BytesF, ApplyPixelWordOut, ApplyRowOut, ApplyRowAppendOut, ApplyMapOut, ApplyMapAppendOut
+from native.Nat use min-le_right, mul-le-mul_right, mul_comm, add-mul
+from std.List use append-nil, append_assoc
+from std.Path use refl, sym, ap, subst, ◌∙◌
+from Rattle.uhdr.crate.needs use
+    imapply-sample_gain-byte_at-3-requires-goal,
+    imapply-apply_row-returns-goal,
+    imapply-apply_rows-returns-goal
+from Rattle.uhdr.specs.GainSample use bilinearIndexF, bilinearNextIndexF
+from Rattle.uhdr.specs.ImApply use
+    ApplyPixelWordOut, ApplyRowOut, ApplyRowAppendOut,
+    ApplyMapOut, ApplyMapAppendOut, le32BytesF
+
+-- ---- Index bounds -----------------------------------------------------------
+
+pub bilinearIndexF_le : (coord : Float) (m : ℕ) → bilinearIndexF coord m ≤ m
+unfolding bilinearIndexF
+bilinearIndexF_le coord m =
+    min-le_right (float_as_unsigned 64 coord) m
+
+pub bilinearNextIndexF_le : (idx m : ℕ) → bilinearNextIndexF idx m ≤ m
+unfolding bilinearNextIndexF
+bilinearNextIndexF_le idx m =
+    min-le_right (idx + 1) m
+
+-- x < w, y < h implies x + y*w < w*h.
+pub gain_idx_lt : (x y w h : ℕ) → x < w → y < h → x + y * w < w * h
+gain_idx_lt x y w h hx hy =
+  let mm : suc y * w ≤ h * w = mul-le-mul_right w hy in
+  let m : (y + 1) * w ≤ h * w = omega only mm in
+  let d : (y + 1) * w ≡ y * w + w = omega only (add-mul y 1 w) in
+  let c : h * w ≡ w * h = mul_comm h w in
+  omega only (hx, m, d, c)
+
+pub imapply-sample_gain-byte_at-3-requires {𝓁} :
+    imapply-sample_gain-byte_at-3-requires-goal {𝓁}
+imapply-sample_gain-byte_at-3-requires known =
+  let x0 = known.bilinear_index-x0.result in
+  let y1 = known.bilinear_next_index-y1.result in
+  let hx : bilinearIndexF known.bilinear_coord-map_x.result (known.args.gm_w - 1) ≤ known.args.gm_w - 1 =
+      bilinearIndexF_le known.bilinear_coord-map_x.result (known.args.gm_w - 1) in
+  let hy : bilinearNextIndexF known.bilinear_index-y0.result (known.args.gm_h - 1) ≤ known.args.gm_h - 1 =
+      bilinearNextIndexF_le known.bilinear_index-y0.result (known.args.gm_h - 1) in
+  let x0le : x0 ≤ known.args.gm_w - 1 =
+      subst (λ z. z ≤ known.args.gm_w - 1) (sym known.bilinear_index-x0.ensures.value) hx in
+  let y1le : y1 ≤ known.args.gm_h - 1 =
+      subst (λ z. z ≤ known.args.gm_h - 1) (sym known.bilinear_next_index-y1.ensures.value) hy in
+  let hxlt : x0 < known.args.gm_w = omega only (x0le, known.requires.gm_w_pos) in
+  let hylt : y1 < known.args.gm_h = omega only (y1le, known.requires.gm_h_pos) in
+  let idxlt : x0 + y1 * known.args.gm_w < known.args.gm_w * known.args.gm_h =
+      gain_idx_lt x0 y1 known.args.gm_w known.args.gm_h hxlt hylt in
+  let cover : known.args.gm_w * known.args.gm_h ≤ length known.args.gm.now =
+      known.requires.gm_cover in
+  omega only (idxlt, cover)
+
+pub imapply-apply_row-returns {𝓁} : imapply-apply_row-returns-goal {𝓁}
+unfolding ApplyRowAppendOut ApplyRowOut
+imapply-apply_row-returns known =
+  elim known.if-rem-eq0.branch [
+    | inl way ↦
+        let eq0 : known.args.out.new ≡ known.args.out.old = way.end-out in
+        let rz : known.args.rem ≡ 0 = way.if-rem-eq0.is in
+        ([], rw (eq0) (sym (append-nil known.args.out.old)), rw (rz) refl)
+    | inr way ↦
+        let rs : known.args.rem ≡ suc (known.args.rem - 1) =
+            omega only way.if-rem-eq0.is in
+        let p : ApplyPixelWordOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.x known.args.y known.args.meta.now
+            known.args.src_cg known.args.dst_cg known.args.weight
+            way.apply_pixel-word.result =
+            way.apply_pixel-word.ensures.value in
+        let pushEq : way.borrow-push_le32.new ≡
+            known.args.out.old ++ le32BytesF way.apply_pixel-word.result =
+            way.push_le32.ensures.value in
+        let recApp : ApplyRowAppendOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y (known.args.x + 1) (known.args.rem - 1)
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            way.borrow-push_le32.new known.args.out.new =
+            way.apply_row.ensures.value in
+        let (row', eqr, prow') = recApp in
+        let eqGoal : known.args.out.new ≡ known.args.out.old ++
+            (le32BytesF way.apply_pixel-word.result ++ row') =
+            eqr ∙ ap (λ l. l ++ row') pushEq ∙ append_assoc known.args.out.old (le32BytesF way.apply_pixel-word.result) row' in
+        let prowGoal : ApplyRowOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y known.args.x known.args.rem
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            (le32BytesF way.apply_pixel-word.result ++ row') =
+            rw rs (way.apply_pixel-word.result, row', refl, p, prow') in
+        (le32BytesF way.apply_pixel-word.result ++ row', eqGoal, prowGoal)
+  ]
+
+pub imapply-apply_rows-returns {𝓁} : imapply-apply_rows-returns-goal {𝓁}
+unfolding ApplyMapAppendOut ApplyMapOut
+imapply-apply_rows-returns known =
+  elim known.if-rem-eq0.branch [
+    | inl way ↦
+        let eq0 : known.args.out.new ≡ known.args.out.old = way.end-out in
+        let rz : known.args.rem ≡ 0 = way.if-rem-eq0.is in
+        ([], rw (eq0) (sym (append-nil known.args.out.old)), rw (rz) refl)
+    | inr way ↦
+        let rs : known.args.rem ≡ suc (known.args.rem - 1) =
+            omega only way.if-rem-eq0.is in
+        let rowApp : ApplyRowAppendOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y 0 known.args.width
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            known.args.out.old way.borrow-apply_row.new =
+            way.apply_row.ensures.value in
+        let (row, eqrow, prow) = rowApp in
+        let recApp : ApplyMapAppendOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            (known.args.y + 1) (known.args.rem - 1)
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            way.borrow-apply_row.new known.args.out.new =
+            way.apply_rows.ensures.value in
+        let (rows', eqrows, pmap') = recApp in
+        let eqGoal : known.args.out.new ≡
+            known.args.out.old ++ (row ++ rows') =
+            eqrows ∙ ap (λ l. l ++ rows') eqrow ∙ append_assoc known.args.out.old row rows' in
+        let pmapGoal : ApplyMapOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y known.args.rem
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            (row ++ rows') =
+            rw rs (row, rows', refl, prow, pmap') in
+        (row ++ rows', eqGoal, pmapGoal)
+  ]
+
+-- ---- Probe lemmas for exact one/zero values -------------------------------
+
+abbrev pub oneF : Float
+oneF = fin false (suc 0) (pos 0)
+
+abbrev pub zeroF : Float
+zeroF = fin false 0 (pos 0)
+
+pub test_val_one : val oneF ≡ ℚ𝟙
+unfolding val computes oneF
+test_val_one = refl
+
+pub test_val_zero : val zeroF ≡ ℚ𝟘
+unfolding val computes zeroF
+test_val_zero = refl
+
+pub funcLog2_one : funcLog2 ℚ𝟙 ≡ (𝟘 {R = ℝ})
+funcLog2_one =
+  let x = funcLog2 ℚ𝟙 in
+  let l = ln_2 in
+  let i = inv l (inr ln_2-pos) in
+  let h : mulR x l ≡ 𝟘 = log2-mul ℚ𝟙 ∙ ln-one in
+  let h2 : mulR l i ≡ 𝟙 = mul-inv l (inr ln_2-pos) in
+  sym (mul-one x)
+    ∙ ap (λ z. mulR x z) (sym h2)
+    ∙ sym (mul_assoc x l i)
+    ∙ ap (λ z. mulR z i) h
+    ∙ zero-mul i
+
+pub funcExp2_zero : funcExp2 (𝟘 {R = ℝ}) ≡ (𝟙 {R = ℝ})
+funcExp2_zero =
+  ap exp (zero-mul ln_2) ∙ exp-zero
+
+pub round_zero32 : round_rat binary32 ℚ𝟘 ≡ zeroF
+unfolding round_rat computes zeroF
+round_zero32 = refl
+
+pub round_one32 : round_rat binary32 ℚ𝟙 ≡ oneF
+unfolding round_rat computes oneF
+round_one32 = refl
+
+pub zero_meets32 : RoundsWithin binary32 52 (𝟘 {R = ℝ}) zeroF
+zero_meets32 =
+  let e0 : (𝟘 {R = ℝ}) ≡ (𝟘 {R = ℝ}) = refl in
+  let facts = of_≡R e0 & Ord.abs_nonneg ℝ_algebra (𝟘 {R = ℝ}) in
+  RoundsWithin-of_Close binary32 52 (bit 52) (𝟘 {R = ℝ}) ℚ𝟘 zeroF (sym round_zero32)
+    (abs_le _ _ (S.lin facts (reify atom) unfold follows in tt)
+      (S.lin facts (reify atom) unfold follows in tt))
+    (Ord.≤_refl ℚ_algebra (bit 52))
+
+pub one_meets32 : RoundsWithin binary32 52 (𝟙 {R = ℝ}) oneF
+one_meets32 =
+  let e1 : (𝟙 {R = ℝ}) ≡ (𝟙 {R = ℝ}) = refl in
+  let facts = of_≡R e1 & Ord.abs_nonneg ℝ_algebra (𝟙 {R = ℝ}) in
+  RoundsWithin-of_Close binary32 52 (bit 52) (𝟙 {R = ℝ}) ℚ𝟙 oneF (sym round_one32)
+    (abs_le _ _ (S.lin facts (reify atom) unfold follows in tt)
+      (S.lin facts (reify atom) unfold follows in tt))
+    (Ord.≤_refl ℚ_algebra (bit 52))
+
+pub elemLog2_one_zero : Near32 (elemLog2 oneF) zeroF
+unfolding Near32 ElemGives elemLog2 logarithm val oneF computes
+elemLog2_one_zero =
+  let v : val oneF ≡ ℚ𝟙 = test_val_one in
+  let y0 : funcLog2 (val oneF) ≡ (𝟘 {R = ℝ}) =
+    ap funcLog2 v ∙ funcLog2_one in
+  subst (λ y. RoundsWithin binary32 52 y zeroF) (sym y0) zero_meets32
+
+pub elemExp2_zero_one : Near32 (elemExp2 zeroF) oneF
+unfolding Near32 ElemGives elemExp2 growing real val zeroF computes
+elemExp2_zero_one =
+  let v : val zeroF ≡ ℚ𝟘 = test_val_zero in
+  let rz : rat {R = ℝ} ℚ𝟘 ≡ (𝟘 {R = ℝ}) = refl in
+  let y1 : funcExp2 (real zeroF) ≡ (𝟙 {R = ℝ}) =
+    ap funcExp2 (ap rat v ∙ rz) ∙ funcExp2_zero in
+  subst (λ y. RoundsWithin binary32 52 y oneF) (sym y1) one_meets32
+
+-- ---- Concrete 1x1 vector probes -------------------------------------------
+
+abbrev pub vecBase : List ℕ
+vecBase = [ 0, 0, 0, 255 ]
+
+abbrev pub vecGm : List ℕ
+vecGm = [ 0 ]
+
+abbrev pub cZero : Color32
+cZero = record { r = zeroF; g = zeroF; b = zeroF }
+
+pub probe_ofbits0 : of_bits binary32 0 ≡ zeroF
+probe_ofbits0 = refl
+
+pub probe_norm0 : normY8f 0 ≡ zeroF
+probe_norm0 = refl
+
+pub probe_rd32 : rd32Le vecBase 0 ≡ 4278190080
+probe_rd32 = refl
+
+pub probe_baseColor : baseColorAtF vecBase 0 ≡ cZero
+probe_baseColor = refl
+
+pub probe_baseColor_idx : baseColorAtF vecBase ((0 * 1 + 0) * 4) ≡ cZero
+probe_baseColor_idx = refl
+
+pub probe_sample : sampleGainF vecGm 1 1 1 1 0 0 ≡ zeroF
+probe_sample = refl
+
+pub probe_le32 : le32BytesF 4278190080 ≡ [ 0, 0, 0, 255 ]
+probe_le32 = refl
+
+pub probe_gs0 : gsZeroF ≡ zeroF
+probe_gs0 = refl
+
+pub probe_gs1 : gsOneF ≡ oneF
+probe_gs1 = refl
+
+pub probe_apply_factor : applyGainWithFactorF zeroF oneF zeroF zeroF ≡ zeroF
+probe_apply_factor = refl
+
+pub probe_exp_arg :
+    mul binary32
+      (add binary32
+        (mul binary32 zeroF (sub binary32 oneF zeroF))
+        (mul binary32 zeroF zeroF))
+      oneF ≡ zeroF
+probe_exp_arg = refl
+
+pub probe_quant0 : quantU8f zeroF ≡ 0
+probe_quant0 = refl
+
+pub probe_pack0 : pack8888F (quantU8f zeroF) (quantU8f zeroF) (quantU8f zeroF) ≡ 4278190080
+probe_pack0 = refl
+
+pub probe_output_lin : outputLinearPreF 0 0 cZero ≡ cZero
+probe_output_lin = refl
+
+pub probe_srgb_inv :
+    SrgbInvOetfColorOut zeroF zeroF zeroF zeroF zeroF zeroF
+unfolding SrgbInvOetfColorOut SrgbInvOetfOut
+probe_srgb_inv = (refl, refl, refl)
+
+pub probe_fne_false : fne32 oneF gfOneF ≡ false
+probe_fne_false = refl
+
+pub probe_gf1 : gfOneF ≡ oneF
+probe_gf1 = refl
+
+pub probe_gf0 : gfZeroF ≡ zeroF
+probe_gf0 = refl
+
+abbrev pub vecMeta : GainMapMetaReal
+vecMeta = record {
+    max_content_boost = (oneF, oneF, oneF);
+    min_content_boost = (oneF, oneF, oneF);
+    gamma = (oneF, oneF, oneF);
+    offset_sdr = (zeroF, zeroF, zeroF);
+    offset_hdr = (zeroF, zeroF, zeroF);
+    hdr_capacity_max = oneF;
+    hdr_capacity_min = oneF;
+    use_base_cg = true
+}
+
+pub vec_gain_factor : GainFactorOut zeroF oneF oneF oneF oneF oneF
+unfolding GainFactorOut
+vec_gain_factor =
+  let condp : cond (fne32 oneF gfOneF)
+      ((q : Float) × Near32 (elemPowf zeroF (div binary32 gfOneF oneF)) q × (zeroF ≡ q))
+      (zeroF ≡ zeroF) = refl in
+  let nexp : Near32
+      (elemExp2
+        (mul binary32
+          (add binary32
+            (mul binary32 zeroF (sub binary32 gfOneF zeroF))
+            (mul binary32 zeroF zeroF))
+          oneF)) oneF =
+    subst (λ z. Near32 (elemExp2 z) oneF) (sym probe_exp_arg) elemExp2_zero_one in
+  (zeroF, zeroF, zeroF, condp, elemLog2_one_zero, elemLog2_one_zero, nexp)
+
+pub vec_apply_gain :
+    ApplyGainPixelOut cZero zeroF oneF oneF oneF zeroF zeroF oneF
+      zeroF zeroF zeroF
+unfolding ApplyGainPixelOut ApplyGainScalarOut
+vec_apply_gain =
+  (oneF, vec_gain_factor, sym probe_apply_factor, sym probe_apply_factor, sym probe_apply_factor)
+
+pub vec_pixel_word :
+    ApplyPixelWordOut vecBase vecGm 1 1 1 1 0 0 vecMeta 0 0 oneF 4278190080
+unfolding ApplyPixelWordOut
+vec_pixel_word =
+  (cZero, zeroF, cZero, cZero,
+   (subst (λ col. SrgbInvOetfColorOut col.r col.g col.b zeroF zeroF zeroF)
+      (sym probe_baseColor_idx) probe_srgb_inv,
+    sym probe_sample,
+    vec_apply_gain,
+    ap (λ c. c.r) probe_output_lin,
+    ap (λ c. c.g) probe_output_lin,
+    ap (λ c. c.b) probe_output_lin,
+    sym probe_pack0))
+
+pub vec_row :
+    ApplyRowOut vecBase vecGm 1 1 1 1 0 0 1 vecMeta 0 0 oneF
+      [ 0, 0, 0, 255 ]
+unfolding ApplyRowOut
+vec_row =
+  let eqrow : [ 0, 0, 0, 255 ] ≡ le32BytesF 4278190080 ++ [] =
+    sym probe_le32 ∙ sym (append-nil (le32BytesF 4278190080)) in
+  (4278190080, [], eqrow, vec_pixel_word, refl)
+
+pub vec_map_1x1 :
+    ApplyMapOut vecBase vecGm 1 1 1 1 0 1 vecMeta 0 0 oneF
+      [ 0, 0, 0, 255 ]
+unfolding ApplyMapOut
+vec_map_1x1 =
+  let eqmap : [ 0, 0, 0, 255 ] ≡ [ 0, 0, 0, 255 ] ++ [] =
+    sym (append-nil [ 0, 0, 0, 255 ]) in
+  ([ 0, 0, 0, 255 ], [], eqmap, vec_row, refl)
+
+-- Pure spec expression for the expected 1x1 output bytes.
+pub vec_1x1_expected :
+    le32BytesF
+      (pack8888F
+        (quantU8f (outputLinearPreF 0 0 cZero).r)
+        (quantU8f (outputLinearPreF 0 0 cZero).g)
+        (quantU8f (outputLinearPreF 0 0 cZero).b))
+    ≡ [ 0, 0, 0, 255 ]
+vec_1x1_expected = refl
+
