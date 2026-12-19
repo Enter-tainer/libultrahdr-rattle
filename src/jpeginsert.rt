@@ -1,0 +1,184 @@
+//! JPEG marker insertion after SOI and APP1/APP2 wrappers.
+//!
+//! Mirrors the C++ JPEG insertion helpers (`makeJpegMarker` /
+//! `insertApp13Payloads` in tests/, and `JpegR::appendGainMap`'s APP1/APP2
+//! segment layout in lib/src/jpegr.cpp:1366-1528):
+//! `[FF D8] ++ [FF marker] ++ BE16(2 + payload.len()) ++ payload ++ bytes[2..]`.
+//! The total `insert_marker_at` returns `None` when the input is not a 2-byte
+//! SOI header or the payload length does not fit the 16-bit segment length
+//! field (`2 + payload.len() <= 65535`, i.e. `payload.len() <= 65533`).
+
+ghost {
+  from Rattle.uhdr.specs.JpegInsert use
+    insertMarker, insertMarkerAt, kMaxInsertPayload,
+    xmpPrimaryPayload, insertXmpPrimary,
+    xmpSecondaryPayload, InsertXmpSecondaryOut,
+    insertMpf, isoPrimaryPayload, isoSecondaryPayload,
+    insertIsoPrimary, insertIsoSecondary
+};
+ghost {
+  from Rattle.uhdr.specs.Container use
+    kMarkerPrefix, kMarkerSoi, kMarkerApp1, kMarkerApp2,
+    kXmpNamespace, kIsoNamespace, jpegSeg
+};
+ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
+
+use crate::misc::byte_at;
+use crate::mpf::mpf_block_be;
+use crate::xmpwrite::{xmp_primary_packet, xmp_secondary_packet};
+use crate::GainMapMetaReal;
+
+// ---- Byte assembly helpers ----
+
+/// A marker segment `FF <marker> <BE16 length = 2 + payload.len()> <payload>`
+/// (same layout as specs/Container.antt `jpegSeg`).
+#[total]
+fn marker_seg(marker: u8, payload: &[u8]) -> Vec<u8>
+    ensures { result ≡ jpegSeg marker payload.now }
+{
+    let mut out = Vec::new();
+    out.push(0xFF);
+    out.push(marker);
+    let l = payload.len().wrapping_add(2);
+    out.push(((l / 256) & 0xFF) as u8);
+    out.push((l & 0xFF) as u8);
+    out.extend_from_bytes(payload);
+    out
+}
+
+/// Bytes of `bytes` from offset `pos` to the end (`drop pos bytes.now`), `[]`
+/// when `pos` is past the end.
+#[total]
+fn tail_bytes(bytes: &[u8], pos: usize) -> Vec<u8>
+    ensures { result ≡ drop pos bytes.now }
+{
+    let mut out = Vec::new();
+    if pos < bytes.len() {
+        out.extend_from_bytes(&bytes[pos..]);
+    }
+    out
+}
+
+/// XMP APP1 payload: 29-byte namespace followed by the XML packet.
+#[total]
+fn xmp_payload(xml: &[u8]) -> Vec<u8>
+    ensures { result ≡ kXmpNamespace ++ xml.now }
+{
+    let mut out = Vec::new();
+    out.push(104); out.push(116); out.push(116); out.push(112); out.push(58);
+    out.push(47); out.push(47); out.push(110); out.push(115); out.push(46);
+    out.push(97); out.push(100); out.push(111); out.push(98); out.push(101);
+    out.push(46); out.push(99); out.push(111); out.push(109); out.push(47);
+    out.push(120); out.push(97); out.push(112); out.push(47); out.push(49);
+    out.push(46); out.push(48); out.push(47); out.push(0);
+    out.extend_from_bytes(xml);
+    out
+}
+
+/// ISO APP2 payload: 28-byte namespace followed by the body bytes.
+#[total]
+fn iso_payload(body: &[u8]) -> Vec<u8>
+    ensures { result ≡ kIsoNamespace ++ body.now }
+{
+    let mut out = Vec::new();
+    out.push(117); out.push(114); out.push(110); out.push(58); out.push(105);
+    out.push(115); out.push(111); out.push(58); out.push(115); out.push(116);
+    out.push(100); out.push(58); out.push(105); out.push(115); out.push(111);
+    out.push(58); out.push(116); out.push(115); out.push(58); out.push(50);
+    out.push(49); out.push(52); out.push(57); out.push(54); out.push(58);
+    out.push(45); out.push(49); out.push(0);
+    out.extend_from_bytes(body);
+    out
+}
+
+// ---- Insertion ----
+
+/// Insert marker segment `FF <marker> BE16(2+len) <payload>` immediately after
+/// the JPEG SOI (`FF D8`), preserving the rest of `bytes` from offset 2.
+/// Returns `None` when `bytes` is shorter than its SOI, does not start with
+/// `FF D8`, or when `payload.len() > 65533` (length field overflow; mirrors
+/// the C++ guard `segment_length <= 0xffff`).
+#[total]
+pub fn insert_marker_at(bytes: &[u8], marker: u8, payload: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ insertMarkerAt bytes.now marker payload.now }
+{
+    if bytes.len() < 2 {
+        return None;
+    }
+    if byte_at(bytes, 0) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, 1) != 0xD8 {
+        return None;
+    }
+    if payload.len() > 65533 {
+        return None;
+    }
+    let seg = marker_seg(marker, payload);
+    let tail = tail_bytes(bytes, 2);
+    let mut out = Vec::new();
+    out.push(0xFF);
+    out.push(0xD8);
+    out.extend_from_bytes(&seg);
+    out.extend_from_bytes(&tail);
+    Some(out)
+}
+
+// ---- APP1 XMP / APP2 MPF / APP2 ISO wrappers ----
+
+/// Insert the primary-image XMP APP1 segment whose payload is the XMP
+/// namespace followed by `xmp_primary_packet(secondary_len)`.
+#[total]
+pub fn insert_xmp_primary(bytes: &[u8], secondary_len: usize) -> Option<Vec<u8>>
+    ensures { result ≡ insertXmpPrimary bytes.now secondary_len }
+{
+    let xml = xmp_primary_packet(secondary_len);
+    let payload = xmp_payload(&xml);
+    insert_marker_at(bytes, 0xE1, &payload)
+}
+
+/// Insert the secondary gain-map XMP APP1 segment whose payload is the XMP
+/// namespace followed by `xmp_secondary_packet(meta)`.
+#[total]
+pub fn insert_xmp_secondary(bytes: &[u8], meta: &GainMapMetaReal) -> Option<Vec<u8>>
+    ensures { InsertXmpSecondaryOut bytes.now meta.now result }
+{
+    let xml = xmp_secondary_packet(meta);
+    let payload = xmp_payload(&xml);
+    insert_marker_at(bytes, 0xE1, &payload)
+}
+
+/// Insert the MPF APP2 segment with `mpf_block_be(primary_size,
+/// secondary_size, secondary_offset)` as payload (length field 2 + 86 = 0x58).
+#[total]
+pub fn insert_mpf(
+    bytes: &[u8],
+    primary_size: u32,
+    secondary_size: u32,
+    secondary_offset: u32,
+) -> Option<Vec<u8>>
+    ensures { result ≡ insertMpf bytes.now primary_size secondary_size secondary_offset }
+{
+    let block = mpf_block_be(primary_size, secondary_size, secondary_offset);
+    insert_marker_at(bytes, 0xE2, &block)
+}
+
+/// Insert the primary-image ISO APP2 segment: ISO namespace + four zero bytes.
+#[total]
+pub fn insert_iso_primary(bytes: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ insertIsoPrimary bytes.now }
+{
+    let mut body = Vec::new();
+    body.push(0); body.push(0); body.push(0); body.push(0);
+    let payload = iso_payload(&body);
+    insert_marker_at(bytes, 0xE2, &payload)
+}
+
+/// Insert the gain-map-image ISO APP2 segment: ISO namespace + fraction body.
+#[total]
+pub fn insert_iso_secondary(bytes: &[u8], body: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ insertIsoSecondary bytes.now body.now }
+{
+    let payload = iso_payload(body);
+    insert_marker_at(bytes, 0xE2, &payload)
+}

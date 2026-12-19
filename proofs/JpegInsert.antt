@@ -1,0 +1,173 @@
+-- Proofs and concrete vectors for JPEG marker insertion and APP1/APP2 wrappers
+-- (specs/JpegInsert.antt, src/jpeginsert.rt).  Vectors check the byte assembly
+-- against the C++ insertion layout: SOI, new marker segment, original tail.
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegInsert ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, true, false
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, drop, length-append, length-drop
+from std.List use append-nil, append_assoc
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, ◌∙◌
+from Rattle.uhdr.specs.JpegInsert use
+    insertMarker, insertMarkerAt,
+    insertXmpPrimary, insertMpf, insertIsoPrimary, insertIsoSecondary,
+    isoPrimaryPayload, isoSecondaryPayload, xmpSecondaryPayload
+from Rattle.uhdr.specs.Container use
+    kMarkerPrefix, kMarkerSoi, kMarkerApp1, kMarkerApp2,
+    kXmpNamespace, kIsoNamespace, jpegSeg, be16
+from Rattle.uhdr.specs.XmpWrite use xmpPrimaryPacket, xmpSecondaryPacketOf
+from Rattle.uhdr.crate.needs use jpeginsert-insert_xmp_secondary-returns-goal
+
+-- ── Goal answer for the secondary XMP wrapper ───────────────────────────────
+
+pub jpeginsert-insert_xmp_secondary-returns {𝓁} :
+    jpeginsert-insert_xmp_secondary-returns-goal {𝓁}
+jpeginsert-insert_xmp_secondary-returns known =
+    let m = known.args.meta.now in
+    let bs = known.args.bytes.now in
+    let (minA, maxA, capMinA, capMaxA, n1, n2, n3, n4, eqXml) =
+        known.xmp_secondary_packet-xml.ensures.value in
+    let derefVal : known.deref.result.now ≡ known.xmp_secondary_packet-xml.result =
+        known.deref.ensures.value in
+    let payloadEq : known.xmp_payload-payload.result ≡
+        kXmpNamespace ++ known.deref.result.now =
+        known.xmp_payload-payload.ensures.value in
+    let packetVal : known.deref.result.now ≡
+        xmpSecondaryPacketOf m minA maxA capMinA capMaxA =
+        derefVal ∙ eqXml in
+    let payloadVal : known.xmp_payload-payload.result ≡
+        kXmpNamespace ++ xmpSecondaryPacketOf m minA maxA capMinA capMaxA =
+        payloadEq ∙ ap (λ word. kXmpNamespace ++ word) packetVal in
+    let deref2Val : known.deref-2.result.now ≡ known.xmp_payload-payload.result =
+        known.deref-2.ensures.value in
+    let payload2Val : known.deref-2.result.now ≡
+        xmpSecondaryPayload m minA maxA capMinA capMaxA =
+        deref2Val ∙ payloadVal in
+    let hit : known.insert_marker_at.result ≡
+        insertMarkerAt bs 225 known.deref-2.result.now =
+        known.insert_marker_at.ensures.value in
+    let hit2 : known.insert_marker_at.result ≡
+        insertMarkerAt bs 225 (xmpSecondaryPayload m minA maxA capMinA capMaxA) =
+        hit ∙ ap (λ word. insertMarkerAt bs 225 word) payload2Val in
+    (minA, maxA, capMinA, capMaxA, n1, n2, n3, n4, hit2)
+
+-- ── Length lemmas ───────────────────────────────────────────────────────────
+
+be16_len : (x : ℕ) → length (be16 x) ≡ 2
+be16_len x = refl
+
+jpegSeg_len : (marker : ℕ) (payload : List ℕ) →
+    length (jpegSeg marker payload) ≡ 4 + length payload
+jpegSeg_len marker payload =
+    simp (jpegSeg, length-append, be16_len) omega
+
+pub insertMarker_len : (bs : List ℕ) (marker : ℕ) (payload : List ℕ) →
+    2 ≤ length bs →
+    length (insertMarker bs marker payload) ≡ length bs + length payload + 4
+insertMarker_len bs marker payload hlen =
+    let hdrop : length (drop 2 bs) ≡ length bs - 2 = length-drop 2 bs in
+    let hseg : length (jpegSeg marker payload) ≡ 4 + length payload =
+        jpegSeg_len marker payload in
+    simp (insertMarker, length-append, hseg, hdrop) omega
+
+-- ── Base insertion vectors: tiny JPEG = SOI + tail ──────────────────────────
+
+abbrev pub jpegBytes : List ℕ
+jpegBytes = [ 0xFF, 0xD8, 0xAA, 0xBB, 0xCC ]
+
+-- marker 0xE1 (APP1), payload [1,2,3]: length field = 2 + 3 = 5 = 00 05.
+abbrev pub sampleInserted : List ℕ
+sampleInserted =
+    [ 0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x05, 1, 2, 3, 0xAA, 0xBB, 0xCC ]
+
+pub insertMarker_sample :
+    insertMarker jpegBytes 0xE1 [ 1, 2, 3 ] ≡ sampleInserted
+insertMarker_sample = refl
+
+pub insertMarkerAt_sample :
+    insertMarkerAt jpegBytes 0xE1 [ 1, 2, 3 ] ≡ some sampleInserted
+insertMarkerAt_sample = refl
+
+pub insertMarker_sample_len : length sampleInserted ≡ 12
+insertMarker_sample_len = refl
+
+-- Empty payload: length field = 2 = 00 02, tail preserved.
+pub insertMarkerAt_empty :
+    insertMarkerAt [ 0xFF, 0xD8, 0x07 ] 0xE0 [] ≡
+      some [ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x07 ]
+insertMarkerAt_empty = refl
+
+-- Input shorter than SOI -> none.
+pub insertMarkerAt_short : insertMarkerAt [ 0xFF ] 0xE1 [ 1 ] ≡ none
+insertMarkerAt_short = refl
+
+-- Input not starting with SOI -> none.
+pub insertMarkerAt_not_soi :
+    insertMarkerAt [ 0xFF, 0x00, 0x09 ] 0xE1 [ 1 ] ≡ none
+insertMarkerAt_not_soi = refl
+
+-- ── Wrapper vectors ─────────────────────────────────────────────────────────
+
+-- MPF APP2 wrapper: marker FF E2, length 00 58 (2 + 86), then the 86-byte BE
+-- MPF block for primary=90, secondary=4, secondary offset=82, then the tail.
+abbrev pub sampleMpfInserted : List ℕ
+sampleMpfInserted = [
+    0xFF, 0xD8, 0xFF, 0xE2, 0x00, 0x58,
+    0x4D, 0x50, 0x46, 0x00, 0x4D, 0x4D, 0x00, 0x2A,
+    0x00, 0x00, 0x00, 0x08, 0x00, 0x03,
+    0xB0, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x04, 0x30, 0x31, 0x30, 0x30,
+    0xB0, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02,
+    0xB0, 0x02, 0x00, 0x07, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x32,
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5A, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x52,
+    0x00, 0x00, 0x00, 0x00,
+    0xAA, 0xBB, 0xCC
+]
+
+pub insertMpf_sample :
+    insertMpf jpegBytes 90 4 82 ≡ some sampleMpfInserted
+insertMpf_sample = refl
+
+-- Primary ISO APP2 wrapper: marker FF E2, length 00 22 (2 + 28 + 4), the
+-- 28-byte ISO namespace and four zero bytes, then the tail.
+abbrev pub sampleIsoPrimaryInserted : List ℕ
+sampleIsoPrimaryInserted = [
+    0xFF, 0xD8, 0xFF, 0xE2, 0x00, 0x22,
+    117, 114, 110, 58, 105, 115, 111, 58, 115, 116, 100, 58, 105, 115,
+    111, 58, 116, 115, 58, 50, 49, 52, 57, 54, 58, 45, 49, 0,
+    0, 0, 0, 0,
+    0xAA, 0xBB, 0xCC
+]
+
+pub insertIsoPrimary_sample :
+    insertIsoPrimary jpegBytes ≡ some sampleIsoPrimaryInserted
+insertIsoPrimary_sample = refl
+
+-- Secondary ISO APP2 wrapper: body [1,2,3]; length 00 21 (2 + 28 + 3).
+abbrev pub sampleIsoSecondaryInserted : List ℕ
+sampleIsoSecondaryInserted = [
+    0xFF, 0xD8, 0xFF, 0xE2, 0x00, 0x21,
+    117, 114, 110, 58, 105, 115, 111, 58, 115, 116, 100, 58, 105, 115,
+    111, 58, 116, 115, 58, 50, 49, 52, 57, 54, 58, 45, 49, 0,
+    1, 2, 3,
+    0xAA, 0xBB, 0xCC
+]
+
+pub insertIsoSecondary_sample :
+    insertIsoSecondary jpegBytes [ 1, 2, 3 ] ≡ some sampleIsoSecondaryInserted
+insertIsoSecondary_sample = refl
+
+-- Primary XMP APP1 wrapper: marker FF E1, payload namespace + generated packet;
+-- byte-exact assembly equals SOI + jpegSeg(APP1, namespace ++ packet) + tail.
+abbrev pub sampleXmpPrimaryPayload : List ℕ
+sampleXmpPrimaryPayload = kXmpNamespace ++ xmpPrimaryPacket 1000
+
+pub insertXmpPrimary_sample :
+    insertXmpPrimary jpegBytes 1000 ≡
+      some (insertMarker jpegBytes 0xE1 sampleXmpPrimaryPayload)
+insertXmpPrimary_sample = refl

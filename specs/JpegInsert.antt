@@ -1,0 +1,110 @@
+-- JPEG marker insertion after SOI and APP1/APP2 wrappers.
+--
+-- Mirrors the C++ JPEG insertion helpers (tests/jpegdecoderhelper_test.cpp:130-165
+-- `makeJpegMarker` / `makeJpegWithPrefix`, tests/jpegr_test.cpp:351-384
+-- `insertApp13Payloads`) and the writer segments of `JpegR::appendGainMap`
+-- (lib/src/jpegr.cpp:1366-1378 APP1 XMP, :1392-1407 APP2 ISO primary,
+-- :1473-1493 APP2 MPF, :1504-1528 APP1 XMP + APP2 ISO secondary).
+--
+-- `insertMarker` is the pure byte assembly: original SOI (`FF D8`), then the
+-- new marker segment `jpegSeg marker payload` = `FF <marker> <BE16 2+len>
+-- <payload>`, then the original image bytes from offset 2 onward.  The total
+-- wrapper `insertMarkerAt` returns `none` when the input is not at least a
+-- 2-byte SOI header or the payload does not fit the 16-bit segment length
+-- field (`2 + len <= 65535`, i.e. `len <= 65533`).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, drop
+from std.Option use Option, none, some
+from Rattle.uhdr.specs.Meta use rd8
+from Rattle.uhdr.specs.Container use
+    kMarkerPrefix, kMarkerSoi, kMarkerApp1, kMarkerApp2,
+    jpegSeg, kXmpNamespace, kIsoNamespace
+from Rattle.uhdr.specs.Mpf use mpfBlockBe
+from Rattle.uhdr.specs.XmpWrite use xmpPrimaryPacket, xmpSecondaryPacketOf
+from Rattle.uhdr.types use GainMapMetaReal
+from RattleIeee.Float use Float
+from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2
+
+-- Maximum payload length whose 16-bit segment length field (2 + payload)
+-- fits: 2 + 65533 = 65535 = 0xFFFF.  Same guard as `makeJpegMarker`'s
+-- `EXPECT_LE(length, uint16_t max)` and `insertApp13Payloads`'s
+-- `segment_length > 0xffff -> {}`.
+abbrev pub kMaxInsertPayload : ℕ
+kMaxInsertPayload = 65533
+
+-- Pure insertion assembly: SI to marker segment, then tail bytes after SOI.
+abbrev pub insertMarker :
+    (bs : List ℕ) → (marker : ℕ) → (payload : List ℕ) → List ℕ
+insertMarker bs marker payload =
+    [ kMarkerPrefix , kMarkerSoi ] ++ jpegSeg marker payload ++ drop 2 bs
+
+-- Total insertion with guards: the input must begin with SOI (`FF D8`) and
+-- the payload length must fit the segment length field.  On success the
+-- result is `some (insertMarker bs marker payload)`; otherwise `none`.
+abbrev pub insertMarkerAt :
+    (bs : List ℕ) → (marker : ℕ) → (payload : List ℕ) → Option (List ℕ)
+insertMarkerAt bs marker payload =
+    cond (ltb (length bs) 2) none
+    (cond (not (eqb (rd8 bs 0) kMarkerPrefix)) none
+    (cond (not (eqb (rd8 bs 1) kMarkerSoi)) none
+    (cond (not (leb (length payload) kMaxInsertPayload)) none
+      (some (insertMarker bs marker payload)))))
+
+-- ── APP1 XMP / APP2 MPF / APP2 ISO wrappers ─────────────────────────────────────────────────
+
+-- Primary-image XMP APP1 payload: 29-byte namespace + GContainer packet
+-- (jpegr.cpp:1366-1378; `xmpApp1` in specs/Container.antt).
+abbrev pub xmpPrimaryPayload : ℕ → List ℕ
+xmpPrimaryPayload secondaryLen = kXmpNamespace ++ xmpPrimaryPacket secondaryLen
+
+abbrev pub insertXmpPrimary :
+    (bs : List ℕ) → (secondaryLen : ℕ) → Option (List ℕ)
+insertXmpPrimary bs secondaryLen =
+    insertMarkerAt bs kMarkerApp1 (xmpPrimaryPayload secondaryLen)
+
+-- Secondary gain-map XMP APP1 payload with the packet bytes supplied by
+-- `xmp_secondary_packet`'s `XmpSecondaryPacketOut` relation.
+abbrev pub xmpSecondaryPayload :
+    (m : GainMapMetaReal) → (minA maxA capMinA capMaxA : Float) → List ℕ
+xmpSecondaryPayload m minA maxA capMinA capMaxA =
+    kXmpNamespace ++ xmpSecondaryPacketOf m minA maxA capMinA capMaxA
+
+abbrev pub InsertXmpSecondaryOut :
+    (bs : List ℕ) → (m : GainMapMetaReal) → (result : Option (List ℕ)) → Type 0
+InsertXmpSecondaryOut bs m result =
+    (minA maxA capMinA capMaxA : Float)
+  × Near32 (elemLog2 m.min_content_boost.0) minA
+  × Near32 (elemLog2 m.max_content_boost.0) maxA
+  × Near32 (elemLog2 m.hdr_capacity_min) capMinA
+  × Near32 (elemLog2 m.hdr_capacity_max) capMaxA
+  × (result ≡ insertMarkerAt bs kMarkerApp1
+        (xmpSecondaryPayload m minA maxA capMinA capMaxA))
+
+-- MPF APP2 payload: the 86-byte big-endian MPF block (specs/Mpf.antt);
+-- marker is APP2 (0xE2), length field 2 + 86 = 0x0058 (jpegr.cpp:1473-1493).
+abbrev pub insertMpf :
+    (bs : List ℕ) → (primarySize secondarySize secondaryOff : ℕ) → Option (List ℕ)
+insertMpf bs primarySize secondarySize secondaryOff =
+    insertMarkerAt bs kMarkerApp2 (mpfBlockBe primarySize secondarySize secondaryOff)
+
+-- Primary-image ISO APP2 payload: 28-byte namespace + 4 zero bytes
+-- (jpegr.cpp:1392-1407; `isoPrimaryApp2` in specs/Container.antt).
+abbrev pub isoPrimaryPayload : List ℕ
+isoPrimaryPayload = kIsoNamespace ++ [ 0, 0, 0, 0 ]
+
+abbrev pub insertIsoPrimary : List ℕ → Option (List ℕ)
+insertIsoPrimary bs = insertMarkerAt bs kMarkerApp2 isoPrimaryPayload
+
+-- Gain-map-image ISO APP2 payload: 28-byte namespace + full fraction stream
+-- (jpegr.cpp:1517-1528; `isoGainmapApp2` in specs/Container.antt).
+abbrev pub isoSecondaryPayload : List ℕ → List ℕ
+isoSecondaryPayload body = kIsoNamespace ++ body
+
+abbrev pub insertIsoSecondary : List ℕ → List ℕ → Option (List ℕ)
+insertIsoSecondary bs body =
+    insertMarkerAt bs kMarkerApp2 (isoSecondaryPayload body)
