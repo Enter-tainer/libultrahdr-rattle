@@ -1,0 +1,153 @@
+-- Image-level RGBA8888 gain-map apply loop
+-- (libultrahdr jpegr.cpp:72-154 bilinear sampler, 1869-1989 applyGainMap;
+-- notes/gainmap-math.md §4.2.1 and §5.3).
+--
+-- Float-level relational view of the canonical scalar apply path:
+--   for y < height: for x < width:
+--     base_gamma = rgba8888f (little-endian dword at base[(y*width+x)*4])
+--     base_lin   = srgbInvOetf(base_gamma)                  (TransferF)
+--     gain       = bilinear sample of the 8-bit monochrome gain map at the
+--                  scaled coordinate (GainSample)
+--     rgb_hdr    = applyGain(base_lin, gain, meta, weight)   (GainFlow)
+--     rgb_out    = outputLinearPreF src dst rgb_hdr          (GainOut)
+--     word       = pack8888F (quantU8f out.r) ...           (PixWrF/GainOut)
+--     append the four little-endian bytes of word
+-- `sampleGainF` is pure (all bilinear operations are exact binary32
+-- arithmetic); base linearisation and applyGain carry their Float-level
+-- relational predicates (`SrgbInvOetfColorOut`, `ApplyGainPixelOut`).
+-- Gamut conversion is `outputLinearPreF src dst` (identity for (0,0); P3 ->
+-- BT.709 is obtained with src=1, dst=0, as in the apply-output branch).
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, bit_and
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from RattleIeee.Convert use of_int
+from RattleIntegers.Integer use pos
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
+from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
+from Rattle.uhdr.specs.Meta use rd8, natDiv32
+from Rattle.uhdr.specs.MpfParse use rd32Le
+from Rattle.uhdr.specs.PixelF use rgba8888f, normY8f
+from Rattle.uhdr.specs.GainSample use
+    kZeroF, kHalfF, kOneF,
+    bilinearCoordF, bilinearIndexF, bilinearNextIndexF, bilinearFracF,
+    bilinearChannelF
+from Rattle.uhdr.specs.TransferF use SrgbInvOetfColorOut
+from Rattle.uhdr.specs.GainFlow use ApplyGainPixelOut
+from Rattle.uhdr.specs.GainOut use outputLinearPreF
+from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F
+
+-- ---- Base RGBA8888 pixel at byte offset e as a Color ------------------------
+
+abbrev pub baseColorAtF : List ℕ → ℕ → Color32
+baseColorAtF bs e =
+    let p = rgba8888f (rd32Le bs e) in
+    record { r = p.0; g = p.1; b = p.2 }
+
+-- ---- Bilinear single-channel gain-map sample (jpegr.cpp:72-154) ------------
+
+-- scaleX = float(gm_w) / width, scaleY = float(gm_h) / height; max_x =
+-- float(gm_w - 1), max_y = float(gm_h - 1); coordinate, index, next index,
+-- fraction, then four normalised byte reads weighted by bilinearChannelF.
+abbrev pub sampleGainF :
+    (gm : List ℕ) → (width height gm_w gm_h x y : ℕ) → Float
+sampleGainF gm width height gm_w gm_h x y =
+    let sx = natDiv32 gm_w width in
+    let sy = natDiv32 gm_h height in
+    let maxXf = of_int binary32 (pos (gm_w - 1)) in
+    let maxYf = of_int binary32 (pos (gm_h - 1)) in
+    let xf = of_int binary32 (pos x) in
+    let yf = of_int binary32 (pos y) in
+    let mapX = bilinearCoordF xf sx maxXf in
+    let mapY = bilinearCoordF yf sy maxYf in
+    let x0 = bilinearIndexF mapX (gm_w - 1) in
+    let y0 = bilinearIndexF mapY (gm_h - 1) in
+    let x1 = bilinearNextIndexF x0 (gm_w - 1) in
+    let y1 = bilinearNextIndexF y0 (gm_h - 1) in
+    let fx = bilinearFracF mapX x0 in
+    let fy = bilinearFracF mapY y0 in
+    let s00 = normY8f (rd8 gm (x0 + y0 * gm_w)) in
+    let s10 = normY8f (rd8 gm (x1 + y0 * gm_w)) in
+    let s01 = normY8f (rd8 gm (x0 + y1 * gm_w)) in
+    let s11 = normY8f (rd8 gm (x1 + y1 * gm_w)) in
+    bilinearChannelF s00 s10 s01 s11 fx fy
+
+-- ---- One output pixel word --------------------------------------------------
+
+abbrev pub ApplyPixelWordOut :
+    (base gm : List ℕ) → (width height gm_w gm_h x y : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (word : ℕ) → Type 0
+ApplyPixelWordOut base gm width height gm_w gm_h x y meta src dst weight word =
+    (lin : Color32) × (g : Float) × (res : Color32) × (q : Color32)
+  × let bc = baseColorAtF base ((y * width + x) * 4) in
+    SrgbInvOetfColorOut bc.r bc.g bc.b lin.r lin.g lin.b
+  × (g ≡ sampleGainF gm width height gm_w gm_h x y)
+  × ApplyGainPixelOut lin g meta.gamma.0
+      meta.min_content_boost.0 meta.max_content_boost.0
+      meta.offset_sdr.0 meta.offset_hdr.0 weight
+      res.r res.g res.b
+  × (q.r ≡ (outputLinearPreF src dst res).r)
+  × (q.g ≡ (outputLinearPreF src dst res).g)
+  × (q.b ≡ (outputLinearPreF src dst res).b)
+  × (word ≡ pack8888F (quantU8f q.r) (quantU8f q.g) (quantU8f q.b))
+
+-- Little-endian u32 bytes: R=[7:0], G=[15:8], B=[23:16], A=[31:24].
+abbrev pub le32BytesF : ℕ → List ℕ
+le32BytesF w =
+    [ bit_and w 255
+    , bit_and (w / 2 ^ 8) 255
+    , bit_and (w / 2 ^ 16) 255
+    , bit_and (w / 2 ^ 24) 255
+    ]
+
+-- ---- Row append: x = x0 .. x0 + rem - 1 in increasing order ----------------
+
+abbrev pub ApplyRowOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y x rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (out : List ℕ) → Type 0
+ApplyRowOut base gm width height gm_w gm_h y x zero meta src dst weight out =
+    out ≡ []
+ApplyRowOut base gm width height gm_w gm_h y x (suc n) meta src dst weight out =
+    (word : ℕ) × (rest : List ℕ)
+  × (out ≡ le32BytesF word ++ rest)
+  × ApplyPixelWordOut base gm width height gm_w gm_h x y meta src dst weight word
+  × ApplyRowOut base gm width height gm_w gm_h y (x + 1) n meta src dst weight rest
+
+-- ---- Whole image: rows y = y0 .. y0 + rem - 1, row-major -------------------
+
+abbrev pub ApplyMapOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (out : List ℕ) → Type 0
+ApplyMapOut base gm width height gm_w gm_h y zero meta src dst weight out =
+    out ≡ []
+ApplyMapOut base gm width height gm_w gm_h y (suc n) meta src dst weight out =
+    (row : List ℕ) × (rest : List ℕ)
+  × (out ≡ row ++ rest)
+  × ApplyRowOut base gm width height gm_w gm_h y 0 width meta src dst weight row
+  × ApplyMapOut base gm width height gm_w gm_h (y + 1) n meta src dst weight rest
+
+-- ---- Append forms for the in-place Vec builders ----------------------------
+
+abbrev pub ApplyRowAppendOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y x rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (old new : List ℕ) → Type 0
+ApplyRowAppendOut base gm width height gm_w gm_h y x rem meta src dst weight old new =
+    (row : List ℕ)
+  × (new ≡ old ++ row)
+  × ApplyRowOut base gm width height gm_w gm_h y x rem meta src dst weight row
+
+abbrev pub ApplyMapAppendOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (old new : List ℕ) → Type 0
+ApplyMapAppendOut base gm width height gm_w gm_h y rem meta src dst weight old new =
+    (rows : List ℕ)
+  × (new ≡ old ++ rows)
+  × ApplyMapOut base gm width height gm_w gm_h y rem meta src dst weight rows
