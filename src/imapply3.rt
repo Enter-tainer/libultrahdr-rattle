@@ -1,0 +1,424 @@
+//! Multi-channel (RGB) gain-map apply loop with selectable output transfer
+//! (libultrahdr jpegr.cpp:72-154 bilinear sampler, 1869-1989 applyGainMap;
+//! gainmapmath.cpp:843-877 applyGain(Color); notes/gainmap-math.md §4.2.1,
+//! §5.3.2-5.3.3).
+//!
+//! Mirrors the C++ multi-channel path for an RGBA8888 base and an 8-bit
+//! 3-channel (RGB888) gain map: pixel `p`'s channel `c` is the byte
+//! `gainmap[p*3 + c]`.  Each map channel is bilinearly sampled with the same
+//! coordinate/index/fraction rules as the monochrome path (`GainMapBilinearSampler`
+//! with `channels == 3`), giving a gain `Color`.  The base pixel is linearised
+//! with sRGB inverse OETF, then `applyGain(Color gain, metadata, weight)`
+//! applies `applyGainChannel` independently per channel `c` with the per-channel
+//! metadata (`gamma[c]`, `min_content_boost[c]`, `max_content_boost[c]`,
+//! `offset_sdr[c]`, `offset_hdr[c]`).  Output branches follow the same
+//! `out_tf` selection as `src/imapply2.rt`:
+//!   * 0 (LINEAR): outputLinearPre, pack RGBA8888.
+//!   * 1 (sRGB):   outputLinearPre then srgbOetf, pack RGBA8888.
+//!   * 2 (HLG):    outputHlgPre, hlgInverseOotfApprox then hlgOetf,
+//!                 pack RGBA1010102.
+//!   * 3 (PQ):     outputPqPre, pqOetf, pack RGBA1010102.
+//!
+//! All reads are bounds-checked: the gain-map cover hypothesis is
+//! `gm_w * gm_h * 3 <= length gm.now` (three interleaved bytes per map pixel).
+//! Output is row-major little-endian words of length `width * height * 4`.
+
+use crate::color::Color;
+use crate::floats::{nat_div_f32, u32_to_f32};
+use crate::gainflow::apply_gain_color;
+use crate::gainsample::{
+    bilinear_channel, bilinear_color, bilinear_coord, bilinear_frac, bilinear_index,
+    bilinear_next_index,
+};
+use crate::gainout::{output_hlg_pre, output_linear_pre, output_pq_pre};
+use crate::misc::{byte_at, rd32_le};
+use crate::pixel::{norm_y8, rgba8888_color};
+use crate::pixwr::{clamp_f32, pack_rgba1010102, pack_rgba8888};
+use crate::transfer::{
+    hlg_inverse_ootf_approx, hlg_oetf_color, pq_oetf_color, srgb_inv_oetf_color,
+    srgb_oetf_color,
+};
+use crate::GainMapMetaReal;
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+ghost {
+    from Rattle.uhdr.specs.ApplyMulti use
+        sampleGainColorF, ApplyMultiPixelWordOut, ApplyMultiRowOut,
+        ApplyMultiMapOut, ApplyMultiRowAppendOut, ApplyMultiMapAppendOut
+};
+ghost { from Rattle.uhdr.specs.ImApply use baseColorAtF, le32BytesF };
+ghost { from Rattle.uhdr.specs.PixelF use normY8f };
+ghost { from Rattle.uhdr.specs.Meta use rd8 };
+ghost { from Rattle.uhdr.specs.PixWrF use quantU8f, quant1023f, pack8888F, pack1010102F };
+ghost { from Rattle.uhdr.specs.GainFlow use ApplyGainColorOut };
+ghost { from Rattle.uhdr.specs.ApplyFull use FullBranchOut };
+ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits };
+ghost { from RattleIeee.Arithmetic use add, mul };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from RattleSep.Proofs.Ieee.Class use IsFinite };
+
+// ---- Arbitrary-float binary32 helpers (no NaN precondition) ----------------
+
+/// Unpack a `MaybeNan<f32>` as an `f32` with canonical NaN (0x7fc00000).
+#[total]
+fn canon_bits(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forget_nan_bits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// `mul binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn mul_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm * ym)
+}
+
+/// `add binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn add_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm + ym)
+}
+
+/// Total `quantU8f`: `(x * 255.0f + 0.5f)` clipped to [0,255] then cast to u8.
+#[total]
+fn quant_u8_total(x: f32) -> u8
+    ensures { result ≡ quantU8f x }
+{
+    let scaled = mul_f32(x, 255.0);
+    let biased = add_f32(scaled, 0.5);
+    let clipped = clamp_f32(biased, 0.0, 255.0);
+    let r: u8 = FloatCast::cast(clipped);
+    r
+}
+
+/// Total `quant1023f`: `(x * 1023.0f + 0.5f)` clipped to [0,1023] then cast to u16.
+#[total]
+fn quant_u16_total(x: f32) -> u16
+    ensures { result ≡ quant1023f x }
+{
+    let scaled = mul_f32(x, 1023.0);
+    let biased = add_f32(scaled, 0.5);
+    let clipped = clamp_f32(biased, 0.0, 1023.0);
+    let r: u16 = FloatCast::cast(clipped);
+    r
+}
+
+/// `putRgba8888Pixel` packing on arbitrary channels; equals `outputRgba8888F`.
+#[total]
+fn write_rgba8888_total(r: f32, g: f32, b: f32) -> u32
+    ensures { result ≡ pack8888F (quantU8f r) (quantU8f g) (quantU8f b) }
+{
+    pack_rgba8888(quant_u8_total(r), quant_u8_total(g), quant_u8_total(b))
+}
+
+/// `colorToRgba1010102` packing on arbitrary channels.
+#[total]
+fn write_rgba1010102_total(r: f32, g: f32, b: f32) -> u32
+    ensures { result ≡ pack1010102F (quant1023f r) (quant1023f g) (quant1023f b) }
+{
+    pack_rgba1010102(quant_u16_total(r), quant_u16_total(g), quant_u16_total(b))
+}
+
+// ---- Little-endian word append ---------------------------------------------
+
+/// Append the four little-endian bytes of a u32 word.
+#[total]
+fn push_le32(out: &mut Vec<u8>, w: u32)
+    ensures { out.new ≡ out.old ++ le32BytesF w }
+{
+    out.push((w & 0xFF) as u8);
+    out.push(((w >> 8) & 0xFF) as u8);
+    out.push(((w >> 16) & 0xFF) as u8);
+    out.push(((w >> 24) & 0xFF) as u8);
+}
+
+// ---- Per-pixel helpers -----------------------------------------------------
+
+/// RGBA8888 base pixel at byte offset `off` -> normalized gamma Color.
+#[total]
+fn base_color_at(base: &[u8], off: usize) -> Color
+    requires { off + 4 ≤ length base.now }
+    ensures {
+        result.r ≡ (baseColorAtF base.now off).r
+      × result.g ≡ (baseColorAtF base.now off).g
+      × result.b ≡ (baseColorAtF base.now off).b
+    }
+{
+    rgba8888_color(rd32_le(base, off))
+}
+
+/// One 3-channel map pixel at map index `p`: bytes `p*3 + 0/1/2`, each /255.
+#[total]
+fn gain_pixel_color(gm: &[u8], p: usize) -> Color
+    requires { p * 3 + 3 ≤ length gm.now }
+    ensures {
+        result.r ≡ normY8f (rd8 gm.now (p * 3))
+      × result.g ≡ normY8f (rd8 gm.now (p * 3 + 1))
+      × result.b ≡ normY8f (rd8 gm.now (p * 3 + 2))
+    }
+{
+    Color {
+        r: norm_y8(byte_at(gm, p * 3)),
+        g: norm_y8(byte_at(gm, p * 3 + 1)),
+        b: norm_y8(byte_at(gm, p * 3 + 2)),
+    }
+}
+
+/// Bilinear 3-channel 8-bit gain-map sample at output pixel (x,y)
+/// (`GainMapBilinearSampler::Row::sample` for channels == 3; interleaved RGB
+/// map bytes at `pixel * 3 + c`).
+#[total]
+fn sample_gain_color(
+    gm: &[u8], width: usize, height: usize, gm_w: usize, gm_h: usize,
+    x: usize, y: usize,
+) -> Color
+    requires { 0 < width }
+    requires { 0 < height }
+    requires gm_w_pos { 0 < gm_w }
+    requires gm_h_pos { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { x < width }
+    requires { y < height }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 < 18446744073709551616 }
+    requires gm3_cover { gm_w * gm_h * 3 ≤ length gm.now }
+    ensures {
+        result.r ≡ (sampleGainColorF gm.now width height gm_w gm_h x y).r
+      × result.g ≡ (sampleGainColorF gm.now width height gm_w gm_h x y).g
+      × result.b ≡ (sampleGainColorF gm.now width height gm_w gm_h x y).b
+    }
+{
+    let sx = nat_div_f32(gm_w as u32, width as u32);
+    let sy = nat_div_f32(gm_h as u32, height as u32);
+    let max_xf = u32_to_f32((gm_w - 1) as u32);
+    let max_yf = u32_to_f32((gm_h - 1) as u32);
+    let xf = u32_to_f32(x as u32);
+    let yf = u32_to_f32(y as u32);
+    let map_x = bilinear_coord(xf, sx, max_xf);
+    let map_y = bilinear_coord(yf, sy, max_yf);
+    let x0 = bilinear_index(map_x, gm_w - 1);
+    let y0 = bilinear_index(map_y, gm_h - 1);
+    let x1 = bilinear_next_index(x0, gm_w - 1);
+    let y1 = bilinear_next_index(y0, gm_h - 1);
+    let fx = bilinear_frac(map_x, x0 as u32);
+    let fy = bilinear_frac(map_y, y0 as u32);
+    let c00 = gain_pixel_color(gm, x0 + y0 * gm_w);
+    let c10 = gain_pixel_color(gm, x1 + y0 * gm_w);
+    let c01 = gain_pixel_color(gm, x0 + y1 * gm_w);
+    let c11 = gain_pixel_color(gm, x1 + y1 * gm_w);
+    bilinear_color(c00, c10, c01, c11, fx, fy)
+}
+
+/// One output pixel: base read, sRGB inverse OETF, 3-channel bilinear gain
+/// sample, per-channel `applyGain` (metadata channel i), then the output
+/// transfer branch selected by `out_tf` (0 linear / 1 sRGB / 2 HLG / 3 PQ).
+#[total]
+fn apply_pixel(
+    base: &[u8], gm: &[u8],
+    width: usize, height: usize, gm_w: usize, gm_h: usize,
+    x: usize, y: usize,
+    meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
+    out_tf: u32,
+) -> u32
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { x < width }
+    requires { y < height }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 ≤ length gm.now }
+    requires { (y * width + x) * 4 + 4 ≤ length base.now }
+    requires { src_cg < 3 }
+    requires { dst_cg < 3 }
+    requires tf_valid { out_tf < 4 }
+    ensures {
+        ApplyMultiPixelWordOut base.now gm.now width height gm_w gm_h x y
+            meta.now src_cg dst_cg weight out_tf result
+    }
+{
+    let off = (y * width + x) * 4;
+    let base_gamma = base_color_at(base, off);
+    let lin = srgb_inv_oetf_color(base_gamma);
+    let gc = sample_gain_color(gm, width, height, gm_w, gm_h, x, y);
+    let res = apply_gain_color(lin, gc, meta, weight);
+    if out_tf == 0 {
+        let q = output_linear_pre(res, src_cg, dst_cg);
+        write_rgba8888_total(q.r, q.g, q.b)
+    } else if out_tf == 1 {
+        let q = output_linear_pre(res, src_cg, dst_cg);
+        let o = srgb_oetf_color(q);
+        write_rgba8888_total(o.r, o.g, o.b)
+    } else if out_tf == 2 {
+        let q = output_hlg_pre(res, src_cg, dst_cg);
+        let l = hlg_inverse_ootf_approx(q);
+        let o = hlg_oetf_color(l);
+        write_rgba1010102_total(o.r, o.g, o.b)
+    } else {
+        let q = output_pq_pre(res, src_cg, dst_cg);
+        let o = pq_oetf_color(q);
+        write_rgba1010102_total(o.r, o.g, o.b)
+    }
+}
+
+// ---- Row builder: x = x0 .. x0 + rem - 1 -----------------------------------
+
+/// Append `rem` output pixels of row `y` starting at column `x`.
+#[total]
+fn apply_row(
+    rem: usize, x: usize, y: usize,
+    base: &[u8], gm: &[u8],
+    width: usize, height: usize, gm_w: usize, gm_h: usize,
+    meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
+    out_tf: u32, out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { x + rem ≡ width }
+    requires { y < height }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 ≤ length gm.now }
+    requires { (y * width + x) * 4 + rem * 4 ≤ length base.now }
+    requires { src_cg < 3 }
+    requires { dst_cg < 3 }
+    requires { out_tf < 4 }
+    ensures {
+        ApplyMultiRowAppendOut base.now gm.now width height gm_w gm_h y x rem
+            meta.now src_cg dst_cg weight out_tf out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem * 4 }
+{
+    if rem == 0 {
+        ()
+    } else {
+        let word = apply_pixel(
+            base, gm, width, height, gm_w, gm_h, x, y,
+            meta, src_cg, dst_cg, weight, out_tf,
+        );
+        push_le32(out, word);
+        apply_row(
+            rem - 1, x + 1, y, base, gm, width, height, gm_w, gm_h,
+            meta, src_cg, dst_cg, weight, out_tf, out,
+        );
+    }
+}
+
+// ---- Whole image: y = y0 .. y0 + rem - 1 -----------------------------------
+
+/// Append `rem` full rows starting at row `y`, row-major.
+#[total]
+fn apply_rows(
+    rem: usize, y: usize,
+    base: &[u8], gm: &[u8],
+    width: usize, height: usize, gm_w: usize, gm_h: usize,
+    meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
+    out_tf: u32, out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { y + rem ≡ height }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 ≤ length gm.now }
+    requires { width * height * 4 ≤ length base.now }
+    requires { src_cg < 3 }
+    requires { dst_cg < 3 }
+    requires { out_tf < 4 }
+    ensures {
+        ApplyMultiMapAppendOut base.now gm.now width height gm_w gm_h y rem
+            meta.now src_cg dst_cg weight out_tf out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem * width * 4 }
+{
+    if rem == 0 {
+        ()
+    } else {
+        apply_row(
+            width, 0, y, base, gm, width, height, gm_w, gm_h,
+            meta, src_cg, dst_cg, weight, out_tf, out,
+        );
+        apply_rows(
+            rem - 1, y + 1, base, gm, width, height, gm_w, gm_h,
+            meta, src_cg, dst_cg, weight, out_tf, out,
+        );
+    }
+}
+
+// ---- Whole image -----------------------------------------------------------
+
+/// Apply a 3-channel (RGB888 interleaved) 8-bit gain map to an RGBA8888 base
+/// image, writing a 4-byte-per-pixel output encoded with the transfer selected
+/// by `out_tf` (0 linear, 1 sRGB, 2 HLG, 3 PQ).  `src_cg -> dst_cg` selects
+/// the output gamut conversion (0/1/2 = BT.709 / Display P3 / BT.2100).
+/// Output bytes are row-major little-endian words, length `width*height*4`.
+#[total]
+pub fn apply_gainmap_rgba_multi(
+    base: &[u8], gainmap: &[u8],
+    width: usize, height: usize, gm_w: usize, gm_h: usize,
+    meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
+    out_tf: u32,
+) -> Vec<u8>
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { width * height * 4 < 18446744073709551616 }
+    requires { width * height * 4 ≤ length base.now }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 ≤ length gainmap.now }
+    requires { src_cg < 3 }
+    requires { dst_cg < 3 }
+    requires { out_tf < 4 }
+    ensures {
+        ApplyMultiMapOut base.now gainmap.now width height gm_w gm_h 0 height
+            meta.now src_cg dst_cg weight out_tf result
+    }
+    ensures { length result ≡ width * height * 4 }
+{
+    let mut out = Vec::new();
+    apply_rows(
+        height, 0, base, gainmap, width, height, gm_w, gm_h,
+        meta, src_cg, dst_cg, weight, out_tf, &mut out,
+    );
+    out
+}
