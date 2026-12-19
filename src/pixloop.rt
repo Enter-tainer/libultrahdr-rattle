@@ -99,11 +99,11 @@ fn rgba8888_at(bytes: &[u8], e: usize) -> Color
     rgba8888_color(rd32_le(bytes, e))
 }
 
-/// Plain-arithmetic channel update for rgba8888: the accumulator stays non-NaN
-/// and each normalised sample channel is finite, so `acc + px` is a binary32
-/// add with no NaN intermediate (exactly `add binary32 acc.c px.c`).
+/// Plain-arithmetic channel update for all box samplers: the accumulator stays
+/// non-NaN and each normalised sample channel is finite, so `acc + px` is a
+/// binary32 add with no NaN intermediate (exactly `add binary32 acc.c px.c`).
 #[total]
-fn add_color_rgba(acc: Color, px: Color) -> Color
+fn add_color_fast(acc: Color, px: Color) -> Color
     requires nn_acc_r { NotNan acc.r }
     requires nn_acc_g { NotNan acc.g }
     requires nn_acc_b { NotNan acc.b }
@@ -128,6 +128,7 @@ fn rgba1010102_at(bytes: &[u8], e: usize) -> Color
         result.r ≡ (rgba1010102PixAt bytes.now e).0
       × result.g ≡ (rgba1010102PixAt bytes.now e).1
       × result.b ≡ (rgba1010102PixAt bytes.now e).2
+      × IsFinite result.r × IsFinite result.g × IsFinite result.b
     }
 {
     rgba1010102_color(rd32_le(bytes, e))
@@ -143,6 +144,7 @@ fn yuv444_at(ys: &[u8], us: &[u8], vs: &[u8], ey: usize, eu: usize, ev: usize) -
         result.r ≡ (yuv8PixAt ys.now us.now vs.now ey eu ev).0
       × result.g ≡ (yuv8PixAt ys.now us.now vs.now ey eu ev).1
       × result.b ≡ (yuv8PixAt ys.now us.now vs.now ey eu ev).2
+      × IsFinite result.r × IsFinite result.g × IsFinite result.b
     }
 {
     yuv8_color(byte_at(ys, ey), byte_at(us, eu), byte_at(vs, ev))
@@ -168,7 +170,7 @@ fn rgba8888_row(rem: usize, bytes: &[u8], e: usize, acc: Color) -> Color
         return acc;
     }
     let px = rgba8888_at(bytes, e);
-    rgba8888_row(rem - 1, bytes, e + 4, add_color_rgba(acc, px))
+    rgba8888_row(rem - 1, bytes, e + 4, add_color_fast(acc, px))
 }
 
 /// Accumulate `rem` block rows: row `j` starts at byte offset `r_row + j*row_bytes`
@@ -242,17 +244,21 @@ pub fn sample_rgba8888(
 #[total]
 fn rgba1010102_row(rem: usize, bytes: &[u8], e: usize, acc: Color) -> Color
     requires { e + rem * 4 ≤ length bytes.now }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (rgba1010102RowF bytes.now e rem acc.r acc.g acc.b).0
       × result.g ≡ (rgba1010102RowF bytes.now e rem acc.r acc.g acc.b).1
       × result.b ≡ (rgba1010102RowF bytes.now e rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     if rem == 0 {
         return acc;
     }
     let px = rgba1010102_at(bytes, e);
-    rgba1010102_row(rem - 1, bytes, e + 4, add_color(acc, px))
+    rgba1010102_row(rem - 1, bytes, e + 4, add_color_fast(acc, px))
 }
 
 /// Accumulate `rem` block rows of 1010102 pixels.
@@ -270,10 +276,14 @@ fn rgba1010102_rows(
     requires { col_off + s * 4 ≤ row_bytes }
     requires { r_row + rem * row_bytes ≤ length bytes.now }
     requires { 0 < rem }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (rgba1010102RowsF bytes.now s row_bytes (r_row + col_off) rem acc.r acc.g acc.b).0
       × result.g ≡ (rgba1010102RowsF bytes.now s row_bytes (r_row + col_off) rem acc.r acc.g acc.b).1
       × result.b ≡ (rgba1010102RowsF bytes.now s row_bytes (r_row + col_off) rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     let row = rgba1010102_row(s, bytes, r_row + col_off, acc);
@@ -331,17 +341,21 @@ fn yuv444_row(
     requires { ey + rem ≤ length ys.now }
     requires { eu + rem ≤ length us.now }
     requires { ev + rem ≤ length vs.now }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (yuv444RowF ys.now us.now vs.now ey eu ev rem acc.r acc.g acc.b).0
       × result.g ≡ (yuv444RowF ys.now us.now vs.now ey eu ev rem acc.r acc.g acc.b).1
       × result.b ≡ (yuv444RowF ys.now us.now vs.now ey eu ev rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     if rem == 0 {
         return acc;
     }
     let px = yuv444_at(ys, us, vs, ey, eu, ev);
-    yuv444_row(rem - 1, ys, us, vs, ey + 1, eu + 1, ev + 1, add_color(acc, px))
+    yuv444_row(rem - 1, ys, us, vs, ey + 1, eu + 1, ev + 1, add_color_fast(acc, px))
 }
 
 /// Accumulate `rem` block rows across the three 4:4:4 planes.
@@ -370,10 +384,14 @@ fn yuv444_rows(
     requires { ru + rem * cs ≤ length us.now }
     requires { rv + rem * rs ≤ length vs.now }
     requires { 0 < rem }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (yuv444RowsF ys.now us.now vs.now s ls cs rs (ry + cy) (ru + cu) (rv + cv) rem acc.r acc.g acc.b).0
       × result.g ≡ (yuv444RowsF ys.now us.now vs.now s ls cs rs (ry + cy) (ru + cu) (rv + cv) rem acc.r acc.g acc.b).1
       × result.b ≡ (yuv444RowsF ys.now us.now vs.now s ls cs rs (ry + cy) (ru + cu) (rv + cv) rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     let row = yuv444_row(s, ys, us, vs, ry + cy, ru + cu, rv + cv, acc);
@@ -452,10 +470,14 @@ fn yuv422_row(
     requires { x + rem + y * ls ≤ length ys.now }
     requires { (x + rem + 1) / 2 + y * cs ≤ length us.now }
     requires { (x + rem + 1) / 2 + y * rs ≤ length vs.now }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (yuv422RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).0
       × result.g ≡ (yuv422RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).1
       × result.b ≡ (yuv422RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     if rem == 0 {
@@ -465,7 +487,7 @@ fn yuv422_row(
     let eu = x / 2 + y * cs;
     let ev = x / 2 + y * rs;
     let px = yuv444_at(ys, us, vs, ey, eu, ev);
-    yuv422_row(rem - 1, ys, us, vs, ls, cs, rs, x + 1, y, add_color(acc, px))
+    yuv422_row(rem - 1, ys, us, vs, ls, cs, rs, x + 1, y, add_color_fast(acc, px))
 }
 
 /// Accumulate `rem` block rows of 4:2:2 pixels starting at (x0, y0).
@@ -489,10 +511,14 @@ fn yuv422_rows(
     requires { (x0 + s + 1) / 2 + (y0 + rem) * rs ≤ length vs.now }
     requires { 0 < ls }
     requires { 0 < rem }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (yuv422RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).0
       × result.g ≡ (yuv422RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).1
       × result.b ≡ (yuv422RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     let row = yuv422_row(s, ys, us, vs, ls, cs, rs, x0, y0, acc);
@@ -562,10 +588,14 @@ fn yuv420_row(
     requires { x + rem + y * ls ≤ length ys.now }
     requires { (x + rem + 1) / 2 + (y / 2) * cs ≤ length us.now }
     requires { (x + rem + 1) / 2 + (y / 2) * rs ≤ length vs.now }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (yuv420RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).0
       × result.g ≡ (yuv420RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).1
       × result.b ≡ (yuv420RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     if rem == 0 {
@@ -575,7 +605,7 @@ fn yuv420_row(
     let eu = x / 2 + (y / 2) * cs;
     let ev = x / 2 + (y / 2) * rs;
     let px = yuv444_at(ys, us, vs, ey, eu, ev);
-    yuv420_row(rem - 1, ys, us, vs, ls, cs, rs, x + 1, y, add_color(acc, px))
+    yuv420_row(rem - 1, ys, us, vs, ls, cs, rs, x + 1, y, add_color_fast(acc, px))
 }
 
 /// Accumulate `rem` block rows of 4:2:0 pixels starting at (x0, y0).
@@ -599,10 +629,14 @@ fn yuv420_rows(
     requires { (x0 + s + 1) / 2 + ((y0 + rem) / 2) * rs ≤ length vs.now }
     requires { 0 < ls }
     requires { 0 < rem }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (yuv420RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).0
       × result.g ≡ (yuv420RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).1
       × result.b ≡ (yuv420RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     let row = yuv420_row(s, ys, us, vs, ls, cs, rs, x0, y0, acc);
@@ -673,6 +707,7 @@ fn yuv444_10_at(
         result.r ≡ (yuv10PixAt full ys.now us.now vs.now ey eu ev).0
       × result.g ≡ (yuv10PixAt full ys.now us.now vs.now ey eu ev).1
       × result.b ≡ (yuv10PixAt full ys.now us.now vs.now ey eu ev).2
+      × IsFinite result.r × IsFinite result.g × IsFinite result.b
     }
 {
     yuv10_color(full, rd16_le(ys, ey * 2), rd16_le(us, eu * 2), rd16_le(vs, ev * 2))
@@ -694,17 +729,21 @@ fn yuv444_10_row(
     requires { ey * 2 + rem * 2 ≤ length ys.now }
     requires { eu * 2 + rem * 2 ≤ length us.now }
     requires { ev * 2 + rem * 2 ≤ length vs.now }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (yuv444Row10F full ys.now us.now vs.now ey eu ev rem acc.r acc.g acc.b).0
       × result.g ≡ (yuv444Row10F full ys.now us.now vs.now ey eu ev rem acc.r acc.g acc.b).1
       × result.b ≡ (yuv444Row10F full ys.now us.now vs.now ey eu ev rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     if rem == 0 {
         return acc;
     }
     let px = yuv444_10_at(full, ys, us, vs, ey, eu, ev);
-    yuv444_10_row(rem - 1, full, ys, us, vs, ey + 1, eu + 1, ev + 1, add_color(acc, px))
+    yuv444_10_row(rem - 1, full, ys, us, vs, ey + 1, eu + 1, ev + 1, add_color_fast(acc, px))
 }
 
 /// Accumulate `rem` block rows across the three 10-bit 4:4:4 planes; strides
@@ -735,10 +774,14 @@ fn yuv444_10_rows(
     requires { ru * 2 + rem * cs * 2 ≤ length us.now }
     requires { rv * 2 + rem * rs * 2 ≤ length vs.now }
     requires { 0 < rem }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (yuv444Rows10F full ys.now us.now vs.now s ls cs rs (ry + cy) (ru + cu) (rv + cv) rem acc.r acc.g acc.b).0
       × result.g ≡ (yuv444Rows10F full ys.now us.now vs.now s ls cs rs (ry + cy) (ru + cu) (rv + cv) rem acc.r acc.g acc.b).1
       × result.b ≡ (yuv444Rows10F full ys.now us.now vs.now s ls cs rs (ry + cy) (ru + cu) (rv + cv) rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     let row = yuv444_10_row(s, full, ys, us, vs, ry + cy, ru + cu, rv + cv, acc);
@@ -807,6 +850,7 @@ pub fn sample_yuv444_10(
 /// Read one P010 pixel at global (x,y): luma[ y*ls + x ] >> 6 and interleaved
 /// chroma pair when available >= 2, else neutral 512 (gainmapmath.cpp:438-472).
 #[total]
+#[inline(always)]
 fn p010_at(
     full: bool,
     ys: &[u8],
@@ -823,6 +867,7 @@ fn p010_at(
         result.r ≡ (p010PixAt full avail ys.now ch.now x y ls cs).0
       × result.g ≡ (p010PixAt full avail ys.now ch.now x y ls cs).1
       × result.b ≡ (p010PixAt full avail ys.now ch.now x y ls cs).2
+      × IsFinite result.r × IsFinite result.g × IsFinite result.b
     }
 {
     let y_raw = p010_raw(rd16_le(ys, (x + y * ls) * 2));
@@ -857,17 +902,21 @@ fn p010_row(
 ) -> Color
     requires { x + rem + y * ls ≤ length ys.now / 2 }
     requires { (y / 2) * cs + avail + 1 ≤ length ch.now / 2 }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (p010RowF full avail ys.now ch.now ls cs x y rem acc.r acc.g acc.b).0
       × result.g ≡ (p010RowF full avail ys.now ch.now ls cs x y rem acc.r acc.g acc.b).1
       × result.b ≡ (p010RowF full avail ys.now ch.now ls cs x y rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     if rem == 0 {
         return acc;
     }
     let px = p010_at(full, ys, ch, x, y, ls, cs, avail);
-    p010_row(rem - 1, full, ys, ch, ls, cs, avail, x + 1, y, add_color(acc, px))
+    p010_row(rem - 1, full, ys, ch, ls, cs, avail, x + 1, y, add_color_fast(acc, px))
 }
 
 /// Accumulate `rem` P010 block rows starting at (x0, y0).
@@ -890,10 +939,14 @@ fn p010_rows(
     requires { (x0 + s + 1) / 2 + ((y0 + rem) / 2) * cs + avail + 1 ≤ length ch.now / 2 }
     requires { 0 < ls }
     requires { 0 < rem }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (p010RowsF full avail ys.now ch.now s ls cs x0 y0 rem acc.r acc.g acc.b).0
       × result.g ≡ (p010RowsF full avail ys.now ch.now s ls cs x0 y0 rem acc.r acc.g acc.b).1
       × result.b ≡ (p010RowsF full avail ys.now ch.now s ls cs x0 y0 rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     let row = p010_row(s, full, ys, ch, ls, cs, avail, x0, y0, acc);
