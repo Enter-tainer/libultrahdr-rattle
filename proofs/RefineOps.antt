@@ -59,7 +59,7 @@ from reals.Rational.RatLaws use nat_reflects
 from RattleFloats.Proofs.Sizes use rat-abs
 from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, alike, ring as ringℚ
 from RattleFloats.Solve.Real use atom as atomℝ, follows as followsℝ, lin as linℝ, ◌&◌ as ◌&ℝ◌, ◌✕◌ as ◌✕ℝ◌
-from Rattle.uhdr.specs.PixelF use normY8f, normC8f, normY10Full, ten01f, rgba1010102f, k255F, k128F, k1023F, k64F, k876F, k896F, k512F
+from Rattle.uhdr.specs.PixelF use normY8f, normC8f, normY10Full, normY10Limit, normC10Full, normC10Limit, ten01f, rgba1010102f, k255F, k128F, k1023F, k64F, k876F, k896F, k512F, kHalfF
 from Rattle.uhdr.specs.ColorF use
     kSrgbRF, kSrgbGF, kSrgbBF, kSrgbCbF, kSrgbCrF,
     srgbLuminanceF, srgbRgbToYuvF, rowF, Mat3F, matApplyF
@@ -2210,3 +2210,289 @@ srgbRgbToYuv_v_error c crf cgf cbf hx hy hz =
     let seq = srgbYuv_V_spec_eq c in
     subst (λ z. abs (real ((srgbRgbToYuvF c).b) -ℝ z) ≤ℝ rat {R = ℝ} yuvErrQ)
       (sym seq) h1
+
+-- ---- Finiteness of 10-bit normalisers on uint16 raw samples ---------------
+-- Byte-slice samplers read little-endian uint16 values (raw < 2^16), so the
+-- 10-bit normalisers are finite on the full 16-bit range, not only <= 1023.
+
+pub val_k64F : val k64F ≡ nat 64
+unfolding val computes
+val_k64F = refl
+
+pub val_k876F : val k876F ≡ nat 876
+unfolding val computes
+val_k876F = refl
+
+pub val_k896F : val k896F ≡ nat 896
+unfolding val computes
+val_k896F = refl
+
+pub val_kHalfF : val kHalfF ≡ bit 1
+unfolding val bit computes
+val_kHalfF = refl
+
+pub small_int_fl24 : (z : ℤ) → ◌<ℕ◌ (magnitude z) (2 ^ 24) → fl binary32 (int z) ≡ int z
+small_int_fl24 (pos n) small = fl-nat binary32 n (omega only small)
+small_int_fl24 (negsuc n) small =
+    fl-neg binary32 (nat (suc n)) ∙ ap qneg (fl-nat binary32 (suc n) (omega only small))
+
+pub fl_diff64 : (y : ℕ) → ◌≤ℕ◌ y 65535 →
+    fl binary32 (nat y -ℚ nat 64) ≡ nat y -ℚ nat 64
+fl_diff64 y h = elim (≤_dec (nat 64) (nat y)) [
+  inl hle ↦
+    let hnat : ◌≤ℕ◌ 64 y = nat_reflects 64 y hle in
+    let eq : nat y -ℚ nat 64 ≡ nat (y - 64) = sym (sub-// y 64 1 hnat) in
+    let hfl : fl binary32 (nat (y - 64)) ≡ nat (y - 64) =
+        fl-nat binary32 (y - 64) (omega only (h, hnat)) in
+    subst (λ z. fl binary32 z ≡ z) (sym eq) hfl
+  | inr hlt ↦
+    let hle64 : nat y ≤ nat 64 = qle_of_lt (nat y) (nat 64) hlt in
+    let hnat : ◌≤ℕ◌ y 64 = nat_reflects y 64 hle64 in
+    let m : ℕ = 64 - y in
+    let meq : nat 64 -ℚ nat y ≡ nat m = sym (sub-// 64 y 1 hnat) in
+    let ring1 : qneg (nat 64 -ℚ nat y) ≡ nat y -ℚ nat 64 =
+        ringℚ (reify atom) unfold alike in tt in
+    let eq : qneg (nat m) ≡ nat y -ℚ nat 64 =
+        sym (ap qneg meq) ∙ ring1 in
+    let hflm : fl binary32 (nat m) ≡ nat m =
+        fl-nat binary32 m (omega only (h, hnat)) in
+    let hfl : fl binary32 (qneg (nat m)) ≡ qneg (nat m) =
+        fl-neg binary32 (nat m) ∙ ap qneg hflm in
+    subst (λ z. fl binary32 z ≡ z) eq hfl
+]
+
+pub nat_sub_abs65535 : (a b : ℕ) → ◌≤ℕ◌ a 65535 → ◌≤ℕ◌ b 65535 →
+    qabs (nat a -ℚ nat b) ≤ nat 65535
+nat_sub_abs65535 a b ha hb =
+    let upper : nat a -ℚ nat b ≤ nat 65535 =
+        lin (nat_mono a 65535 ha & //_nonneg b 1) (reify atom) unfold follows in tt in
+    let lower : qneg (nat a -ℚ nat b) ≤ nat 65535 =
+        lin (nat_mono b 65535 hb & //_nonneg a 1) (reify atom) unfold follows in tt in
+    abs-≤ ℚ_algebra (nat a -ℚ nat b) (nat 65535) upper lower
+
+pub nat_sub_range65535 : (a b : ℕ) → ◌≤ℕ◌ a 65535 → ◌≤ℕ◌ b 65535 →
+    InRange binary32 (nat a -ℚ nat b)
+nat_sub_range65535 a b ha hb =
+    let habs = nat_sub_abs65535 a b ha hb in
+    let h33 : qabs (nat a -ℚ nat b) ≤ nat (2 ^ 33) =
+        QL.≤_trans _ (nat 65535) (nat (2 ^ 33)) habs (nat_mono 65535 (2 ^ 33) omega) in
+    in_range_rat33 (nat a -ℚ nat b) h33
+
+pub fl_abs_le65535 : (q : ℚ) → qabs q ≤ nat 65535 → qabs (fl binary32 q) ≤ nat 65535
+fl_abs_le65535 q h =
+    let mono : fl binary32 (qabs q) ≤ fl binary32 (nat 65535) =
+        fl_mono binary32 (qabs q) (nat 65535) h in
+    let fnat : fl binary32 (nat 65535) ≡ nat 65535 = fl-nat binary32 65535 omega in
+    let step : fl binary32 (qabs q) ≤ nat 65535 =
+        subst (λ z. fl binary32 (qabs q) ≤ z) fnat mono in
+    subst (λ z. z ≤ nat 65535) (sym (abs-fl binary32 q)) step
+
+pub qdiv_num_abs_le65535 : (num : ℚ) (d : ℕ) → qabs num ≤ nat 65535 → ◌<ℕ◌ 0 d →
+    qabs (num / nat d) ≤ nat 65535
+unfolding ◌*ℚ◌ ◌//◌
+qdiv_num_abs_le65535 num d hnum hd =
+    let posd : ℚ𝟘 < nat d = //_pos d 1 hd omega in
+    let hdiv : qabs (num / nat d) ≡ qabs num / nat d = qdiv_abs num (nat d) posd in
+    let hmul : qabs num / nat d ≡ qabs num *ℚ qinv (nat d) =
+        ringℚ (reify atom) unfold alike in tt in
+    let inv_nn : ℚ𝟘 ≤ qinv (nat d) = qle_of_lt ℚ𝟘 _ (inv-pos (nat d) posd) in
+    let bge1 : ℚ𝟙 ≤ nat d = nat_mono 1 d hd in
+    let inv_le1 : qinv (nat d) ≤ ℚ𝟙 = qinv_le_one (nat d) bge1 in
+    let num_nn : ℚ𝟘 ≤ qabs num = abs_nonneg ℚ_algebra num in
+    let prod_le : qabs num *ℚ qinv (nat d) ≤ nat 65535 *ℚ ℚ𝟙 =
+        mul_mono₂ ℚ_algebra (qabs num) (nat 65535) (qinv (nat d)) ℚ𝟙
+          num_nn inv_nn hnum inv_le1 in
+    let rhs_eq : nat 65535 *ℚ ℚ𝟙 ≡ nat 65535 = QL.mul-one (nat 65535) in
+    let le65535_0 : qabs (num / nat d) ≤ nat 65535 *ℚ ℚ𝟙 =
+        subst (λ z. z ≤ nat 65535 *ℚ ℚ𝟙) (sym (hdiv ∙ hmul)) prod_le in
+    QL.≤_trans (qabs (num / nat d)) (nat 65535 *ℚ ℚ𝟙) (nat 65535)
+      le65535_0 (Lin.≤_of_≡ ℚ_algebra (nat 65535 *ℚ ℚ𝟙) (nat 65535) rhs_eq)
+
+pub qdiv_num_range65535 : (num : ℚ) (d : ℕ) → qabs num ≤ nat 65535 → ◌<ℕ◌ 0 d →
+    InRange binary32 (num / nat d)
+qdiv_num_range65535 num d hnum hd =
+    let h = qdiv_num_abs_le65535 num d hnum hd in
+    let h33 : qabs (num / nat d) ≤ nat (2 ^ 33) =
+        QL.≤_trans _ (nat 65535) (nat (2 ^ 33)) h (nat_mono 65535 (2 ^ 33) omega) in
+    in_range_rat33 (num / nat d) h33
+
+pub qdiv_nat_abs_le65535 : (n d : ℕ) → ◌≤ℕ◌ n 65535 → ◌<ℕ◌ 0 d →
+    qabs (nat n / nat d) ≤ nat 65535
+qdiv_nat_abs_le65535 n d hn hd =
+    let absn : qabs (nat n) ≡ nat n =
+        abs_of_nonneg ℚ_algebra (nat n) (//_nonneg n 1) in
+    let hnum : qabs (nat n) ≤ nat 65535 =
+        subst (λ z. z ≤ nat 65535) (sym absn) (nat_mono n 65535 hn) in
+    qdiv_num_abs_le65535 (nat n) d hnum hd
+
+pub bit1_nn : ℚ𝟘 ≤ bit 1
+bit1_nn = //_nonneg 1 2
+
+pub bit1_le1 : bit 1 ≤ ℚ𝟙
+bit1_le1 =
+    let iff = //_le_iff 1 2 1 1 omega omega in
+    iff.1 (omega only)
+
+pub sub_half_abs65536 : (q : ℚ) → qabs q ≤ nat 65535 → qabs (q -ℚ bit 1) ≤ nat 65536
+sub_half_abs65536 q h =
+    let absb1 : qabs (bit 1) ≡ bit 1 = abs_of_nonneg ℚ_algebra (bit 1) bit1_nn in
+    let b1nn : ℚ𝟘 ≤ qabs (bit 1) = subst (λ z. ℚ𝟘 ≤ z) (sym absb1) bit1_nn in
+    let b1le : qabs (bit 1) ≤ ℚ𝟙 = subst (λ z. z ≤ ℚ𝟙) (sym absb1) bit1_le1 in
+    let add : qabs (q +ℚ qneg (bit 1)) ≤ qabs q +ℚ qabs (qneg (bit 1)) =
+        abs-add ℚ_algebra q (qneg (bit 1)) in
+    let neg : qabs (qneg (bit 1)) ≡ qabs (bit 1) = abs-neg ℚ_algebra (bit 1) in
+    let sum_le : qabs (q +ℚ qneg (bit 1)) ≤ qabs q +ℚ qabs (bit 1) =
+        subst (λ z. qabs (q +ℚ qneg (bit 1)) ≤ qabs q +ℚ z) neg add in
+    let sum_b : qabs q +ℚ qabs (bit 1) ≤ nat 65535 +ℚ ℚ𝟙 =
+        add-le-add ℚ_algebra (qabs q) (nat 65535) (qabs (bit 1)) ℚ𝟙 h b1le in
+    let nat_sum : nat 65535 +ℚ ℚ𝟙 ≡ nat 65536 = sym (nat-add 65535 1) in
+    let sum_b2 : nat 65535 +ℚ ℚ𝟙 ≤ nat 65536 =
+        Lin.≤_of_≡ ℚ_algebra (nat 65535 +ℚ ℚ𝟙) (nat 65536) nat_sum in
+    let step2 : qabs q +ℚ qabs (bit 1) ≤ nat 65536 =
+        QL.≤_trans _ (nat 65535 +ℚ ℚ𝟙) (nat 65536) sum_b sum_b2 in
+    let rhs : qabs (q +ℚ qneg (bit 1)) ≤ nat 65536 =
+        QL.≤_trans _ (qabs q +ℚ qabs (bit 1)) (nat 65536) sum_le step2 in
+    let lhs_eq : q -ℚ bit 1 ≡ q +ℚ qneg (bit 1) = ringℚ (reify atom) unfold alike in tt in
+    subst (λ z. qabs z ≤ nat 65536) (sym lhs_eq) rhs
+
+pub sub_half_range65535 : (q : ℚ) → qabs q ≤ nat 65535 → InRange binary32 (q -ℚ bit 1)
+sub_half_range65535 q h =
+    let habs = sub_half_abs65536 q h in
+    let h33 : qabs (q -ℚ bit 1) ≤ nat (2 ^ 33) =
+        QL.≤_trans _ (nat 65536) (nat (2 ^ 33)) habs (nat_mono 65536 (2 ^ 33) omega) in
+    in_range_rat33 (q -ℚ bit 1) h33
+
+pub normY10Full_hasval65535 : (y : ℕ) → ◌≤ℕ◌ y 65535 →
+    HasVal (normY10Full y) (fl binary32 (nat y / nat 1023))
+normY10Full_hasval65535 y h =
+    let Hn_raw = of_int_hasval (pos y) (omega only h) in
+    let fly : fl binary32 (nat y) ≡ nat y = fl-nat binary32 y (omega only h) in
+    let Hn : HasVal (of_int binary32 (pos y)) (nat y) = (Hn_raw.0, Hn_raw.1 ∙ fly) in
+    let Hk : HasVal k1023F (nat 1023) = (tt, val_k1023F) in
+    let q : ℚ = nat y / nat 1023 in
+    let arg_eq : val (of_int binary32 (pos y)) / val k1023F ≡ q =
+        ap₂ (λ x z. x / z) Hn.1 Hk.1 in
+    let qabs_le : qabs q ≤ nat 65535 = qdiv_nat_abs_le65535 y 1023 h omega in
+    let h33 : qabs q ≤ nat (2 ^ 33) =
+        QL.≤_trans _ (nat 65535) (nat (2 ^ 33)) qabs_le (nat_mono 65535 (2 ^ 33) omega) in
+    let range : InRange binary32 q = in_range_rat33 q h33 in
+    let range0 : InRange binary32 (val (of_int binary32 (pos y)) / val k1023F) =
+        subst (InRange binary32) (sym arg_eq) range in
+    let val1023pos : ℚ𝟘 < val k1023F =
+        subst (λ z. ℚ𝟘 < z) (sym val_k1023F) (nat_pos_z 1022) in
+    let nz : ¬ (val k1023F ≡ ℚ𝟘) = qnotzero_of_pos (val k1023F) val1023pos in
+    let H = div_val binary32 (of_int binary32 (pos y)) k1023F Hn.0 Hk.0 nz range0 in
+    (H.0, H.1 ∙ ap (fl binary32) arg_eq)
+
+pub normY10Limit_hasval65535 : (y : ℕ) → ◌≤ℕ◌ y 65535 →
+    HasVal (normY10Limit y) (fl binary32 ((nat y -ℚ nat 64) / nat 876))
+normY10Limit_hasval65535 y h =
+    let Hn_raw = of_int_hasval (pos y) (omega only h) in
+    let fly : fl binary32 (nat y) ≡ nat y = fl-nat binary32 y (omega only h) in
+    let Hn : HasVal (of_int binary32 (pos y)) (nat y) = (Hn_raw.0, Hn_raw.1 ∙ fly) in
+    let Hk64 : HasVal k64F (nat 64) = (tt, val_k64F) in
+    let arg_sub : val (of_int binary32 (pos y)) -ℚ val k64F ≡ nat y -ℚ nat 64 =
+        ap₂ (λ x z. x -ℚ z) Hn.1 Hk64.1 in
+    let range_sub0 : InRange binary32 (nat y -ℚ nat 64) =
+        nat_sub_range65535 y 64 h omega in
+    let range_sub : InRange binary32 (val (of_int binary32 (pos y)) -ℚ val k64F) =
+        subst (InRange binary32) (sym arg_sub) range_sub0 in
+    let Hs = sub_val binary32 (of_int binary32 (pos y)) k64F Hn.0 Hk64.0 range_sub in
+    let hfl : fl binary32 (nat y -ℚ nat 64) ≡ nat y -ℚ nat 64 = fl_diff64 y h in
+    let Hdiff : HasVal (sub binary32 (of_int binary32 (pos y)) k64F)
+        (nat y -ℚ nat 64) =
+        (Hs.0, Hs.1 ∙ ap (fl binary32) arg_sub ∙ hfl) in
+    let Hk876 : HasVal k876F (nat 876) = (tt, val_k876F) in
+    let q : ℚ = (nat y -ℚ nat 64) / nat 876 in
+    let arg_eq : val (sub binary32 (of_int binary32 (pos y)) k64F) / val k876F ≡ q =
+        ap₂ (λ x z. x / z) Hdiff.1 Hk876.1 in
+    let qabs_num : qabs (nat y -ℚ nat 64) ≤ nat 65535 =
+        nat_sub_abs65535 y 64 h omega in
+    let range_q : InRange binary32 q =
+        qdiv_num_range65535 (nat y -ℚ nat 64) 876 qabs_num omega in
+    let range0 : InRange binary32
+        (val (sub binary32 (of_int binary32 (pos y)) k64F) / val k876F) =
+        subst (InRange binary32) (sym arg_eq) range_q in
+    let val876pos : ℚ𝟘 < val k876F =
+        subst (λ z. ℚ𝟘 < z) (sym val_k876F) (nat_pos_z 875) in
+    let nz : ¬ (val k876F ≡ ℚ𝟘) = qnotzero_of_pos (val k876F) val876pos in
+    let H = div_val binary32 (sub binary32 (of_int binary32 (pos y)) k64F) k876F
+        Hdiff.0 Hk876.0 nz range0 in
+    (H.0, H.1 ∙ ap (fl binary32) arg_eq)
+
+pub normC10Full_hasval65535 : (u : ℕ) → ◌≤ℕ◌ u 65535 →
+    HasVal (normC10Full u)
+      (fl binary32 (fl binary32 (nat u / nat 1023) -ℚ bit 1))
+normC10Full_hasval65535 u h =
+    let Hu = normY10Full_hasval65535 u h in
+    let Hh : HasVal kHalfF (bit 1) = (tt, val_kHalfF) in
+    let arg_eq : val (normY10Full u) -ℚ val kHalfF
+        ≡ fl binary32 (nat u / nat 1023) -ℚ bit 1 =
+        ap₂ (λ x z. x -ℚ z) Hu.1 Hh.1 in
+    let q0 : ℚ = nat u / nat 1023 in
+    let qabs0 : qabs q0 ≤ nat 65535 = qdiv_nat_abs_le65535 u 1023 h omega in
+    let qabs_f : qabs (fl binary32 q0) ≤ nat 65535 = fl_abs_le65535 q0 qabs0 in
+    let range_fl : InRange binary32 (fl binary32 q0 -ℚ bit 1) =
+        sub_half_range65535 (fl binary32 q0) qabs_f in
+    let range0 : InRange binary32 (val (normY10Full u) -ℚ val kHalfF) =
+        subst (InRange binary32) (sym arg_eq) range_fl in
+    let Hs = sub_val binary32 (normY10Full u) kHalfF Hu.0 Hh.0 range0 in
+    (Hs.0, Hs.1 ∙ ap (fl binary32) arg_eq)
+
+pub normC10Limit_hasval65535 : (u : ℕ) → ◌≤ℕ◌ u 65535 →
+    HasVal (normC10Limit u)
+      (fl binary32 (fl binary32 ((nat u -ℚ nat 64) / nat 896) -ℚ bit 1))
+normC10Limit_hasval65535 u h =
+    let Hn_raw = of_int_hasval (pos u) (omega only h) in
+    let flu : fl binary32 (nat u) ≡ nat u = fl-nat binary32 u (omega only h) in
+    let Hn : HasVal (of_int binary32 (pos u)) (nat u) = (Hn_raw.0, Hn_raw.1 ∙ flu) in
+    let Hk64 : HasVal k64F (nat 64) = (tt, val_k64F) in
+    let arg_sub : val (of_int binary32 (pos u)) -ℚ val k64F ≡ nat u -ℚ nat 64 =
+        ap₂ (λ x z. x -ℚ z) Hn.1 Hk64.1 in
+    let range_sub0 : InRange binary32 (nat u -ℚ nat 64) =
+        nat_sub_range65535 u 64 h omega in
+    let range_sub : InRange binary32 (val (of_int binary32 (pos u)) -ℚ val k64F) =
+        subst (InRange binary32) (sym arg_sub) range_sub0 in
+    let Hs = sub_val binary32 (of_int binary32 (pos u)) k64F Hn.0 Hk64.0 range_sub in
+    let hfl : fl binary32 (nat u -ℚ nat 64) ≡ nat u -ℚ nat 64 = fl_diff64 u h in
+    let Hdiff : HasVal (sub binary32 (of_int binary32 (pos u)) k64F)
+        (nat u -ℚ nat 64) =
+        (Hs.0, Hs.1 ∙ ap (fl binary32) arg_sub ∙ hfl) in
+    let Hk896 : HasVal k896F (nat 896) = (tt, val_k896F) in
+    let q : ℚ = (nat u -ℚ nat 64) / nat 896 in
+    let arg_div : val (sub binary32 (of_int binary32 (pos u)) k64F) / val k896F ≡ q =
+        ap₂ (λ x z. x / z) Hdiff.1 Hk896.1 in
+    let qabs_num : qabs (nat u -ℚ nat 64) ≤ nat 65535 =
+        nat_sub_abs65535 u 64 h omega in
+    let range_q : InRange binary32 q =
+        qdiv_num_range65535 (nat u -ℚ nat 64) 896 qabs_num omega in
+    let range0 : InRange binary32
+        (val (sub binary32 (of_int binary32 (pos u)) k64F) / val k896F) =
+        subst (InRange binary32) (sym arg_div) range_q in
+    let val896pos : ℚ𝟘 < val k896F =
+        subst (λ z. ℚ𝟘 < z) (sym val_k896F) (nat_pos_z 895) in
+    let nz : ¬ (val k896F ≡ ℚ𝟘) = qnotzero_of_pos (val k896F) val896pos in
+    let Hd = div_val binary32 (sub binary32 (of_int binary32 (pos u)) k64F) k896F
+        Hdiff.0 Hk896.0 nz range0 in
+    let Hbase : HasVal (div binary32 (sub binary32 (of_int binary32 (pos u)) k64F) k896F)
+        (fl binary32 ((nat u -ℚ nat 64) / nat 896)) =
+        (Hd.0, Hd.1 ∙ ap (fl binary32) arg_div) in
+    let Hh : HasVal kHalfF (bit 1) = (tt, val_kHalfF) in
+    let arg_eq2 : val (div binary32 (sub binary32 (of_int binary32 (pos u)) k64F) k896F)
+          -ℚ val kHalfF
+        ≡ fl binary32 ((nat u -ℚ nat 64) / nat 896) -ℚ bit 1 =
+        ap₂ (λ x z. x -ℚ z) Hbase.1 Hh.1 in
+    let qabs_q : qabs q ≤ nat 65535 =
+        qdiv_num_abs_le65535 (nat u -ℚ nat 64) 896 qabs_num omega in
+    let qabs_f : qabs (fl binary32 q) ≤ nat 65535 =
+        fl_abs_le65535 q qabs_q in
+    let range_fl : InRange binary32 (fl binary32 q -ℚ bit 1) =
+        sub_half_range65535 (fl binary32 q) qabs_f in
+    let range0 : InRange binary32
+        (val (div binary32 (sub binary32 (of_int binary32 (pos u)) k64F) k896F)
+          -ℚ val kHalfF) =
+        subst (InRange binary32) (sym arg_eq2) range_fl in
+    let Hres = sub_val binary32
+        (div binary32 (sub binary32 (of_int binary32 (pos u)) k64F) k896F)
+        kHalfF Hbase.0 Hh.0 range0 in
+    (Hres.0, Hres.1 ∙ ap (fl binary32) arg_eq2)

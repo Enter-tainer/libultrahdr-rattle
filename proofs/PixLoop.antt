@@ -10,7 +10,7 @@ mod PixLoop ⦃this_target : ThisTarget⦄ where
 from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌≡◌, ◌-◌, inl, inr, true, false,
     ◌≤◌, ◌<◌, leb
 use Prim.Native.Nat as N
-from Prim.Native.Nat use suc, ◌+◌, bit_and, ◌≤◌ as ◌≤ℕ◌
+from Prim.Native.Nat use suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, bit_and, ◌≤◌ as ◌≤ℕ◌, ◌<◌ as ◌<ℕ◌
 from RattleIeee.Bits use of_bits
 from RattleIeee.Float use Float, binary32, fin, inf, nan
 from RattleIeee.Arithmetic use add
@@ -18,7 +18,9 @@ from RattleSep.Proofs.Ieee.Class use IsFinite, NotNan, is_finite
 from RattleSep.Proofs.Ieee.Nan use is_nan-add
 from RattleFloats.Value use IsFinite as VIsFinite
 from native.Bits use bit_and-le_right
-from std.Path use refl, sym, subst
+from std.Path use refl, sym, subst, ap, ap₂, ◌∙◌
+from std.Bool use Bool, cond
+from native.Nat use div-le_self
 from native.Bool use leb-eq-true_iff, leb-eq-false_iff
 from Rattle.uhdr.crate.needs use
     pixloop-yuv422_row-returns-goal,
@@ -27,18 +29,70 @@ from Rattle.uhdr.crate.needs use
     pixloop-p010_row-returns-goal,
     pixloop-rgba_f16_row-returns-goal,
     pixloop-rgba8888_at-returns-goal,
-    pixloop-add_color_rgba-not_nan_add-result-goal,
-    pixloop-add_color_rgba-not_nan_add-result-2-goal,
-    pixloop-add_color_rgba-not_nan_add-result-3-goal,
-    pixloop-add_color_rgba-returns-goal
+    pixloop-rgba1010102_at-returns-goal,
+    pixloop-yuv444_at-returns-goal,
+    pixloop-yuv444_10_at-returns-goal,
+    pixloop-add_color_fast-not_nan_add-result-goal,
+    pixloop-add_color_fast-not_nan_add-result-2-goal,
+    pixloop-add_color_fast-not_nan_add-result-3-goal,
+    pixloop-add_color_fast-returns-goal
 from Rattle.uhdr.specs.PixLoop use
     sampleRgba8888F, sampleRgba1010102F, sampleYuv444F,
     sampleYuv422F, sampleYuv420F, sampleYuv44410F, sampleP010F, sampleRgbaF16F,
     yuv422RowF, yuv420RowF, yuv444Row10F, p010PixAt, p010RowF, rgbaF16RowF,
-    rgba8888PixAt
-from Rattle.uhdr.specs.MpfParse use rd32Le
-from Rattle.uhdr.specs.PixelF use rgba8888f, normY8f
-from Rattle.uhdr.crate.proofs.RefineOps use normY8_hasval
+    rgba8888PixAt, rgba1010102PixAt, yuv8PixAt, yuv10PixAt
+from Rattle.uhdr.specs.MpfParse use rd32Le, rd16Le
+from Rattle.uhdr.specs.Meta use rd8
+from Rattle.uhdr.specs.Pixel use p010Raw
+from Rattle.uhdr.specs.PixelF use rgba8888f, normY8f, normC8f, normY10Full, normY10Limit, normC10Full, normC10Limit, normY10f, normC10f, ten01f, yuv8f, yuv10f, rgba1010102f
+from Rattle.uhdr.crate.proofs.RefineOps use normY8_hasval, normC8_hasval, normY10_hasval, normY10Full_hasval65535, normY10Limit_hasval65535, normC10Full_hasval65535, normC10Limit_hasval65535
+
+vseg_finite32 : (x : Float) → VIsFinite x → IsFinite x
+unfolding is_finite
+vseg_finite32 (fin _ _ _) _ = tt
+vseg_finite32 (inf _) never = absurd never
+vseg_finite32 (nan _ _ _) never = absurd never
+
+-- ---- Channel normaliser finiteness (8-bit and 10-bit raw samples) ---------
+
+normY8_finite : (b : ℕ) → ◌≤ℕ◌ b 255 → IsFinite (normY8f b)
+normY8_finite b h = vseg_finite32 _ (normY8_hasval b h).0
+
+normC8_finite : (b : ℕ) → ◌≤ℕ◌ b 255 → IsFinite (normC8f b)
+normC8_finite b h = vseg_finite32 _ (normC8_hasval b h).0
+
+normY10Full_finite : (y : ℕ) → ◌≤ℕ◌ y 65535 → IsFinite (normY10Full y)
+normY10Full_finite y h = vseg_finite32 _ (normY10Full_hasval65535 y h).0
+
+normY10Limit_finite : (y : ℕ) → ◌≤ℕ◌ y 65535 → IsFinite (normY10Limit y)
+normY10Limit_finite y h = vseg_finite32 _ (normY10Limit_hasval65535 y h).0
+
+normC10Full_finite : (u : ℕ) → ◌≤ℕ◌ u 65535 → IsFinite (normC10Full u)
+normC10Full_finite u h = vseg_finite32 _ (normC10Full_hasval65535 u h).0
+
+normC10Limit_finite : (u : ℕ) → ◌≤ℕ◌ u 65535 → IsFinite (normC10Limit u)
+normC10Limit_finite u h = vseg_finite32 _ (normC10Limit_hasval65535 u h).0
+
+normY10f_finite : (full : Bool) (y : ℕ) → ◌≤ℕ◌ y 65535 →
+    IsFinite (normY10f full y)
+unfolding normY10f
+normY10f_finite true y h = normY10Full_finite y h
+normY10f_finite false y h = normY10Limit_finite y h
+
+normC10f_finite : (full : Bool) (u : ℕ) → ◌≤ℕ◌ u 65535 →
+    IsFinite (normC10f full u)
+unfolding normC10f
+normC10f_finite true u h = normC10Full_finite u h
+normC10f_finite false u h = normC10Limit_finite u h
+
+p010_raw_le65535 : (s : ℕ) → ◌<ℕ◌ s (2 ^ 16) → ◌≤ℕ◌ (p010Raw s) 65535
+p010_raw_le65535 s h = omega only (div-le_self s 64, h)
+
+yuv10f_finite : (full : Bool) (y u v : ℕ) → ◌≤ℕ◌ y 65535 → ◌≤ℕ◌ u 65535 → ◌≤ℕ◌ v 65535 →
+    IsFinite (yuv10f full y u v).0 × IsFinite (yuv10f full y u v).1 × IsFinite (yuv10f full y u v).2
+unfolding yuv10f
+yuv10f_finite full y u v hy hu hv =
+    (normY10f_finite full y hy, normC10f_finite full u hu, normC10f_finite full v hv)
 
 -- ---- Contracts of the added recursive row helpers ------------------------
 
@@ -47,34 +101,35 @@ unfolding yuv422RowF
 pixloop-yuv422_row-returns known =
     let rem = known.args.rem in
     let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
-    let (pr, pg, pb) = known.yuv444_at-px.ensures.value in
-    let (ar, ag, ab) = known.add_color.ensures.value in
-    let (rr, rg, rb) = known.yuv422_row.ensures.value in
-    rw (rs,
-        sym known.ey.is, sym known.eu.is, sym known.ev.is,
-        rr, rg, rb, ar, ag, ab, pr, pg, pb) (refl, refl, refl)
+    let (pr, pg, pb, pfr, pfg, pfb) = known.yuv444_at-px.ensures.value in
+    let (ar, ag, ab, anr, ang, anb) = known.add_color_fast.ensures.value in
+    let (rr, rg, rb, rnr, rng, rnb) = known.yuv422_row.ensures.value in
+    grind_qf only (rs, sym known.ey.is, sym known.eu.is, sym known.ev.is,
+        rr, rg, rb, rnr, rng, rnb, ar, ag, ab, anr, ang, anb,
+        pr, pg, pb, pfr, pfg, pfb)
 
 pub pixloop-yuv420_row-returns {𝓁} : pixloop-yuv420_row-returns-goal {𝓁}
 unfolding yuv420RowF
 pixloop-yuv420_row-returns known =
     let rem = known.args.rem in
     let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
-    let (pr, pg, pb) = known.yuv444_at-px.ensures.value in
-    let (ar, ag, ab) = known.add_color.ensures.value in
-    let (rr, rg, rb) = known.yuv420_row.ensures.value in
-    rw (rs,
-        sym known.ey.is, sym known.eu.is, sym known.ev.is,
-        rr, rg, rb, ar, ag, ab, pr, pg, pb) (refl, refl, refl)
+    let (pr, pg, pb, pfr, pfg, pfb) = known.yuv444_at-px.ensures.value in
+    let (ar, ag, ab, anr, ang, anb) = known.add_color_fast.ensures.value in
+    let (rr, rg, rb, rnr, rng, rnb) = known.yuv420_row.ensures.value in
+    grind_qf only (rs, sym known.ey.is, sym known.eu.is, sym known.ev.is,
+        rr, rg, rb, rnr, rng, rnb, ar, ag, ab, anr, ang, anb,
+        pr, pg, pb, pfr, pfg, pfb)
 
 pub pixloop-p010_row-returns {𝓁} : pixloop-p010_row-returns-goal {𝓁}
 unfolding p010RowF
 pixloop-p010_row-returns known =
     let rem = known.args.rem in
     let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
-    let (pr, pg, pb) = known.p010_at-px.ensures.value in
-    let (ar, ag, ab) = known.add_color.ensures.value in
-    let (rr, rg, rb) = known.p010_row.ensures.value in
-    rw (rs, rr, rg, rb, ar, ag, ab, pr, pg, pb) (refl, refl, refl)
+    let (pr, pg, pb, pfr, pfg, pfb) = known.p010_at-px.ensures.value in
+    let (ar, ag, ab, anr, ang, anb) = known.add_color_fast.ensures.value in
+    let (rr, rg, rb, rnr, rng, rnb) = known.p010_row.ensures.value in
+    grind_qf only (rs, rr, rg, rb, rnr, rng, rnb,
+        ar, ag, ab, anr, ang, anb, pr, pg, pb, pfr, pfg, pfb)
 
 pub pixloop-p010_at-returns {𝓁} : pixloop-p010_at-returns-goal {𝓁}
 unfolding p010PixAt
@@ -87,6 +142,32 @@ pixloop-p010_at-returns known =
               (leb-eq-true_iff 2 known.args.avail).1 hu in
           elim known.if-avail-ge2-2.branch [
             | inl v ↦
+                let yraw : ℕ = known.p010_raw-y_raw.result in
+                let uraw : ℕ = known.if-avail-ge2.u_raw in
+                let vraw : ℕ = known.if-avail-ge2-2.v_raw in
+                let hy : ◌≤ℕ◌ yraw 65535 =
+                    subst (λ z. z ≤ 65535) (sym known.p010_raw-y_raw.ensures.value)
+                      (p010_raw_le65535 known.rd16_le.result known.rd16_le.range) in
+                let hu_b0 : ◌≤ℕ◌ u.p010_raw-u_raw.result 65535 =
+                    subst (λ z. z ≤ 65535) (sym u.p010_raw-u_raw.ensures.value)
+                      (p010_raw_le65535 u.rd16_le-then-avail-ge2.result
+                        u.rd16_le-then-avail-ge2.range) in
+                let hu_b : ◌≤ℕ◌ uraw 65535 =
+                    subst (λ z. z ≤ 65535) (sym u.u_raw-is) hu_b0 in
+                let hv_b0 : ◌≤ℕ◌ v.p010_raw-v_raw.result 65535 =
+                    subst (λ z. z ≤ 65535) (sym v.p010_raw-v_raw.ensures.value)
+                      (p010_raw_le65535 v.rd16_le-then-avail-ge2-2.result
+                        v.rd16_le-then-avail-ge2-2.range) in
+                let hv_b : ◌≤ℕ◌ vraw 65535 =
+                    subst (λ z. z ≤ 65535) (sym v.v_raw-is) hv_b0 in
+                let (fyr, fyg, fyb) =
+                    yuv10f_finite known.args.full yraw uraw vraw hy hu_b hv_b in
+                let frr : IsFinite known.yuv10_color.result.r =
+                    subst (λ z. IsFinite z) (sym cr) fyr in
+                let frg : IsFinite known.yuv10_color.result.g =
+                    subst (λ z. IsFinite z) (sym cg) fyg in
+                let frb : IsFinite known.yuv10_color.result.b =
+                    subst (λ z. IsFinite z) (sym cb) fyb in
                 grind_qf only
                   (lt,
                    known.rd16_le.ensures.value,
@@ -99,7 +180,7 @@ pixloop-p010_at-returns known =
                    v.rd16_le-then-avail-ge2-2.ensures.value,
                    v.p010_raw-v_raw.ensures.value,
                    v.v_raw-is,
-                   cr, cg, cb)
+                   cr, cg, cb, frr, frg, frb)
             | inr v ↦
                 let hlt : known.args.avail < 2 = v.if-avail-ge2-2.is in
                 absurd (omega only (hu, hlt))
@@ -116,10 +197,16 @@ pixloop-p010_at-returns known =
                 let hlt2 : known.args.avail < 2 = v.if-avail-ge2-2.is in
                 let lf2 : leb 2 known.args.avail ≡ false =
                     (leb-eq-false_iff 2 known.args.avail).1 hlt2 in
+                let yraw : ℕ = known.p010_raw-y_raw.result in
+                let hy : ◌≤ℕ◌ yraw 65535 =
+                    subst (λ z. z ≤ 65535) (sym known.p010_raw-y_raw.ensures.value)
+                      (p010_raw_le65535 known.rd16_le.result known.rd16_le.range) in
+                let (syr, syg, syb) =
+                    yuv10f_finite known.args.full yraw 512 512 hy omega omega in
                 rw (lf, cr, cg, cb, u.u_raw-is, v.v_raw-is,
                     sym known.rd16_le.ensures.value,
                     sym known.p010_raw-y_raw.ensures.value)
-                   (refl, refl, refl)
+                   (refl, refl, refl, syr, syg, syb)
           ]
     ]
 
@@ -142,27 +229,27 @@ unfolding is_finite
 finite_add x (fin t n d) nx _ = grind_qf only (is_nan-add binary32 x (fin t n d), nx)
 finite_add _ _ _ never = absurd never
 
-pub pixloop-add_color_rgba-not_nan_add-result {𝓁} :
-    pixloop-add_color_rgba-not_nan_add-result-goal {𝓁}
-pixloop-add_color_rgba-not_nan_add-result known =
+pub pixloop-add_color_fast-not_nan_add-result {𝓁} :
+    pixloop-add_color_fast-not_nan_add-result-goal {𝓁}
+pixloop-add_color_fast-not_nan_add-result known =
     finite_add known.args.acc.r known.args.px.r
       known.requires.nn_acc_r known.requires.fin_px_r
 
-pub pixloop-add_color_rgba-not_nan_add-result-2 {𝓁} :
-    pixloop-add_color_rgba-not_nan_add-result-2-goal {𝓁}
-pixloop-add_color_rgba-not_nan_add-result-2 known =
+pub pixloop-add_color_fast-not_nan_add-result-2 {𝓁} :
+    pixloop-add_color_fast-not_nan_add-result-2-goal {𝓁}
+pixloop-add_color_fast-not_nan_add-result-2 known =
     finite_add known.args.acc.g known.args.px.g
       known.requires.nn_acc_g known.requires.fin_px_g
 
-pub pixloop-add_color_rgba-not_nan_add-result-3 {𝓁} :
-    pixloop-add_color_rgba-not_nan_add-result-3-goal {𝓁}
-pixloop-add_color_rgba-not_nan_add-result-3 known =
+pub pixloop-add_color_fast-not_nan_add-result-3 {𝓁} :
+    pixloop-add_color_fast-not_nan_add-result-3-goal {𝓁}
+pixloop-add_color_fast-not_nan_add-result-3 known =
     finite_add known.args.acc.b known.args.px.b
       known.requires.nn_acc_b known.requires.fin_px_b
 
-pub pixloop-add_color_rgba-returns {𝓁} :
-    pixloop-add_color_rgba-returns-goal {𝓁}
-pixloop-add_color_rgba-returns known =
+pub pixloop-add_color_fast-returns {𝓁} :
+    pixloop-add_color_fast-returns-goal {𝓁}
+pixloop-add_color_fast-returns known =
     let nr = finite_add known.args.acc.r known.args.px.r
         known.requires.nn_acc_r known.requires.fin_px_r in
     let ng = finite_add known.args.acc.g known.args.px.g
@@ -173,11 +260,6 @@ pixloop-add_color_rgba-returns known =
 
 -- ---- RGBA8888 sample normalisation finiteness ---------------------------
 
-vseg_finite32 : (x : Float) → VIsFinite x → IsFinite x
-unfolding is_finite
-vseg_finite32 (fin _ _ _) _ = tt
-vseg_finite32 (inf _) never = absurd never
-vseg_finite32 (nan _ _ _) never = absurd never
 
 pub pixloop-rgba8888_at-returns {𝓁} : pixloop-rgba8888_at-returns-goal {𝓁}
 unfolding rgba8888PixAt rgba8888f normY8f
@@ -198,6 +280,166 @@ pixloop-rgba8888_at-returns known =
     let fb : IsFinite (normY8f (bit_and (N.◌/◌ w (N.◌^◌ 2 16)) 255)) =
         vseg_finite32 _ (normY8_hasval (bit_and (N.◌/◌ w (N.◌^◌ 2 16)) 255) hB).0 in
     grind_qf only (wr, er, eg, eb, fr, fg, fb)
+
+
+-- ---- RGBA1010102 sample normalisation finiteness ------------------------
+
+pub pixloop-rgba1010102_at-returns {𝓁} : pixloop-rgba1010102_at-returns-goal {𝓁}
+unfolding rgba1010102PixAt rgba1010102f ten01f normY10Full
+pixloop-rgba1010102_at-returns known =
+    let w : ℕ = known.rd32_le.result in
+    let wr : w ≡ rd32Le known.args.bytes.now known.args.e =
+        known.rd32_le.ensures.value in
+    let (er, eg, eb) = known.rgba1010102_color.ensures.value in
+    let hR : ◌≤ℕ◌ (bit_and w 1023) 1023 = omega only (bit_and-le_right w 1023) in
+    let hG : ◌≤ℕ◌ (bit_and (N.◌/◌ w (N.◌^◌ 2 10)) 1023) 1023 =
+        omega only (bit_and-le_right (N.◌/◌ w (N.◌^◌ 2 10)) 1023) in
+    let hB : ◌≤ℕ◌ (bit_and (N.◌/◌ w (N.◌^◌ 2 20)) 1023) 1023 =
+        omega only (bit_and-le_right (N.◌/◌ w (N.◌^◌ 2 20)) 1023) in
+    let fr : IsFinite (normY10Full (bit_and w 1023)) =
+        vseg_finite32 _ (normY10_hasval (bit_and w 1023) hR).0 in
+    let fg : IsFinite (normY10Full (bit_and (N.◌/◌ w (N.◌^◌ 2 10)) 1023)) =
+        vseg_finite32 _ (normY10_hasval (bit_and (N.◌/◌ w (N.◌^◌ 2 10)) 1023) hG).0 in
+    let fb : IsFinite (normY10Full (bit_and (N.◌/◌ w (N.◌^◌ 2 20)) 1023)) =
+        vseg_finite32 _ (normY10_hasval (bit_and (N.◌/◌ w (N.◌^◌ 2 20)) 1023) hB).0 in
+    grind_qf only (wr, er, eg, eb, fr, fg, fb)
+
+-- ---- YUV 8-bit sample normalisation finiteness ---------------------------
+
+pub pixloop-yuv444_at-returns {𝓁} : pixloop-yuv444_at-returns-goal {𝓁}
+unfolding yuv8PixAt
+pixloop-yuv444_at-returns known =
+    let y : ℕ = known.byte_at.result in
+    let u : ℕ = known.byte_at-2.result in
+    let v : ℕ = known.byte_at-3.result in
+    let ey_eq : y ≡ rd8 known.args.ys.now known.args.ey =
+        known.byte_at.ensures.value in
+    let eu_eq : u ≡ rd8 known.args.us.now known.args.eu =
+        known.byte_at-2.ensures.value in
+    let ev_eq : v ≡ rd8 known.args.vs.now known.args.ev =
+        known.byte_at-3.ensures.value in
+    let hy : ◌≤ℕ◌ y 255 = omega only known.byte_at.range in
+    let hu : ◌≤ℕ◌ u 255 = omega only known.byte_at-2.range in
+    let hv : ◌≤ℕ◌ v 255 = omega only known.byte_at-3.range in
+    let (er, eg, eb) = known.yuv8_color.ensures.value in
+    let spec_r : (yuv8f y u v).0
+        ≡ (yuv8f (rd8 known.args.ys.now known.args.ey)
+                 (rd8 known.args.us.now known.args.eu)
+                 (rd8 known.args.vs.now known.args.ev)).0 =
+        ap (λ z. (yuv8f z u v).0) ey_eq
+        ∙ ap (λ z. (yuv8f (rd8 known.args.ys.now known.args.ey) z v).0) eu_eq
+        ∙ ap (λ z. (yuv8f (rd8 known.args.ys.now known.args.ey)
+                          (rd8 known.args.us.now known.args.eu) z).0) ev_eq in
+    let spec_g : (yuv8f y u v).1
+        ≡ (yuv8f (rd8 known.args.ys.now known.args.ey)
+                 (rd8 known.args.us.now known.args.eu)
+                 (rd8 known.args.vs.now known.args.ev)).1 =
+        ap (λ z. (yuv8f z u v).1) ey_eq
+        ∙ ap (λ z. (yuv8f (rd8 known.args.ys.now known.args.ey) z v).1) eu_eq
+        ∙ ap (λ z. (yuv8f (rd8 known.args.ys.now known.args.ey)
+                          (rd8 known.args.us.now known.args.eu) z).1) ev_eq in
+    let spec_b : (yuv8f y u v).2
+        ≡ (yuv8f (rd8 known.args.ys.now known.args.ey)
+                 (rd8 known.args.us.now known.args.eu)
+                 (rd8 known.args.vs.now known.args.ev)).2 =
+        ap (λ z. (yuv8f z u v).2) ey_eq
+        ∙ ap (λ z. (yuv8f (rd8 known.args.ys.now known.args.ey) z v).2) eu_eq
+        ∙ ap (λ z. (yuv8f (rd8 known.args.ys.now known.args.ey)
+                          (rd8 known.args.us.now known.args.eu) z).2) ev_eq in
+    let fr : IsFinite (yuv8f y u v).0 = normY8_finite y hy in
+    let fg : IsFinite (yuv8f y u v).1 = normC8_finite u hu in
+    let fb : IsFinite (yuv8f y u v).2 = normC8_finite v hv in
+    let gr : known.yuv8_color.result.r ≡
+            (yuv8f (rd8 known.args.ys.now known.args.ey)
+                   (rd8 known.args.us.now known.args.eu)
+                   (rd8 known.args.vs.now known.args.ev)).0 =
+        er ∙ spec_r in
+    let gg : known.yuv8_color.result.g ≡
+            (yuv8f (rd8 known.args.ys.now known.args.ey)
+                   (rd8 known.args.us.now known.args.eu)
+                   (rd8 known.args.vs.now known.args.ev)).1 =
+        eg ∙ spec_g in
+    let gb : known.yuv8_color.result.b ≡
+            (yuv8f (rd8 known.args.ys.now known.args.ey)
+                   (rd8 known.args.us.now known.args.eu)
+                   (rd8 known.args.vs.now known.args.ev)).2 =
+        eb ∙ spec_b in
+    let fr_res : IsFinite known.yuv8_color.result.r =
+        subst (λ z. IsFinite z) (sym er) fr in
+    let fg_res : IsFinite known.yuv8_color.result.g =
+        subst (λ z. IsFinite z) (sym eg) fg in
+    let fb_res : IsFinite known.yuv8_color.result.b =
+        subst (λ z. IsFinite z) (sym eb) fb in
+    grind_qf only (gr, gg, gb, fr_res, fg_res, fb_res)
+
+-- ---- YUV 10-bit sample normalisation finiteness --------------------------
+
+pub pixloop-yuv444_10_at-returns {𝓁} : pixloop-yuv444_10_at-returns-goal {𝓁}
+unfolding yuv10PixAt
+pixloop-yuv444_10_at-returns known =
+    let y : ℕ = known.rd16_le.result in
+    let u : ℕ = known.rd16_le-2.result in
+    let v : ℕ = known.rd16_le-3.result in
+    let ey_eq : y ≡ rd16Le known.args.ys.now (known.args.ey * 2) =
+        known.rd16_le.ensures.value in
+    let eu_eq : u ≡ rd16Le known.args.us.now (known.args.eu * 2) =
+        known.rd16_le-2.ensures.value in
+    let ev_eq : v ≡ rd16Le known.args.vs.now (known.args.ev * 2) =
+        known.rd16_le-3.ensures.value in
+    let hy : ◌≤ℕ◌ y 65535 = omega only known.rd16_le.range in
+    let hu : ◌≤ℕ◌ u 65535 = omega only known.rd16_le-2.range in
+    let hv : ◌≤ℕ◌ v 65535 = omega only known.rd16_le-3.range in
+    let (er, eg, eb) = known.yuv10_color.ensures.value in
+    let full = known.args.full in
+    let spec_r : (yuv10f full y u v).0
+        ≡ (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2))
+                       (rd16Le known.args.us.now (known.args.eu * 2))
+                       (rd16Le known.args.vs.now (known.args.ev * 2))).0 =
+        ap (λ z. (yuv10f full z u v).0) ey_eq
+        ∙ ap (λ z. (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2)) z v).0) eu_eq
+        ∙ ap (λ z. (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2))
+                                  (rd16Le known.args.us.now (known.args.eu * 2)) z).0) ev_eq in
+    let spec_g : (yuv10f full y u v).1
+        ≡ (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2))
+                       (rd16Le known.args.us.now (known.args.eu * 2))
+                       (rd16Le known.args.vs.now (known.args.ev * 2))).1 =
+        ap (λ z. (yuv10f full z u v).1) ey_eq
+        ∙ ap (λ z. (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2)) z v).1) eu_eq
+        ∙ ap (λ z. (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2))
+                                  (rd16Le known.args.us.now (known.args.eu * 2)) z).1) ev_eq in
+    let spec_b : (yuv10f full y u v).2
+        ≡ (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2))
+                       (rd16Le known.args.us.now (known.args.eu * 2))
+                       (rd16Le known.args.vs.now (known.args.ev * 2))).2 =
+        ap (λ z. (yuv10f full z u v).2) ey_eq
+        ∙ ap (λ z. (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2)) z v).2) eu_eq
+        ∙ ap (λ z. (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2))
+                                  (rd16Le known.args.us.now (known.args.eu * 2)) z).2) ev_eq in
+    let fr : IsFinite (yuv10f full y u v).0 = normY10f_finite full y hy in
+    let fg : IsFinite (yuv10f full y u v).1 = normC10f_finite full u hu in
+    let fb : IsFinite (yuv10f full y u v).2 = normC10f_finite full v hv in
+    let gr : known.yuv10_color.result.r ≡
+            (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2))
+                         (rd16Le known.args.us.now (known.args.eu * 2))
+                         (rd16Le known.args.vs.now (known.args.ev * 2))).0 =
+        er ∙ spec_r in
+    let gg : known.yuv10_color.result.g ≡
+            (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2))
+                         (rd16Le known.args.us.now (known.args.eu * 2))
+                         (rd16Le known.args.vs.now (known.args.ev * 2))).1 =
+        eg ∙ spec_g in
+    let gb : known.yuv10_color.result.b ≡
+            (yuv10f full (rd16Le known.args.ys.now (known.args.ey * 2))
+                         (rd16Le known.args.us.now (known.args.eu * 2))
+                         (rd16Le known.args.vs.now (known.args.ev * 2))).2 =
+        eb ∙ spec_b in
+    let fr_res : IsFinite known.yuv10_color.result.r =
+        subst (λ z. IsFinite z) (sym er) fr in
+    let fg_res : IsFinite known.yuv10_color.result.g =
+        subst (λ z. IsFinite z) (sym eg) fg in
+    let fb_res : IsFinite known.yuv10_color.result.b =
+        subst (λ z. IsFinite z) (sym eb) fb in
+    grind_qf only (gr, gg, gb, fr_res, fg_res, fb_res)
 
 -- ---- RGBA8888 2x2, s = 2 ------------------------------------------------
 
