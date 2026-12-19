@@ -1,0 +1,177 @@
+-- Apple XMP branch of getMetadataFromXMP (lib/src/jpegrutils.cpp:736-770;
+-- notes/formats-metadata.md §4.4).
+--
+-- Approximation note: the C++ handler reads HDRGainMapVersion and
+-- HDRGainMapHeadroom as XML *element names / element content*.  This codebase
+-- models XMP with the attribute scanner of specs/XmpParse.antt, so this spec
+-- treats both names as XML attributes (`HDRGainMapVersion="..."`,
+-- `HDRGainMapHeadroom="..."`).  Detection is presence of a well-formed
+-- HDRGainMapVersion attribute; the headroom value is parsed from the
+-- HDRGainMapHeadroom attribute text as binary32.
+--
+-- Max boost semantics mirror the C++ exactly:
+-- - XMP attribute path: `exp2(headroom)` (C++ getMaxContentBoost does
+--   `ss >> val; *max_content_boost = exp2(val)`, :255-269).
+-- - EXIF fallback path: `getExifAppleHeadroom` computes `pow(2.0, stops)` and
+--   returns it as the boost itself (:640-657, :756-761), so that value is
+--   narrowed from binary64 to binary32 directly (no second exp2).
+-- Constant companion fields: min boost 1, gamma 1, offsets 0, capacity min 1,
+-- use_base_cg true (jpegrutils.cpp:739-747).
+
+from Prim.Native.Nat use ℕ, bit_and, bit_or, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from RattleIeee.Float use Float, binary32, binary64
+from RattleIeee.Bits use of_bits, to_bits
+from RattleFloats.Rounds use real
+from reals.Dedekind use ℝ
+from Rattle.core.specs.Numbers.Elementary use Outcome, exp2 as elemExp2
+from Rattle.core.specs.Numbers.F64 use narrowed
+from Rattle.uhdr.specs.Meta use MetaReal
+from Rattle.uhdr.specs.Xmp use
+    kAppleGainMapVersion, kAppleGainMapHeadroom, kOneR, kZeroR, xmpAppleMeta
+from Rattle.uhdr.specs.XmpParse use findAttrValueRange, attrFloat
+from Rattle.uhdr.specs.ExifApple use exifAppleMakers, applePowModelOf
+
+-- ── Apple marker detection ───────────────────────────────────────────────────────────────────
+
+-- Presence of the Apple marker name as a well-formed XML attribute.
+abbrev pub xmpIsApple : List ℕ → Bool
+xmpIsApple bs =
+    elim (findAttrValueRange bs kAppleGainMapVersion) [
+      | some _ ↦ true
+      | none ↦ false
+    ]
+
+-- ── Headroom attribute and EXIF fallback boost ───────────────────────────────────────────────
+
+-- Parsed binary32 headroom value (log2 of the max boost) from the attribute text.
+abbrev pub xmpHeadroomAttr : List ℕ → Option Float
+xmpHeadroomAttr bs = attrFloat bs kAppleGainMapHeadroom
+
+abbrev pub kAppleZeroF : Float
+kAppleZeroF = of_bits binary32 0
+
+abbrev pub kAppleOneF : Float
+kAppleOneF = of_bits binary32 1065353216
+
+-- ── binary64 -> binary32 nearest (ties to even) bit routine ──────────────────────────────────
+-- Rattle's `as f32` rejects a value that is not exactly representable, and
+-- the EXIF fallback boost is an arbitrary binary64 pow result.  This mirrors
+-- the bit-level IEEE round-to-nearest-even narrowing implemented by
+-- `src/xmpapple.rt`'s `f64_to_f32` (sign/exponent/mantissa extraction,
+-- subnormal right shift with half-way-to-even rounding, normal 29-bit right
+-- shift with carry into the exponent, and overflow/NaN handling).
+
+abbrev pub xmpNarrowF64Bits : ℕ → ℕ
+xmpNarrowF64Bits bits =
+    let sign = bit_and (bits / (2 ^ 63)) 1 in
+    let exp = bit_and (bits / (2 ^ 52)) 2047 in
+    let mant = bit_and bits 4503599627370495 in
+    let signOut = sign * (2 ^ 31) in
+    cond (eqb exp 2047)
+      (cond (eqb mant 0) (bit_or signOut 2139095040) 2143289344)
+      (cond (leb exp 896)
+        (let k = 926 - exp in
+         cond (leb 54 k)
+           signOut
+           (let sigBits = 4503599627370496 + mant in
+            let trunc = sigBits / (2 ^ k) in
+            let rem = bit_and sigBits ((2 ^ k) - 1) in
+            let half : ℕ = 2 ^ (k - 1) in
+            let inc = cond (leb half rem)
+                        (cond (eqb rem half) (bit_and trunc 1) 1)
+                        0 in
+            bit_or signOut (trunc + inc)))
+        (cond (leb 1151 exp)
+          (bit_or signOut 2139095040)
+          (let sigBits = 4503599627370496 + mant in
+           let trunc = sigBits / (2 ^ 29) in
+           let rem = bit_and sigBits 536870911 in
+           let half : ℕ = 268435456 in
+           let inc = cond (leb half rem)
+                       (cond (eqb rem half) (bit_and trunc 1) 1)
+                       0 in
+           let q = trunc + inc in
+           let carry = eqb q 16777216 in
+           let q2 = cond carry 8388608 q in
+           let e = exp - 896 in
+           let e2 = cond carry (e + 1) e in
+           cond (leb 255 e2)
+             (bit_or signOut 2139095040)
+             (bit_or signOut (bit_or (e2 * (2 ^ 23)) (bit_and q2 8388607))))))
+
+abbrev pub xmpNarrowF : Float → Float
+xmpNarrowF x = of_bits binary32 (xmpNarrowF64Bits (to_bits binary64 x))
+
+-- `getExifAppleHeadroom` result narrowed to binary32; the zero-denominator
+-- guard of the code leaves 0.0f, and the parser never produces zero
+-- denominators otherwise.  The value here is already the boosted headroom
+-- (`pow(2.0, stops)`), matching the C++ `*altHeadroom` output.
+abbrev pub xmpAppleExifBoost : List ℕ → Option Float
+xmpAppleExifBoost exif =
+    elim (exifAppleMakers exif) [
+      | none ↦ none
+      | some m ↦
+          cond (eqb m.d33 0 || eqb m.d48 0)
+            (some kAppleZeroF)
+            (some (xmpNarrowF (applePowModelOf m)))
+    ]
+
+-- Whether the Apple branch produces a metadata record: Apple marker present,
+-- and either an attribute headroom or a usable EXIF fallback boost.
+abbrev pub xmpAppleHasMeta : (xml exif : List ℕ) → Bool
+xmpAppleHasMeta xml exif =
+    cond (xmpIsApple xml)
+      (elim (xmpHeadroomAttr xml) [
+        | some _ ↦ true
+        | none ↦
+            elim (xmpAppleExifBoost exif) [
+              | some _ ↦ true
+              | none ↦ false
+            ]
+      ])
+      false
+
+-- ── Real-level semantic result ──────────────────────────────────────────────────────────────
+
+-- Metadata from an already-computed boost (the EXIF fallback is a boost, not log2).
+abbrev pub xmpAppleBoostMeta : ℝ → MetaReal
+xmpAppleBoostMeta boost = record {
+  max_boost = (boost, boost, boost);
+  min_boost = (kOneR, kOneR, kOneR);
+  gamma = (kOneR, kOneR, kOneR);
+  offset_sdr = (kZeroR, kZeroR, kZeroR);
+  offset_hdr = (kZeroR, kZeroR, kZeroR);
+  cap_min = kOneR;
+  cap_max = boost;
+  use_base_cg = true
+}
+
+abbrev pub xmpAppleAttrResult : List ℕ → Option MetaReal
+xmpAppleAttrResult xml =
+    elim (xmpHeadroomAttr xml) [
+      | some h ↦ some (xmpAppleMeta (real h))
+      | none ↦ none
+    ]
+
+abbrev pub xmpAppleExifResult : List ℕ → Option MetaReal
+xmpAppleExifResult exif =
+    elim (xmpAppleExifBoost exif) [
+      | some b ↦ some (xmpAppleBoostMeta (real b))
+      | none ↦ none
+    ]
+
+-- Complete Apple-branch result: none when the marker is absent, otherwise
+-- attribute headroom first, then the EXIF fallback, else none.
+abbrev pub xmpAppleResult : (xml exif : List ℕ) → Option MetaReal
+xmpAppleResult xml exif =
+    cond (xmpIsApple xml)
+      (elim (xmpHeadroomAttr xml) [
+        | some h ↦ some (xmpAppleMeta (real h))
+        | none ↦ xmpAppleExifResult exif
+      ])
+      none
