@@ -1,0 +1,334 @@
+//! f32 transfer functions (libultrahdr gainmapmath.cpp:120-362;
+//! notes/gainmap-math.md §2.1.3).
+//!
+//! The code mirrors the C++ binary32 expression trees, including branch
+//! comparisons and the exact f32 constant bits.  The Float-level specs live
+//! in `specs/TransferF.antt`; arithmetic is routed through the same
+//! `MaybeNan<f32>` canonical-NaN helpers as `src/gain.rt` (duplicated here
+//! because those helpers are private), and `powf_f32` is imported from
+//! `src/gain.rt`.  Natural log, exp and sqrt wrappers are local: sqrt uses the
+//! exact IEEE binary32 operation, while log/exp expose the core `Near32`
+//! relational contracts.
+
+use crate::color::Color;
+use crate::gain::powf_f32;
+use core::num::MaybeNan;
+
+ghost {
+    from Rattle.uhdr.specs.TransferF use
+        SrgbInvOetfOut, SrgbOetfOut, HlgOetfOut, HlgInvOetfOut,
+        HlgOotfApproxOut, HlgInverseOotfApproxOut,
+        PqOetfOut, PqInvOetfOut,
+        SrgbInvOetfColorOut, SrgbOetfColorOut,
+        HlgOetfColorOut, HlgInvOetfColorOut,
+        PqOetfColorOut, PqInvOetfColorOut
+};
+ghost {
+    from Rattle.core.specs.Numbers.Elementary use
+        ln as elemLn, exp as elemExp, powf as elemPowf, Near32
+};
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Log use ln64 as elemLnModel };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp64 as elemExpModel };
+ghost {
+    from Rattle.core.specs.Numbers.F64 use
+        NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32
+};
+ghost { from RattleIeee.Arithmetic use add, sub, mul, div, sqrt };
+ghost { from RattleIeee.Float use binary32 };
+
+// ---- Exact f32 constants (binary32 bit patterns from the C++ source) -------
+
+const k_srgb_thresh_in: f32 = 0.04045;     // 0x3d25aee6
+const k_srgb_thresh_out: f32 = 0.0031308;  // 0x3b4d2e1c
+const k_srgb_low_slope: f32 = 12.92;       // 0x414eb852
+const k_srgb_high_offset: f32 = 0.055;     // 0x3d6147ae
+const k_srgb_high_scale: f32 = 1.055;      // 0x3f870a3d
+const k_srgb_exp24: f32 = 2.4;             // 0x4019999a
+const k_hlg_a: f32 = 0.17883277;           // 0x3e371ff0
+const k_hlg_b: f32 = 0.28466892;           // 0x3e91c020
+const k_hlg_c: f32 = 0.55991073;           // 0x3f0f564f
+const k_hlg_thresh: f32 = 0.083333336;     // 0x3daaaaab = 1.0f / 12.0f
+const k_ootf_gamma: f32 = 1.2;             // 0x3f99999a
+const k_pq_m1: f32 = 0.1593017578125;      // 0x3e232000 = 2610/16384
+const k_pq_m2: f32 = 78.84375;             // 0x429db000 = 2523/4096*128
+const k_pq_c1: f32 = 0.8359375;            // 0x3f560000 = 3424/4096
+const k_pq_c2: f32 = 18.8515625;           // 0x4196d000 = 2413/4096*32
+const k_pq_c3: f32 = 18.6875;              // 0x41958000 = 2392/4096*32
+
+// ---- Elementary wrappers ---------------------------------------------------
+
+/// Unpack a `MaybeNan<f32>` as an `f32` with canonical NaN (0x7fc00000).
+#[total]
+fn canon_bits(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forgetNanBits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// Canonicalise a plain f32's NaN bits (0x7fc00000).
+#[total]
+fn canon_f32(x: f32) -> f32
+    ensures { result ≡ forgetNanBits x }
+{
+    let m: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    canon_bits(m)
+}
+
+/// `sqrt binary32 x` with canonical NaN, exact IEEE operation.
+#[total]
+pub fn sqrt_f32(x: f32) -> f32
+    ensures { result ≡ sqrt binary32 x }
+{
+    canon_f32(x.sqrt())
+}
+
+/// `f32::ln` (C++ `std::log(float)`) with its core contract.
+#[total]
+pub fn ln_f32(x: f32) -> f32
+    ensures near { Near32 (elemLn x) result }
+    ensures same { F64NotNan x → forgetNanBits result ≡ narrowed32 (elemLnModel x) }
+{
+    x.ln()
+}
+
+/// `f32::exp` (C++ `std::exp(float)`) with its core contract.
+#[total]
+pub fn exp_f32(x: f32) -> f32
+    ensures near { Near32 (elemExp x) result }
+    ensures same { F64NotNan x → forgetNanBits result ≡ narrowed32 (elemExpModel x) }
+{
+    x.exp()
+}
+
+// ---- Canonical binary32 arithmetic helpers (same as src/gain.rt) -----------
+
+/// `add binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn add_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm + ym)
+}
+
+/// `sub binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn sub_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ sub binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm - ym)
+}
+
+/// `mul binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn mul_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm * ym)
+}
+
+/// `div binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn div_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm / ym)
+}
+
+// ---- sRGB (gainmapmath.cpp:120-163) ----------------------------------------
+
+/// `srgbInvOetf(e_gamma)`: linear below 0.04045f, then power 2.4f.
+#[total]
+pub fn srgb_inv_oetf(e: f32) -> f32
+    ensures { SrgbInvOetfOut e result }
+{
+    if e <= k_srgb_thresh_in {
+        div_f32(e, k_srgb_low_slope)
+    } else {
+        powf_f32(
+            div_f32(add_f32(e, k_srgb_high_offset), k_srgb_high_scale),
+            k_srgb_exp24
+        )
+    }
+}
+
+/// `srgbOetf(e)`: linear below 0.0031308f, then 1.055 * e^(1/2.4) - 0.055.
+#[total]
+pub fn srgb_oetf(e: f32) -> f32
+    ensures { SrgbOetfOut e result }
+{
+    if e <= k_srgb_thresh_out {
+        mul_f32(k_srgb_low_slope, e)
+    } else {
+        let p = powf_f32(e, div_f32(1.0, k_srgb_exp24));
+        sub_f32(mul_f32(add_f32(1.0, k_srgb_high_offset), p), k_srgb_high_offset)
+    }
+}
+
+/// Per-channel `srgbInvOetf(Color)`.
+#[total]
+pub fn srgb_inv_oetf_color(e: Color) -> Color
+    ensures { SrgbInvOetfColorOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: srgb_inv_oetf(e.r),
+        g: srgb_inv_oetf(e.g),
+        b: srgb_inv_oetf(e.b),
+    }
+}
+
+/// Per-channel `srgbOetf(Color)`.
+#[total]
+pub fn srgb_oetf_color(e: Color) -> Color
+    ensures { SrgbOetfColorOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: srgb_oetf(e.r),
+        g: srgb_oetf(e.g),
+        b: srgb_oetf(e.b),
+    }
+}
+
+// ---- HLG (gainmapmath.cpp:248-319) -----------------------------------------
+
+/// `hlgOetf(e)`: sqrt below 1/12, then A*log(12*e-B)+C.
+#[total]
+pub fn hlg_oetf(e: f32) -> f32
+    ensures { HlgOetfOut e result }
+{
+    if e <= k_hlg_thresh {
+        sqrt_f32(mul_f32(3.0, e))
+    } else {
+        let p = ln_f32(sub_f32(mul_f32(12.0, e), k_hlg_b));
+        add_f32(mul_f32(k_hlg_a, p), k_hlg_c)
+    }
+}
+
+/// `hlgInvOetf(e_gamma)`: e^2/3 below 0.5, then (exp((e-C)/A)+B)/12.
+#[total]
+pub fn hlg_inv_oetf(e: f32) -> f32
+    ensures { HlgInvOetfOut e result }
+{
+    if e <= 0.5 {
+        div_f32(powf_f32(e, 2.0), 3.0)
+    } else {
+        let w = exp_f32(div_f32(sub_f32(e, k_hlg_c), k_hlg_a));
+        div_f32(add_f32(w, k_hlg_b), 12.0)
+    }
+}
+
+/// Per-channel `hlgOetf(Color)`.
+#[total]
+pub fn hlg_oetf_color(e: Color) -> Color
+    ensures { HlgOetfColorOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: hlg_oetf(e.r),
+        g: hlg_oetf(e.g),
+        b: hlg_oetf(e.b),
+    }
+}
+
+/// Per-channel `hlgInvOetf(Color)`.
+#[total]
+pub fn hlg_inv_oetf_color(e: Color) -> Color
+    ensures { HlgInvOetfColorOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: hlg_inv_oetf(e.r),
+        g: hlg_inv_oetf(e.g),
+        b: hlg_inv_oetf(e.b),
+    }
+}
+
+/// `hlgOotfApprox(e)`: per-channel pow(channel, 1.2f).
+#[total]
+pub fn hlg_ootf_approx(e: Color) -> Color
+    ensures { HlgOotfApproxOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: powf_f32(e.r, k_ootf_gamma),
+        g: powf_f32(e.g, k_ootf_gamma),
+        b: powf_f32(e.b, k_ootf_gamma),
+    }
+}
+
+/// `hlgInverseOotfApprox(e)`: per-channel pow(channel, 1.0f / 1.2f).
+#[total]
+pub fn hlg_inverse_ootf_approx(e: Color) -> Color
+    ensures { HlgInverseOotfApproxOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: powf_f32(e.r, div_f32(1.0, k_ootf_gamma)),
+        g: powf_f32(e.g, div_f32(1.0, k_ootf_gamma)),
+        b: powf_f32(e.b, div_f32(1.0, k_ootf_gamma)),
+    }
+}
+
+// ---- PQ (gainmapmath.cpp:321-362) ------------------------------------------
+
+/// `pqOetf(e)`: 0 for e <= 0, then the rational PQ curve raised to kPqM2.
+/// The C++ expression writes `pow(e, kPqM1)` twice; both calls are mirrored.
+#[total]
+pub fn pq_oetf(e: f32) -> f32
+    ensures { PqOetfOut e result }
+{
+    if e <= 0.0 {
+        0.0
+    } else {
+        let p1 = powf_f32(e, k_pq_m1);
+        let p2 = powf_f32(e, k_pq_m1);
+        let num = add_f32(k_pq_c1, mul_f32(k_pq_c2, p1));
+        let den = add_f32(1.0, mul_f32(k_pq_c3, p2));
+        powf_f32(div_f32(num, den), k_pq_m2)
+    }
+}
+
+/// `pqInvOetf(e_gamma)`: val = e^(1/kPqM2); max(val-C1,0)/(C2-C3*val) raised
+/// to 1/kPqM1.
+#[total]
+pub fn pq_inv_oetf(e: f32) -> f32
+    ensures { PqInvOetfOut e result }
+{
+    let val = powf_f32(e, div_f32(1.0, k_pq_m2));
+    let d = sub_f32(val, k_pq_c1);
+    let clipped = if d < 0.0 { 0.0 } else { d };
+    let den = sub_f32(k_pq_c2, mul_f32(k_pq_c3, val));
+    powf_f32(div_f32(clipped, den), div_f32(1.0, k_pq_m1))
+}
+
+/// Per-channel `pqOetf(Color)`.
+#[total]
+pub fn pq_oetf_color(e: Color) -> Color
+    ensures { PqOetfColorOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: pq_oetf(e.r),
+        g: pq_oetf(e.g),
+        b: pq_oetf(e.b),
+    }
+}
+
+/// Per-channel `pqInvOetf(Color)`.
+#[total]
+pub fn pq_inv_oetf_color(e: Color) -> Color
+    ensures { PqInvOetfColorOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: pq_inv_oetf(e.r),
+        g: pq_inv_oetf(e.g),
+        b: pq_inv_oetf(e.b),
+    }
+}

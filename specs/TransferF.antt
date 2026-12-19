@@ -1,0 +1,301 @@
+-- Float-level (deterministic IEEE binary32) view of libultrahdr's transfer
+-- functions (lib/src/gainmapmath.cpp:120-362; exact-real formulas in
+-- specs/Transfer.antt, notes/gainmap-math.md §2.1.3).
+--
+-- Arithmetic parts are written out as RattleIeee.Arithmetic operations and
+-- exact binary32 bit-pattern constants; the transcendental calls used by the
+-- C++ (pow, log, exp) are relational in the core spec (`Near32 (...) result`),
+-- so the composite predicates carry existential witnesses exactly as the
+-- wrappers in src/transfer.rt expose them.  The square root is the exact IEEE
+-- binary32 operation (`sqrt binary32`).
+
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use add, sub, mul, div, sqrt
+from RattleIeee.Compare use lt, le
+from Rattle.core.specs.Numbers.Elementary use
+    ln as elemLn, exp as elemExp, powf as elemPowf, Near32
+from std.Bool use Bool, cond
+from std.Path use ◌≡◌
+
+-- ---- Exact binary32 constants (C++ f32 literals) ---------------------------
+
+-- 0.0f (0x00000000)
+abbrev pub kZeroF : Float
+kZeroF = of_bits binary32 0
+
+-- 0.5f (0x3f000000, bits 1056964608)
+abbrev pub kHalfF : Float
+kHalfF = of_bits binary32 1056964608
+
+-- 1.0f (0x3f800000, bits 1065353216)
+abbrev pub kOneF : Float
+kOneF = of_bits binary32 1065353216
+
+-- 2.0f (0x40000000, bits 1073741824)
+abbrev pub kTwoF : Float
+kTwoF = of_bits binary32 1073741824
+
+-- 3.0f (0x40400000, bits 1077936128)
+abbrev pub kThreeF : Float
+kThreeF = of_bits binary32 1077936128
+
+-- 12.0f (0x41400000, bits 1094713344)
+abbrev pub kTwelveF : Float
+kTwelveF = of_bits binary32 1094713344
+
+-- sRGB constants (gainmapmath.cpp:120-163)
+-- 0.04045f (0x3d25aee6, bits 1025879782)
+abbrev pub kSrgbThreshInF : Float
+kSrgbThreshInF = of_bits binary32 1025879782
+
+-- 0.0031308f (0x3b4d2e1c, bits 994913820)
+abbrev pub kSrgbThreshOutF : Float
+kSrgbThreshOutF = of_bits binary32 994913820
+
+-- 12.92f (0x414eb852, bits 1095678034)
+abbrev pub kSrgb1292F : Float
+kSrgb1292F = of_bits binary32 1095678034
+
+-- 0.055f (0x3d6147ae, bits 1029785518)
+abbrev pub kSrgb055F : Float
+kSrgb055F = of_bits binary32 1029785518
+
+-- 1.055f (0x3f870a3d, bits 1065814589)
+abbrev pub kSrgb1055F : Float
+kSrgb1055F = of_bits binary32 1065814589
+
+-- 2.4f (0x4019999a, bits 1075419546)
+abbrev pub kSrgbExp24F : Float
+kSrgbExp24F = of_bits binary32 1075419546
+
+-- C++ `1.0f + kHighOffset` as an IEEE add.
+abbrev pub kSrgbOnePlus055F : Float
+kSrgbOnePlus055F = add binary32 kOneF kSrgb055F
+
+-- C++ `1.0f / 2.4f` (constexpr float) as an IEEE division.
+abbrev pub kSrgbInvExp24F : Float
+kSrgbInvExp24F = div binary32 kOneF kSrgbExp24F
+
+-- HLG constants (gainmapmath.cpp:248-319)
+-- 0.17883277f (0x3e371ff0, bits 1043800048)
+abbrev pub kHlgAF : Float
+kHlgAF = of_bits binary32 1043800048
+
+-- 0.28466892f (0x3e91c020, bits 1049739296)
+abbrev pub kHlgBF : Float
+kHlgBF = of_bits binary32 1049739296
+
+-- 0.55991073f (0x3f0f564f, bits 1057969743)
+abbrev pub kHlgCF : Float
+kHlgCF = of_bits binary32 1057969743
+
+-- C++ `1.0f / 12.0f` threshold as an IEEE division.
+abbrev pub kHlgThreshF : Float
+kHlgThreshF = div binary32 kOneF kTwelveF
+
+-- kOotfGamma = 1.2f (0x3f99999a, bits 1067030938)
+abbrev pub kOotfGammaF : Float
+kOotfGammaF = of_bits binary32 1067030938
+
+-- C++ `1.0f / kOotfGamma` as an IEEE division.
+abbrev pub kOotfInvGammaF : Float
+kOotfInvGammaF = div binary32 kOneF kOotfGammaF
+
+-- PQ constants (gainmapmath.cpp:321-362)
+-- kPqM1 = 2610.0f / 16384.0f (0x3e232000, bits 1042489344)
+abbrev pub kPqM1F : Float
+kPqM1F = of_bits binary32 1042489344
+
+-- kPqM2 = 2523.0f / 4096.0f * 128.0f (0x429db000, bits 1117630464)
+abbrev pub kPqM2F : Float
+kPqM2F = of_bits binary32 1117630464
+
+-- kPqC1 = 3424.0f / 4096.0f (0x3f560000, bits 1062600704)
+abbrev pub kPqC1F : Float
+kPqC1F = of_bits binary32 1062600704
+
+-- kPqC2 = 2413.0f / 4096.0f * 32.0f (0x4196d000, bits 1100402688)
+abbrev pub kPqC2F : Float
+kPqC2F = of_bits binary32 1100402688
+
+-- kPqC3 = 2392.0f / 4096.0f * 32.0f (0x41958000, bits 1100316672)
+abbrev pub kPqC3F : Float
+kPqC3F = of_bits binary32 1100316672
+
+-- C++ `1 / kPqM1` as an IEEE division.
+abbrev pub kPqInvM1F : Float
+kPqInvM1F = div binary32 kOneF kPqM1F
+
+-- C++ `1 / kPqM2` as an IEEE division.
+abbrev pub kPqInvM2F : Float
+kPqInvM2F = div binary32 kOneF kPqM2F
+
+-- ---- binary32 comparison predicates (matching `<`, `<=` on f32) ------------
+
+abbrev pub flt32 : Float → Float → Bool
+flt32 x y = lt x y
+
+abbrev pub fle32 : Float → Float → Bool
+fle32 x y = le x y
+
+-- ---- Arithmetic pieces reused by predicates and concrete vectors -----------
+
+-- srgbInvOetf linear branch: e / 12.92f.
+abbrev pub srgbInvLinearF : Float → Float
+srgbInvLinearF e = div binary32 e kSrgb1292F
+
+-- srgbOetf linear branch: 12.92f * e.
+abbrev pub srgbOetfLinearF : Float → Float
+srgbOetfLinearF e = mul binary32 kSrgb1292F e
+
+-- HLG OETF square-root branch argument: 3.0f * e.
+abbrev pub hlgSqrtArgF : Float → Float
+hlgSqrtArgF e = mul binary32 kThreeF e
+
+-- ---- sRGB (gainmapmath.cpp:120-163) ----------------------------------------
+
+-- srgbInvOetf(e_gamma):
+--   e_gamma <= 0.04045f ? e_gamma / 12.92f
+--                       : pow((e_gamma + 0.055f) / 1.055f, 2.4f)
+abbrev pub SrgbInvOetfOut : (e : Float) → (result : Float) → Type 0
+SrgbInvOetfOut e result =
+    cond (fle32 e kSrgbThreshInF)
+      (result ≡ srgbInvLinearF e)
+      (Near32
+        (elemPowf (div binary32 (add binary32 e kSrgb055F) kSrgb1055F) kSrgbExp24F)
+        result)
+
+-- srgbOetf(e):
+--   e <= 0.0031308f ? 12.92f * e
+--                   : (1.0f + 0.055f) * pow(e, 1.0f / 2.4f) - 0.055f
+abbrev pub SrgbOetfOut : (e : Float) → (result : Float) → Type 0
+SrgbOetfOut e result =
+    cond (fle32 e kSrgbThreshOutF)
+      (result ≡ srgbOetfLinearF e)
+      ((p : Float)
+        × Near32 (elemPowf e kSrgbInvExp24F) p
+        × (result ≡ sub binary32 (mul binary32 kSrgbOnePlus055F p) kSrgb055F))
+
+-- ---- HLG (gainmapmath.cpp:248-319) -----------------------------------------
+
+-- hlgOetf(e):
+--   e <= 1.0f / 12.0f ? sqrt(3.0f * e)
+--                     : kHlgA * log(12.0f * e - kHlgB) + kHlgC
+abbrev pub HlgOetfOut : (e : Float) → (result : Float) → Type 0
+HlgOetfOut e result =
+    cond (fle32 e kHlgThreshF)
+      (result ≡ sqrt binary32 (hlgSqrtArgF e))
+      ((p : Float)
+        × Near32 (elemLn (sub binary32 (mul binary32 kTwelveF e) kHlgBF)) p
+        × (result ≡ add binary32 (mul binary32 kHlgAF p) kHlgCF))
+
+-- hlgInvOetf(e_gamma):
+--   e_gamma <= 0.5f ? pow(e_gamma, 2.0f) / 3.0f
+--                   : (exp((e_gamma - kHlgC) / kHlgA) + kHlgB) / 12.0f
+abbrev pub HlgInvOetfOut : (e : Float) → (result : Float) → Type 0
+HlgInvOetfOut e result =
+    cond (fle32 e kHalfF)
+      ((p : Float)
+        × Near32 (elemPowf e kTwoF) p
+        × (result ≡ div binary32 p kThreeF))
+      ((w : Float)
+        × Near32 (elemExp (div binary32 (sub binary32 e kHlgCF) kHlgAF)) w
+        × (result ≡ div binary32 (add binary32 w kHlgBF) kTwelveF))
+
+-- hlgOotfApprox(e): per-channel pow(channel, kOotfGamma).
+abbrev pub HlgOotfApproxOut :
+    (r : Float) → (g : Float) → (b : Float)
+    → (rr : Float) → (rg : Float) → (rb : Float) → Type 0
+HlgOotfApproxOut r g b rr rg rb =
+    Near32 (elemPowf r kOotfGammaF) rr
+  × Near32 (elemPowf g kOotfGammaF) rg
+  × Near32 (elemPowf b kOotfGammaF) rb
+
+-- hlgInverseOotfApprox(e): per-channel pow(channel, 1.0f / kOotfGamma).
+abbrev pub HlgInverseOotfApproxOut :
+    (r : Float) → (g : Float) → (b : Float)
+    → (rr : Float) → (rg : Float) → (rb : Float) → Type 0
+HlgInverseOotfApproxOut r g b rr rg rb =
+    Near32 (elemPowf r kOotfInvGammaF) rr
+  × Near32 (elemPowf g kOotfInvGammaF) rg
+  × Near32 (elemPowf b kOotfInvGammaF) rb
+
+-- ---- PQ (gainmapmath.cpp:321-362) ------------------------------------------
+
+-- pqOetf(e):
+--   e <= 0 ? 0
+--          : pow((kPqC1 + kPqC2 * pow(e, kPqM1)) /
+--                (1 + kPqC3 * pow(e, kPqM1)), kPqM2)
+-- The C++ source writes the inner `pow(e, kPqM1)` twice; two witnesses.
+abbrev pub PqOetfOut : (e : Float) → (result : Float) → Type 0
+PqOetfOut e result =
+    cond (fle32 e kZeroF)
+      (result ≡ kZeroF)
+      ((p1 : Float) × (p2 : Float)
+        × Near32 (elemPowf e kPqM1F) p1
+        × Near32 (elemPowf e kPqM1F) p2
+        × Near32
+            (elemPowf
+              (div binary32
+                (add binary32 kPqC1F (mul binary32 kPqC2F p1))
+                (add binary32 kOneF (mul binary32 kPqC3F p2)))
+              kPqM2F)
+            result)
+
+-- pqInvOetf(e_gamma):
+--   val = pow(e_gamma, 1 / kPqM2);
+--   pow(max(val - kPqC1, 0) / (kPqC2 - kPqC3 * val), 1 / kPqM1)
+-- `max(a, 0.0f)` is the C++ std::max: (a < 0) ? 0 : a (a NaN stays NaN).
+abbrev pub PqInvOetfOut : (e : Float) → (result : Float) → Type 0
+PqInvOetfOut e result =
+    (v : Float)
+  × Near32 (elemPowf e kPqInvM2F) v
+  × Near32
+      (elemPowf
+        (div binary32
+          (cond (flt32 (sub binary32 v kPqC1F) kZeroF)
+            kZeroF
+            (sub binary32 v kPqC1F))
+          (sub binary32 kPqC2F (mul binary32 kPqC3F v)))
+        kPqInvM1F)
+      result
+
+-- ---- Per-channel Color wrappers (gainmapmath.cpp:129-149, 259-269, 280-294,
+-- 331-341, 348-362) ---------------------------------------------------------
+
+abbrev pub SrgbInvOetfColorOut :
+    (er : Float) → (eg : Float) → (eb : Float)
+    → (rr : Float) → (rg : Float) → (rb : Float) → Type 0
+SrgbInvOetfColorOut er eg eb rr rg rb =
+    SrgbInvOetfOut er rr × SrgbInvOetfOut eg rg × SrgbInvOetfOut eb rb
+
+abbrev pub SrgbOetfColorOut :
+    (er : Float) → (eg : Float) → (eb : Float)
+    → (rr : Float) → (rg : Float) → (rb : Float) → Type 0
+SrgbOetfColorOut er eg eb rr rg rb =
+    SrgbOetfOut er rr × SrgbOetfOut eg rg × SrgbOetfOut eb rb
+
+abbrev pub HlgOetfColorOut :
+    (er : Float) → (eg : Float) → (eb : Float)
+    → (rr : Float) → (rg : Float) → (rb : Float) → Type 0
+HlgOetfColorOut er eg eb rr rg rb =
+    HlgOetfOut er rr × HlgOetfOut eg rg × HlgOetfOut eb rb
+
+abbrev pub HlgInvOetfColorOut :
+    (er : Float) → (eg : Float) → (eb : Float)
+    → (rr : Float) → (rg : Float) → (rb : Float) → Type 0
+HlgInvOetfColorOut er eg eb rr rg rb =
+    HlgInvOetfOut er rr × HlgInvOetfOut eg rg × HlgInvOetfOut eb rb
+
+abbrev pub PqOetfColorOut :
+    (er : Float) → (eg : Float) → (eb : Float)
+    → (rr : Float) → (rg : Float) → (rb : Float) → Type 0
+PqOetfColorOut er eg eb rr rg rb =
+    PqOetfOut er rr × PqOetfOut eg rg × PqOetfOut eb rb
+
+abbrev pub PqInvOetfColorOut :
+    (er : Float) → (eg : Float) → (eb : Float)
+    → (rr : Float) → (rg : Float) → (rb : Float) → Type 0
+PqInvOetfColorOut er eg eb rr rg rb =
+    PqInvOetfOut er rr × PqInvOetfOut eg rg × PqInvOetfOut eb rb
