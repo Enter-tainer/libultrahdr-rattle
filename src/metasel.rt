@@ -1,0 +1,145 @@
+//! Decoder gain map metadata buffer selection and precedence
+//! (lib/src/jpegr.cpp:1569-1603; XMP prefix check lib/src/jpegrutils.cpp:659-685).
+//! ISO metadata is preferred when its payload is non-empty; an invalid ISO
+//! payload is an error and never falls back to XMP.  Only an empty ISO payload
+//! consults a non-empty XMP payload after checking the 28-byte namespace and
+//! skipping its NUL byte at offset 28.
+
+ghost { from Rattle.uhdr.specs.MetaSel use metaFromBuffersSpec, metaSelHas, xmpXmlOf, xmpPacketOk, kXmpPrefix };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoDecode };
+ghost { from Rattle.uhdr.specs.FracValid use fracChecked };
+ghost { from Rattle.uhdr.specs.Xmp use xmpStdOk, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmVersion, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.XmpSem use xmpAttrsOfXml, xmpExp2Attr, xmpGammaF, xmpOffsetSdrF, xmpOffsetHdrF };
+ghost { from Rattle.uhdr.specs.Meta use fracDiv32, natDiv32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from std.Option use some, none };
+
+use crate::meta::{frac_valid, metadata_from_iso_payload};
+use crate::floats::fraction_to_float;
+use crate::scan::prefix_at;
+use crate::xmpmeta::xmp_meta_standard;
+use crate::GainMapMetaReal;
+
+/// Extract the XMP XML packet from an APP1 XMP payload: require at least
+/// 30 bytes, the first 28 bytes equal the XMP namespace, then the XML starts
+/// after the namespace and its NUL at offset 29 (jpegrutils.cpp:659-685).
+#[total]
+pub fn xmp_packet_xml(xmp_payload: &[u8]) -> Option<Vec<u8>>
+    ensures {
+        elim result [
+          | Some xml ↦ xmpXmlOf xmp_payload.now ≡ some xml
+          | None ↦ xmpXmlOf xmp_payload.now ≡ none
+        ]
+    }
+{
+    if xmp_payload.len() < 30 {
+        return None;
+    }
+    if !prefix_at(xmp_payload, 0, b"http://ns.adobe.com/xap/1.0/") {
+        return None;
+    }
+    let xml = &xmp_payload[29..];
+    let mut out = Vec::new();
+    out.extend_from_bytes(xml);
+    Some(out)
+}
+
+/// decoder metadata selection/precedence (jpegr.cpp:1569-1603):
+/// - non-empty ISO payload: decode fraction metadata, require `frac_valid`,
+///   convert to float metadata; any failure returns `None` (no XMP fallback);
+/// - empty ISO, non-empty XMP payload: strip packet prefix and parse the
+///   standard hdrgm branch;
+/// - both empty: `None`.
+#[total]
+pub fn metadata_from_buffers(
+    iso_payload: &[u8],
+    xmp_payload: &[u8],
+) -> Option<GainMapMetaReal>
+    ensures {
+        elim result [
+          | Some _ ↦ metaSelHas iso_payload.now xmp_payload.now ≡ true
+          | None ↦ metaSelHas iso_payload.now xmp_payload.now ≡ false
+        ]
+    }
+    ensures {
+        elim result [
+          | Some r ↦
+                cond (not (ltb 0 (length iso_payload.now))) ⊤
+                  (elim (isoDecode iso_payload.now) [
+                    | some m ↦
+                        cond (fracChecked m)
+                          ( Near32 (elemExp2 (fracDiv32 m.c0.max_n m.c0.max_d)) r.max_content_boost.0
+                          × Near32 (elemExp2 (fracDiv32 m.c1.max_n m.c1.max_d)) r.max_content_boost.1
+                          × Near32 (elemExp2 (fracDiv32 m.c2.max_n m.c2.max_d)) r.max_content_boost.2
+                          × Near32 (elemExp2 (fracDiv32 m.c0.min_n m.c0.min_d)) r.min_content_boost.0
+                          × Near32 (elemExp2 (fracDiv32 m.c1.min_n m.c1.min_d)) r.min_content_boost.1
+                          × Near32 (elemExp2 (fracDiv32 m.c2.min_n m.c2.min_d)) r.min_content_boost.2
+                          × (r.gamma.0 ≡ natDiv32 m.c0.gamma_n m.c0.gamma_d)
+                          × (r.gamma.1 ≡ natDiv32 m.c1.gamma_n m.c1.gamma_d)
+                          × (r.gamma.2 ≡ natDiv32 m.c2.gamma_n m.c2.gamma_d)
+                          × (r.offset_sdr.0 ≡ fracDiv32 m.c0.base_off_n m.c0.base_off_d)
+                          × (r.offset_sdr.1 ≡ fracDiv32 m.c1.base_off_n m.c1.base_off_d)
+                          × (r.offset_sdr.2 ≡ fracDiv32 m.c2.base_off_n m.c2.base_off_d)
+                          × (r.offset_hdr.0 ≡ fracDiv32 m.c0.alt_off_n m.c0.alt_off_d)
+                          × (r.offset_hdr.1 ≡ fracDiv32 m.c1.alt_off_n m.c1.alt_off_d)
+                          × (r.offset_hdr.2 ≡ fracDiv32 m.c2.alt_off_n m.c2.alt_off_d)
+                          × Near32 (elemExp2 (natDiv32 m.hr.alt_n m.hr.alt_d)) r.hdr_capacity_max
+                          × Near32 (elemExp2 (natDiv32 m.hr.base_n m.hr.base_d)) r.hdr_capacity_min
+                          × (r.use_base_cg ≡ m.use_base_cg)
+                          )
+                          ⊤
+                    | none ↦ ⊤
+                  ])
+          | None ↦ ⊤
+        ]
+    }
+    ensures {
+        elim result [
+          | Some r ↦
+                cond (ltb 0 (length iso_payload.now)) ⊤
+                  (elim (xmpXmlOf xmp_payload.now) [
+                    | some xml ↦
+                        cond (xmpStdOk (xmpAttrsOfXml xml))
+                          ( Near32 (xmpExp2Attr xml kHdrgmGainMapMax) r.max_content_boost.0
+                          × Near32 (xmpExp2Attr xml kHdrgmGainMapMax) r.max_content_boost.1
+                          × Near32 (xmpExp2Attr xml kHdrgmGainMapMax) r.max_content_boost.2
+                          × Near32 (xmpExp2Attr xml kHdrgmGainMapMin) r.min_content_boost.0
+                          × Near32 (xmpExp2Attr xml kHdrgmGainMapMin) r.min_content_boost.1
+                          × Near32 (xmpExp2Attr xml kHdrgmGainMapMin) r.min_content_boost.2
+                          × (r.gamma.0 ≡ xmpGammaF xml)
+                          × (r.gamma.1 ≡ xmpGammaF xml)
+                          × (r.gamma.2 ≡ xmpGammaF xml)
+                          × (r.offset_sdr.0 ≡ xmpOffsetSdrF xml)
+                          × (r.offset_sdr.1 ≡ xmpOffsetSdrF xml)
+                          × (r.offset_sdr.2 ≡ xmpOffsetSdrF xml)
+                          × (r.offset_hdr.0 ≡ xmpOffsetHdrF xml)
+                          × (r.offset_hdr.1 ≡ xmpOffsetHdrF xml)
+                          × (r.offset_hdr.2 ≡ xmpOffsetHdrF xml)
+                          × Near32 (xmpExp2Attr xml kHdrgmHdrCapacityMax) r.hdr_capacity_max
+                          × Near32 (xmpExp2Attr xml kHdrgmHdrCapacityMin) r.hdr_capacity_min
+                          × (r.use_base_cg ≡ true)
+                          )
+                          ⊤
+                    | none ↦ ⊤
+                  ])
+          | None ↦ ⊤
+        ]
+    }
+{
+    if iso_payload.len() > 0 {
+        let Some(m) = metadata_from_iso_payload(iso_payload) else {
+            return None;
+        };
+        if !frac_valid(&m) {
+            return None;
+        }
+        return Some(fraction_to_float(&m));
+    }
+    if xmp_payload.len() > 0 {
+        let Some(xml) = xmp_packet_xml(xmp_payload) else {
+            return None;
+        };
+        return xmp_meta_standard(&xml);
+    }
+    None
+}
