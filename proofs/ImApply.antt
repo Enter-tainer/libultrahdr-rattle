@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod ImApply ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, length, ◌+◌, false, true, cond
-from Prim.Native.Nat use suc, min, ◌+◌ as ◌+ℕ◌, ◌*◌, ◌-◌, ◌≤◌, ◌<◌
+from Prim.Native.Nat use zero, suc, min, ◌+◌ as ◌+ℕ◌, ◌*◌, ◌-◌, ◌≤◌, ◌<◌
 from RattleIeee.Float use Float, binary32, fin
 from RattleIntegers.Integer use pos
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
@@ -47,7 +47,18 @@ from Rattle.uhdr.crate.needs use
 from Rattle.uhdr.specs.GainSample use bilinearIndexF, bilinearNextIndexF
 from Rattle.uhdr.specs.ImApply use
     ApplyPixelWordOut, ApplyRowOut, ApplyRowAppendOut,
-    ApplyMapOut, ApplyMapAppendOut, le32BytesF
+    ApplyMapOut, ApplyMapAppendOut, le32BytesF,
+    SrgbLutOut, SrgbLutAppendOut, NormLutOut, NormLutAppendOut
+from native.List use get_elem?
+from std.Option use some, none
+from Rattle.uhdr.crate.needs use
+    imapply-fill_srgb_lut-returns-goal,
+    imapply-fill_norm_lut-returns-goal,
+    imapply-srgb_lut_at-returns-goal,
+    imapply-norm_lut_at-returns-goal,
+    imapply-apply_row_pre-returns-goal,
+    imapply-apply_rows_pre-returns-goal,
+    imapply-apply_rows_pre-returns-clause-unnamed-2-goal
 
 -- ---- Index bounds -----------------------------------------------------------
 
@@ -391,4 +402,242 @@ pub vec_1x1_expected :
         (quantU8f (outputLinearPreF 0 0 cZero).b))
     ≡ [ 0, 0, 0, 255 ]
 vec_1x1_expected = refl
+
+-- ---- Precomputed table build / lookup -------------------------------------
+
+pub imapply-fill_srgb_lut-returns {𝓁} : imapply-fill_srgb_lut-returns-goal {𝓁}
+unfolding SrgbLutAppendOut SrgbLutOut
+imapply-fill_srgb_lut-returns known =
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) =
+    omega only known.if-rem-eq0.is in
+  let v : Float = known.srgb_inv_oetf-v.result in
+  let bEq : known.b.result ≡ known.args.idx = known.b.is in
+  let nEq : known.norm_y8.result ≡ normY8f known.b.result =
+    known.norm_y8.ensures.value in
+  let eEq : known.norm_y8.result ≡ normY8f known.args.idx =
+    nEq ∙ ap normY8f bEq in
+  let pred0 : SrgbInvOetfOut known.norm_y8.result v =
+    known.srgb_inv_oetf-v.ensures.value in
+  let pred : SrgbInvOetfOut (normY8f known.args.idx) v =
+    subst (λ e. SrgbInvOetfOut e v) eEq pred0 in
+  let pushEq : known.borrow-push.new ≡ known.args.out.old ++ [ v ] =
+    known.push.ensures.value in
+  let recApp : SrgbLutAppendOut (known.args.idx + 1) (rem - 1)
+      known.borrow-push.new known.args.out.new =
+    known.fill_srgb_lut.ensures.value in
+  let (row', eqr, prow') = recApp in
+  let eqGoal : known.args.out.new ≡ known.args.out.old ++ (v ∷ row') =
+    eqr ∙ ap (λ l. l ++ row') pushEq
+      ∙ append_assoc known.args.out.old [ v ] row' in
+  let prow : SrgbLutOut known.args.idx (suc (rem - 1)) (v ∷ row') =
+    (v, row', pred, refl, prow') in
+  (v ∷ row', eqGoal, rw rs prow)
+
+pub imapply-fill_norm_lut-returns {𝓁} : imapply-fill_norm_lut-returns-goal {𝓁}
+unfolding NormLutAppendOut NormLutOut
+imapply-fill_norm_lut-returns known =
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) =
+    omega only known.if-rem-eq0.is in
+  let v : Float = known.norm_y8.result in
+  let bEq : known.b.result ≡ known.args.idx = known.b.is in
+  let nEq : v ≡ normY8f known.b.result = known.norm_y8.ensures.value in
+  let nv : v ≡ normY8f known.args.idx = nEq ∙ ap normY8f bEq in
+  let pushEq : known.borrow-push.new ≡ known.args.out.old ++ [ v ] =
+    known.push.ensures.value in
+  let recApp : NormLutAppendOut (known.args.idx + 1) (rem - 1)
+      known.borrow-push.new known.args.out.new =
+    known.fill_norm_lut.ensures.value in
+  let (row', eqr, prow') = recApp in
+  let eqGoal : known.args.out.new ≡ known.args.out.old ++ (v ∷ row') =
+    eqr ∙ ap (λ l. l ++ row') pushEq
+      ∙ append_assoc known.args.out.old [ v ] row' in
+  let prow : NormLutOut known.args.idx (suc (rem - 1)) (v ∷ row') =
+    (v, row', nv, refl, prow') in
+  (v ∷ row', eqGoal, rw rs prow)
+
+-- A listed table entry at offset k satisfies the entry predicate for idx + k.
+pub SrgbLutOut_at :
+    (idx rem : ℕ) → (out : List Float) → (k : ℕ) → (v : Float) →
+    SrgbLutOut idx rem out → get_elem? out k ≡ some v → k < rem →
+    SrgbInvOetfOut (normY8f (idx + k)) v
+unfolding SrgbLutOut get_elem?
+SrgbLutOut_at idx zero out k v h g hk =
+  let eq : out ≡ [] = h in
+  let ge : get_elem? [] k ≡ some v =
+    subst (λ l. get_elem? l k ≡ some v) eq g in
+  grind only (ge)
+SrgbLutOut_at idx (suc n) out zero v h g hk =
+  let (v0, rest, pred, eqout, rec) = h in
+  let gc : get_elem? (v0 ∷ rest) zero ≡ some v =
+    subst (λ l. get_elem? l zero ≡ some v) eqout g in
+  let vEq : v0 ≡ v = grind only (gc) in
+  let predV : SrgbInvOetfOut (normY8f idx) v =
+    subst (λ x. SrgbInvOetfOut (normY8f idx) x) vEq pred in
+  let z : idx + 0 ≡ idx = omega in
+  subst (λ a. SrgbInvOetfOut (normY8f a) v) (sym z) predV
+SrgbLutOut_at idx (suc n) out (suc m) v h g hk =
+  let (v0, rest, pred, eqout, rec) = h in
+  let gc : get_elem? (v0 ∷ rest) (suc m) ≡ some v =
+    subst (λ l. get_elem? l (suc m) ≡ some v) eqout g in
+  let gr : get_elem? rest m ≡ some v = grind only (gc) in
+  let hk' : m < n = omega only hk in
+  let r = SrgbLutOut_at (idx + 1) n rest m v rec gr hk' in
+  let z : (idx + 1) + m ≡ idx + suc m = omega in
+  subst (λ a. SrgbInvOetfOut (normY8f a) v) z r
+
+pub NormLutOut_at :
+    (idx rem : ℕ) → (out : List Float) → (k : ℕ) → (v : Float) →
+    NormLutOut idx rem out → get_elem? out k ≡ some v → k < rem →
+    v ≡ normY8f (idx + k)
+unfolding NormLutOut get_elem?
+NormLutOut_at idx zero out k v h g hk =
+  let eq : out ≡ [] = h in
+  let ge : get_elem? [] k ≡ some v =
+    subst (λ l. get_elem? l k ≡ some v) eq g in
+  grind only (ge)
+NormLutOut_at idx (suc n) out zero v h g hk =
+  let (v0, rest, nEq, eqout, rec) = h in
+  let gc : get_elem? (v0 ∷ rest) zero ≡ some v =
+    subst (λ l. get_elem? l zero ≡ some v) eqout g in
+  let vEq : v0 ≡ v = grind only (gc) in
+  let nv : v ≡ normY8f idx = sym vEq ∙ nEq in
+  let z : idx + 0 ≡ idx = omega in
+  nv ∙ ap normY8f (sym z)
+NormLutOut_at idx (suc n) out (suc m) v h g hk =
+  let (v0, rest, nEq, eqout, rec) = h in
+  let gc : get_elem? (v0 ∷ rest) (suc m) ≡ some v =
+    subst (λ l. get_elem? l (suc m) ≡ some v) eqout g in
+  let gr : get_elem? rest m ≡ some v = grind only (gc) in
+  let hk' : m < n = omega only hk in
+  let r = NormLutOut_at (idx + 1) n rest m v rec gr hk' in
+  let z : (idx + 1) + m ≡ idx + suc m = omega in
+  r ∙ ap normY8f z
+
+pub imapply-srgb_lut_at-returns {𝓁} : imapply-srgb_lut_at-returns-goal {𝓁}
+imapply-srgb_lut_at-returns known =
+  let h = known.requires.srgb_lut in
+  let g = known.element-lut.is in
+  let hk : known.args.idx < 256 = known.requires.idx_in in
+  let r = SrgbLutOut_at 0 256 known.args.lut.now known.args.idx
+      known.element-lut.value h g hk in
+  let z : 0 + known.args.idx ≡ known.args.idx = omega in
+  subst (λ a. SrgbInvOetfOut (normY8f a) known.element-lut.value) z r
+
+pub imapply-norm_lut_at-returns {𝓁} : imapply-norm_lut_at-returns-goal {𝓁}
+imapply-norm_lut_at-returns known =
+  let h = known.requires.norm_lut in
+  let g = known.element-nlut.is in
+  let hk : known.args.idx < 256 = known.requires.idx_in in
+  let r = NormLutOut_at 0 256 known.args.nlut.now known.args.idx
+      known.element-nlut.value h g hk in
+  let z : 0 + known.args.idx ≡ known.args.idx = omega in
+  r ∙ ap normY8f z
+
+-- ---- Precomputed row/image loop returns -----------------------------------
+
+pub imapply-apply_row_pre-returns {𝓁} : imapply-apply_row_pre-returns-goal {𝓁}
+unfolding ApplyRowAppendOut ApplyRowOut
+imapply-apply_row_pre-returns known =
+  elim known.if-rem-eq0.branch [
+    | inl way ↦
+        let eq0 : known.args.out.new ≡ known.args.out.old = way.end-out in
+        let rz : known.args.rem ≡ 0 = way.if-rem-eq0.is in
+        ([], rw (eq0) (sym (append-nil known.args.out.old)), rw (rz) refl)
+    | inr way ↦
+        let rs : known.args.rem ≡ suc (known.args.rem - 1) =
+            omega only way.if-rem-eq0.is in
+        let p : ApplyPixelWordOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.x known.args.y known.args.meta.now
+            known.args.src_cg known.args.dst_cg known.args.weight
+            way.apply_pixel_pre-word.result =
+            way.apply_pixel_pre-word.ensures.value in
+        let pushEq : way.borrow-push_le32.new ≡
+            known.args.out.old ++ le32BytesF way.apply_pixel_pre-word.result =
+            way.push_le32.ensures.value in
+        let recApp : ApplyRowAppendOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y (known.args.x + 1) (known.args.rem - 1)
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            way.borrow-push_le32.new known.args.out.new =
+            way.apply_row_pre.ensures.value in
+        let (row', eqr, prow') = recApp in
+        let eqGoal : known.args.out.new ≡ known.args.out.old ++
+            (le32BytesF way.apply_pixel_pre-word.result ++ row') =
+            eqr ∙ ap (λ l. l ++ row') pushEq ∙ append_assoc known.args.out.old (le32BytesF way.apply_pixel_pre-word.result) row' in
+        let prowGoal : ApplyRowOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y known.args.x known.args.rem
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            (le32BytesF way.apply_pixel_pre-word.result ++ row') =
+            rw rs (way.apply_pixel_pre-word.result, row', refl, p, prow') in
+        (le32BytesF way.apply_pixel_pre-word.result ++ row', eqGoal, prowGoal)
+  ]
+
+pub imapply-apply_rows_pre-returns {𝓁} : imapply-apply_rows_pre-returns-goal {𝓁}
+unfolding ApplyMapAppendOut ApplyMapOut
+imapply-apply_rows_pre-returns known =
+  elim known.if-rem-eq0.branch [
+    | inl way ↦
+        let eq0 : known.args.out.new ≡ known.args.out.old = way.end-out in
+        let rz : known.args.rem ≡ 0 = way.if-rem-eq0.is in
+        ([], rw (eq0) (sym (append-nil known.args.out.old)), rw (rz) refl)
+    | inr way ↦
+        let rs : known.args.rem ≡ suc (known.args.rem - 1) =
+            omega only way.if-rem-eq0.is in
+        let rowApp : ApplyRowAppendOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y 0 known.args.width
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            known.args.out.old way.borrow-apply_row_pre.new =
+            way.apply_row_pre.ensures.value in
+        let (row, eqrow, prow) = rowApp in
+        let recApp : ApplyMapAppendOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            (known.args.y + 1) (known.args.rem - 1)
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            way.borrow-apply_row_pre.new known.args.out.new =
+            way.apply_rows_pre.ensures.value in
+        let (rows', eqrows, pmap') = recApp in
+        let eqGoal : known.args.out.new ≡
+            known.args.out.old ++ (row ++ rows') =
+            eqrows ∙ ap (λ l. l ++ rows') eqrow ∙ append_assoc known.args.out.old row rows' in
+        let pmapGoal : ApplyMapOut known.args.base.now known.args.gm.now
+            known.args.width known.args.height known.args.gm_w known.args.gm_h
+            known.args.y known.args.rem
+            known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+            (row ++ rows') =
+            rw rs (row, rows', refl, prow, pmap') in
+        (row ++ rows', eqGoal, pmapGoal)
+  ]
+
+pub imapply-apply_rows_pre-returns-clause-unnamed-2 {𝓁} :
+    imapply-apply_rows_pre-returns-clause-unnamed-2-goal {𝓁}
+imapply-apply_rows_pre-returns-clause-unnamed-2 known =
+  elim known.if-rem-eq0.branch [
+    | inl way ↦
+        let eq0 : known.args.out.new ≡ known.args.out.old = way.end-out in
+        let rz : known.args.rem ≡ 0 = way.if-rem-eq0.is in
+        let rhs0 : length known.args.out.old ≡
+            length known.args.out.old + 0 * known.args.width * 4 = omega in
+        rw rz (ap length eq0 ∙ rhs0)
+    | inr way ↦
+        let rs : known.args.rem ≡ suc (known.args.rem - 1) =
+            omega only way.if-rem-eq0.is in
+        let rowLen : length way.borrow-apply_row_pre.new ≡
+            length known.args.out.old + known.args.width * 4 =
+            way.apply_row_pre.ensures.unnamed-2 in
+        let recLen : length known.args.out.new ≡
+            length way.borrow-apply_row_pre.new
+              + (known.args.rem - 1) * known.args.width * 4 =
+            way.apply_rows_pre.ensures.unnamed-2 in
+        let total : length known.args.out.new ≡
+            length known.args.out.old + known.args.rem * known.args.width * 4 =
+            recLen
+            ∙ ap (λ l. l + (known.args.rem - 1) * known.args.width * 4) rowLen
+            ∙ (grind only (rs)) in
+        total
+  ]
 

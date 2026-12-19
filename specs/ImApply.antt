@@ -35,8 +35,12 @@ from Rattle.uhdr.specs.GainSample use
     kZeroF, kHalfF, kOneF,
     bilinearCoordF, bilinearIndexF, bilinearNextIndexF, bilinearFracF,
     bilinearChannelF
-from Rattle.uhdr.specs.TransferF use SrgbInvOetfColorOut
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Arithmetic use add, sub, mul, div
+from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2
+from Rattle.uhdr.specs.TransferF use SrgbInvOetfColorOut, SrgbInvOetfOut
 from Rattle.uhdr.specs.GainFlow use ApplyGainPixelOut
+from Rattle.uhdr.specs.GainF use GainFactorOut
 from Rattle.uhdr.specs.GainOut use outputLinearPreF
 from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F
 
@@ -151,3 +155,90 @@ ApplyMapAppendOut base gm width height gm_w gm_h y rem meta src dst weight old n
     (rows : List ℕ)
   × (new ≡ old ++ rows)
   × ApplyMapOut base gm width height gm_w gm_h y rem meta src dst weight rows
+
+-- ---- Precomputed per-image tables and constants ----------------------------
+
+-- 256-entry table of `srgbInvOetf(normY8f b)`, each entry carrying its
+-- relational predicate witness (so lookup recovers the exact spec outcome).
+abbrev pub SrgbLutOut : (idx rem : ℕ) → (out : List Float) → Type 0
+SrgbLutOut idx zero out = out ≡ []
+SrgbLutOut idx (suc n) out =
+    (v : Float) × (rest : List Float)
+  × SrgbInvOetfOut (normY8f idx) v
+  × (out ≡ v ∷ rest)
+  × SrgbLutOut (idx + 1) n rest
+
+abbrev pub SrgbLutAppendOut :
+    (idx rem : ℕ) → (old new : List Float) → Type 0
+SrgbLutAppendOut idx rem old new =
+    (row : List Float) × (new ≡ old ++ row) × SrgbLutOut idx rem row
+
+-- 256-entry table of `normY8f b`.
+abbrev pub NormLutOut : (idx rem : ℕ) → (out : List Float) → Type 0
+NormLutOut idx zero out = out ≡ []
+NormLutOut idx (suc n) out =
+    (v : Float) × (rest : List Float)
+  × (v ≡ normY8f idx)
+  × (out ≡ v ∷ rest)
+  × NormLutOut (idx + 1) n rest
+
+abbrev pub NormLutAppendOut :
+    (idx rem : ℕ) → (old new : List Float) → Type 0
+NormLutAppendOut idx rem old new =
+    (row : List Float) × (new ≡ old ++ row) × NormLutOut idx rem row
+
+-- Linearised RGBA8888 word channels: the three sRGB inverse-OETF channel
+-- predicates on R/G/B byte lanes (as in rgba8888f).
+abbrev pub SrgbWordOut : (w : ℕ) → (r g b : Float) → Type 0
+SrgbWordOut w r g b =
+    SrgbInvOetfOut (normY8f (bit_and w 255)) r
+  × SrgbInvOetfOut (normY8f (bit_and (w / 2 ^ 8) 255)) g
+  × SrgbInvOetfOut (normY8f (bit_and (w / 2 ^ 16) 255)) b
+
+-- Arguments tying precomputed geometry to the sampler's y computations.
+abbrev pub GainRowGeomArgs : (height gm_h : ℕ) → (sy maxYf : Float) → Type 0
+GainRowGeomArgs height gm_h sy maxYf =
+    (sy ≡ natDiv32 gm_h height)
+  × (maxYf ≡ of_int binary32 (pos (gm_h - 1)))
+
+-- Precomputed sampler constants: equal to the expressions used by sampleGainF.
+abbrev pub GainGeomOut :
+    (width height gm_w gm_h : ℕ) → (sx sy maxXf maxYf : Float) → Type 0
+GainGeomOut width height gm_w gm_h sx sy maxXf maxYf =
+    (sx ≡ natDiv32 gm_w width)
+  × (sy ≡ natDiv32 gm_h height)
+  × (maxXf ≡ of_int binary32 (pos (gm_w - 1)))
+  × (maxYf ≡ of_int binary32 (pos (gm_h - 1)))
+
+-- Per-row sampler geometry matching sampleGainF's y calculations.
+abbrev pub GainRowOut :
+    (y gm_h : ℕ) → (sy maxYf : Float) → (y0 y1 : ℕ) → (fy : Float) → Type 0
+GainRowOut y gm_h sy maxYf y0 y1 fy =
+    let yf = of_int binary32 (pos y) in
+    let mapY = bilinearCoordF yf sy maxYf in
+    (y0 ≡ bilinearIndexF mapY (gm_h - 1))
+  × (y1 ≡ bilinearNextIndexF y0 (gm_h - 1))
+  × (fy ≡ bilinearFracF mapY y0)
+
+-- Precomputed metadata constants used by the applyGain chain.
+abbrev pub GainPreMetaOut :
+    (meta : GainMapMetaReal) → (w gamma minB maxB offSdr offHdr weight
+        logMin logMax gammaInv : Float) → Type 0
+GainPreMetaOut meta w gamma minB maxB offSdr offHdr weight logMin logMax gammaInv =
+    (gamma ≡ meta.gamma.0)
+  × (minB ≡ meta.min_content_boost.0)
+  × (maxB ≡ meta.max_content_boost.0)
+  × (offSdr ≡ meta.offset_sdr.0)
+  × (offHdr ≡ meta.offset_hdr.0)
+  × (weight ≡ w)
+  × Near32 (elemLog2 minB) logMin
+  × Near32 (elemLog2 maxB) logMax
+  × (gammaInv ≡ div binary32 kOneF gamma)
+
+-- Requirements on precomputed `GainFactor` constants alone.
+abbrev pub GainFactorArgs :
+    (gamma minB maxB logMin logMax gammaInv : Float) → Type 0
+GainFactorArgs gamma minB maxB logMin logMax gammaInv =
+    Near32 (elemLog2 minB) logMin
+  × Near32 (elemLog2 maxB) logMax
+  × (gammaInv ≡ div binary32 kOneF gamma)
