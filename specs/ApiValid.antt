@@ -1,0 +1,97 @@
+-- Float metadata descriptor validation for the public C API.
+-- Source of truth: libultrahdr `uhdr_validate_gainmap_metadata_descriptor`
+-- (lib/src/ultrahdr_api.cpp:533-605; notes/api-pipeline.md:743, notes/
+-- formats-metadata.md:103, notes/gainmap-math.md:64).
+--
+-- Non-null pointer case.  For each channel i = 0..2, in this exact C++ order:
+--   1. all of min_content_boost[i], max_content_boost[i], offset_sdr[i],
+--      offset_hdr[i], hdr_capacity_min, hdr_capacity_max, gamma[i] finite
+--      (`std::isfinite` on f32; NaN and ±inf are rejected);
+--   2. max_content_boost[i] >= min_content_boost[i]   (reject max < min);
+--   3. min_content_boost[i] > 0                        (reject min <= 0.0f);
+--   4. gamma[i] > 0                                    (reject gamma <= 0.0f);
+--   5. offset_sdr[i] >= 0                              (reject offset_sdr < 0.0f);
+--   6. offset_hdr[i] >= 0                              (reject offset_hdr < 0.0f);
+--   7. hdr_capacity_max > hdr_capacity_min             (reject cap_max <= cap_min);
+--   8. hdr_capacity_min >= 1                           (reject cap_min < 1.0f).
+-- Every failing branch sets `UHDR_CODEC_INVALID_PARAM`.  The C++ early-returns
+-- into the caller only in the `min_content_boost[i] <= 0.0f` branch; the other
+-- branches fall through to the next iteration with `status.error_code` still
+-- `UHDR_CODEC_INVALID_PARAM` (a later failing check can only rewrite the same
+-- code), so the returned error code is `UHDR_CODEC_OK` iff every check passes
+-- for every channel, and `UHDR_CODEC_INVALID_PARAM` otherwise.
+
+from Prim.Native.Nat use ℕ
+from RattleIeee.Float use Float
+from Rattle.uhdr.specs.GainF use flt32, fle32, kZeroF, kOneF
+from Rattle.uhdr.specs.ToneF use is_finite32
+from Rattle.uhdr.types use GainMapMetaReal
+from std.Bool use Bool, not, cond, ◌&&◌
+from std.Path use ◌≡◌
+
+-- uhdr_codec_err_t values (ultrahdr_api.h:181-207): sequential from 0.
+-- UHDR_CODEC_OK = 0; UHDR_CODEC_INVALID_PARAM = 3 (after ERROR=1, UNKNOWN=2).
+abbrev pub kValErrOk : ℕ
+kValErrOk = 0
+
+abbrev pub kValErrInvalidParam : ℕ
+kValErrInvalidParam = 3
+
+-- All seven floats tested by the descriptor are finite (std::isfinite f32).
+abbrev pub chanFinite : (minB maxB gamma offSdr offHdr capMin capMax : Float) → Bool
+chanFinite minB maxB gamma offSdr offHdr capMin capMax =
+    is_finite32 minB && is_finite32 maxB && is_finite32 offSdr
+  && is_finite32 offHdr && is_finite32 capMin && is_finite32 capMax
+  && is_finite32 gamma
+
+-- One channel's descriptor check in C++ order, as a Bool conjunction
+-- (negations of the rejection conditions in source order).
+abbrev pub chanDescriptorOk :
+    (minB maxB gamma offSdr offHdr capMin capMax : Float) → Bool
+chanDescriptorOk minB maxB gamma offSdr offHdr capMin capMax =
+    chanFinite minB maxB gamma offSdr offHdr capMin capMax
+  && not (flt32 maxB minB)
+  && not (fle32 minB kZeroF)
+  && not (fle32 gamma kZeroF)
+  && not (flt32 offSdr kZeroF)
+  && not (flt32 offHdr kZeroF)
+  && not (fle32 capMax capMin)
+  && not (flt32 capMin kOneF)
+
+-- Same sequential checks written as the nested cond of the C++ if/else chain:
+-- each condition is the rejection test, so a true test returns INVALID_PARAM.
+abbrev pub chanDescriptorStep :
+    (minB maxB gamma offSdr offHdr capMin capMax : Float) → ℕ
+chanDescriptorStep minB maxB gamma offSdr offHdr capMin capMax =
+    cond (not (chanFinite minB maxB gamma offSdr offHdr capMin capMax))
+      kValErrInvalidParam
+      (cond (flt32 maxB minB) kValErrInvalidParam
+        (cond (fle32 minB kZeroF) kValErrInvalidParam
+          (cond (fle32 gamma kZeroF) kValErrInvalidParam
+            (cond (flt32 offSdr kZeroF) kValErrInvalidParam
+              (cond (flt32 offHdr kZeroF) kValErrInvalidParam
+                (cond (fle32 capMax capMin) kValErrInvalidParam
+                  (cond (flt32 capMin kOneF) kValErrInvalidParam
+                    kValErrOk)))))))
+
+abbrev pub chanDescriptorCode :
+    (minB maxB gamma offSdr offHdr capMin capMax : Float) → ℕ
+chanDescriptorCode minB maxB gamma offSdr offHdr capMin capMax =
+    cond (chanDescriptorOk minB maxB gamma offSdr offHdr capMin capMax)
+      kValErrOk kValErrInvalidParam
+
+-- Whole descriptor validity over channels 0, 1, 2 (headroom checks repeat, as
+-- in the C++ loop; same values for all three iterations).
+abbrev pub metaDescriptorOk : GainMapMetaReal → Bool
+metaDescriptorOk m =
+    chanDescriptorOk m.min_content_boost.0 m.max_content_boost.0 m.gamma.0
+      m.offset_sdr.0 m.offset_hdr.0 m.hdr_capacity_min m.hdr_capacity_max
+  && chanDescriptorOk m.min_content_boost.1 m.max_content_boost.1 m.gamma.1
+      m.offset_sdr.1 m.offset_hdr.1 m.hdr_capacity_min m.hdr_capacity_max
+  && chanDescriptorOk m.min_content_boost.2 m.max_content_boost.2 m.gamma.2
+      m.offset_sdr.2 m.offset_hdr.2 m.hdr_capacity_min m.hdr_capacity_max
+
+-- Resulting error code: OK iff every per-channel check passes.
+abbrev pub metaDescriptorCode : GainMapMetaReal → ℕ
+metaDescriptorCode m =
+    cond (metaDescriptorOk m) kValErrOk kValErrInvalidParam
