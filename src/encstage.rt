@@ -1,0 +1,351 @@
+//! Pre-codec encode preparation stage: compose gain-map metadata derivation
+//! (`src/genmeta.rt`), float metadata validation (`src/apivalid.rt`), and
+//! scalar single-channel gain-map byte generation (`src/imggen.rt` one-pass,
+//! and the two-pass `computeGain` + `affineMapGain` scalar loop) into one
+//! high-level step, mirroring `UltraHdr::generateGainMap` (libultrahdr
+//! jpegr.cpp:707-740, 794-808, 826-937, 950-1162; notes/gainmap-math.md
+//! §5.2).
+//!
+//! Ordering follows the requested pre-codec composition: dimension/slice
+//! guards, preset-specific metadata derivation, descriptor validation, then
+//! map-byte generation (the C++ one-pass preset also builds metadata before
+//! its map loop; the two-pass C++ runs its pixel map loop before final
+//! metadata filling, but the pure calibration relation and map bytes are
+//! identical, and validation gates the returned stage here):
+//!   * guard the scalar map dimensions / input slices (`0 < s`, `s <= w`,
+//!     `s <= h`, `s*s < 2^24`, `w*h*4 < 2^32`, both RGBA8888 slices at least
+//!     `w*h*4` bytes);
+//!   * `realtime == true` selects the one-pass preset: initialize fixed
+//!     metadata with `meta_one_pass` (hdr_white_nits / 203 max boost, 1 min
+//!     boost, gamma, zero offsets, capacity [1, target/203],
+//!     `use_base_cg`), validate the descriptor, then run the ImgGen
+//!     `encodeGain` loop over the metadata channel-0 min/max boosts and
+//!     gamma (single-channel branch jpegr.cpp:904-917);
+//!   * `realtime == false` selects the two-pass preset: calibrate the
+//!     observed channel-0 log2 extrema against the user boost
+//!     recommendations (`calibrate_gain_range`), derive metadata with
+//!     `meta_two_pass_from_extremes` (`multi = false` replicates channel 0;
+//!     offsets 1/64; capacity min 1, max target/203 or hdr_white/203),
+//!     validate the descriptor, then run the scalar two-pass loop with the
+//!     calibrated log2 bounds, gamma and the fixed 1/64 offsets;
+//!   * return `Some(EncodeStage { meta, map_bytes })` iff the guards and
+//!     descriptor validation pass, else `None`.
+//!
+//! Inputs the C++ computes elsewhere and which are supplied explicitly here:
+//! the two-pass per-pixel log2 extrema scan (`min_log2` / `max_log2` are the
+//! single-channel channel-0 observed extrema; C++ initialises them to
+//! 127 / -128 before its pixel loop), `min_boost_req` / `max_boost_req`
+//! (encoder configuration, FLT_MIN / FLT_MAX sentinels), `hdr_white_nits`
+//! and `target_disp_peak` (HDR transfer characteristics and encoder config),
+//! `hdr_is_linear` (C++ `hdr_intent->ct == UHDR_CT_LINEAR` selects the 203-nit
+//! sample-to-nits factor), `use_luminance`, `write_xmp`, and `use_base_cg`
+//! (gamut decision jpegr.cpp:707-740, e.g. `select_use_base_cg`).  The
+//! C++'s zero-map-dimension scale-factor adjustment (794-808) is represented
+//! by passing the effective post-adjustment `s`; a zero map dimension is
+//! rejected by the guard.  The codec compression buffers are downstream of
+//! this pre-codec stage.
+//!
+//! This stage emits the scalar single-channel 8bpp gain map used by
+//! `mUseMultiChannelGainMap == false`; the RGB888 multi-channel byte
+//! interleave (three bytes per map pixel) is not part of this stage.
+//! Metadata parameter derivation for the single-channel two-pass path uses
+//! `meta_two_pass_from_extremes(false, ...)`, matching the C++ which
+//! calibrates only channel 0 and replicates its calibrated bounds to all
+//! three metadata channels.
+
+use crate::apivalid::validate_meta_real;
+use crate::color::Color;
+use crate::gainflow::generate_gain_scalar;
+use crate::genmeta::{calibrate_gain_range, meta_one_pass, meta_two_pass_from_extremes};
+use crate::imggen::gen_gainmap_rgba8888;
+use crate::pixloop::sample_rgba8888;
+use crate::GainMapMetaReal;
+use core::num::casts::FloatCast;
+
+ghost {
+    from Rattle.uhdr.specs.EncStage use
+        stageHdrFactorF, stagePreOkF, StageOneOut, StageTwoOut,
+        TwoPassPixelByteOut, TwoPassRowOut, TwoPassMapOut,
+        TwoPassRowAppendOut, TwoPassMapAppendOut
+};
+ghost { from Rattle.uhdr.specs.GenMeta use gmMetaFromExtremesOut, gmCalibrateRangeOut, gmkSdrOffsetF, gmkHdrOffsetF };
+ghost { from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned };
+
+/// Result of the pre-codec encode preparation: the validated float gain-map
+/// metadata and the scalar single-channel gain-map bytes.
+pub struct EncodeStage {
+    pub meta: GainMapMetaReal,
+    pub map_bytes: Vec<u8>,
+}
+
+// ---- Two-pass scalar map byte helpers --------------------------------------
+
+/// `static_cast<uint8_t>` of the two-pass `affineMapGain` value: the same
+/// saturating truncating cast as `src/imggen.rt::cast_u8` (affineMapGain
+/// already applied its `CLIP3(mappedVal + 0.5f, 0, 255)`).
+#[total]
+fn cast_u8(x: f32) -> u8
+    ensures { result ≡ float_as_unsigned 8 x }
+{
+    let r: u8 = FloatCast::cast(x);
+    r
+}
+
+/// One two-pass map pixel: `generate_gain_scalar` (`computeGain` with the
+/// fixed 1/64 offsets followed by `affineMapGain`) and the u8 truncation
+/// (jpegr.cpp:1006-1040, 1102-1129; gainmapmath.cpp:812-820).
+#[total]
+fn gen2_pixel(
+    sdr: Color, hdr: Color, use_luminance: bool,
+    min_log2: f32, max_log2: f32, gamma: f32,
+    off_sdr: f32, off_hdr: f32, hdr_nits: f32,
+) -> u8
+    ensures {
+        TwoPassPixelByteOut sdr hdr use_luminance min_log2 max_log2 gamma
+            off_sdr off_hdr hdr_nits result
+    }
+{
+    let scaled = generate_gain_scalar(
+        sdr, hdr, use_luminance, min_log2, max_log2, gamma,
+        off_sdr, off_hdr, hdr_nits,
+    );
+    cast_u8(scaled)
+}
+
+/// Append `rem` two-pass map pixels of row `y` starting at column `x`.
+#[total]
+fn gen2_row(
+    rem: usize, x: usize, y: usize,
+    sdr: &[u8], hdr: &[u8],
+    width: usize, height: usize, s: usize, mw: usize,
+    use_luminance: bool,
+    min_log2: f32, max_log2: f32, gamma: f32,
+    off_sdr: f32, off_hdr: f32, hdr_nits: f32,
+    out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { (x + rem) * s ≤ width }
+    requires { (y + 1) * s ≤ height }
+    requires { (y * s) * (width * 4) + s * (width * 4) ≤ length sdr.now }
+    requires { (y * s) * (width * 4) + s * (width * 4) ≤ length hdr.now }
+    ensures {
+        TwoPassRowAppendOut sdr.now hdr.now width s y x rem use_luminance
+            min_log2 max_log2 gamma off_sdr off_hdr hdr_nits out.old out.new
+    }
+{
+    if rem == 0 {
+        return;
+    }
+    let sdr_px = sample_rgba8888(sdr, width, height, s, x, y);
+    let hdr_px = sample_rgba8888(hdr, width, height, s, x, y);
+    let b = gen2_pixel(
+        sdr_px, hdr_px, use_luminance, min_log2, max_log2, gamma,
+        off_sdr, off_hdr, hdr_nits,
+    );
+    out.push(b);
+    gen2_row(
+        rem - 1, x + 1, y, sdr, hdr, width, height, s, mw,
+        use_luminance, min_log2, max_log2, gamma,
+        off_sdr, off_hdr, hdr_nits, out,
+    );
+}
+
+/// Append `rem` full two-pass rows starting at row `y`, row-major.
+#[total]
+fn gen2_rows(
+    rem: usize, y: usize,
+    sdr: &[u8], hdr: &[u8],
+    width: usize, height: usize, s: usize, mw: usize, mh: usize,
+    use_luminance: bool,
+    min_log2: f32, max_log2: f32, gamma: f32,
+    off_sdr: f32, off_hdr: f32, hdr_nits: f32,
+    out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { y + rem ≡ mh }
+    requires { mh * s ≤ height }
+    requires { mw * s ≤ width }
+    requires { width * height * 4 ≤ length sdr.now }
+    requires { width * height * 4 ≤ length hdr.now }
+    ensures {
+        TwoPassMapAppendOut sdr.now hdr.now width s mw y rem use_luminance
+            min_log2 max_log2 gamma off_sdr off_hdr hdr_nits out.old out.new
+    }
+{
+    if rem == 0 {
+        return;
+    }
+    gen2_row(
+        mw, 0, y, sdr, hdr, width, height, s, mw,
+        use_luminance, min_log2, max_log2, gamma,
+        off_sdr, off_hdr, hdr_nits, out,
+    );
+    gen2_rows(
+        rem - 1, y + 1, sdr, hdr, width, height, s, mw, mh,
+        use_luminance, min_log2, max_log2, gamma,
+        off_sdr, off_hdr, hdr_nits, out,
+    );
+}
+
+/// Two-pass scalar gain-map generation loop over `map_width = width / s` by
+/// `map_height = height / s`: per pixel `generate_gain_scalar` with the
+/// calibrated log2 bounds, fixed 1/64 offsets and gamma, then `(uint8_t)`
+/// truncation.  Bytes are row-major with length `(width / s) * (height / s)`.
+#[total]
+fn gen_gainmap_two_pass_rgba8888(
+    sdr: &[u8], hdr: &[u8],
+    width: usize, height: usize, s: usize,
+    use_luminance: bool,
+    min_log2: f32, max_log2: f32, gamma: f32,
+    off_sdr: f32, off_hdr: f32, hdr_sample_nits: f32,
+) -> Vec<u8>
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { s ≤ width }
+    requires { s ≤ height }
+    requires { width * height * 4 < 2 ^ 32 }
+    requires { width * height * 4 ≤ length sdr.now }
+    requires { width * height * 4 ≤ length hdr.now }
+    ensures {
+        TwoPassMapOut sdr.now hdr.now width s (width / s) 0 (height / s)
+            use_luminance min_log2 max_log2 gamma off_sdr off_hdr
+            hdr_sample_nits result
+    }
+    ensures len {
+        length result ≡ (width / s) * (height / s)
+    }
+{
+    let mw = width / s;
+    let mh = height / s;
+    let mut out = Vec::new();
+    gen2_rows(
+        mh, 0, sdr, hdr, width, height, s, mw, mh,
+        use_luminance, min_log2, max_log2, gamma,
+        off_sdr, off_hdr, hdr_sample_nits, &mut out,
+    );
+    out
+}
+
+// ---- Pre-codec encode stage -------------------------------------------------
+
+/// One high-level pre-codec encode step for the scalar single-channel gain
+/// map path, mirroring `UltraHdr::generateGainMap` preset selection.
+///
+/// * `realtime == true`: one-pass fixed metadata (`meta_one_pass`) + ImgGen
+///   `encodeGain` scalar map over metadata channel-0 boosts/gamma.
+/// * `realtime == false`: two-pass channel-0 log2 extrema calibration
+///   (`calibrate_gain_range` -> metadata `meta_two_pass_from_extremes` with
+///   `multi = false`) + scalar `computeGain`/`affineMapGain` map loop with
+///   the calibrated log2 bounds and 1/64 offsets.
+///
+/// Returns `None` when the dimension/slice guards fail or the derived float
+/// metadata descriptor fails `validate_meta_real` (code != 0); otherwise
+/// `Some(stage)` with the validated metadata and row-major map bytes of
+/// length `(w / s) * (h / s)`.
+#[total]
+pub fn prepare_encode(
+    sdr_rgba: &[u8], hdr_rgba: &[u8],
+    w: usize, h: usize, s: usize,
+    realtime: bool,
+    min_log2: f32, max_log2: f32,
+    min_boost_req: f32, max_boost_req: f32,
+    gamma: f32,
+    hdr_white_nits: f32, target_disp_peak: f32,
+    write_xmp: bool,
+    hdr_is_linear: bool,
+    use_luminance: bool,
+    use_base_cg: bool,
+) -> Option<EncodeStage>
+    ensures {
+        elim result [
+          | Some st ↦
+              cond realtime
+                (StageOneOut sdr_rgba.now hdr_rgba.now w h s use_luminance
+                  gamma hdr_white_nits target_disp_peak hdr_is_linear use_base_cg
+                  st.meta st.map_bytes)
+                (StageTwoOut sdr_rgba.now hdr_rgba.now w h s use_luminance
+                  min_log2 max_log2 min_boost_req max_boost_req gamma
+                  hdr_white_nits target_disp_peak write_xmp hdr_is_linear use_base_cg
+                  st.meta st.map_bytes)
+          | None ↦ ⊤
+        ]
+    }
+    ensures {
+        elim result [
+          | Some st ↦ length st.map_bytes ≡ (w / s) * (h / s)
+          | None ↦ ⊤
+        ]
+    }
+    ensures {
+        elim result [
+          | Some _ ↦
+              (0 < s) × (s ≤ w) × (s ≤ h) × (s * s < 16777216)
+            × (w * h * 4 < 2 ^ 32)
+            × (w * h * 4 ≤ length sdr_rgba.now)
+            × (w * h * 4 ≤ length hdr_rgba.now)
+          | None ↦ ⊤
+        ]
+    }
+{
+    if s == 0 || s > w || s > h {
+        return None;
+    }
+    if s >= 4096 {
+        return None;
+    }
+    if s * s >= 16777216 {
+        return None;
+    }
+    if w >= 1073741824 || h >= 1073741824 {
+        return None;
+    }
+    let need = w * h * 4;
+    if need >= 4294967296 {
+        return None;
+    }
+    if sdr_rgba.len() < need {
+        return None;
+    }
+    if hdr_rgba.len() < need {
+        return None;
+    }
+    let factor: f32 = if hdr_is_linear {
+        203.0
+    } else {
+        hdr_white_nits
+    };
+    if realtime {
+        let meta = meta_one_pass(
+            hdr_white_nits, target_disp_peak, gamma, use_base_cg,
+        );
+        if validate_meta_real(&meta) != 0 {
+            return None;
+        }
+        let map_bytes = gen_gainmap_rgba8888(
+            sdr_rgba, hdr_rgba, w, h, s, use_luminance,
+            meta.min_content_boost.0, meta.max_content_boost.0, meta.gamma.0,
+            factor,
+        );
+        Some(EncodeStage { meta, map_bytes })
+    } else {
+        let (cal_min, cal_max) = calibrate_gain_range(
+            min_log2, max_log2, min_boost_req, max_boost_req,
+        );
+        let meta = meta_two_pass_from_extremes(
+            false, write_xmp,
+            min_log2, min_log2, min_log2, max_log2, max_log2, max_log2,
+            min_boost_req, max_boost_req, gamma,
+            hdr_white_nits, target_disp_peak, use_base_cg,
+        );
+        if validate_meta_real(&meta) != 0 {
+            return None;
+        }
+        let map_bytes = gen_gainmap_two_pass_rgba8888(
+            sdr_rgba, hdr_rgba, w, h, s, use_luminance,
+            cal_min, cal_max, gamma, 0.015625, 0.015625, factor,
+        );
+        Some(EncodeStage { meta, map_bytes })
+    }
+}

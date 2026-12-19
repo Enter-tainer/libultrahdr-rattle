@@ -1,0 +1,176 @@
+-- Pre-codec encode preparation stage: compose the gain-map metadata
+-- derivation (`specs/GenMeta.antt`), float descriptor validation
+-- (`specs/ApiValid.antt`), and scalar single-channel gain-map byte
+-- generation (`specs/ImgGen.antt` for the realtime one-pass preset;
+-- `GenerateGainScalarOut` / `affineMapGain` for the two-pass preset).
+--
+-- Source flow: libultrahdr `UltraHdr::generateGainMap` (jpegr.cpp:707-740
+-- gamut decision, 794-808 map dimensions, 826-937 one-pass, 950-1162
+-- two-pass; notes/gainmap-math.md §5.2).  The C++ pixel extrema scan for the
+-- two-pass preset is upstream of this stage; `minLog2` / `maxLog2` are the
+-- observed channel-0 log2 extrema (initial 127 / -128 sentinels), and
+-- `loReq` / `hiReq` are the user min/max content-boost recommendations
+-- (FLT_MIN / FLT_MAX sentinel = unset).  This stage covers the scalar
+-- single-channel 8bpp gain map (`mUseMultiChannelGainMap == false`), so the
+-- map byte count is `(width / s) * (height / s)`; the multichannel RGB888
+-- byte interleave is not part of this scalar stage.
+--
+-- The C++ also computes elsewhere: `use_base_cg` (gamut decision at
+-- jpegr.cpp:707-740, e.g. via `select_use_base_cg`), the HDR reference white
+-- nits / sample-to-nits factor from the HDR transfer, the pixel extrema scan,
+-- the pre-codec JPEG codec buffers, and the scale-factor zero-dimension
+-- adjustment.  Here `s` is the effective post-adjustment scale factor; a
+-- zero map dimension (`s > w` or `s > h`) fails the dimension guard.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌^◌, ◌≤◌, ◌<◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2
+from Rattle.uhdr.types use GainMapMetaReal, color-Color as Color32
+from Rattle.uhdr.specs.GenMeta use
+    gmMetaOnePassF, gmMetaFromExtremesOut, gmCalibrateRangeOut,
+    gmkSdrWhiteNitsF, gmkSdrOffsetF, gmkHdrOffsetF
+from Rattle.uhdr.specs.ApiValid use metaDescriptorOk
+from Rattle.uhdr.specs.GainFlow use GenerateGainScalarOut
+from Rattle.uhdr.specs.ImgGen use
+    GenMapOut, quantByteF, sampleRgba8888ColorF
+
+-- ---- Derived HDR sample-to-nits factor (jpegr.cpp:888-892, 974-978) ---------
+
+-- LINEAR HDR uses kSdrWhiteNits; other HDR transfers use the reference white
+-- nits derived from the transfer characteristics.
+abbrev pub stageHdrFactorF : Bool → Float → Float
+stageHdrFactorF linear hdrWhite = cond linear gmkSdrWhiteNitsF hdrWhite
+
+-- ---- Input/dimension guards mirroring the scalar imggen preconditions ------
+
+-- Positive scale factor, nonzero `floor(w/s)` and `floor(h/s)`, the imggen
+-- `s*s < 2^24` and `w*h*4 < 2^32` arithmetic sanity bounds, and the two
+-- RGBA8888 input slices covering `w*h*4` bytes each.
+abbrev pub stagePreOkF : (sdr hdr : List ℕ) → (w h s : ℕ) → Bool
+stagePreOkF sdr hdr w h s =
+    leb 1 s && leb s w && leb s h && ltb (s * s) 16777216
+  && ltb (w * h * 4) 4294967296
+  && leb (w * h * 4) (length sdr)
+  && leb (w * h * 4) (length hdr)
+
+-- ---- Two-pass scalar gain-map byte relations ------------------------------
+
+-- One map pixel of the two-pass loop: `computeGain` + `affineMapGain` on the
+-- sampled SDR/HDR colours, then the saturating truncating `(uint8_t)` cast
+-- (jpegr.cpp:1006-1040, 1102-1129; gainmapmath.cpp:812-820).  The f32 value
+-- before the cast is the `AffineMapOut` result supplied by GainFlow.
+abbrev pub TwoPassPixelByteOut :
+    (sdr : Color32) → (hdr : Color32) → (useLuma : Bool)
+    → (minLog2 : Float) → (maxLog2 : Float) → (gamma : Float)
+    → (offSdr : Float) → (offHdr : Float) → (hdrFactor : Float)
+    → (byte : ℕ) → Type 0
+TwoPassPixelByteOut sdr hdr useLuma minLog2 maxLog2 gamma offSdr offHdr hdrFactor byte =
+    (f : Float)
+  × GenerateGainScalarOut sdr hdr useLuma minLog2 maxLog2 gamma offSdr offHdr hdrFactor f
+  × (byte ≡ quantByteF f)
+
+-- Row of `rem` map pixels of row `y` starting at column `x`, in increasing x
+-- order, mirroring the ImgGen row recursion.
+abbrev pub TwoPassRowOut :
+    (sdr hdr : List ℕ) → (width s y x rem : ℕ)
+    → (useLuma : Bool)
+    → (minLog2 maxLog2 gamma offSdr offHdr hdrFactor : Float)
+    → (out : List ℕ) → Type 0
+TwoPassRowOut sdr hdr width s y x zero useLuma minLog2 maxLog2 gamma offSdr offHdr hdrFactor out =
+    out ≡ []
+TwoPassRowOut sdr hdr width s y x (suc n) useLuma minLog2 maxLog2 gamma offSdr offHdr hdrFactor out =
+    (b : ℕ) × (rest : List ℕ)
+  × (out ≡ b ∷ rest)
+  × TwoPassPixelByteOut
+      (sampleRgba8888ColorF sdr width s x y)
+      (sampleRgba8888ColorF hdr width s x y)
+      useLuma minLog2 maxLog2 gamma offSdr offHdr hdrFactor b
+  × TwoPassRowOut sdr hdr width s y (x + 1) n useLuma minLog2 maxLog2 gamma
+      offSdr offHdr hdrFactor rest
+
+-- Whole map: `rem` rows starting at row `y`, row-major.
+abbrev pub TwoPassMapOut :
+    (sdr hdr : List ℕ) → (width s mw y rem : ℕ)
+    → (useLuma : Bool)
+    → (minLog2 maxLog2 gamma offSdr offHdr hdrFactor : Float)
+    → (out : List ℕ) → Type 0
+TwoPassMapOut sdr hdr width s mw y zero useLuma minLog2 maxLog2 gamma offSdr offHdr hdrFactor out =
+    out ≡ []
+TwoPassMapOut sdr hdr width s mw y (suc n) useLuma minLog2 maxLog2 gamma offSdr offHdr hdrFactor out =
+    (row : List ℕ) × (rest : List ℕ)
+  × (out ≡ row ++ rest)
+  × TwoPassRowOut sdr hdr width s y 0 mw useLuma minLog2 maxLog2 gamma
+      offSdr offHdr hdrFactor row
+  × TwoPassMapOut sdr hdr width s mw (y + 1) n useLuma minLog2 maxLog2 gamma
+      offSdr offHdr hdrFactor rest
+
+-- In-place Vec append forms for the two-pass row/map builders.
+abbrev pub TwoPassRowAppendOut :
+    (sdr hdr : List ℕ) → (width s y x rem : ℕ)
+    → (useLuma : Bool)
+    → (minLog2 maxLog2 gamma offSdr offHdr hdrFactor : Float)
+    → (old new : List ℕ) → Type 0
+TwoPassRowAppendOut sdr hdr width s y x rem useLuma minLog2 maxLog2 gamma offSdr offHdr hdrFactor old new =
+    (row : List ℕ)
+  × (new ≡ old ++ row)
+  × TwoPassRowOut sdr hdr width s y x rem useLuma minLog2 maxLog2 gamma
+      offSdr offHdr hdrFactor row
+
+abbrev pub TwoPassMapAppendOut :
+    (sdr hdr : List ℕ) → (width s mw y rem : ℕ)
+    → (useLuma : Bool)
+    → (minLog2 maxLog2 gamma offSdr offHdr hdrFactor : Float)
+    → (old new : List ℕ) → Type 0
+TwoPassMapAppendOut sdr hdr width s mw y rem useLuma minLog2 maxLog2 gamma offSdr offHdr hdrFactor old new =
+    (rows : List ℕ)
+  × (new ≡ old ++ rows)
+  × TwoPassMapOut sdr hdr width s mw y rem useLuma minLog2 maxLog2 gamma
+      offSdr offHdr hdrFactor rows
+
+-- ---- Stage result relations -------------------------------------------------
+
+-- Realtime (one-pass) preset: metadata is the fixed `meta_one_pass` record
+-- (jpegr.cpp:826-836, valid descriptor) and the map bytes are the ImgGen
+-- one-pass `encodeGain` loop over the metadata channel-0 min/max boosts and
+-- gamma (jpegr.cpp:856-937, single-channel branch).
+abbrev pub StageOneOut :
+    (sdr hdr : List ℕ) → (w h s : ℕ) → (useLuma : Bool)
+    → (gamma hdrWhite target : Float) → (linear useBcg : Bool)
+    → (meta : GainMapMetaReal) → (mapBytes : List ℕ) → Type 0
+StageOneOut sdr hdr w h s useLuma gamma hdrWhite target linear useBcg meta mapBytes =
+    let m = gmMetaOnePassF hdrWhite target gamma useBcg in
+    (meta ≡ m)
+  × (metaDescriptorOk m ≡ true)
+  × GenMapOut sdr hdr w s (w / s) 0 (h / s) useLuma
+      m.min_content_boost.0 m.max_content_boost.0 m.gamma.0
+      (stageHdrFactorF linear hdrWhite) mapBytes
+
+-- Best-quality (two-pass) preset for the scalar single-channel map.  The
+-- metadata comes from the per-channel log2 extrema calibration + exp2
+-- relation (`gmMetaFromExtremesOut` with `multi = false`, replication of
+-- channel 0 to all three metadata channels); the map uses the same
+-- calibrated channel-0 log2 bounds and the fixed 1/64 offsets with
+-- `affineMapGain` (jpegr.cpp:1066-1162, 1102-1129).  The two `float`
+-- witnesses below are the calibrated log2 min/max passed to the map loop.
+abbrev pub StageTwoOut :
+    (sdr hdr : List ℕ) → (w h s : ℕ) → (useLuma : Bool)
+    → (minLog2 maxLog2 loReq hiReq gamma hdrWhite target : Float)
+    → (writeXmp linear useBcg : Bool)
+    → (meta : GainMapMetaReal) → (mapBytes : List ℕ) → Type 0
+StageTwoOut sdr hdr w h s useLuma minLog2 maxLog2 loReq hiReq gamma hdrWhite target writeXmp linear useBcg meta mapBytes =
+    gmMetaFromExtremesOut false writeXmp
+      minLog2 minLog2 minLog2 maxLog2 maxLog2 maxLog2
+      loReq hiReq gamma hdrWhite target useBcg meta
+  × (metaDescriptorOk meta ≡ true)
+  × (mn : Float) × (mx : Float)
+  × gmCalibrateRangeOut minLog2 maxLog2 loReq hiReq mn mx
+  × TwoPassMapOut sdr hdr w s (w / s) 0 (h / s) useLuma
+      mn mx gamma gmkSdrOffsetF gmkHdrOffsetF
+      (stageHdrFactorF linear hdrWhite) mapBytes
