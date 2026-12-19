@@ -1,0 +1,151 @@
+-- Float-level (deterministic IEEE binary32) view of box-downsample pixel
+-- sampling over real image byte slices (gainmapmath.cpp:518-560;
+-- notes/gainmap-math.md §3.2), composing the per-format pixel read specs
+-- (specs/PixelF.antt) with sequential binary32 accumulation in the exact
+-- row-major loop order of samplePixels:
+--   for dy = 0..s-1: for dx = 0..s-1: e += getPixel(x*s+dx, y*s+dy)
+--   result = e / float(s*s)
+-- A Color value is the flat triple (r, g, b) of Float channels (y,u,v for YUV).
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, suc, zero, bit_and, ◌+◌, ◌*◌, ◌-◌
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use add, div
+from RattleIeee.Convert use of_int
+from RattleIntegers.Integer use pos
+from std.List use List
+from std.Path use ◌≡◌
+from Rattle.uhdr.specs.Meta use rd8
+from Rattle.uhdr.specs.MpfParse use rd32Le
+from Rattle.uhdr.specs.PixelF use rgba8888f, rgba1010102f, yuv8f
+
+-- ---- Exact binary32 constants and helpers ---------------------------------
+
+-- 0.0f (0x00000000)
+abbrev pub kZeroF : Float
+kZeroF = of_bits binary32 0
+
+-- Sequential channel update of `e += pixel` (left operand is the running sum).
+abbrev pub addColorF :
+    (a : Float × Float × Float) → (b : Float × Float × Float)
+  → Float × Float × Float
+addColorF a b =
+    (add binary32 a.0 b.0, add binary32 a.1 b.1, add binary32 a.2 b.2)
+
+-- The final divisor: static_cast<float>(s * s), as exact rounded int->float.
+abbrev pub kScaleSqF : ℕ → Float
+kScaleSqF s = of_int binary32 (pos (N.◌*◌ s s))
+
+-- Per-channel box average: accumulated sum divided by float(s*s).
+abbrev pub boxAvgTripleF :
+    (acc : Float × Float × Float) → (s : ℕ) → Float × Float × Float
+boxAvgTripleF acc s =
+    ( div binary32 acc.0 (kScaleSqF s)
+    , div binary32 acc.1 (kScaleSqF s)
+    , div binary32 acc.2 (kScaleSqF s))
+
+-- ---- Pixel reads from byte slices (composing PixelF) ----------------------
+
+-- RGBA8888 little-endian word at byte offset e: PixelF rgba8888f.
+abbrev pub rgba8888PixAt :
+    (bs : List ℕ) → (e : ℕ) → Float × Float × Float
+rgba8888PixAt bs e = rgba8888f (rd32Le bs e)
+
+-- RGBA1010102 little-endian word at byte offset e: PixelF rgba1010102f.
+abbrev pub rgba1010102PixAt :
+    (bs : List ℕ) → (e : ℕ) → Float × Float × Float
+rgba1010102PixAt bs e = rgba1010102f (rd32Le bs e)
+
+-- 8-bit YUV 4:4:4 pixel: luma byte at ey, cb at eu, cr at ev -> PixelF yuv8f.
+abbrev pub yuv8PixAt :
+    (ys us vs : List ℕ) → (ey eu ev : ℕ) → Float × Float × Float
+yuv8PixAt ys us vs ey eu ev = yuv8f (rd8 ys ey) (rd8 us eu) (rd8 vs ev)
+
+-- ---- Sequential block accumulation in loop order --------------------------
+
+-- RGBA8888: n columns starting at byte offset e (4 bytes per pixel), added to
+-- accumulator (a,b,c) in column order (dx=0,1,...).
+abbrev pub rgba8888RowF :
+    (bs : List ℕ) → (e : ℕ) → (n : ℕ) → (a b c : Float) → Float × Float × Float
+rgba8888RowF bs e zero a b c = (a, b, c)
+rgba8888RowF bs e (suc n) a b c =
+    let p = rgba8888PixAt bs e in
+    rgba8888RowF bs (e + 4) n
+      (add binary32 a p.0) (add binary32 b p.1) (add binary32 c p.2)
+
+-- RGBA8888: n rows of s pixels each, starting at first-pixel offset e and
+-- advancing by row_bytes per row, added in row-major order (dy outer).
+abbrev pub rgba8888RowsF :
+    (bs : List ℕ) → (s : ℕ) → (row_bytes : ℕ) → (e : ℕ) → (n : ℕ)
+  → (a b c : Float) → Float × Float × Float
+rgba8888RowsF bs s row_bytes e zero a b c = (a, b, c)
+rgba8888RowsF bs s row_bytes e (suc n) a b c =
+    let row = rgba8888RowF bs e s a b c in
+    rgba8888RowsF bs s row_bytes (e + row_bytes) n row.0 row.1 row.2
+
+-- Full sampleRgba8888 result (gainmapmath.cpp:518-560).
+abbrev pub sampleRgba8888F :
+    (bs : List ℕ) → (width s x y : ℕ) → Float × Float × Float
+sampleRgba8888F bs width s x y =
+    let row_bytes = width * 4 in
+    let e0 = (y * s) * row_bytes + (x * s) * 4 in
+    let acc = rgba8888RowsF bs s row_bytes e0 s kZeroF kZeroF kZeroF in
+    boxAvgTripleF acc s
+
+-- RGBA1010102: n columns starting at byte offset e (4 bytes per pixel).
+abbrev pub rgba1010102RowF :
+    (bs : List ℕ) → (e : ℕ) → (n : ℕ) → (a b c : Float) → Float × Float × Float
+rgba1010102RowF bs e zero a b c = (a, b, c)
+rgba1010102RowF bs e (suc n) a b c =
+    let p = rgba1010102PixAt bs e in
+    rgba1010102RowF bs (e + 4) n
+      (add binary32 a p.0) (add binary32 b p.1) (add binary32 c p.2)
+
+abbrev pub rgba1010102RowsF :
+    (bs : List ℕ) → (s : ℕ) → (row_bytes : ℕ) → (e : ℕ) → (n : ℕ)
+  → (a b c : Float) → Float × Float × Float
+rgba1010102RowsF bs s row_bytes e zero a b c = (a, b, c)
+rgba1010102RowsF bs s row_bytes e (suc n) a b c =
+    let row = rgba1010102RowF bs e s a b c in
+    rgba1010102RowsF bs s row_bytes (e + row_bytes) n row.0 row.1 row.2
+
+-- Full sampleRgba1010102 result (gainmapmath.cpp:518-560).
+abbrev pub sampleRgba1010102F :
+    (bs : List ℕ) → (width s x y : ℕ) → Float × Float × Float
+sampleRgba1010102F bs width s x y =
+    let row_bytes = width * 4 in
+    let e0 = (y * s) * row_bytes + (x * s) * 4 in
+    let acc = rgba1010102RowsF bs s row_bytes e0 s kZeroF kZeroF kZeroF in
+    boxAvgTripleF acc s
+
+-- YUV 4:4:4: n columns starting at plane offsets (ey,eu,ev), one byte per
+-- sample per plane, added in column order.
+abbrev pub yuv444RowF :
+    (ys us vs : List ℕ) → (ey eu ev : ℕ) → (n : ℕ) → (a b c : Float)
+  → Float × Float × Float
+yuv444RowF ys us vs ey eu ev zero a b c = (a, b, c)
+yuv444RowF ys us vs ey eu ev (suc n) a b c =
+    let p = yuv8PixAt ys us vs ey eu ev in
+    yuv444RowF ys us vs (ey + 1) (eu + 1) (ev + 1) n
+      (add binary32 a p.0) (add binary32 b p.1) (add binary32 c p.2)
+
+-- YUV 4:4:4: n rows of s pixels advancing by the plane row strides.
+abbrev pub yuv444RowsF :
+    (ys us vs : List ℕ) → (s ls cs rs : ℕ) → (ey eu ev : ℕ) → (n : ℕ)
+  → (a b c : Float) → Float × Float × Float
+yuv444RowsF ys us vs s ls cs rs ey eu ev zero a b c = (a, b, c)
+yuv444RowsF ys us vs s ls cs rs ey eu ev (suc n) a b c =
+    let row = yuv444RowF ys us vs ey eu ev s a b c in
+    yuv444RowsF ys us vs s ls cs rs (ey + ls) (eu + cs) (ev + rs) n
+      row.0 row.1 row.2
+
+-- Full sampleYuv444 result (gainmapmath.cpp:518-560, getYuv4abPixel 1,1).
+abbrev pub sampleYuv444F :
+    (ys us vs : List ℕ) → (s ls cs rs x y : ℕ) → Float × Float × Float
+sampleYuv444F ys us vs s ls cs rs x y =
+    let ey0 = (y * s) * ls + x * s in
+    let eu0 = (y * s) * cs + x * s in
+    let ev0 = (y * s) * rs + x * s in
+    let acc = yuv444RowsF ys us vs s ls cs rs ey0 eu0 ev0 s kZeroF kZeroF kZeroF in
+    boxAvgTripleF acc s
