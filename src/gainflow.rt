@@ -1,0 +1,162 @@
+//! Per-pixel scalar gain-map generation and application flows
+//! (libultrahdr jpegr.cpp:858-1130 generation, 1905-1947 application;
+//! notes/gainmap-math.md §5.2-5.3).
+//!
+//! The code mirrors the scalar C++ f32 expression trees:
+//!   * per-pixel luma in nits (sRGB luminance or max channel, times 203 / HDR
+//!     sample-to-nits factor),
+//!   * two-pass generation: computeGain(sdr_y_nits, hdr_y_nits, offsets) then
+//!     affineMapGain with the calibrated log2 min/max bounds and gamma,
+//!   * one-pass realtime generation: encodeGain(...) (returned as the scaled
+//!     `gain_normalized_gamma * 255.0f` value before the u8 truncation),
+//!   * scalar application: applyGain(e, gain, metadata, weight), sharing the
+//!     channel-0 offsets and one gain factor across r, g and b.
+//!
+//! The linear output-encoding branches of the apply loop (gamut conversion,
+//! clampPixelFloatLinear / HLG / PQ OETF, packing) are out of this scalar
+//! formula module; it composes the gain-map math functions from `src/gain.rt`
+//! and `src/color.rt`.  `specs/GainFlow.antt` holds the Float-level relational
+//! contracts (composing GainF/ColorF/ToneF predicates and the Near32 witnesses).
+
+use crate::color::{Color, srgb_luminance};
+use crate::gain::{affine_map_gain, apply_gain_scalar, compute_gain_log2, encode_gain_scaled};
+use core::num::MaybeNan;
+
+ghost {
+    from Rattle.uhdr.specs.GainFlow use
+        maxChannelF, gainLumaF,
+        GenerateGainLog2Out, GenerateGainScalarOut, GenerateGainEncodedOut,
+        ApplyGainPixelOut
+};
+ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits } ;
+ghost { from RattleIeee.Arithmetic use mul } ;
+ghost { from RattleIeee.Float use binary32 } ;
+
+/// Unpack a `MaybeNan<f32>` as an `f32` with canonical NaN (0x7fc00000).
+#[total]
+fn canon_bits(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forget_nan_bits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// `mul binary32 x y` on an arbitrary pair of f32s (canonical NaN is exact).
+#[total]
+fn mul_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm * ym)
+}
+
+/// `fmax(r, fmax(g, b))` (jpegr.cpp:909-910, 1029-1030).
+#[total]
+pub fn luma_max(e: Color) -> f32
+    ensures { result ≡ maxChannelF e.r e.g e.b }
+{
+    e.r.max(e.g.max(e.b))
+}
+
+/// Per-pixel scalar luma: sRGB luminance when `use_luminance`, otherwise the
+/// maximum channel (jpegr.cpp:905-910, 1025-1030).
+#[total]
+pub fn luma_value(e: Color, use_luminance: bool) -> f32
+    ensures { forget_nan_bits result ≡ gainLumaF e use_luminance }
+{
+    if use_luminance {
+        srgb_luminance(e)
+    } else {
+        luma_max(e)
+    }
+}
+
+/// Two-pass scalar luma gain: sdr/hdr luma in nits (multiplied by 203.0f and
+/// `hdr_sample_nits`), metadata offsets scaled by 203.0f
+/// (`sdr_offset_nits = kSdrOffset * kSdrWhiteNits`), then `computeGain`.
+#[total]
+pub fn generate_gain_log2(
+    sdr: Color, hdr: Color, use_luminance: bool,
+    off_sdr: f32, off_hdr: f32, hdr_sample_nits: f32,
+) -> f32
+    ensures {
+        GenerateGainLog2Out sdr hdr use_luminance hdr_sample_nits
+            off_sdr off_hdr result
+    }
+{
+    let sdr_y_nits = mul_f32(luma_value(sdr, use_luminance), 203.0);
+    let hdr_y_nits = mul_f32(luma_value(hdr, use_luminance), hdr_sample_nits);
+    let sdr_offset_nits = mul_f32(off_sdr, 203.0);
+    let hdr_offset_nits = mul_f32(off_hdr, 203.0);
+    compute_gain_log2(sdr_y_nits, hdr_y_nits, sdr_offset_nits, hdr_offset_nits)
+}
+
+/// Two-pass scalar per-pixel gain-map value: `computeGain` on the nits luma,
+/// then `affineMapGain(gain_log2, min_gain_log2, max_gain_log2, gamma)`
+/// (jpegr.cpp:1006-1040, 1102-1129).  `min_gain_log2` / `max_gain_log2` are
+/// the calibrated log2 bounds (`gainmap_min/max`; metadata min/max content
+/// boost are `exp2` of them).  The returned f32 is the value before the C++
+/// `(uint8_t)` truncation.
+#[total]
+pub fn generate_gain_scalar(
+    sdr: Color, hdr: Color, use_luminance: bool,
+    min_gain_log2: f32, max_gain_log2: f32, gamma: f32,
+    off_sdr: f32, off_hdr: f32, hdr_sample_nits: f32,
+) -> f32
+    ensures {
+        GenerateGainScalarOut sdr hdr use_luminance
+            min_gain_log2 max_gain_log2 gamma
+            off_sdr off_hdr hdr_sample_nits result
+    }
+{
+    let gain_log2 = generate_gain_log2(
+        sdr, hdr, use_luminance, off_sdr, off_hdr, hdr_sample_nits,
+    );
+    affine_map_gain(gain_log2, min_gain_log2, max_gain_log2, gamma)
+}
+
+/// One-pass realtime scalar per-pixel gain-map value: `encodeGain` on the nits
+/// luma (jpegr.cpp:889-917).  `min_content_boost` / `max_content_boost` and
+/// `gamma` are the metadata entries; the result is `gain_normalized_gamma *
+/// 255.0f`, the f32 value before the C++ `(uint8_t)` truncation (metadata
+/// offsets are zero in this path, so encodeGain does not use them).
+#[total]
+pub fn generate_gain_encoded_scalar(
+    sdr: Color, hdr: Color, use_luminance: bool,
+    min_content_boost: f32, max_content_boost: f32, gamma: f32,
+    hdr_sample_nits: f32,
+) -> f32
+    ensures {
+        GenerateGainEncodedOut sdr hdr use_luminance
+            min_content_boost max_content_boost gamma hdr_sample_nits result
+    }
+{
+    let sdr_y_nits = mul_f32(luma_value(sdr, use_luminance), 203.0);
+    let hdr_y_nits = mul_f32(luma_value(hdr, use_luminance), hdr_sample_nits);
+    encode_gain_scaled(
+        sdr_y_nits, hdr_y_nits, min_content_boost, max_content_boost, gamma,
+    )
+}
+
+/// Scalar per-pixel apply flow (jpegr.cpp:1931-1947, gainmapmath.cpp:822-836):
+/// one shared gain factor for r/g/b, with channel-0 metadata offsets and the
+/// display weight (`1.0f` for full capacity, otherwise `displayWeight`).
+/// `min_b` / `max_b` are the metadata min/max content boosts, `gamma` the
+/// metadata gamma, and `g` the decoded gain-map value in [0, 1].
+#[total]
+pub fn apply_gain_pixel(
+    e: Color, g: f32, gamma: f32, min_b: f32, max_b: f32,
+    off_sdr: f32, off_hdr: f32, weight: f32,
+) -> Color
+    ensures {
+        ApplyGainPixelOut e g gamma min_b max_b off_sdr off_hdr weight
+            result.r result.g result.b
+    }
+{
+    apply_gain_scalar(e, g, gamma, min_b, max_b, off_sdr, off_hdr, weight)
+}
