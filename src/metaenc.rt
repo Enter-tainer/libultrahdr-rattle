@@ -1,0 +1,42 @@
+//! Encoder-side ISO/IEC 21496-1 metadata APP2 payload wrapper.
+//!
+//! The gain-map JPEG's ISO APP2 payload is the 28-byte namespace
+//! `urn:iso:std:iso:ts:21496:-1\0` followed by the fraction stream
+//! (lib/src/jpegr.cpp:1517-1528, notes/formats-metadata.md §3.1).  The C++
+//! writer `encodeGainmapMetadata` always emits layout A (flags bit 3 clear;
+//! notes/formats-metadata.md §2.2/§2.3), so the body is `encode_layout_a m`.
+
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, FitsMeta, encodeBytes };
+ghost { from Rattle.uhdr.specs.MetaEnc use isoPayload };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoDecode };
+ghost { from Rattle.uhdr.specs.Container use kIsoNameSpaceLen };
+ghost { from std.Option use some };
+
+use crate::meta::encode_layout_a;
+use crate::MetaFrac;
+
+/// ISO APP2 payload for the gain-map image: 28-byte ISO namespace followed by
+/// the layout-A fraction stream.  Requires valid metadata, no backward
+/// direction (which the C++ encoder rejects before writing), and the wire-range
+/// bounds `FitsMeta` used by the decoder round trip.
+#[total]
+pub fn encode_iso_payload(m: &MetaFrac) -> Vec<u8>
+    requires valid { MetaValid m.now }
+    requires no_backward { m.now.backward ≡ false }
+    requires fits { FitsMeta m.now }
+    ensures { result ≡ isoPayload m.now }
+    ensures { length result ≡ kIsoNameSpaceLen + length (encodeBytes m.now) }
+    ensures { isoDecode result ≡ some m.now }
+{
+    let mut out = Vec::new();
+    // ISO namespace "urn:iso:std:iso:ts:21496:-1\0" (28 bytes; jpegr.cpp:63).
+    out.push(117); out.push(114); out.push(110); out.push(58); out.push(105);
+    out.push(115); out.push(111); out.push(58); out.push(115); out.push(116);
+    out.push(100); out.push(58); out.push(105); out.push(115); out.push(111);
+    out.push(58); out.push(116); out.push(115); out.push(58); out.push(50);
+    out.push(49); out.push(52); out.push(57); out.push(54); out.push(58);
+    out.push(45); out.push(49); out.push(0);
+    let body = encode_layout_a(m);
+    out.extend_from_bytes(&body);
+    out
+}
