@@ -1,0 +1,122 @@
+from RattleGenerated.Prelude use ThisTarget
+mod PixWrF ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, ◌≡◌
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, binary32, fin
+from RattleIeee.Arithmetic use add, mul, div
+from RattleSep.Proofs.Ieee.Class use IsFinite, NotNan, NotZero, finite_no_nan, is_finite
+from RattleSep.Proofs.Ieee.Nan use finite_mul_finite, div_finite_nonzero, is_nan-add
+from Rattle.uhdr.crate.needs use
+    pixwr-box_avg_channel-not_nan_div-result-goal,
+    pixwr-scale_half-not_nan_mul-result-goal,
+    pixwr-scale_half-not_nan_add-result-goal,
+    pixwr-quant_u8-quant_scaled-q-requires-clause-finite_scale-goal,
+    pixwr-quant_1023-quant_scaled-q-requires-clause-finite_scale-goal
+from std.Path use refl
+from Rattle.uhdr.specs.PixWrF use
+    boxAvgF, scaleHalfF, clipF, quantScaledF, quantU8f, quant1023f,
+    pack8888F, pack1010102F
+
+-- ---- Goal answers for the finite-input preconditions ----
+
+finite255 : IsFinite (of_bits binary32 1132396544)
+unfolding is_finite
+finite255 = tt
+
+finite1023 : IsFinite (of_bits binary32 1149222912)
+unfolding is_finite
+finite1023 = tt
+
+finiteHalf : IsFinite (of_bits binary32 1056964608)
+unfolding is_finite
+finiteHalf = tt
+
+finite_add : (x y : Float) → NotNan x → IsFinite y → NotNan (add binary32 x y)
+unfolding is_finite
+finite_add x (fin t n d) nx _ =
+    grind_qf only (is_nan-add binary32 x (fin t n d), nx)
+finite_add _ _ _ never = absurd never
+
+pub pixwr-box_avg_channel-not_nan_div-result {𝓁} :
+    pixwr-box_avg_channel-not_nan_div-result-goal {𝓁}
+pixwr-box_avg_channel-not_nan_div-result known =
+    div_finite_nonzero binary32 known.args.total known.args.k
+      (finite_no_nan known.args.total known.requires.finite_total)
+      known.requires.finite_k
+      known.requires.nonzero_k
+
+pub pixwr-scale_half-not_nan_mul-result {𝓁} :
+    pixwr-scale_half-not_nan_mul-result-goal {𝓁}
+pixwr-scale_half-not_nan_mul-result known =
+    finite_mul_finite binary32 known.args.x known.args.scale
+      known.requires.finite_x known.requires.finite_scale
+
+pub pixwr-scale_half-not_nan_add-result {𝓁} :
+    pixwr-scale_half-not_nan_add-result-goal {𝓁}
+pixwr-scale_half-not_nan_add-result known =
+    finite_add
+      (mul binary32 known.args.x known.args.scale)
+      (of_bits binary32 1056964608)
+      (finite_mul_finite binary32 known.args.x known.args.scale
+        known.requires.finite_x known.requires.finite_scale)
+      finiteHalf
+
+pub pixwr-quant_u8-quant_scaled-q-requires-clause-finite_scale {𝓁} :
+    pixwr-quant_u8-quant_scaled-q-requires-clause-finite_scale-goal {𝓁}
+pixwr-quant_u8-quant_scaled-q-requires-clause-finite_scale known = finite255
+
+pub pixwr-quant_1023-quant_scaled-q-requires-clause-finite_scale {𝓁} :
+    pixwr-quant_1023-quant_scaled-q-requires-clause-finite_scale-goal {𝓁}
+pixwr-quant_1023-quant_scaled-q-requires-clause-finite_scale known = finite1023
+
+-- ---- Box downsample vectors ----
+
+-- 2.0f / 4.0f = 0.5f (0x3f000000)
+pub boxAvgF_2_4 : boxAvgF (of_bits binary32 1073741824) (of_bits binary32 1082130432)
+    ≡ of_bits binary32 1056964608
+boxAvgF_2_4 = refl
+
+-- ---- Quantisation vectors ----
+
+-- 0.0f * 255 + 0.5 = 0.5f.
+pub scaleHalfF_0_255 : scaleHalfF (of_bits binary32 1132396544) (of_bits binary32 0)
+    ≡ of_bits binary32 1056964608
+scaleHalfF_0_255 = refl
+
+-- 1.0f * 255 + 0.5 = 255.5f (0x437f8000, bits 1132398848), clipped to 255.
+pub quantU8f_1 : quantU8f (of_bits binary32 1065353216) ≡ 255
+quantU8f_1 = refl
+
+-- 0.5f * 255 + 0.5 = 128.0f, -> 128.
+pub quantU8f_half : quantU8f (of_bits binary32 1056964608) ≡ 128
+quantU8f_half = refl
+
+-- 0.0f * 255 + 0.5 = 0.5f, truncated -> 0.
+pub quantU8f_0 : quantU8f (of_bits binary32 0) ≡ 0
+quantU8f_0 = refl
+
+-- 1.0f * 1023 + 0.5 = 1023.5f, clipped to 1023.
+pub quant1023f_1 : quant1023f (of_bits binary32 1065353216) ≡ 1023
+quant1023f_1 = refl
+
+-- 0.5f * 1023 + 0.5 = 512.0f, -> 512.
+pub quant1023f_half : quant1023f (of_bits binary32 1056964608) ≡ 512
+quant1023f_half = refl
+
+-- ---- Packing vectors ----
+
+-- R=255, G=0, B=0, alpha 255: 0xff0000ff = 4278190335.
+pub pack8888F_red : pack8888F 255 0 0 ≡ 4278190335
+pack8888F_red = refl
+
+-- R=0, G=1, B=0: 1 << 8 | alpha = 256 + 4278190080 = 4278190336.
+pub pack8888F_green1 : pack8888F 0 1 0 ≡ 4278190336
+pack8888F_green1 = refl
+
+-- R=1023, G=0, B=0, alpha 3: 1023 | (3 << 30) = 1023 + 3221225472 = 3221226495.
+pub pack1010102F_red : pack1010102F 1023 0 0 ≡ 3221226495
+pack1010102F_red = refl
+
+-- R=0, G=1, B=0: 1 << 10 | (3 << 30) = 1024 + 3221225472 = 3221226496.
+pub pack1010102F_green1 : pack1010102F 0 1 0 ≡ 3221226496
+pack1010102F_green1 = refl
