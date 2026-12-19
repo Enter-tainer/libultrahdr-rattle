@@ -1,0 +1,500 @@
+//! Float metadata -> ISO/IEC 21496-1 fraction metadata rationalisation,
+//! mirroring libultrahdr `gainmapMetadataFloatToFraction`
+//! (lib/src/gainmapmetadata.cpp:394-469) and its `floatToSignedFraction` /
+//! `floatToUnsignedFraction` / `floatToUnsignedFractionImpl` helpers
+//! (lib/src/gainmapmath.cpp:1748-1813; notes/formats-metadata.md §1.3-1.4,
+//! notes/api-pipeline.md §8.1, notes/gainmap-math.md §4.1).
+//!
+//! Semantics mirrored exactly:
+//!   * channel count = 1 iff `are_all_channels_identical()` (all five
+//!     three-element float arrays equal under f32 `==`), otherwise 3;
+//!   * each channel: signed `log2` of max/min content boost, unsigned gamma,
+//!     signed offset_sdr/offset_hdr; single-channel copies channel 0 to 1/2;
+//!   * headroom: unsigned `log2` of hdr_capacity_min/max;
+//!   * flags: `backward = false`, `use_base_cg = from->use_base_cg`.
+//!   * `log2` is the proved core f32 log2 (`crate::gain::log2_f32`);
+//!   * the rational conversion is the mixed-precision continued fraction:
+//!     binary32 guards (`v < 0`, `v > (float)maxNumerator`, `v <= 1`,
+//!     `(uint64_t)floor(maxNumerator / v)` and `floor(v)`) then binary64
+//!     loop arithmetic on the widened f32 value, up to 39 iterations,
+//!     `round` ties away from zero, numerators capped by INT32_MAX / UINT32_MAX.
+//!
+//! Approximate / lossy by design: for non-dyadic f32 metadata (e.g.
+//! `log2(3.0f)` or `gamma = 0.01f`) the continued fraction returns the best
+//! p/q within the numerator / 39-iteration budget, not an exact inverse;
+//! `fraction_to_float` (src/floats.rt) then rounds again through f32
+//! division and exp2.  Exact inverse holds only where the conversion hits an
+//! exact fraction (e.g. 1/2/4 boosts, 1/64 offsets, gamma 1.5, capacities
+//! 1/4/8/16) -- the concrete vectors in proofs/MetaFrac.antt pin those.
+//!
+//! Edge cases of the C++ code:
+//!   * `(uint64_t)floor(maxNumerator / v)` is evaluated only for v > 1, so
+//!     the quotient is finite and fits u32; for v <= 1 maxD = UINT32_MAX.
+//!   * `(uint32_t)round(numeratorDouble)` is guarded by
+//!     `numeratorDouble <= maxNumerator`, so it fits u32.
+//!   * the signed path adds an explicit `pn <= INT32_MAX` guard (always true
+//!     since maxNumerator = INT32_MAX) so the int32 cast stays total; the
+//!     C++ cast would be out of range only in that unreachable case.
+//!   * `unsigned_fraction_impl` returns `None` for a NaN / negative /
+//!     above-maxNumerator value, mirroring the C++ `return false`; one failure
+//!     anywhere makes `real_to_frac` return `None` (C++ INVALID_PARAM).
+
+use crate::floats::u32_to_f32;
+use crate::gain::log2_f32;
+use crate::{ChanFrac, GainMapMetaReal, HeadFrac, MetaFrac};
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+ghost {
+    from Rattle.uhdr.specs.MetaFrac use
+        zero32, one32, zero64, one64,
+        ufUnsignedMax, ufSignedMax, ufMaxIters,
+        rounded64, ufMaxF, ufMaxN64, ufRoundU32, ufFloorU32, ufMaxD, ufCur0,
+        ufLoop, ufImpl, toUnsignedFracSpec, toSignedFracSpec, fabs32, signedNum,
+        absFl, log2Frac, same3F, channelsIdenticalF, convertChanSpec, restChansSpec, metaFracOf
+};
+ghost { from RattleIeee.Float use binary32, binary64, fin, inf, nan, canonical_nan, canonicalize, is_nan, with_sign };
+ghost { from RattleIeee.Bits use of_bits };
+ghost { from RattleIeee.Arithmetic use add, sub, mul, div, to_whole, toward_negative, ties_away };
+ghost { from RattleIeee.Compare use eq, lt, le };
+ghost { from RattleIeee.Convert use of_int, rounded };
+ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits as forgetNanBits, narrowed as narrowed32, NotNan as F64NotNan };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Log use log2 as elemLog2Model };
+ghost { from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned };
+ghost { from std.Option use none };
+
+// ---- Canonicalisation / arithmetic helpers (exact contracts) ----------------
+
+/// Unpack a `MaybeNan<f32>` as canonical binary32.
+#[total]
+fn canon_bits32(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forgetNanBits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// Unpack a `MaybeNan<f64>` as canonical binary64.
+#[total]
+fn canon_bits64(m: MaybeNan<f64>) -> f64
+    ensures { result ≡ forgetNanBits m }
+{
+    let r = f64::from_bits(m.to_bits());
+    if r.is_nan() {
+        f64::from_bits(0x7FF8000000000000)
+    } else {
+        r
+    }
+}
+
+/// Exact binary32 sum of two f32s (arbitrary inputs, canonical NaN).
+#[total]
+fn add32(x: f32, y: f32) -> f32
+    ensures { result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits32(xm + ym)
+}
+
+/// Exact binary32 quotient of two f32s (arbitrary inputs, canonical NaN).
+#[total]
+fn div32(x: f32, y: f32) -> f32
+    ensures { result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits32(xm / ym)
+}
+
+/// `floor` on a binary32 value, exact for arbitrary inputs.
+#[total]
+fn floor32(x: f32) -> f32
+    ensures { result ≡ to_whole toward_negative binary32 x }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    canon_bits32(xm.floor())
+}
+
+/// Exact binary64 sum of two f64s (arbitrary inputs, canonical NaN).
+#[total]
+fn add64(x: f64, y: f64) -> f64
+    ensures { result ≡ add binary64 x y }
+{
+    let xm: MaybeNan<f64> = MaybeNan::<f64>::new(x);
+    let ym: MaybeNan<f64> = MaybeNan::<f64>::new(y);
+    canon_bits64(xm + ym)
+}
+
+/// Exact binary64 difference of two f64s.
+#[total]
+fn sub64(x: f64, y: f64) -> f64
+    ensures { result ≡ sub binary64 x y }
+{
+    let xm: MaybeNan<f64> = MaybeNan::<f64>::new(x);
+    let ym: MaybeNan<f64> = MaybeNan::<f64>::new(y);
+    canon_bits64(xm - ym)
+}
+
+/// Exact binary64 product of two f64s.
+#[total]
+fn mul64(x: f64, y: f64) -> f64
+    ensures { result ≡ mul binary64 x y }
+{
+    let xm: MaybeNan<f64> = MaybeNan::<f64>::new(x);
+    let ym: MaybeNan<f64> = MaybeNan::<f64>::new(y);
+    canon_bits64(xm * ym)
+}
+
+/// Exact binary64 quotient of two f64s.
+#[total]
+fn div64(x: f64, y: f64) -> f64
+    ensures { result ≡ div binary64 x y }
+{
+    let xm: MaybeNan<f64> = MaybeNan::<f64>::new(x);
+    let ym: MaybeNan<f64> = MaybeNan::<f64>::new(y);
+    canon_bits64(xm / ym)
+}
+
+/// `floor` on a binary64 value (toward negative infinity).
+#[total]
+fn floor64(x: f64) -> f64
+    ensures { result ≡ to_whole toward_negative binary64 x }
+{
+    let xm: MaybeNan<f64> = MaybeNan::<f64>::new(x);
+    canon_bits64(xm.floor())
+}
+
+/// `round` on a binary64 value (C++ `std::round`: ties away from zero).
+#[total]
+fn round64(x: f64) -> f64
+    ensures { result ≡ to_whole ties_away binary64 x }
+{
+    let xm: MaybeNan<f64> = MaybeNan::<f64>::new(x);
+    canon_bits64(xm.round())
+}
+
+/// `fabs(x)` for binary64.
+#[total]
+fn abs64(x: f64) -> f64
+    ensures { result ≡ absFl x }
+{
+    x.abs()
+}
+
+/// IEEE binary64 equality (C++ `==` on double).
+#[total]
+fn eq64(a: f64, b: f64) -> bool
+    ensures { result ≡ eq a b }
+{
+    a == b
+}
+
+/// Widening cast `(double)v` with the canonical-NaN result convention.
+#[total]
+fn widen64(x: f32) -> f64
+    ensures { result ≡ rounded64 x }
+{
+    let r: f64 = f64::from(x);
+    if r.is_nan() {
+        f64::from_bits(0x7FF8000000000000)
+    } else {
+        r
+    }
+}
+
+
+/// `FloatCast` saturating truncating cast f32 -> u32 (explicit contract).
+#[total]
+fn cast_u32_f32(x: f32) -> u32
+    ensures { result ≡ float_as_unsigned 32 x }
+{
+    let r: u32 = FloatCast::cast(x);
+    r
+}
+
+/// `FloatCast` saturating truncating cast f64 -> u32 (explicit contract).
+#[total]
+fn cast_u32_f64(x: f64) -> u32
+    ensures { result ≡ float_as_unsigned 32 x }
+{
+    let r: u32 = FloatCast::cast(x);
+    r
+}
+
+// ---- floatToSignedFraction / floatToUnsignedFraction -----------------------
+
+/// `floatToUnsignedFractionImpl(v, maxNumerator)`:
+/// mixed-precision continued fraction, 39 iterations, None on C++ `false`.
+#[total]
+fn unsigned_fraction_impl(v: f32, max_num: u32) -> Option<(u32, u32)>
+    ensures { result ≡ ufImpl v max_num }
+{
+    if v.is_nan() {
+        return None;
+    }
+    if v < 0.0 {
+        return None;
+    }
+    let max_f = u32_to_f32(max_num);
+    if max_f < v {
+        return None;
+    }
+    let max_d: u32 = if v <= 1.0 {
+        4294967295
+    } else {
+        let q = div32(max_f, v);
+        let fl = floor32(q);
+        let out: u32 = cast_u32_f32(fl);
+        out
+    };
+    let fv = widen64(v);
+    let fl32 = floor32(v);
+    let flv = widen64(fl32);
+    let cur0 = sub64(fv, flv);
+    uf_impl_loop(39, fv, max_num, max_d, 1, 0, cur0)
+}
+
+/// Recursive form of the C++ `while (iter < 39)` loop: `fuel` counts the
+/// remaining iterations.  `v` is already the widened binary32 value in
+/// binary64, matching the C++ `double * float` promotion.
+#[total]
+fn uf_impl_loop(
+    fuel: u32, v: f64, max_num: u32, max_d: u32,
+    den: u32, prev: u32, cur: f64,
+) -> Option<(u32, u32)>
+    ensures { result ≡ ufLoop fuel v max_num max_d den prev cur }
+{
+    if fuel == 0 {
+        let den_f = f64::from(den);
+        let num_d = mul64(den_f, v);
+        let num_r = round64(num_d);
+        let num: u32 = cast_u32_f64(num_r);
+        return Some((num, den));
+    }
+    let den_f = f64::from(den);
+    let num_d = mul64(den_f, v);
+    let max_n_f = f64::from(max_num);
+    if max_n_f < num_d {
+        return None;
+    }
+    let num_r = round64(num_d);
+    let num: u32 = cast_u32_f64(num_r);
+    let num_f = f64::from(num);
+    let diff = sub64(num_d, num_f);
+    let ad = abs64(diff);
+    if eq64(ad, kZero64) {
+        return Some((num, den));
+    }
+    let cur1 = div64(kOne64, cur);
+    let fl = floor64(cur1);
+    let prev_f = f64::from(prev);
+    let fl_den = mul64(fl, den_f);
+    let new_d = add64(prev_f, fl_den);
+    let max_d_f = f64::from(max_d);
+    if max_d_f < new_d {
+        return Some((num, den));
+    }
+    let u32_max_f = f64::from(4294967295u32);
+    if u32_max_f < new_d {
+        return None;
+    }
+    let den_next: u32 = cast_u32_f64(new_d);
+    let cur_next = sub64(cur1, fl);
+    uf_impl_loop(fuel - 1, v, max_num, max_d, den_next, den, cur_next)
+}
+
+const kZero64: f64 = 0.0;
+const kOne64: f64 = 1.0;
+
+/// `floatToSignedFraction(v)`: signed rational, None on C++ `false`.
+#[total]
+fn to_signed_frac(v: f32) -> Option<(i32, u32)>
+    ensures { result ≡ toSignedFracSpec v }
+{
+    let a = v.abs();
+    let r = unsigned_fraction_impl(a, 2147483647);
+    match r {
+        Some((pn, d)) => {
+            if pn <= 2147483647 {
+                let pi: i32 = pn as i32;
+                if v < 0.0 {
+                    Some((-pi, d))
+                } else {
+                    Some((pi, d))
+                }
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// `floatToUnsignedFraction(v)`: unsigned rational, maxNumerator UINT32_MAX.
+#[total]
+fn to_unsigned_frac(v: f32) -> Option<(u32, u32)>
+    ensures { result ≡ toUnsignedFracSpec v }
+{
+    unsigned_fraction_impl(v, 4294967295)
+}
+
+// ---- std::log2 on a float metadata field -----------------------------------
+
+/// `std::log2(float)` result: core `f32::log2`, with canonical NaN result.
+#[total]
+fn log2_frac(x: f32) -> f32
+    ensures { result ≡ log2Frac x }
+{
+    if x.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        let r = log2_f32(x);
+        if r.is_nan() {
+            f32::from_bits(0x7FC00000)
+        } else {
+            r
+        }
+    }
+}
+
+// ---- Channel identity and conversion ---------------------------------------
+
+/// IEEE binary32 equality matching C++ `==` on float.
+#[total]
+fn eq_f32(a: f32, b: f32) -> bool
+    ensures { result ≡ eq a b }
+{
+    a == b
+}
+
+/// Three f32 values equal to the first (C++ `a == b && a == c`).
+#[total]
+fn same3_f32(a: f32, b: f32, c: f32) -> bool
+    ensures { result ≡ same3F a b c }
+{
+    eq_f32(a, b) && eq_f32(a, c)
+}
+
+/// `uhdr_gainmap_metadata_ext_t::are_all_channels_identical`: the five
+/// three-element float arrays compare channel-wise, source order.
+#[total]
+fn channels_identical_f(meta: &GainMapMetaReal) -> bool
+    ensures { result ≡ channelsIdenticalF meta.now }
+{
+    same3_f32(meta.max_content_boost.0, meta.max_content_boost.1, meta.max_content_boost.2)
+        && same3_f32(meta.min_content_boost.0, meta.min_content_boost.1, meta.min_content_boost.2)
+        && same3_f32(meta.gamma.0, meta.gamma.1, meta.gamma.2)
+        && same3_f32(meta.offset_sdr.0, meta.offset_sdr.1, meta.offset_sdr.2)
+        && same3_f32(meta.offset_hdr.0, meta.offset_hdr.1, meta.offset_hdr.2)
+}
+
+/// One channel of `gainmapMetadataFloatToFraction` in C++ order:
+/// signed log2 max, signed log2 min, unsigned gamma, signed offsets.
+#[total]
+fn convert_chan(
+    max_b: f32, min_b: f32, gamma: f32, off_sdr: f32, off_hdr: f32,
+) -> Option<ChanFrac>
+    ensures { result ≡ convertChanSpec max_b min_b gamma off_sdr off_hdr }
+{
+    let Some(px) = to_signed_frac(log2_frac(max_b)) else {
+        return None;
+    };
+    let Some(pn) = to_signed_frac(log2_frac(min_b)) else {
+        return None;
+    };
+    let Some(pg) = to_unsigned_frac(gamma) else {
+        return None;
+    };
+    let Some(pso) = to_signed_frac(off_sdr) else {
+        return None;
+    };
+    let Some(pho) = to_signed_frac(off_hdr) else {
+        return None;
+    };
+    Some(ChanFrac {
+        min_n: pn.0,
+        min_d: pn.1,
+        max_n: px.0,
+        max_d: px.1,
+        gamma_n: pg.0,
+        gamma_d: pg.1,
+        base_off_n: pso.0,
+        base_off_d: pso.1,
+        alt_off_n: pho.0,
+        alt_off_d: pho.1,
+    })
+}
+
+/// Channels 1 and 2 of `gainmapMetadataFloatToFraction`: replicated channel 0
+/// when the float channels are identical, else both independently converted.
+#[total]
+fn convert_rest(
+    m: &GainMapMetaReal, c0: ChanFrac,
+) -> Option<(ChanFrac, ChanFrac)>
+    ensures { result ≡ restChansSpec m.now c0 }
+{
+    if channels_identical_f(m) {
+        Some((c0, c0))
+    } else {
+        let Some(c1) = convert_chan(
+            m.max_content_boost.1, m.min_content_boost.1,
+            m.gamma.1, m.offset_sdr.1, m.offset_hdr.1,
+        ) else {
+            return None;
+        };
+        let Some(c2) = convert_chan(
+            m.max_content_boost.2, m.min_content_boost.2,
+            m.gamma.2, m.offset_sdr.2, m.offset_hdr.2,
+        ) else {
+            return None;
+        };
+        Some((c1, c2))
+    }
+}
+
+// ---- Whole conversion ------------------------------------------------------
+
+/// `uhdr_gainmap_metadata_frac::gainmapMetadataFloatToFraction`:
+/// float metadata -> fraction metadata, `None` on any rationalisation
+/// failure (C++ returns INVALID_PARAM).  Flags: backward false, use_base_cg
+/// preserved.  Single-channel float metadata replicates channel 0 to 1/2.
+#[total]
+pub fn real_to_frac(m: &GainMapMetaReal) -> Option<MetaFrac>
+    ensures { result ≡ metaFracOf m.now }
+{
+    let Some(c0) = convert_chan(
+        m.max_content_boost.0, m.min_content_boost.0,
+        m.gamma.0, m.offset_sdr.0, m.offset_hdr.0,
+    ) else {
+        return None;
+    };
+    let Some(c12) = convert_rest(m, c0) else {
+        return None;
+    };
+    let c1 = c12.0;
+    let c2 = c12.1;
+    let Some(hb) = to_unsigned_frac(log2_frac(m.hdr_capacity_min)) else {
+        return None;
+    };
+    let Some(ha) = to_unsigned_frac(log2_frac(m.hdr_capacity_max)) else {
+        return None;
+    };
+    Some(MetaFrac {
+        c0,
+        c1,
+        c2,
+        hr: HeadFrac {
+            base_n: hb.0,
+            base_d: hb.1,
+            alt_n: ha.0,
+            alt_d: ha.1,
+        },
+        backward: false,
+        use_base_cg: m.use_base_cg,
+    })
+}

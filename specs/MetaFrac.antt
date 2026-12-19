@@ -1,0 +1,271 @@
+-- ISO/IEC 21496-1 float metadata -> fraction metadata rationalisation
+-- (gainmapmetadata.cpp:394-469 `gainmapMetadataFloatToFraction` and
+-- gainmapmath.cpp:1748-1813 `floatToSignedFraction` /
+-- `floatToUnsignedFraction` / `floatToUnsignedFractionImpl`).
+--
+-- The C++ algorithm is mixed precision: the public guards and `maxD` use
+-- binary32 (`maxNumerator / v`, `floor(v)` and comparisons promote int to
+-- float), while the continued-fraction loop uses binary64 arithmetic on the
+-- widened binary32 value.  Every operation below mirrors that precision split.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from RattleIntegers.Integer use ℤ, pos, negsuc, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIeee.Float use Float, binary32, binary64, fin, inf, nan, canonical_nan, canonicalize, is_nan, with_sign
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use add, sub, mul, div, to_whole, toward_negative, ties_away
+from RattleIeee.Compare use lt, le, eq
+from RattleIeee.Convert use of_int, rounded, to_signed
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.core.specs.Numbers.Elementary.Models.Log use log2 as elemLog2Model
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from Rattle.uhdr.types use GainMapMetaReal, ChanFrac, HeadFrac, MetaFrac
+
+-- ---- Exact constants of the C++ algorithm.
+
+-- 0.0f and 1.0f guards (`v < 0`, `v <= 1`, `v > maxNumerator`).
+abbrev pub zero32 : Float
+zero32 = of_bits binary32 0
+
+abbrev pub one32 : Float
+one32 = of_bits binary32 1065353216
+
+-- 0.0 and 1.0 in binary64 for the loop arithmetic.
+abbrev pub zero64 : Float
+zero64 = of_bits binary64 0
+
+abbrev pub one64 : Float
+one64 = of_bits binary64 4607182418800017408
+
+-- `UINT32_MAX`, `INT32_MAX` and the 39-iteration cap.
+abbrev pub ufUnsignedMax : ℕ
+ufUnsignedMax = 4294967295
+
+abbrev pub ufSignedMax : ℕ
+ufSignedMax = 2147483647
+
+abbrev pub ufMaxIters : ℕ
+ufMaxIters = 39
+
+-- ---- Float-level mirrors of the C++ operations.
+
+abbrev pub absFl : Float → Float
+absFl x = with_sign false x
+
+abbrev pub rounded64 : Float → Float
+rounded64 x = rounded binary64 x
+
+-- `(float)maxNumerator` (C++ int/uint to float conversion).
+abbrev pub ufMaxF : ℕ → Float
+ufMaxF maxNum = of_int binary32 (pos maxNum)
+
+-- `(double)maxNumerator` (exact for a u32).
+abbrev pub ufMaxN64 : ℕ → Float
+ufMaxN64 maxNum = of_int binary64 (pos maxNum)
+
+-- `(uint32_t)round(x)`: double -> nearest whole (ties away) -> saturating
+-- truncating cast to u32.
+abbrev pub ufRoundU32 : Float → ℕ
+ufRoundU32 x = float_as_unsigned 32 (to_whole ties_away binary64 x)
+
+-- `(uint32_t)floor(x)` for a binary32 floor result.
+abbrev pub ufFloorU32 : Float → ℕ
+ufFloorU32 x = float_as_unsigned 32 (to_whole toward_negative binary32 x)
+
+-- `maxD = (v <= 1) ? UINT32_MAX : (uint64_t)floor(maxNumerator / v)`.
+-- The quotient is binary32 division and the floor is binary32; for the
+-- v > 1 path the value fits a u32, so the u64 cast is the same number.
+abbrev pub ufMaxD : (v : Float) → (maxNum : ℕ) → ℕ
+ufMaxD v maxNum =
+    cond (le v one32) ufUnsignedMax
+      (ufFloorU32 (div binary32 (ufMaxF maxNum) v))
+
+-- Initial continued-fraction remainder: `(double)v - floor(v)` with both
+-- the widening and the binary32 floor result converted exactly to binary64.
+abbrev pub ufCur0 : Float → Float
+ufCur0 v =
+    sub binary64 (rounded64 v)
+      (rounded64 (to_whole toward_negative binary32 v))
+
+-- Continued-fraction loop body, mirroring floatToUnsignedFractionImpl's
+-- `while (iter < 39)` with `fuel` counting the remaining iterations.
+-- `v` is the widened binary32 value in binary64; `maxNum`, `maxD`, `den`
+-- and `prev` are the C++ integer words viewed as naturals.
+abbrev pub ufLoop :
+    (fuel : ℕ) → (v : Float) → (maxNum maxD den prev : ℕ) → (cur : Float)
+    → Option (ℕ × ℕ)
+ufLoop zero v maxNum maxD den prev cur =
+    some (ufRoundU32 (mul binary64 (of_int binary64 (pos den)) v), den)
+ufLoop (suc fuel) v maxNum maxD den prev cur =
+    let denF = of_int binary64 (pos den) in
+    let numD = mul binary64 denF v in
+    cond (lt (ufMaxN64 maxNum) numD) none
+      (let num = ufRoundU32 numD in
+       cond (eq (absFl (sub binary64 numD (of_int binary64 (pos num)))) zero64)
+         (some (num, den))
+         (let cur1 = div binary64 one64 cur in
+          let fl = to_whole toward_negative binary64 cur1 in
+          let newD = add binary64 (of_int binary64 (pos prev))
+                       (mul binary64 fl denF) in
+          cond (lt (of_int binary64 (pos maxD)) newD)
+            (some (num, den))
+            (cond (lt (of_int binary64 (pos ufUnsignedMax)) newD)
+              none
+              (ufLoop fuel v maxNum maxD (float_as_unsigned 32 newD) den
+                 (sub binary64 cur1 fl)))))
+
+-- `floatToUnsignedFractionImpl(v, maxNumerator)`: None corresponds to the
+-- C++ `return false`; guards, maxD and initial state call the binary32
+-- helpers, then the state enters the 39-iteration binary64 loop.
+abbrev pub ufImpl : (v : Float) → (maxNum : ℕ) → Option (ℕ × ℕ)
+ufImpl v maxNum =
+    cond (is_nan v) none
+      (cond (lt v zero32) none
+        (cond (lt (ufMaxF maxNum) v) none
+          (let maxD = ufMaxD v maxNum in
+           let cur = ufCur0 v in
+           ufLoop ufMaxIters (rounded64 v) maxNum maxD 1 0 cur)))
+
+-- `floatToUnsignedFraction(v)`: maxNumerator = UINT32_MAX.
+abbrev pub toUnsignedFracSpec : Float → Option (ℕ × ℕ)
+toUnsignedFracSpec v = ufImpl v ufUnsignedMax
+
+-- `fabs(v)` for a binary32 value (sign bit cleared; a NaN stays a NaN, and
+-- `ufImpl` rejects it).
+abbrev pub fabs32 : Float → Float
+fabs32 v = with_sign false v
+
+-- Signed numerator: `(int32_t)positive_numerator` then negate when v < 0.
+-- The explicit `positive_numerator <= INT32_MAX` guard matches the C++
+-- range enforced by maxNumerator = INT32_MAX (and keeps the Rattle cast
+-- total, returning None for the impossible out-of-range case).
+abbrev pub signedNum : Bool → ℕ → ℤ
+signedNum neg pn = cond neg (pos 0 -ℤ pos pn) (pos pn)
+
+abbrev pub toSignedFracSpec : Float → Option (ℤ × ℕ)
+toSignedFracSpec v =
+    elim (ufImpl (fabs32 v) ufSignedMax) [
+      | none ↦ none
+      | some p ↦
+          cond (leb p.0 ufSignedMax)
+            (some (signedNum (lt v zero32) p.0, p.1))
+            none
+    ]
+
+-- ---- The C++ log2 call on a float metadata field.
+
+-- `std::log2(float)` as the proved core f32::log2 gives it: for a NaN input
+-- the conversion always rejects it, and otherwise it is the binary32
+-- rounding of the core binary64 log2 model (`Rattle.core.specs.Numbers.
+-- Elementary.Models.Log.log2`).
+abbrev pub log2Frac : Float → Float
+log2Frac x =
+    cond (is_nan x) canonical_nan
+      (rounded binary32 (elemLog2Model x))
+
+-- ---- Channel identity of float metadata (`are_all_channels_identical`):
+-- `==` on each of the five three-element arrays, source order.
+
+abbrev pub same3F : (a b c : Float) → Bool
+same3F a b c = eq a b && eq a c
+
+abbrev pub channelsIdenticalF : GainMapMetaReal → Bool
+channelsIdenticalF m =
+    same3F m.max_content_boost.0 m.max_content_boost.1 m.max_content_boost.2
+  && same3F m.min_content_boost.0 m.min_content_boost.1 m.min_content_boost.2
+  && same3F m.gamma.0 m.gamma.1 m.gamma.2
+  && same3F m.offset_sdr.0 m.offset_sdr.1 m.offset_sdr.2
+  && same3F m.offset_hdr.0 m.offset_hdr.1 m.offset_hdr.2
+
+-- One channel's five conversions, in the C++ order max, min, gamma, offsets.
+abbrev pub convertChanSpec :
+    (maxB minB gamma offSdr offHdr : Float) → Option ChanFrac
+convertChanSpec maxB minB gamma offSdr offHdr =
+    elim (toSignedFracSpec (log2Frac maxB)) [
+      | none ↦ none
+      | some px ↦
+          elim (toSignedFracSpec (log2Frac minB)) [
+            | none ↦ none
+            | some pn ↦
+                elim (toUnsignedFracSpec gamma) [
+                  | none ↦ none
+                  | some pg ↦
+                      elim (toSignedFracSpec offSdr) [
+                        | none ↦ none
+                        | some pso ↦
+                            elim (toSignedFracSpec offHdr) [
+                              | none ↦ none
+                              | some pho ↦
+                                  some (record {
+                                    min_n = pn.0;
+                                    min_d = pn.1;
+                                    max_n = px.0;
+                                    max_d = px.1;
+                                    gamma_n = pg.0;
+                                    gamma_d = pg.1;
+                                    base_off_n = pso.0;
+                                    base_off_d = pso.1;
+                                    alt_off_n = pho.0;
+                                    alt_off_d = pho.1
+                                  })
+                            ]
+                      ]
+                ]
+          ]
+    ]
+
+-- Channels 1 and 2 of the output: replicated channel 0 when the float
+-- channels are identical, else both independently converted.
+abbrev pub restChansSpec :
+    (m : GainMapMetaReal) → (c0 : ChanFrac) → Option (ChanFrac × ChanFrac)
+restChansSpec m c0 =
+    cond (channelsIdenticalF m)
+      (some (c0, c0))
+      (elim (convertChanSpec m.max_content_boost.1 m.min_content_boost.1
+               m.gamma.1 m.offset_sdr.1 m.offset_hdr.1) [
+         | none ↦ none
+         | some c1 ↦
+             elim (convertChanSpec m.max_content_boost.2 m.min_content_boost.2
+                    m.gamma.2 m.offset_sdr.2 m.offset_hdr.2) [
+               | none ↦ none
+               | some c2 ↦ some (c1, c2)
+             ]
+       ])
+
+-- Whole `gainmapMetadataFloatToFraction`: one channel when the float
+-- channels are identical (replicated to channels 1 and 2), three otherwise;
+-- then unsigned headroom conversions of hdr_capacity_min / max.
+abbrev pub metaFracOf : GainMapMetaReal → Option MetaFrac
+metaFracOf m =
+    elim (convertChanSpec m.max_content_boost.0 m.min_content_boost.0
+            m.gamma.0 m.offset_sdr.0 m.offset_hdr.0) [
+      | none ↦ none
+      | some c0 ↦
+          elim (restChansSpec m c0) [
+            | none ↦ none
+            | some c12 ↦
+                elim (toUnsignedFracSpec (log2Frac m.hdr_capacity_min)) [
+                  | none ↦ none
+                  | some hb ↦
+                      elim (toUnsignedFracSpec (log2Frac m.hdr_capacity_max)) [
+                        | none ↦ none
+                        | some ha ↦
+                            some (record {
+                              c0 = c0;
+                              c1 = c12.0;
+                              c2 = c12.1;
+                              hr = record {
+                                base_n = hb.0;
+                                base_d = hb.1;
+                                alt_n = ha.0;
+                                alt_d = ha.1
+                              };
+                              backward = false;
+                              use_base_cg = m.use_base_cg
+                            })
+                      ]
+                ]
+          ]
+    ]
