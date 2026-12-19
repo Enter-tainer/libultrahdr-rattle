@@ -1,0 +1,237 @@
+//! JPEG marker payload and payload-prefix scanners.
+
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, u32Cast32, fracDiv32, natDiv32, rd16, chanAt, chanAtB, chanDenOk, decodeOk, decodeOkB, decodeBytesA, decodeBytesB, decodeBytes, chanSame, allSame, flagsByte, u32Bytes, s32Bytes, chanBytes, encodeBytes, rd8, rd32, rdS32, headOf, headOfB, metaOf, metaOfB, chansOf, needLen, needLenB, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy, denNonzero };
+ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
+ghost { from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc, scanTags, finalOk, entriesFieldsOk, versionValueOk, beMarker, leMarker, mpfSigOk, rd16End, rd32End, rd16Le, rd32Le };
+ghost { from Rattle.uhdr.specs.JpegScan use findMarkerPayload, scanFrom, skipFill, payloadEqFrom };
+ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, scanPrefixFrom, prefixAt };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoBody, isoDecode };
+ghost { from Rattle.uhdr.specs.FracValid use chanFracOk, headFracOk, fracChecked };
+ghost { from Rattle.uhdr.specs.Icc use iccGamut, iccGamutProfile, iccScan, iccFromTags, iccMatrixGamut, tagMatches, tagsMatchSrgb, tagsMatchDisplayP3, tagsMatchRec2020, fixedMatch, cicpGamut, iccSigOk, iccChunk };
+ghost { from Rattle.uhdr.specs.JpegReord use baseSegments, copyFrom, skipFF, skipApp0, segBytes, prependSeg };
+ghost { from Rattle.uhdr.specs.JpegR use appendGainMap, appendGainMapCore, gainMapPre, app0Bytes };
+ghost { from Rattle.uhdr.specs.XmpParse use kCharEquals, kCharDoubleQuote, kCharSingleQuote, ws?, isNameChar, nameBoundary, skipWs, findQuote, attrValueAfter, scanAttrFrom, findAttrValueRange, attrValueBytes, attrFloat, attrBool, bytesMatchAt, bytesAtIs, extractRawAttrs, kTrueBytes, kFalseBytes };
+ghost { from Rattle.uhdr.specs.Xmp use kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.ExifApple use kExifPrefix, kTiffLe, kTiffBe, kAppleHdr, kAppleHdrSize, kU32Max, rdS32Le, rdS32End, exifPrefixOk, tiffMarkerAt, findTiffFrom, locateTiff, exifFinish, walkFields, walkIfds, exifAppleMakers, appleHdrOk, appleTagCond, appleTagBounds, flt64, fle64, appleM33F, appleM48F, appleStopsOf, applePowOutcomeOf, applePowModelOf };
+ghost { from std.Option use none };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2, Near64 };
+ghost { from Rattle.uhdr.specs.Container use kMarkerPrefix, kMarkerSoi, kMarkerApp0, kMarkerApp1, kMarkerApp2, jpegSeg, exifApp1, xmpApp1, iccApp2, isoPrimaryApp2, isoGainmapApp2, kXmpNamespace, kIsoNamespace, primaryImageSize, secondaryImageOffset, secondaryImageSize };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+
+use crate::misc::{byte_at, rd16_be};
+
+// ---- JPEG marker payload scanner (jpegdecoderhelper.cpp:143-178).
+
+/// Skip a run of 0xFF fill bytes starting at `pos`.  Fuel `bytes.len()` reaches
+/// the first non-0xFF byte or the end of the slice.
+#[total]
+fn skip_fill(fuel: usize, bytes: &[u8], pos: usize) -> usize
+    ensures { result ≡ skipFill fuel bytes.now pos }
+{
+    if fuel == 0 {
+        return pos;
+    }
+    if pos >= bytes.len() {
+        return pos;
+    }
+    if byte_at(bytes, pos) == 0xFF {
+        return skip_fill(fuel - 1, bytes, pos + 1);
+    }
+    pos
+}
+
+/// Compare the payload bytes from `i` onward with `bytes[off + i ..]`.
+#[total]
+fn payload_eq_from(
+    bytes: &[u8],
+    off: usize,
+    payload: &[u8],
+    i: usize,
+    n: usize,
+) -> bool
+    requires { off + length payload.now ≤ length bytes.now }
+    requires { i + n ≤ length payload.now }
+    ensures { result ≡ payloadEqFrom n bytes.now off payload.now i }
+{
+    if n == 0 {
+        return true;
+    }
+    if i >= payload.len() {
+        return true;
+    }
+    if byte_at(bytes, off + i) == byte_at(payload, i) {
+        return payload_eq_from(bytes, off, payload, i + 1, n - 1);
+    }
+    false
+}
+
+/// Walk JPEG segments from `pos` (jpegdecoderhelper.cpp:150-177).  Every byte
+/// read is guarded, so adversarial bytes cannot index past the slice.
+#[total]
+fn scan_from(
+    fuel: usize,
+    bytes: &[u8],
+    pos: usize,
+    marker: u8,
+    payload: &[u8],
+) -> Option<usize>
+    requires { pos ≤ length bytes.now }
+    ensures { result ≡ scanFrom fuel bytes.now pos marker payload.now }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if bytes.len() - pos < 2 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    let p1 = skip_fill(bytes.len(), bytes, pos);
+    if p1 >= bytes.len() {
+        return None;
+    }
+    let m = byte_at(bytes, p1);
+    let p2 = p1 + 1;
+    if m == 0xD9 || m == 0xDA {
+        return None;
+    }
+    if m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7) {
+        return scan_from(fuel - 1, bytes, p2, marker, payload);
+    }
+    if bytes.len() - p2 < 2 {
+        return None;
+    }
+    let seg = rd16_be(bytes, p2) as usize;
+    if seg < 2 {
+        return None;
+    }
+    if seg > bytes.len() - p2 {
+        return None;
+    }
+    let plen = seg - 2;
+    let poff = p2 + 2;
+    if m == marker && plen == payload.len() {
+        if payload_eq_from(bytes, poff, payload, 0, payload.len()) {
+            return Some(poff);
+        }
+    }
+    scan_from(fuel - 1, bytes, p2 + seg, marker, payload)
+}
+
+/// `findMarkerPayloadOffset` (jpegdecoderhelper.cpp:143-178): locate `payload`
+/// as the body of the first `marker` segment after SOI, or `None`.
+#[total]
+pub fn find_marker_payload(bytes: &[u8], marker: u8, payload: &[u8]) -> Option<usize>
+    ensures { result ≡ findMarkerPayload bytes.now marker payload.now }
+{
+    if bytes.len() < 2 {
+        return None;
+    }
+    if byte_at(bytes, 0) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, 1) != 0xD8 {
+        return None;
+    }
+    scan_from(bytes.len(), bytes, 2, marker, payload)
+}
+// ---- JPEG marker payload prefix scanner (jpegdecoderhelper.cpp:121-141).
+
+/// Does `prefix` start at byte `off` of `bytes`?  True only when all bytes
+/// `off .. off + prefix.len()` are in range and equal the prefix bytes.
+#[total]
+pub fn prefix_at(bytes: &[u8], off: usize, prefix: &[u8]) -> bool
+    ensures { result ≡ prefixAt bytes.now off prefix.now }
+{
+    if off > bytes.len() {
+        return false;
+    }
+    if bytes.len() - off < prefix.len() {
+        return false;
+    }
+    payload_eq_from(bytes, off, prefix, 0, prefix.len())
+}
+
+/// Walk JPEG segments from `pos`, looking for the first segment of `marker`
+/// whose payload is strictly longer than `prefix` and starts with it
+/// (jpegdecoderhelper.cpp:121-141).  Every byte read is guarded.
+#[total]
+fn scan_prefix_from(
+    fuel: usize,
+    bytes: &[u8],
+    pos: usize,
+    marker: u8,
+    prefix: &[u8],
+) -> Option<(usize, usize)>
+    requires { pos ≤ length bytes.now }
+    ensures { result ≡ scanPrefixFrom fuel bytes.now pos marker prefix.now }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if bytes.len() - pos < 2 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    let p1 = skip_fill(bytes.len(), bytes, pos);
+    if p1 >= bytes.len() {
+        return None;
+    }
+    let m = byte_at(bytes, p1);
+    let p2 = p1 + 1;
+    if m == 0xD9 || m == 0xDA {
+        return None;
+    }
+    if m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7) {
+        return scan_prefix_from(fuel - 1, bytes, p2, marker, prefix);
+    }
+    if bytes.len() - p2 < 2 {
+        return None;
+    }
+    let seg = rd16_be(bytes, p2) as usize;
+    if seg < 2 {
+        return None;
+    }
+    if seg > bytes.len() - p2 {
+        return None;
+    }
+    let plen = seg - 2;
+    let poff = p2 + 2;
+    if m == marker && prefix.len() < plen {
+        if prefix_at(bytes, poff, prefix) {
+            return Some((poff, plen));
+        }
+    }
+    scan_prefix_from(fuel - 1, bytes, p2 + seg, marker, prefix)
+}
+
+/// `jpeg_extract_marker_payload`'s prefix match (jpegdecoderhelper.cpp:121-141):
+/// the first `marker` segment after SOI whose payload is strictly longer than
+/// `prefix` and starts with it, returning `(payload_offset, payload_length)`,
+/// or `None`.
+#[total]
+pub fn find_marker_prefix(
+    bytes: &[u8],
+    marker: u8,
+    prefix: &[u8],
+) -> Option<(usize, usize)>
+    ensures { result ≡ findMarkerPrefix bytes.now marker prefix.now }
+{
+    if bytes.len() < 2 {
+        return None;
+    }
+    if byte_at(bytes, 0) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, 1) != 0xD8 {
+        return None;
+    }
+    scan_prefix_from(bytes.len(), bytes, 2, marker, prefix)
+}

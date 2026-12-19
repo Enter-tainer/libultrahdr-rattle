@@ -1,0 +1,380 @@
+//! Apple EXIF headroom fallback: TIFF/IFD walk over maker notes.
+
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, u32Cast32, fracDiv32, natDiv32, rd16, chanAt, chanAtB, chanDenOk, decodeOk, decodeOkB, decodeBytesA, decodeBytesB, decodeBytes, chanSame, allSame, flagsByte, u32Bytes, s32Bytes, chanBytes, encodeBytes, rd8, rd32, rdS32, headOf, headOfB, metaOf, metaOfB, chansOf, needLen, needLenB, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy, denNonzero };
+ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
+ghost { from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc, scanTags, finalOk, entriesFieldsOk, versionValueOk, beMarker, leMarker, mpfSigOk, rd16End, rd32End, rd16Le, rd32Le };
+ghost { from Rattle.uhdr.specs.JpegScan use findMarkerPayload, scanFrom, skipFill, payloadEqFrom };
+ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, scanPrefixFrom, prefixAt };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoBody, isoDecode };
+ghost { from Rattle.uhdr.specs.FracValid use chanFracOk, headFracOk, fracChecked };
+ghost { from Rattle.uhdr.specs.Icc use iccGamut, iccGamutProfile, iccScan, iccFromTags, iccMatrixGamut, tagMatches, tagsMatchSrgb, tagsMatchDisplayP3, tagsMatchRec2020, fixedMatch, cicpGamut, iccSigOk, iccChunk };
+ghost { from Rattle.uhdr.specs.JpegReord use baseSegments, copyFrom, skipFF, skipApp0, segBytes, prependSeg };
+ghost { from Rattle.uhdr.specs.JpegR use appendGainMap, appendGainMapCore, gainMapPre, app0Bytes };
+ghost { from Rattle.uhdr.specs.XmpParse use kCharEquals, kCharDoubleQuote, kCharSingleQuote, ws?, isNameChar, nameBoundary, skipWs, findQuote, attrValueAfter, scanAttrFrom, findAttrValueRange, attrValueBytes, attrFloat, attrBool, bytesMatchAt, bytesAtIs, extractRawAttrs, kTrueBytes, kFalseBytes };
+ghost { from Rattle.uhdr.specs.Xmp use kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.ExifApple use kExifPrefix, kTiffLe, kTiffBe, kAppleHdr, kAppleHdrSize, kU32Max, rdS32Le, rdS32End, exifPrefixOk, tiffMarkerAt, findTiffFrom, locateTiff, exifFinish, walkFields, walkIfds, exifAppleMakers, appleHdrOk, appleTagCond, appleTagBounds, flt64, fle64, appleM33F, appleM48F, appleStopsOf, applePowOutcomeOf, applePowModelOf };
+ghost { from std.Option use none };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2, Near64 };
+ghost { from Rattle.uhdr.specs.Container use kMarkerPrefix, kMarkerSoi, kMarkerApp0, kMarkerApp1, kMarkerApp2, jpegSeg, exifApp1, xmpApp1, iccApp2, isoPrimaryApp2, isoGainmapApp2, kXmpNamespace, kIsoNamespace, primaryImageSize, secondaryImageOffset, secondaryImageSize };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+
+use crate::misc::{byte_at, rd16_be, rd16_le, rd32_be, rd32_le, rdS32_be};
+use crate::xmp::bytes_at_is;
+use crate::{AppleMakers, ExifNext};
+
+// ---- Apple EXIF headroom fallback (jpegrutils.cpp:527-657).
+
+/// Stored rational tags 33/48 of the Apple maker notes; `has33`/`has48` record
+/// which tags actually appeared with a nonzero denominator (the C++ single
+/// `hasMaker33Or48` flag is `has33 || has48`).  Defaults are 0/1.
+
+
+/// Endian-aware u16 at byte offset p.
+#[total]
+fn rd16_exif(bytes: &[u8], p: usize, be: bool) -> u16
+    requires { p + 2 ≤ length bytes.now }
+    ensures { result ≡ rd16End be bytes.now p }
+{
+    if be { rd16_be(bytes, p) } else { rd16_le(bytes, p) }
+}
+
+/// Endian-aware u32 at byte offset p.
+#[total]
+fn rd32_exif(bytes: &[u8], p: usize, be: bool) -> u32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rd32End be bytes.now p }
+{
+    if be { rd32_be(bytes, p) } else { rd32_le(bytes, p) }
+}
+
+/// Little-endian i32 at byte offset p (two's complement).
+#[total]
+fn rdS32_le(bytes: &[u8], p: usize) -> i32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rdS32Le bytes.now p }
+{
+    i32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
+}
+
+/// Endian-aware i32 at byte offset p.
+#[total]
+fn rdS32_exif(bytes: &[u8], p: usize, be: bool) -> i32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rdS32End be bytes.now p }
+{
+    if be { rdS32_be(bytes, p) } else { rdS32_le(bytes, p) }
+}
+
+/// `"Exif\0\0"` prefix at byte 0 (requires 6 bytes).
+#[total]
+fn exif_prefix_ok(bytes: &[u8]) -> bool
+    ensures { result ≡ exifPrefixOk bytes.now }
+{
+    if bytes.len() < 6 {
+        false
+    } else {
+        bytes_at_is(bytes, 0, 6, b"Exif\x00\x00")
+    }
+}
+
+/// `II*\0` or `MM\0*` at byte `i`.
+#[total]
+fn tiff_marker_at(bytes: &[u8], i: usize) -> bool
+    requires { i + 4 ≤ length bytes.now }
+    ensures { result ≡ tiffMarkerAt bytes.now i }
+{
+    bytes_at_is(bytes, i, 4, b"\x49\x49\x2a\x00")
+        || bytes_at_is(bytes, i, 4, b"\x4d\x4d\x00\x2a")
+}
+
+/// First TIFF marker position at or after `i`, with `fuel` scan steps.
+#[total]
+fn find_tiff_from(fuel: usize, bytes: &[u8], i: usize) -> Option<usize>
+    ensures { result ≡ findTiffFrom fuel bytes.now i }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if i > bytes.len() || bytes.len() - i < 4 {
+        return None;
+    }
+    if tiff_marker_at(bytes, i) {
+        return Some(i);
+    }
+    find_tiff_from(fuel - 1, bytes, i + 1)
+}
+
+/// TIFF header offset: after `"Exif\0\0"`, or the first `II*\0`/`MM\0*` marker.
+#[total]
+fn locate_tiff(bytes: &[u8]) -> Option<usize>
+    ensures { result ≡ locateTiff bytes.now }
+{
+    if exif_prefix_ok(bytes) {
+        Some(6)
+    } else {
+        find_tiff_from(bytes.len(), bytes, 0)
+    }
+}
+
+/// Finished walk state: `Some` iff at least one of tags 33/48 was stored.
+#[total]
+fn exif_finish(
+    has33: bool, n33: i32, d33: u32, has48: bool, n48: i32, d48: u32,
+) -> Option<AppleMakers>
+    ensures { result ≡ exifFinish has33 n33 d33 has48 n48 d48 }
+{
+    if has33 || has48 {
+        Some(AppleMakers { n33, d33, n48, d48, has33, has48 })
+    } else {
+        None
+    }
+}
+
+/// Apple maker-notes tag 0x927c predicate (jpegrutils.cpp:594-606).
+#[total]
+fn apple_hdr_ok(bytes: &[u8], h: usize, tag_data: u32) -> bool
+    ensures { result ≡ appleHdrOk bytes.now h tag_data }
+{
+    tag_data <= 4294967281
+        && h <= bytes.len()
+        && tag_data as usize <= bytes.len() - h
+        && (tag_data as usize) + 14 <= bytes.len() - h
+        && bytes_at_is(bytes, h + tag_data as usize, 14, b"Apple iOS\x00\x00\x01MM")
+}
+
+/// `inAppleMakerNotes && (tag 33 || tag 48) && dataFormat == 10`.
+#[total]
+fn apple_tag_cond(in_mk: bool, tag: u16, fmt: u16) -> bool
+    ensures { result ≡ appleTagCond in_mk tag fmt }
+{
+    in_mk && (tag == 33 || tag == 48) && fmt == 10
+}
+
+/// Bounds for the 8-byte SRATIONAL at `(ifd - 14) + tag_data`.
+#[total]
+fn apple_tag_bounds(bytes: &[u8], ifd: usize, tag_data: u32) -> bool
+    ensures { result ≡ appleTagBounds bytes.now ifd tag_data }
+    ensures bounds {
+        result ≡ true →
+            14 ≤ ifd
+          × (ifd - 14 ≤ length bytes.now)
+          × (tag_data ≤ length bytes.now - (ifd - 14))
+          × (ifd - 14 + tag_data ≤ length bytes.now)
+          × (8 ≤ length bytes.now - (ifd - 14 + tag_data))
+    }
+{
+    if ifd < 14 {
+        return false;
+    }
+    let base = ifd - 14;
+    if base > bytes.len() {
+        return false;
+    }
+    if tag_data as usize > bytes.len() - base {
+        return false;
+    }
+    let tmp = base + tag_data as usize;
+    if tmp > bytes.len() {
+        return false;
+    }
+    bytes.len() - tmp >= 8
+}
+
+/// Scan `n` fields of one IFD from byte `pos` (jpegrutils.cpp:580-633).
+#[total]
+fn walk_fields(
+    bytes: &[u8],
+    h: usize,
+    be: bool,
+    in_mk: bool,
+    has33: bool,
+    n33: i32,
+    d33: u32,
+    has48: bool,
+    n48: i32,
+    d48: u32,
+    ifd: usize,
+    pos: usize,
+    n: usize,
+) -> Option<ExifNext>
+    ensures {
+        result ≡ walkFields bytes.now h be in_mk has33 n33 d33 has48 n48 d48 ifd pos n
+    }
+{
+    if n == 0 {
+        if pos > bytes.len() || bytes.len() - pos < 4 {
+            return None;
+        }
+        let next = rd32_exif(bytes, pos, be);
+        return Some(ExifNext {
+            next_off: next, be, in_mk, has33, n33, d33, has48, n48, d48,
+        });
+    }
+    if pos > bytes.len() || bytes.len() - pos < 12 {
+        return None;
+    }
+    let tag = rd16_exif(bytes, pos, be);
+    let fmt = rd16_exif(bytes, pos + 2, be);
+    let tag_data = rd32_exif(bytes, pos + 8, be);
+    if tag == 0x8769 {
+        return Some(ExifNext {
+            next_off: tag_data, be, in_mk, has33, n33, d33, has48, n48, d48,
+        });
+    }
+    if tag == 0x927c {
+        if apple_hdr_ok(bytes, h, tag_data) {
+            return Some(ExifNext {
+                next_off: tag_data + 14,
+                be: true,
+                in_mk: true,
+                has33, n33, d33, has48, n48, d48,
+            });
+        }
+        return walk_fields(
+            bytes, h, be, in_mk, has33, n33, d33, has48, n48, d48,
+            ifd, pos + 12, n - 1,
+        );
+    }
+    if apple_tag_cond(in_mk, tag, fmt) {
+        if apple_tag_bounds(bytes, ifd, tag_data) {
+            let base = ifd - 14;
+            let tmp = base + tag_data as usize;
+            let num = rdS32_exif(bytes, tmp, be);
+            let den = rd32_exif(bytes, tmp + 4, be);
+            if den != 0 {
+                if tag == 33 {
+                    return walk_fields(
+                        bytes, h, be, in_mk, true, num, den, has48, n48, d48,
+                        ifd, pos + 12, n - 1,
+                    );
+                }
+                return walk_fields(
+                    bytes, h, be, in_mk, has33, n33, d33, true, num, den,
+                    ifd, pos + 12, n - 1,
+                );
+            }
+            return walk_fields(
+                bytes, h, be, in_mk, has33, n33, d33, has48, n48, d48,
+                ifd, pos + 12, n - 1,
+            );
+        }
+        return None;
+    }
+    walk_fields(
+        bytes, h, be, in_mk, has33, n33, d33, has48, n48, d48,
+        ifd, pos + 12, n - 1,
+    )
+}
+
+/// Walk up to `rem` IFDs starting at relative offset `off` (max 3).
+#[total]
+fn walk_ifds(
+    bytes: &[u8],
+    h: usize,
+    be: bool,
+    in_mk: bool,
+    has33: bool,
+    n33: i32,
+    d33: u32,
+    has48: bool,
+    n48: i32,
+    d48: u32,
+    off: usize,
+    rem: usize,
+) -> Option<AppleMakers>
+    ensures {
+        result ≡ walkIfds bytes.now h be in_mk has33 n33 d33 has48 n48 d48 off rem
+    }
+{
+    if off == 0 || rem == 0 {
+        return exif_finish(has33, n33, d33, has48, n48, d48);
+    }
+    if h > bytes.len() || off > bytes.len() - h {
+        return None;
+    }
+    let ifd = h + off;
+    if ifd > bytes.len() || bytes.len() - ifd < 2 {
+        return None;
+    }
+    let field_count = rd16_exif(bytes, ifd, be);
+    let Some(s) = walk_fields(
+        bytes, h, be, in_mk, has33, n33, d33, has48, n48, d48,
+        ifd, ifd + 2, field_count as usize,
+    ) else {
+        return None;
+    };
+    walk_ifds(
+        bytes, h, s.be, s.in_mk, s.has33, s.n33, s.d33, s.has48, s.n48, s.d48,
+        s.next_off as usize, rem - 1,
+    )
+}
+
+/// Parser part of `getExifAppleHeadroom`: the Apple maker-note rationals, or
+/// `None` whenever the C++ would return false.
+#[total]
+pub fn exif_apple_makers(exif: &[u8]) -> Option<AppleMakers>
+    ensures { result ≡ exifAppleMakers exif.now }
+{
+    let Some(h) = locate_tiff(exif) else {
+        return None;
+    };
+    if h > exif.len() || exif.len() - h < 8 {
+        return None;
+    }
+    let be0 = byte_at(exif, h) == 0x4D;
+    let off0 = rd32_exif(exif, h + 4, be0);
+    walk_ifds(
+        exif, h, be0, false, false, 0, 1, false, 0, 1, off0 as usize, 3,
+    )
+}
+
+/// Headroom formula (jpegrutils.cpp:640-656) in binary64 arithmetic:
+/// `stops` from the four affine branches, then `2.0.powf(stops)`.
+#[total]
+pub fn apple_headroom_f64(m: &AppleMakers) -> f64
+    requires d33_pos { 0 < m.now.d33 }
+    requires d48_pos { 0 < m.now.d48 }
+    ensures near { Near64 (applePowOutcomeOf m.now) result }
+    ensures model { forgetNanBits result ≡ applePowModelOf m.now }
+{
+    let m33: f64 = (m.n33 as f64) / (m.d33 as f64);
+    let m48: f64 = (m.n48 as f64) / (m.d48 as f64);
+    let stops: f64 = if m33 < 1.0 {
+        if m48 <= 0.01 {
+            -20.0 * m48 + 1.8
+        } else {
+            -0.101 * m48 + 1.601
+        }
+    } else if m48 <= 0.01 {
+        -70.0 * m48 + 3.0
+    } else {
+        -0.303 * m48 + 2.303
+    };
+    let two: f64 = 2.0;
+    two.powf(stops)
+}
+
+/// `getExifAppleHeadroom` result as an `Option<f64>`: `None` matches the C++
+/// `return false` (the C++ leaves `*altHeadroom = 0.0f`).  When `Some`, the
+/// value is `apple_headroom_f64` on the parsed makers; the final C++
+/// double-to-float assignment is left to the caller (Rattle's `as f32`
+/// requires an exact conversion, and headroom in general is not exact in
+/// binary32).  A parsed maker record always has nonzero denominators; the
+/// zero-denominator guard is unreachable from `exif_apple_makers`.
+#[total]
+pub fn get_exif_apple_headroom(exif: &[u8]) -> Option<f64>
+    ensures no_makers { result ≡ None → exifAppleMakers exif.now ≡ none }
+    ensures has_makers { exifAppleMakers exif.now ≡ none → result ≡ None }
+{
+    let Some(m) = exif_apple_makers(exif) else {
+        return None;
+    };
+    if m.d33 == 0 || m.d48 == 0 {
+        return Some(0.0);
+    }
+    Some(apple_headroom_f64(&m))
+}

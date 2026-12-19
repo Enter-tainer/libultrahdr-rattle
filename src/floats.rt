@@ -1,0 +1,138 @@
+//! Correctly rounded int-to-f32 conversions and fraction metadata to float metadata.
+
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, u32Cast32, fracDiv32, natDiv32, rd16, chanAt, chanAtB, chanDenOk, decodeOk, decodeOkB, decodeBytesA, decodeBytesB, decodeBytes, chanSame, allSame, flagsByte, u32Bytes, s32Bytes, chanBytes, encodeBytes, rd8, rd32, rdS32, headOf, headOfB, metaOf, metaOfB, chansOf, needLen, needLenB, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy, denNonzero };
+ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
+ghost { from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc, scanTags, finalOk, entriesFieldsOk, versionValueOk, beMarker, leMarker, mpfSigOk, rd16End, rd32End, rd16Le, rd32Le };
+ghost { from Rattle.uhdr.specs.JpegScan use findMarkerPayload, scanFrom, skipFill, payloadEqFrom };
+ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, scanPrefixFrom, prefixAt };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoBody, isoDecode };
+ghost { from Rattle.uhdr.specs.FracValid use chanFracOk, headFracOk, fracChecked };
+ghost { from Rattle.uhdr.specs.Icc use iccGamut, iccGamutProfile, iccScan, iccFromTags, iccMatrixGamut, tagMatches, tagsMatchSrgb, tagsMatchDisplayP3, tagsMatchRec2020, fixedMatch, cicpGamut, iccSigOk, iccChunk };
+ghost { from Rattle.uhdr.specs.JpegReord use baseSegments, copyFrom, skipFF, skipApp0, segBytes, prependSeg };
+ghost { from Rattle.uhdr.specs.JpegR use appendGainMap, appendGainMapCore, gainMapPre, app0Bytes };
+ghost { from Rattle.uhdr.specs.XmpParse use kCharEquals, kCharDoubleQuote, kCharSingleQuote, ws?, isNameChar, nameBoundary, skipWs, findQuote, attrValueAfter, scanAttrFrom, findAttrValueRange, attrValueBytes, attrFloat, attrBool, bytesMatchAt, bytesAtIs, extractRawAttrs, kTrueBytes, kFalseBytes };
+ghost { from Rattle.uhdr.specs.Xmp use kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.ExifApple use kExifPrefix, kTiffLe, kTiffBe, kAppleHdr, kAppleHdrSize, kU32Max, rdS32Le, rdS32End, exifPrefixOk, tiffMarkerAt, findTiffFrom, locateTiff, exifFinish, walkFields, walkIfds, exifAppleMakers, appleHdrOk, appleTagCond, appleTagBounds, flt64, fle64, appleM33F, appleM48F, appleStopsOf, applePowOutcomeOf, applePowModelOf };
+ghost { from std.Option use none };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2, Near64 };
+ghost { from Rattle.uhdr.specs.Container use kMarkerPrefix, kMarkerSoi, kMarkerApp0, kMarkerApp1, kMarkerApp2, jpegSeg, exifApp1, xmpApp1, iccApp2, isoPrimaryApp2, isoGainmapApp2, kXmpNamespace, kIsoNamespace, primaryImageSize, secondaryImageOffset, secondaryImageSize };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+
+use crate::{ChanFrac, HeadFrac, MetaFrac, GainMapMetaReal};
+
+// ---- Correctly rounded int -> f32 conversions (C++ `(float)x`).
+
+const k65536: f32 = 65536.0;
+
+/// The nearest-even binary32 to an unsigned 32-bit word: two exact 16-bit halves,
+/// the high one scaled by 2^16, then one rounded addition.
+#[total]
+pub fn u32_to_f32(x: u32) -> f32
+    ensures { result ≡ of_int binary32 (pos x) }
+{
+    let hi: u16 = (x >> 16) as u16;
+    let lo: u16 = (x % 65536) as u16;
+    f32::from(hi) * k65536 + f32::from(lo)
+}
+
+/// The nearest-even binary32 to a signed 32-bit integer.
+#[total]
+pub fn i32_to_f32(x: i32) -> f32
+    ensures { result ≡ of_int binary32 x }
+{
+    let m: u32 = x.unsigned_abs();
+    if x < 0 {
+        -u32_to_f32(m)
+    } else {
+        u32_to_f32(m)
+    }
+}
+
+/// `(float)n / (float)d` for a signed numerator and a positive unsigned denominator.
+#[total]
+pub fn frac_div_f32(n: i32, d: u32) -> f32
+    requires { 0 < d }
+    ensures { result ≡ fracDiv32 n d }
+{
+    i32_to_f32(n) / u32_to_f32(d)
+}
+
+/// `(float)n / (float)d` for two unsigned words and a positive denominator.
+#[total]
+pub fn nat_div_f32(n: u32, d: u32) -> f32
+    requires { 0 < d }
+    ensures { result ≡ natDiv32 n d }
+{
+    u32_to_f32(n) / u32_to_f32(d)
+}
+
+/// `f32::exp2` with its core contract (Rattle's f32 method).
+#[total]
+pub fn exp2_f32(x: f32) -> f32
+    ensures near { Near32 (elemExp2 x) result }
+    ensures same { F64NotNan x → forgetNanBits result ≡ narrowed32 (elemExp2Model x) }
+{
+    x.exp2()
+}
+// ---- ISO/IEC 21496-1 fraction metadata -> float metadata (gainmapmetadata.cpp:340-405).
+
+
+
+/// `uhdr_gainmap_metadata_frac::gainmapMetadataFractionToFloat`: fractions to f32 metadata.
+#[total]
+pub fn fraction_to_float(m: &MetaFrac) -> GainMapMetaReal
+    requires { MetaValid m.now }
+    requires { m.now.backward ≡ false }
+    ensures {
+        Near32 (elemExp2 (fracDiv32 m.now.c0.max_n m.now.c0.max_d)) result.max_content_boost.0
+      × Near32 (elemExp2 (fracDiv32 m.now.c1.max_n m.now.c1.max_d)) result.max_content_boost.1
+      × Near32 (elemExp2 (fracDiv32 m.now.c2.max_n m.now.c2.max_d)) result.max_content_boost.2
+      × Near32 (elemExp2 (fracDiv32 m.now.c0.min_n m.now.c0.min_d)) result.min_content_boost.0
+      × Near32 (elemExp2 (fracDiv32 m.now.c1.min_n m.now.c1.min_d)) result.min_content_boost.1
+      × Near32 (elemExp2 (fracDiv32 m.now.c2.min_n m.now.c2.min_d)) result.min_content_boost.2
+      × (result.gamma.0 ≡ natDiv32 m.now.c0.gamma_n m.now.c0.gamma_d)
+      × (result.gamma.1 ≡ natDiv32 m.now.c1.gamma_n m.now.c1.gamma_d)
+      × (result.gamma.2 ≡ natDiv32 m.now.c2.gamma_n m.now.c2.gamma_d)
+      × (result.offset_sdr.0 ≡ fracDiv32 m.now.c0.base_off_n m.now.c0.base_off_d)
+      × (result.offset_sdr.1 ≡ fracDiv32 m.now.c1.base_off_n m.now.c1.base_off_d)
+      × (result.offset_sdr.2 ≡ fracDiv32 m.now.c2.base_off_n m.now.c2.base_off_d)
+      × (result.offset_hdr.0 ≡ fracDiv32 m.now.c0.alt_off_n m.now.c0.alt_off_d)
+      × (result.offset_hdr.1 ≡ fracDiv32 m.now.c1.alt_off_n m.now.c1.alt_off_d)
+      × (result.offset_hdr.2 ≡ fracDiv32 m.now.c2.alt_off_n m.now.c2.alt_off_d)
+      × Near32 (elemExp2 (natDiv32 m.now.hr.alt_n m.now.hr.alt_d)) result.hdr_capacity_max
+      × Near32 (elemExp2 (natDiv32 m.now.hr.base_n m.now.hr.base_d)) result.hdr_capacity_min
+      × (result.use_base_cg ≡ m.now.use_base_cg)
+    }
+{
+    let max0 = exp2_f32(frac_div_f32(m.c0.max_n, m.c0.max_d));
+    let max1 = exp2_f32(frac_div_f32(m.c1.max_n, m.c1.max_d));
+    let max2 = exp2_f32(frac_div_f32(m.c2.max_n, m.c2.max_d));
+    let min0 = exp2_f32(frac_div_f32(m.c0.min_n, m.c0.min_d));
+    let min1 = exp2_f32(frac_div_f32(m.c1.min_n, m.c1.min_d));
+    let min2 = exp2_f32(frac_div_f32(m.c2.min_n, m.c2.min_d));
+    let gam0 = nat_div_f32(m.c0.gamma_n, m.c0.gamma_d);
+    let gam1 = nat_div_f32(m.c1.gamma_n, m.c1.gamma_d);
+    let gam2 = nat_div_f32(m.c2.gamma_n, m.c2.gamma_d);
+    let sdr0 = frac_div_f32(m.c0.base_off_n, m.c0.base_off_d);
+    let sdr1 = frac_div_f32(m.c1.base_off_n, m.c1.base_off_d);
+    let sdr2 = frac_div_f32(m.c2.base_off_n, m.c2.base_off_d);
+    let hdr0 = frac_div_f32(m.c0.alt_off_n, m.c0.alt_off_d);
+    let hdr1 = frac_div_f32(m.c1.alt_off_n, m.c1.alt_off_d);
+    let hdr2 = frac_div_f32(m.c2.alt_off_n, m.c2.alt_off_d);
+    let capmax = exp2_f32(nat_div_f32(m.hr.alt_n, m.hr.alt_d));
+    let capmin = exp2_f32(nat_div_f32(m.hr.base_n, m.hr.base_d));
+    GainMapMetaReal {
+        max_content_boost: (max0, max1, max2),
+        min_content_boost: (min0, min1, min2),
+        gamma: (gam0, gam1, gam2),
+        offset_sdr: (sdr0, sdr1, sdr2),
+        offset_hdr: (hdr0, hdr1, hdr2),
+        hdr_capacity_max: capmax,
+        hdr_capacity_min: capmin,
+        use_base_cg: m.use_base_cg,
+    }
+}
