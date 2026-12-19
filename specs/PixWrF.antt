@@ -1,0 +1,90 @@
+-- Float-level (deterministic IEEE binary32) view of the libultrahdr pixel write side
+-- and box downsampling (gainmapmath.cpp:518-620, 1368-1378; notes/gainmap-math.md §3.2-3.3;
+-- exact-real view in specs/Pixel.antt).
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, bit_and, bit_or, ◌%◌, ◌*◌, ◌^◌
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use add, mul, div
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.core.specs.Numbers.F64.Plain use greatest, least
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- Exact binary32 constants (bit patterns computed with IEEE binary32) ----
+
+-- 0.0f (0x00000000)
+abbrev pub kZeroF : Float
+kZeroF = of_bits binary32 0
+
+-- 0.5f (0x3f000000, bits 1056964608)
+abbrev pub kHalfF : Float
+kHalfF = of_bits binary32 1056964608
+
+-- 255.0f (0x437f0000, bits 1132396544)
+abbrev pub k255F : Float
+k255F = of_bits binary32 1132396544
+
+-- 1023.0f (0x447fc000, bits 1149222912)
+abbrev pub k1023F : Float
+k1023F = of_bits binary32 1149222912
+
+-- ---- 1. Box downsample (gainmapmath.cpp:518-560) ----
+
+-- Per-channel box average: sum / (s*s), the single final binary32 division.
+abbrev pub boxAvgF : Float → Float → Float
+boxAvgF total k = div binary32 total k
+
+-- Left-to-right exact binary32 sum of a slice: () for empty, x + sum(rest).
+-- This is the accumulation order of a forward loop over a block's samples.
+abbrev pub fsum : List Float → Float
+fsum [] = kZeroF
+fsum (x ∷ xs) = add binary32 x (fsum xs)
+
+-- ---- 2. Write quantisation (gainmapmath.cpp:562-620, 1368-1373) ----
+
+-- The scaled-and-biased value x*scale + 0.5, binary32 multiply then add.
+abbrev pub scaleHalfF : Float → Float → Float
+scaleHalfF scale x = add binary32 (mul binary32 x scale) kHalfF
+
+-- CLIP3(x, lo, hi) = max(lo, min(x, hi)) as binary32 least/greatest.
+abbrev pub clipF : Float → Float → Float → Float
+clipF lo hi x = greatest (least x hi) lo
+
+-- The clipped scaled value that the C++ put* functions truncate to an integer.
+abbrev pub quantScaledF : Float → Float → Float
+quantScaledF scale x = clipF kZeroF scale (scaleHalfF scale x)
+
+-- putRgba8888Pixel / putRgb888 / putYuv400 / putYuv444 final cast to byte:
+-- truncation toward zero, saturated at [0,255] (Rattle's `as u8` cast rule).
+abbrev pub quantU8f : Float → ℕ
+quantU8f x = float_as_unsigned 8 (quantScaledF k255F x)
+
+-- colorToRgba1010102 final cast to a 10-bit lane: truncation saturated at [0,1023].
+abbrev pub quant1023f : Float → ℕ
+quant1023f x = float_as_unsigned 16 (quantScaledF k1023F x)
+
+-- ---- 3. Packing (gainmapmath.cpp:562-576, 1368-1373) ----
+
+-- Inputs are already bounded by their type: r,g,b < 2^8 for u8 and < 2^10 for
+-- the 10-bit lanes, so no masking is needed before the shifts.
+abbrev pub pack8888F : (r g b : ℕ) → ℕ
+pack8888F r g b =
+    bit_or
+      (bit_or
+        (bit_or r
+          (N.◌*◌ g (N.◌^◌ 2 8) % N.◌^◌ 2 32))
+        (N.◌*◌ b (N.◌^◌ 2 16) % N.◌^◌ 2 32))
+      (N.◌*◌ 255 (N.◌^◌ 2 24) % N.◌^◌ 2 32)
+
+-- RGBA1010102 word: R=[9:0], G=[19:10], B=[29:20], alpha 3=[31:30].
+abbrev pub pack1010102F : (r g b : ℕ) → ℕ
+pack1010102F r g b =
+    bit_or
+      (bit_or
+        (bit_or r
+          (N.◌*◌ g (N.◌^◌ 2 10) % N.◌^◌ 2 32))
+        (N.◌*◌ b (N.◌^◌ 2 20) % N.◌^◌ 2 32))
+      (N.◌*◌ 3 (N.◌^◌ 2 30) % N.◌^◌ 2 32)

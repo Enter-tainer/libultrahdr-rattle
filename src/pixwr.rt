@@ -1,0 +1,119 @@
+//! Pixel writing and box downsampling (libultrahdr gainmapmath.cpp:518-620,
+//! 1368-1378; notes/gainmap-math.md §3.2-3.3).  Float stages are the binary32
+//! operation sequences of the C++ float code, the final byte cast is core's
+//! saturating/truncating `FloatCast`, and packing is pure integer bit manipulation.
+
+use core::num::casts::FloatCast;
+
+ghost { from Rattle.uhdr.specs.PixWrF use boxAvgF, scaleHalfF, clipF, quantScaledF, quantU8f, quant1023f, pack8888F, pack1010102F };
+ghost { from RattleSep.Proofs.Ieee.Class use IsFinite, NotZero };
+
+// ---- Box downsample ------------------------------------------------------
+
+/// Per-channel box average: `sum / (s*s)` (gainmapmath.cpp:518-528).
+#[total]
+pub fn box_avg_channel(total: f32, k: f32) -> f32
+    requires finite_total { IsFinite total }
+    requires finite_k { IsFinite k }
+    requires nonzero_k { NotZero k }
+    ensures { result ≡ boxAvgF total k }
+{
+    total / k
+}
+
+// ---- Write quantisation --------------------------------------------------
+
+/// `x * scale + 0.5f` in binary32: multiply then add (gainmapmath.cpp:562-620).
+#[total]
+pub fn scale_half(x: f32, scale: f32) -> f32
+    requires finite_x { IsFinite x }
+    requires finite_scale { IsFinite scale }
+    ensures { result ≡ scaleHalfF scale x }
+{
+    x * scale + 0.5
+}
+
+/// CLIP3(x, lo, hi) = max(lo, min(x, hi)) on binary32.
+#[total]
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32
+    ensures { result ≡ clipF lo hi x }
+{
+    let t = x.min(hi);
+    t.max(lo)
+}
+
+/// The clipped scaled value the C++ put* functions truncate to an integer.
+#[total]
+pub fn quant_scaled(x: f32, scale: f32) -> f32
+    requires finite_x { IsFinite x }
+    requires finite_scale { IsFinite scale }
+    ensures { result ≡ quantScaledF scale x }
+{
+    clamp_f32(scale_half(x, scale), 0.0, scale)
+}
+
+/// `putRgba8888Pixel` / `putRgb888` / `putYuv400` / `putYuv444` byte quantisation:
+/// `p *= 255; p += 0.5; (int)p` (the cast saturates at the type's range).
+#[total]
+pub fn quant_u8(x: f32) -> u8
+    requires finite_x { IsFinite x }
+    ensures { result ≡ quantU8f x }
+{
+    let q = quant_scaled(x, 255.0);
+    let r: u8 = FloatCast::cast(q);
+    r
+}
+
+/// `colorToRgba1010102` 10-bit lane quantisation:
+/// `CLIP3(c*1023 + 0.5, 0, 1023)` then the integer cast.
+#[total]
+pub fn quant_1023(x: f32) -> u16
+    requires finite_x { IsFinite x }
+    ensures { result ≡ quant1023f x }
+{
+    let q = quant_scaled(x, 1023.0);
+    let r: u16 = FloatCast::cast(q);
+    r
+}
+
+// ---- Packing -------------------------------------------------------------
+
+/// `putRgba8888Pixel` word: r | (g << 8) | (b << 16) | (255 << 24).
+#[total]
+pub fn pack_rgba8888(r: u8, g: u8, b: u8) -> u32
+    ensures { result ≡ pack8888F r g b }
+{
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | (255u32 << 24)
+}
+
+/// `colorToRgba1010102` word: r | (g << 10) | (b << 20) | (3 << 30).
+#[total]
+pub fn pack_rgba1010102(r: u16, g: u16, b: u16) -> u32
+    ensures { result ≡ pack1010102F r g b }
+{
+    (r as u32) | ((g as u32) << 10) | ((b as u32) << 20) | (3u32 << 30)
+}
+
+// ---- Composed write paths -------------------------------------------------
+
+/// `putRgba8888Pixel` on three float channels (gainmapmath.cpp:562-576).
+#[total]
+pub fn write_rgba8888(r: f32, g: f32, b: f32) -> u32
+    requires finite_r { IsFinite r }
+    requires finite_g { IsFinite g }
+    requires finite_b { IsFinite b }
+    ensures { result ≡ pack8888F (quantU8f r) (quantU8f g) (quantU8f b) }
+{
+    pack_rgba8888(quant_u8(r), quant_u8(g), quant_u8(b))
+}
+
+/// `colorToRgba1010102` on three float channels (gainmapmath.cpp:1368-1373).
+#[total]
+pub fn write_rgba1010102(r: f32, g: f32, b: f32) -> u32
+    requires finite_r { IsFinite r }
+    requires finite_g { IsFinite g }
+    requires finite_b { IsFinite b }
+    ensures { result ≡ pack1010102F (quant1023f r) (quant1023f g) (quant1023f b) }
+{
+    pack_rgba1010102(quant_1023(r), quant_1023(g), quant_1023(b))
+}
