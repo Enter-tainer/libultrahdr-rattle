@@ -1,0 +1,292 @@
+//! Scalar gain-map pipeline (libultrahdr gainmapmath.cpp:777-877,
+//! jpegr.cpp:1873-1884; notes/gainmap-math.md §5.1-5.3).
+//!
+//! The code mirrors the C++ f32 expression trees; `specs/GainF.antt` gives the
+//! binary32 arithmetic chains and relational predicates for the three
+//! elementary calls (log2 / exp2 / powf), whose core contracts are `Near32`
+//! plus the deterministic model equalities exposed by the wrappers below.
+
+use crate::color::Color;
+use core::num::MaybeNan;
+
+ghost { from Rattle.uhdr.specs.GainF use kZeroF, kHalfF, kOneF, kTwoPoint3F, k255F, kThreshF, encodeGainPre, EncodeGainOut, EncodeGainScaledOut, computeGainRatioF, ComputeGainOut, affineMapPre, AffineMapOut, GainFactorOut, applyGainWithFactorF, ApplyGainChannelOut, ApplyGainScalarOut, displayBoostF, DisplayWeightOut };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2, exp2 as elemExp2, powf as elemPowf };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Log use log2 as elemLog2Model };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Power use powf as powModel };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+ghost { from RattleIeee.Arithmetic use add, sub, mul, div };
+ghost { from RattleIeee.Float use binary32 };
+
+// ---- Elementary wrappers (exact core contracts) ---------------------------
+
+/// `f32::log2` with its core contract, exposed as a named wrapper.
+#[total]
+pub fn log2_f32(x: f32) -> f32
+    ensures near { Near32 (elemLog2 x) result }
+    ensures same { F64NotNan x → forgetNanBits result ≡ narrowed32 (elemLog2Model x) }
+{
+    x.log2()
+}
+
+/// `f32::exp2` with its core contract (same as the root `exp2_f32` in lib.rt).
+#[total]
+pub fn exp2_f32(x: f32) -> f32
+    ensures near { Near32 (elemExp2 x) result }
+    ensures same { F64NotNan x → forgetNanBits result ≡ narrowed32 (elemExp2Model x) }
+{
+    x.exp2()
+}
+
+/// `f32::powf` with its core contract.
+#[total]
+pub fn powf_f32(x: f32, y: f32) -> f32
+    ensures near { Near32 (elemPowf x y) result }
+    ensures same {
+        F64NotNan x → F64NotNan y → forgetNanBits result ≡ narrowed32 (powModel x y)
+    }
+{
+    x.powf(y)
+}
+
+// ---- encodeGain / encodeGainScaled (gainmapmath.cpp:777-795) --------------
+
+/// `encodeGain`'s float stages before the final `* 255.0f`:
+/// ratio (1 when y_sdr <= 0), clamp to [min_b, max_b], log2 normalisation,
+/// then `powf(., gamma)`.  Returns the unquantised `gain_normalized_gamma`.
+#[total]
+pub fn encode_gain(y_sdr: f32, y_hdr: f32, min_b: f32, max_b: f32, gamma: f32) -> f32
+    ensures { EncodeGainOut y_sdr y_hdr min_b max_b gamma result }
+{
+    let mut gain: f32 = 1.0;
+    if y_sdr > 0.0 {
+        gain = div_f32(y_hdr, y_sdr);
+    }
+    if gain < min_b {
+        gain = min_b;
+    }
+    if gain > max_b {
+        gain = max_b;
+    }
+    let log_gain = log2_f32(gain);
+    let log_min = log2_f32(min_b);
+    let log_max = log2_f32(max_b);
+    let gn = div_f32(sub_f32(log_gain, log_min), sub_f32(log_max, log_min));
+    powf_f32(gn, gamma)
+}
+
+/// The value of the C++ `gain_normalized_gamma * 255.0f` argument to the u8 cast.
+#[total]
+pub fn encode_gain_scaled(y_sdr: f32, y_hdr: f32, min_b: f32, max_b: f32, gamma: f32) -> f32
+    ensures { EncodeGainScaledOut y_sdr y_hdr min_b max_b gamma result }
+{
+    mul_f32(encode_gain(y_sdr, y_hdr, min_b, max_b, gamma), 255.0)
+}
+
+// ---- computeGain (gainmapmath.cpp:797-810) ---------------------------------
+
+/// `computeGain(sdr, hdr, sdr_offset_nits, hdr_offset_nits)`: log2 ratio,
+/// with the dark-pixel clamp `sdr < 2/255 -> min(gain, 2.3f)`.
+#[total]
+pub fn compute_gain_log2(sdr: f32, hdr: f32, sdr_off_nits: f32, hdr_off_nits: f32) -> f32
+    ensures { ComputeGainOut sdr hdr sdr_off_nits hdr_off_nits result }
+{
+    let ratio = div_f32(add_f32(hdr, hdr_off_nits), add_f32(sdr, sdr_off_nits));
+    let gain = log2_f32(ratio);
+    if sdr < 2.0 / 255.0 {
+        if 2.3 < gain {
+            2.3
+        } else {
+            gain
+        }
+    } else {
+        gain
+    }
+}
+
+// ---- affineMapGain (gainmapmath.cpp:812-820) -------------------------------
+
+/// `affineMapGain` (four nested branches: Real/Live/Mid/Val), returning the
+/// clipped f32 value before the C++ `(uint8_t)` truncation.
+#[total]
+pub fn affine_map_gain(gainlog2: f32, mingainlog2: f32, maxgainlog2: f32, gamma: f32) -> f32
+    ensures { AffineMapOut gainlog2 mingainlog2 maxgainlog2 gamma result }
+{
+    if !(mingainlog2 < maxgainlog2) || !(mingainlog2 < gainlog2) {
+        0.0
+    } else if maxgainlog2 <= gainlog2 {
+        255.0
+    } else {
+        let mut mapped_val = div_f32(sub_f32(gainlog2, mingainlog2), sub_f32(maxgainlog2, mingainlog2));
+        // std::clamp(mappedVal, 0.0f, 1.0f)
+        if mapped_val < 0.0 {
+            mapped_val = 0.0;
+        } else if mapped_val > 1.0 {
+            mapped_val = 1.0;
+        }
+        if gamma != 1.0 {
+            mapped_val = powf_f32(mapped_val, gamma);
+        }
+        mapped_val = mul_f32(mapped_val, 255.0);
+        let out = add_f32(mapped_val, 0.5);
+        if out < 0.0 {
+            0.0
+        } else if out > 255.0 {
+            255.0
+        } else {
+            out
+        }
+    }
+}
+
+// ---- applyGain scalar / per-channel (gainmapmath.cpp:822-836, 843-877) ----
+
+/// Shared gain factor: gamma inverse power, log2 interpolation between the
+/// minimum and maximum content boosts, then exp2(logBoost * weight).
+#[total]
+pub fn gain_factor(g: f32, gamma: f32, min_b: f32, max_b: f32, weight: f32) -> f32
+    ensures { GainFactorOut g gamma min_b max_b weight result }
+{
+    let g2: f32 = if gamma != 1.0 {
+        powf_f32(g, div_f32(1.0, gamma))
+    } else {
+        g
+    };
+    let log_min = log2_f32(min_b);
+    let log_max = log2_f32(max_b);
+    let log_boost = add_f32(mul_f32(log_min, sub_f32(1.0, g2)), mul_f32(log_max, g2));
+    exp2_f32(mul_f32(log_boost, weight))
+}
+
+// ---- Canonical binary32 arithmetic helpers --------------------------------
+//
+// The C++ uses plain binary32 operations.  Rattle's plain f32 operators are only
+// usable with non-NaN proof obligations, so the same IEEE operations are run
+// through `MaybeNan<f32>` (which has no such precondition) and unpacked with the
+// NaN payload normalised to the canonical NaN, matching the RattleIeee
+// canonical-NaN convention of specs/GainF.antt.  Every helper is exact.
+
+/// Unpack a `MaybeNan<f32>` as an `f32` with canonical NaN (0x7fc00000).
+#[total]
+fn canon_bits(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forgetNanBits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// `add binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn add_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm + ym)
+}
+
+/// `sub binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn sub_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ sub binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm - ym)
+}
+
+/// `mul binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn mul_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm * ym)
+}
+
+/// `div binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn div_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm / ym)
+}
+
+/// `(ec + offset_sdr) * gainFactor - offset_hdr`.
+#[total]
+fn apply_factor(ec: f32, f: f32, off_sdr: f32, off_hdr: f32) -> f32
+    ensures { result ≡ applyGainWithFactorF ec f off_sdr off_hdr }
+{
+    let shifted = add_f32(ec, off_sdr);
+    let scaled = mul_f32(shifted, f);
+    sub_f32(scaled, off_hdr)
+}
+
+/// One channel of the scalar gain application (`applyGainChannel`).
+#[total]
+pub fn apply_gain_channel(
+    ec: f32, gc: f32, gamma: f32, min_b: f32, max_b: f32,
+    off_sdr: f32, off_hdr: f32, weight: f32,
+) -> f32
+    ensures { ApplyGainChannelOut ec gc gamma min_b max_b off_sdr off_hdr weight result }
+{
+    let f = gain_factor(gc, gamma, min_b, max_b, weight);
+    apply_factor(ec, f, off_sdr, off_hdr)
+}
+
+/// Scalar `applyGain` on a Color: one shared gain factor for r, g and b, with
+/// the scalar metadata offsets (`offset_sdr[0]`, `offset_hdr[0]`).
+#[total]
+pub fn apply_gain_scalar(
+    e: Color, g: f32, gamma: f32, min_b: f32, max_b: f32,
+    off_sdr: f32, off_hdr: f32, weight: f32,
+) -> Color
+    ensures {
+        ApplyGainScalarOut e.r e.g e.b g gamma min_b max_b off_sdr off_hdr weight
+            result.r result.g result.b
+    }
+{
+    let f = gain_factor(g, gamma, min_b, max_b, weight);
+    Color {
+        r: apply_factor(e.r, f, off_sdr, off_hdr),
+        g: apply_factor(e.g, f, off_sdr, off_hdr),
+        b: apply_factor(e.b, f, off_sdr, off_hdr),
+    }
+}
+
+// ---- displayWeight (jpegr.cpp:1873-1884) ----------------------------------
+
+/// Display boost weight: `min(display_max, cap_max)` against the capacity
+/// min/max log2 interpolation, clipped to [0, 1]; 1.0 at/above cap_max.
+#[total]
+pub fn display_weight(display_max: f32, cap_min: f32, cap_max: f32) -> f32
+    ensures { DisplayWeightOut display_max cap_min cap_max result }
+{
+    let db: f32 = if cap_max < display_max {
+        cap_max
+    } else {
+        display_max
+    };
+    if db != cap_max {
+        let ld = log2_f32(db);
+        let lmin = log2_f32(cap_min);
+        let lmax = log2_f32(cap_max);
+        let w = div_f32(sub_f32(ld, lmin), sub_f32(lmax, lmin));
+        if w < 0.0 {
+            0.0
+        } else if w > 1.0 {
+            1.0
+        } else {
+            w
+        }
+    } else {
+        1.0
+    }
+}
