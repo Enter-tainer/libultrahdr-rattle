@@ -1,0 +1,827 @@
+-- Real-level refinement bounds for the non-transcendental tone / gain-flow
+-- scalar pieces (rgb_max, scale_color, reinhard_map, luma_value), using the
+-- RefineOps rounding-error toolbox (fl_real_abs_bound_any, den_conditions,
+-- div_abs_perturb, srgbLuminance_spec).
+--
+-- Proved here:
+--   * rgb_max: `greatest_member` (greatest picks one operand), `greatest_real_max`
+--     on finite operands, `maxChannelF_real`/`rgbMaxF_real` against the real max,
+--     `rgbMaxF_spec` against `rgbMax` of specs/ToneMap.antt on realColor c,
+--     `rgbMaxF_real_member` (the result is one of r,g,b), and
+--     `rgbMaxF_error_zero`: |real result - rgbMax| <= 0.
+--   * scale_color: generic `mul_real_bound` / `add_real_bound`:
+--     |real (mul x y) - real x * real y| <= 2^-24 |real x * real y| + 2^-150
+--     for finite x,y with finite product (same for add).  `scale_color_error`
+--     gives this per channel (finite k, channels and each channel product;
+--     overflow to non-finite is excluded by the finiteness hypotheses).
+--   * reinhard_map: `reinhard_q_bound` composes fl rounding on the four stages
+--     hh = h*h, first = 1+y/hh, den = 1+y, out2 = first/den, map = out2*y in Q,
+--     using fl_normal_abs (normal h^2 and 1+y), den_conditions and
+--     div_abs_perturb.  `reinhardSpecQ` is the rational reading of the spec;
+--     `reinhard_spec_rat_eq` equates its embedding with `reinhardMap` of
+--     specs/ToneMap.antt.  `reinhard_map_real_bound` states
+--     |real(reinhardMapF y h) - reinhardMap (real y) (real h)| <= rat (reinhardBoundQ y h)
+--     under: y,h finite, val y >= 0, val h >= 1, and every intermediate
+--     (hh = h*h, inner div, first, den, out2, result) finite.  The bound is
+--     the explicit recurrence
+--       B = (u*|O*Y|+e) + |Y| * (u*|F/D|+e + 2*(deltaA + u*|A0|)/D0),
+--       deltaA = (u*|1+V|+e) + (u*|Y/HHa|+e) + 2*u*|Y|/H2,
+--     with u = 2^-24, e = 2^-150, Y = val y, H = val h, H2 = H*H,
+--     HHa = val hh, V = val div, F = val first, D = val den, O = val out2,
+--     A0 = 1 + Y/H2, D0 = 1 + Y.  The hypotheses val h >= 1 and val y >= 0
+--     make h^2 and 1+y normal and positive, so no separate nonzero-denominator
+--     assumptions are needed.
+--   * luma_value: `lumaValueF_max_real` (max branch equals the real channel max,
+--     with `finite_canonicalize` for forget_nan_bits) and
+--     `lumaValueF_luminance_error` (sRGB branch <= 12*2^-24 + 5*2^-150 + 3*2^-26
+--     against srgbLuminance realColor, under finite channels with |val| <= 1).
+--     `luma_value_real_bound` combines both branches:
+--     useLuma = true -> luminance bound, useLuma = false -> abs error <= 0.
+--
+-- Assumptions / open goals:
+--   * reinhard_map is proved on the realistic domain val y >= 0, val h >= 1 and
+--     finite intermediates; the general case with arbitrary signs, subnormal
+--     h^2 or 1+y, or near-zero denominators is not formalized here.
+--   * scale_color bounds assume finite products; an overflow to infinity/NaN is
+--     outside the bound (no claim made).
+--   * luma_value luminance branch assumes |val channel| <= 1, matching the
+--     existing srgbLuminance_spec hypotheses; max branch only needs finiteness.
+--   * these theorems are stated for the Float-level spec expressions
+--     (rgbMaxF, scaleColorF, reinhardMapF, gainLumaF); lifting through the
+--     `ensures forget_nan_bits result ≡ ...` contracts of the Rattle functions
+--     is left as a separate step.
+
+from RattleGenerated.Prelude use ThisTarget
+mod RefineTone ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, true, false, cond, not
+from RattleIeee.Arithmetic use add, mul, div, sub
+from RattleIeee.Float use Float, Format, binary32, is_nan, fin, inf, nan
+from RattleIeee.Compare use lt, eq
+from Rattle.core.specs.Numbers.F64.Plain use greatest
+from RattleFloats.Value use val, IsFinite as VIsFinite, fl, HasVal, least_normal
+from RattleFloats.Proofs.FloatOps use lt_iff, eq_iff, le_iff, mul_gives, add_made, mul_made, div_made, sub_made, Gives, round_gives, Made
+from RattleFloats.Support.Numbers use T
+from RattleFloats.Proofs.Bounds use true_of_T, T_of_true
+from RattleSep.Proofs.Ieee.Class use finite_no_nan
+from RattleSep.Proofs.Ieee.Numbers use is_false
+from std.Bool use Bool, ◌||◌, or-false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, sym, subst, subst₂, ◌∙◌, ◌≡◌
+from reals.Solver.Ring use cond_ind
+from RattleFloats.Rounds use Rounds, RoundsWithin, Within, bit, real, round_rat
+from RattleFloats.Proofs.Real use ≤_refl, ≤_antisymm, ≤_trans, rat-add, rat-mul, rat-sub, rat_mono, rat_reflects, rat_nonneg, rat_pos, of_abs_le, abs_le, ℝ_algebra
+from Rattle.uhdr.specs.ToneF use rgbMaxF, reinhardHhF, reinhardFirstF, reinhardDenF, reinhardOut2F, reinhardMapF, kOneF
+from Rattle.uhdr.specs.ToneMap use rgbMax, reinhardMap
+from Rattle.uhdr.specs.GainFlow use maxChannelF, gainLumaF
+from Rattle.uhdr.specs.Color use Color, color, srgbLuminance, rdiv, rinv, rinv_by
+from Rattle.uhdr.specs.ColorF use srgbLuminanceF
+from Rattle.uhdr.types use color-Color as Color32
+from Rattle.uhdr.crate.proofs.RefineOps use realColor, fl_real_abs_bound_any, srgbLuminance_spec, den_conditions, div_abs_perturb, rat_abs_le_real
+from Rattle.uhdr.crate.proofs.Refine use qinv_mul, qle_of_lt, qnotzero_of_pos, qdiv_mul_cancel, abs_tri3, fl_any_abs, fl_normal_abs, least_normal_le_one, least_normal32
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits
+from reals.Field.RatField use rat-inv
+from reals.Field.Strict use rat_apart, inv_unique, inv_irrelevant
+from reals_classical.Theorems use trichotomy
+from reals.Rational.RatLaws use mul_comm, ℚ_algebra
+use reals.Rational.RatLaws as QL
+use reals.Solver.Linear as Lin
+from RattleFloats.Proofs.Fractions use //_pos
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, alike, ring as ringℚ
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Dedekind.RealField use #_irrefl
+from reals.Field.CompleteField use max, abs, rat, neg, inv, ◌#◌, 𝟘 as ℝ𝟘, 𝟙 as ℝ𝟙, ◌*◌, ◌+◌, ◌-◌ as ◌-ℝ◌, ◌<◌ as ◌<ℝ◌, ◌≤◌ as ◌≤ℝ◌
+from reals.Field.FieldLaws use max-le, rat-lt, ≤_of_<, ≤_of_not-lt, max-eq_left, max-eq_right, add-neg
+from reals.Rational.Rat use nat, neg as qneg, ℚ, 𝟘 as ℚ𝟘, 𝟙 as ℚ𝟙, ◌//◌, ◌/◌, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌<◌ as ◌<ℚ◌, ◌≤◌ as ◌≤ℚ◌, abs as qabs, computes, inv as qinv
+from reals.Solver.Order use abs_nonneg, abs-neg, abs_of_nonneg, abs_of_nonpos, neg-neg, neg_anti, ≤-abs, neg-≤-abs, abs-≤, abs-add, abs-mul, mul_mono, mul_mono₂, add-le-add, mul_cancel
+
+-- greatest picks one of its two operands.
+pub finite_nan_false : (x : Float) → VIsFinite x → is_nan x ≡ false
+finite_nan_false (fin _ _ _) _ = refl
+finite_nan_false (inf _) h = absurd h
+finite_nan_false (nan _ _ _) h = absurd h
+
+-- A `Made` computation is a `Gives` one (the same lemma as FloatOps's private one).
+pub made_gives : (f : Format) (r : Float) (x : ℚ) → Made f r x → Gives f r x
+made_gives f r x (s, a, c, positive, result, value) =
+  subst₂ (Gives f) (sym result) (sym value) (round_gives f s a c positive)
+
+pub greatest_member : (x y : Float) → (greatest x y ≡ x) ⊎ (greatest x y ≡ y)
+greatest_member x y =
+  cond_ind (λ z. (z ≡ x) ⊎ (z ≡ y)) (lt y x || is_nan y) x y
+    (λ _. inl refl) (λ _. inr refl)
+
+-- On finite operands, `greatest` is the real max.
+pub greatest_real_max : (x y : Float) → VIsFinite x → VIsFinite y →
+    real (greatest x y) ≡ max (real x) (real y)
+greatest_real_max x y xfin yfin =
+  let isn : is_nan y ≡ false = finite_nan_false y yfin in
+  let beq : (lt y x || is_nan y) ≡ lt y x =
+      ap (λ b. lt y x || b) isn ∙ or-false (lt y x) in
+  cond_ind (λ z. real z ≡ max (real x) (real y))
+    (lt y x || is_nan y) x y
+    (λ h.
+      let hlt : T (lt y x) = subst (λ w. T w) beq h in
+      let hval : val y <ℚ val x = (lt_iff y x yfin xfin).0 hlt in
+      let hreal : real y <ℝ real x = (rat-lt ℝ (val y) (val x)).0 hval in
+      let hle : real y ≤ℝ real x = ≤_of_< (real y) (real x) hreal in
+      sym (max-eq_left ℝ (real x) (real y) hle))
+    (λ h.
+      let hnot : ¬ T (lt y x) = λ t. h (subst (λ w. T w) (sym beq) t) in
+      let hval : ¬ (val y <ℚ val x) =
+          λ less. hnot ((lt_iff y x yfin xfin).1 less) in
+      let hreal : ¬ (real y <ℝ real x) =
+          λ less. hval ((rat-lt ℝ (val y) (val x)).1 less) in
+      let hle : real x ≤ℝ real y = ≤_of_not-lt (real x) (real y) hreal in
+      sym (max-eq_right ℝ (real x) (real y) hle))
+
+-- Real max is associative.
+pub max_assoc : (a b c : ℝ) → max (max a b) c ≡ max a (max b c)
+max_assoc a b c =
+  let R : ℝ = max a (max b c) in
+  let L : ℝ = max (max a b) c in
+  let pairR = (max-le a (max b c) R).0 (≤_refl R) in
+  let pairBC = (max-le b c (max b c)).0 (≤_refl (max b c)) in
+  let pairAB = (max-le a b (max a b)).0 (≤_refl (max a b)) in
+  let pairL = (max-le (max a b) c L).0 (≤_refl L) in
+  let a_le_R : a ≤ℝ R = pairR.0 in
+  let bc_le_R : max b c ≤ℝ R = pairR.1 in
+  let b_le_R : b ≤ℝ R = ≤_trans b (max b c) R pairBC.0 bc_le_R in
+  let c_le_R : c ≤ℝ R = ≤_trans c (max b c) R pairBC.1 bc_le_R in
+  let ab_le_R : max a b ≤ℝ R = (max-le a b R).1 (a_le_R, b_le_R) in
+  let L_le_R : L ≤ℝ R = (max-le (max a b) c R).1 (ab_le_R, c_le_R) in
+  let a_le_L : a ≤ℝ L = ≤_trans a (max a b) L pairAB.0 pairL.0 in
+  let b_le_L : b ≤ℝ L = ≤_trans b (max a b) L pairAB.1 pairL.0 in
+  let c_le_L : c ≤ℝ L = pairL.1 in
+  let bc_le_L : max b c ≤ℝ L = (max-le b c L).1 (b_le_L, c_le_L) in
+  let R_le_L : R ≤ℝ L = (max-le a (max b c) L).1 (a_le_L, bc_le_L) in
+  ≤_antisymm L R L_le_R R_le_L
+
+pub greatest_finite : (x y : Float) → VIsFinite x → VIsFinite y →
+    VIsFinite (greatest x y)
+greatest_finite x y xfin yfin =
+  elim (greatest_member x y) [
+    | inl p ↦ subst (λ z. VIsFinite z) (sym p) xfin
+    | inr p ↦ subst (λ z. VIsFinite z) (sym p) yfin
+  ]
+
+pub maxChannelF_real : (r g b : Float) →
+    VIsFinite r → VIsFinite g → VIsFinite b →
+    real (maxChannelF r g b) ≡ max (real r) (max (real g) (real b))
+maxChannelF_real r g b rf gf bf =
+  let gb_fin : VIsFinite (greatest g b) = greatest_finite g b gf bf in
+  let houter : real (greatest r (greatest g b))
+      ≡ max (real r) (real (greatest g b)) =
+      greatest_real_max r (greatest g b) rf gb_fin in
+  let hinner : real (greatest g b) ≡ max (real g) (real b) =
+      greatest_real_max g b gf bf in
+  houter ∙ ap (λ z. max (real r) z) hinner
+
+pub rgbMaxF_real : (r g b : Float) →
+    VIsFinite r → VIsFinite g → VIsFinite b →
+    real (rgbMaxF r g b) ≡ max (real r) (max (real g) (real b))
+rgbMaxF_real r g b rf gf bf =
+  let rg_fin : VIsFinite (greatest r g) = greatest_finite r g rf gf in
+  let houter : real (greatest (greatest r g) b)
+      ≡ max (real (greatest r g)) (real b) =
+      greatest_real_max (greatest r g) b rg_fin bf in
+  let hinner : real (greatest r g) ≡ max (real r) (real g) =
+      greatest_real_max r g rf gf in
+  houter ∙ ap (λ z. max z (real b)) hinner ∙ max_assoc (real r) (real g) (real b)
+
+pub rgbMaxF_real_member : (r g b : Float) →
+    (rgbMaxF r g b ≡ r) ⊎ ((rgbMaxF r g b ≡ g) ⊎ (rgbMaxF r g b ≡ b))
+rgbMaxF_real_member r g b =
+  elim (greatest_member (greatest r g) b) [
+    | inl p ↦ elim (greatest_member r g) [
+        | inl q ↦ inl (p ∙ q)
+        | inr q ↦ inr (inl (p ∙ q))
+      ]
+    | inr p ↦ inr (inr p)
+  ]
+
+pub rgbMaxF_spec : (c : Color32) →
+    VIsFinite c.r → VIsFinite c.g → VIsFinite c.b →
+    real (rgbMaxF c.r c.g c.b) ≡ rgbMax (realColor c)
+rgbMaxF_spec c crf cgf cbf =
+  rgbMaxF_real c.r c.g c.b crf cgf cbf
+
+pub abs_real_sub_self : (x : ℝ) → abs (x -ℝ x) ≡ ℝ𝟘
+abs_real_sub_self x =
+  ap abs (add-neg x) ∙ abs_of_nonneg ℝ_algebra ℝ𝟘 (≤_refl ℝ𝟘)
+
+pub rgbMaxF_error_zero : (c : Color32) →
+    VIsFinite c.r → VIsFinite c.g → VIsFinite c.b →
+    abs (real (rgbMaxF c.r c.g c.b) -ℝ rgbMax (realColor c)) ≤ℝ ℝ𝟘
+rgbMaxF_error_zero c crf cgf cbf =
+  let hspec : real (rgbMaxF c.r c.g c.b) ≡ rgbMax (realColor c) =
+      rgbMaxF_spec c crf cgf cbf in
+  let hz : abs (real (rgbMaxF c.r c.g c.b)
+                -ℝ real (rgbMaxF c.r c.g c.b)) ≡ ℝ𝟘 =
+      abs_real_sub_self (real (rgbMaxF c.r c.g c.b)) in
+  let h0 : abs (real (rgbMaxF c.r c.g c.b) -ℝ rgbMax (realColor c)) ≡ ℝ𝟘 =
+      subst (λ z. abs (real (rgbMaxF c.r c.g c.b) -ℝ z) ≡ ℝ𝟘) hspec hz in
+  Lin.≤_of_≡ ℝ_algebra _ _ h0
+
+-- ---- Generic real-level rounding bounds for one binary32 operation --------
+
+pub mul_real_bound : (x y : Float) → VIsFinite x → VIsFinite y →
+    VIsFinite (mul binary32 x y) →
+    abs (real (mul binary32 x y) -ℝ (real x * real y))
+      ≤ℝ rat (bit 24) * abs (real x * real y) + rat (bit 150)
+mul_real_bound x y xfin yfin rfin =
+  let q : ℚ = val x *ℚ val y in
+  let r : Float = mul binary32 x y in
+  let H : HasVal r (fl binary32 q) = mul_gives binary32 x y xfin yfin (inr rfin) in
+  let re : real r ≡ rat {R = ℝ} (fl binary32 q) = ap (λ z. rat {R = ℝ} z) H.1 in
+  let h0 = fl_real_abs_bound_any q in
+  let hmul : rat {R = ℝ} q ≡ real x * real y =
+      rat-mul (val x) (val y) in
+  let h1 : abs (rat {R = ℝ} (fl binary32 q) -ℝ real x * real y)
+      ≤ℝ rat (bit 24) * abs (real x * real y) + rat (bit 150) =
+      subst (λ z. abs (rat {R = ℝ} (fl binary32 q) -ℝ z)
+                ≤ℝ rat (bit 24) * abs z + rat (bit 150)) hmul h0 in
+  subst (λ z. abs (z -ℝ real x * real y)
+            ≤ℝ rat (bit 24) * abs (real x * real y) + rat (bit 150))
+    (sym re) h1
+
+pub add_real_bound : (x y : Float) → VIsFinite x → VIsFinite y →
+    VIsFinite (add binary32 x y) →
+    abs (real (add binary32 x y) -ℝ (real x + real y))
+      ≤ℝ rat (bit 24) * abs (real x + real y) + rat (bit 150)
+add_real_bound x y xfin yfin rfin =
+  let q : ℚ = val x +ℚ val y in
+  let r : Float = add binary32 x y in
+  let H : HasVal r (fl binary32 q) =
+      made_gives binary32 r q (add_made binary32 x y xfin yfin) (inr rfin) in
+  let re : real r ≡ rat {R = ℝ} (fl binary32 q) = ap (λ z. rat {R = ℝ} z) H.1 in
+  let h0 = fl_real_abs_bound_any q in
+  let hadd : rat {R = ℝ} q ≡ real x + real y =
+      rat-add (val x) (val y) in
+  let h1 : abs (rat {R = ℝ} (fl binary32 q) -ℝ (real x + real y))
+      ≤ℝ rat (bit 24) * abs (real x + real y) + rat (bit 150) =
+      subst (λ z. abs (rat {R = ℝ} (fl binary32 q) -ℝ z)
+                ≤ℝ rat (bit 24) * abs z + rat (bit 150)) hadd h0 in
+  subst (λ z. abs (z -ℝ (real x + real y))
+            ≤ℝ rat (bit 24) * abs (real x + real y) + rat (bit 150))
+    (sym re) h1
+
+-- ---- scale_color (k * channel) ---------------------------------------------
+
+pub scale_color_channel_error : (k x : Float) →
+    VIsFinite k → VIsFinite x → VIsFinite (mul binary32 k x) →
+    abs (real (mul binary32 k x) -ℝ (real k * real x))
+      ≤ℝ rat (bit 24) * abs (real k * real x) + rat (bit 150)
+scale_color_channel_error k x kfin xfin rfin =
+  mul_real_bound k x kfin xfin rfin
+
+pub scale_color_error : (k : Float) (c : Color32) →
+    VIsFinite k → VIsFinite c.r → VIsFinite c.g → VIsFinite c.b →
+    VIsFinite (mul binary32 k c.r) →
+    VIsFinite (mul binary32 k c.g) →
+    VIsFinite (mul binary32 k c.b) →
+    (abs (real (mul binary32 k c.r) -ℝ (real k * real c.r))
+        ≤ℝ rat (bit 24) * abs (real k * real c.r) + rat (bit 150))
+  × (abs (real (mul binary32 k c.g) -ℝ (real k * real c.g))
+        ≤ℝ rat (bit 24) * abs (real k * real c.g) + rat (bit 150))
+  × (abs (real (mul binary32 k c.b) -ℝ (real k * real c.b))
+        ≤ℝ rat (bit 24) * abs (real k * real c.b) + rat (bit 150))
+scale_color_error k c kfin crf cgf cbf rrf rgf rbf =
+  (scale_color_channel_error k c.r kfin crf rrf,
+   scale_color_channel_error k c.g kfin cgf rgf,
+   scale_color_channel_error k c.b kfin cbf rbf)
+
+-- ---- luma_value: sRGB luminance branch and max-channel branch ---------------
+
+pub finite_canonicalize : (x : Float) → VIsFinite x → forget_nan_bits x ≡ x
+finite_canonicalize (fin _ _ _) _ = refl
+finite_canonicalize (inf _) _ = refl
+finite_canonicalize (nan _ _ _) h = absurd h
+
+pub gainLumaF_true : (c : Color32) → gainLumaF c true ≡ srgbLuminanceF c
+gainLumaF_true c =
+  cond_ind (λ z. z ≡ srgbLuminanceF c) true
+    (srgbLuminanceF c) (forget_nan_bits (maxChannelF c.r c.g c.b))
+    (λ _. refl) (λ h. absurd (h tt))
+
+pub gainLumaF_false :
+    (c : Color32) → gainLumaF c false ≡ forget_nan_bits (maxChannelF c.r c.g c.b)
+gainLumaF_false c =
+  cond_ind (λ z. z ≡ forget_nan_bits (maxChannelF c.r c.g c.b)) false
+    (srgbLuminanceF c) (forget_nan_bits (maxChannelF c.r c.g c.b))
+    (λ h. absurd h) (λ _. refl)
+
+pub lumaValueF_max_real : (c : Color32) →
+    VIsFinite c.r → VIsFinite c.g → VIsFinite c.b →
+    real (gainLumaF c false) ≡ max (real c.r) (max (real c.g) (real c.b))
+lumaValueF_max_real c crf cgf cbf =
+  let mc : Float = maxChannelF c.r c.g c.b in
+  let gb : Float = greatest c.g c.b in
+  let gbf : VIsFinite gb = greatest_finite c.g c.b cgf cbf in
+  let mcf : VIsFinite mc = greatest_finite c.r gb crf gbf in
+  let h1 : gainLumaF c false ≡ mc =
+      gainLumaF_false c ∙ finite_canonicalize mc mcf in
+  let h2 : real mc ≡ max (real c.r) (max (real c.g) (real c.b)) =
+      maxChannelF_real c.r c.g c.b crf cgf cbf in
+  ap real h1 ∙ h2
+
+pub lumaValueF_luminance_error : (c : Color32) →
+    VIsFinite c.r → VIsFinite c.g → VIsFinite c.b →
+    qabs (val c.r) ≤ℚ ℚ𝟙 → qabs (val c.g) ≤ℚ ℚ𝟙 → qabs (val c.b) ≤ℚ ℚ𝟙 →
+    abs (real (gainLumaF c true) -ℝ srgbLuminance (realColor c))
+      ≤ℝ rat (nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ nat 3 *ℚ bit 26)
+lumaValueF_luminance_error c crf cgf cbf hx hy hz =
+  let hspec = srgbLuminance_spec c crf cgf cbf hx hy hz in
+  let heq : real (gainLumaF c true) ≡ real (srgbLuminanceF c) =
+      ap real (gainLumaF_true c) in
+  subst (λ z. abs (z -ℝ srgbLuminance (realColor c))
+            ≤ℝ rat (nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ nat 3 *ℚ bit 26))
+    heq hspec
+
+pub luma_value_real_bound : (c : Color32) (useLuma : Bool) →
+    VIsFinite c.r → VIsFinite c.g → VIsFinite c.b →
+    qabs (val c.r) ≤ℚ ℚ𝟙 → qabs (val c.g) ≤ℚ ℚ𝟙 → qabs (val c.b) ≤ℚ ℚ𝟙 →
+    (useLuma ≡ true →
+      abs (real (gainLumaF c useLuma) -ℝ srgbLuminance (realColor c))
+        ≤ℝ rat (nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ nat 3 *ℚ bit 26))
+  × (useLuma ≡ false →
+      abs (real (gainLumaF c useLuma)
+          -ℝ max (real c.r) (max (real c.g) (real c.b))) ≤ℝ ℝ𝟘)
+luma_value_real_bound c useLuma crf cgf cbf hx hy hz =
+  let hlum = lumaValueF_luminance_error c crf cgf cbf hx hy hz in
+  let hmax = lumaValueF_max_real c crf cgf cbf in
+  ( λ p.
+      let heq : real (gainLumaF c useLuma) ≡ real (gainLumaF c true) =
+          ap (λ b. real (gainLumaF c b)) p in
+      subst (λ z. abs (z -ℝ srgbLuminance (realColor c))
+                ≤ℝ rat (nat 12 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ nat 3 *ℚ bit 26))
+        (sym heq) hlum,
+    λ p.
+      let heq0 : real (gainLumaF c useLuma) ≡ real (gainLumaF c false) =
+          ap (λ b. real (gainLumaF c b)) p in
+      let heq : real (gainLumaF c useLuma)
+          ≡ max (real c.r) (max (real c.g) (real c.b)) =
+          heq0 ∙ hmax in
+      let m : ℝ = max (real c.r) (max (real c.g) (real c.b)) in
+      let hz : abs (m -ℝ m) ≡ ℝ𝟘 = abs_real_sub_self m in
+      let h0 : abs (real (gainLumaF c useLuma) -ℝ m) ≡ ℝ𝟘 =
+          subst (λ z. abs (z -ℝ m) ≡ ℝ𝟘) (sym heq) hz in
+      Lin.≤_of_≡ ℝ_algebra _ _ h0 )
+
+-- ---- Rational inverse in the reals -----------------------------------------
+
+pub rat_qinv_eq_inv : (q : ℚ) → (nz : ¬ (q ≡ ℚ𝟘)) →
+    rat {R = ℝ} (qinv q) ≡ inv (rat {R = ℝ} q) (rat_apart ℝ q ℚ𝟘 nz)
+rat_qinv_eq_inv q nz =
+  let k : rat {R = ℝ} q # ℝ𝟘 = rat_apart ℝ q ℚ𝟘 nz in
+  let hq : qinv q *ℚ q ≡ ℚ𝟙 = qinv_mul q nz in
+  let hq2 : q *ℚ qinv q ≡ ℚ𝟙 = mul_comm q (qinv q) ∙ hq in
+  let hrat : rat {R = ℝ} q * rat {R = ℝ} (qinv q) ≡ ℝ𝟙 =
+      sym (rat-mul q (qinv q)) ∙ ap (λ z. rat {R = ℝ} z) hq2 in
+  sym (inv_unique (rat {R = ℝ} q) (rat {R = ℝ} (qinv q)) k hrat)
+
+pub rinv_eq_inv : (x : ℝ) → (nz : ¬ (x ≡ ℝ𝟘)) → (h : x # ℝ𝟘) →
+    rinv x ≡ inv x h
+unfolding rinv rinv_by
+rinv_eq_inv x nz h =
+  elim (trichotomy x ℝ𝟘) as (λ w. rinv_by x w ≡ inv x h) [
+    | inl neg ↦ inv_irrelevant x (inl neg) h
+    | inr (inl same) ↦ absurd (nz same)
+    | inr (inr positive) ↦ inv_irrelevant x (inr positive) h
+  ]
+
+pub rdiv_eq_mul_inv : (x y : ℝ) → (nzy : ¬ (y ≡ ℝ𝟘)) → (h : y # ℝ𝟘) →
+    rdiv x y ≡ x * inv y h
+unfolding rdiv
+rdiv_eq_mul_inv x y nzy h =
+  ap (λ z. x * z) (rinv_eq_inv y nzy h)
+
+pub val_kOneF : val kOneF ≡ ℚ𝟙
+unfolding val computes
+val_kOneF = refl
+
+pub fl_q_error : (r : Float) (q : ℚ) → HasVal r (fl binary32 q) →
+    qabs (val r -ℚ q) ≤ℚ bit 24 *ℚ qabs q +ℚ bit 150
+fl_q_error r q H =
+  subst (λ z. qabs (z -ℚ q) ≤ℚ bit 24 *ℚ qabs q +ℚ bit 150)
+    (sym H.1) (fl_any_abs q)
+
+-- ---- Reinhard bound expression ---------------------------------------------
+
+abbrev reinhardUQ : ℚ
+reinhardUQ = bit 24
+
+abbrev reinhardEQ : ℚ
+reinhardEQ = bit 150
+
+-- Rational reading of the spec `reinhardMap` expression in terms of val y, val h.
+abbrev reinhardSpecQ : (y h : Float) → ℚ
+reinhardSpecQ y h =
+  let Y : ℚ = val y in
+  let H : ℚ = val h in
+  let H2 : ℚ = H *ℚ H in
+  let D0 : ℚ = ℚ𝟙 +ℚ Y in
+  ((ℚ𝟙 +ℚ (Y / H2)) / D0) *ℚ Y
+
+-- Explicit rounding-error bound for the four binary32 stages of reinhardMapF.
+abbrev reinhardBoundQ : (y h : Float) → ℚ
+reinhardBoundQ y h =
+  let Y : ℚ = val y in
+  let H : ℚ = val h in
+  let H2 : ℚ = H *ℚ H in
+  let hh : Float = reinhardHhF h in
+  let HHa : ℚ = val hh in
+  let q1 : ℚ = Y / HHa in
+  let div1 : Float = div binary32 y hh in
+  let V : ℚ = val div1 in
+  let qF : ℚ = ℚ𝟙 +ℚ V in
+  let F : ℚ = val (reinhardFirstF y h) in
+  let qD : ℚ = ℚ𝟙 +ℚ Y in
+  let D : ℚ = val (reinhardDenF y) in
+  let qO : ℚ = F / D in
+  let O : ℚ = val (reinhardOut2F y h) in
+  let qR : ℚ = O *ℚ Y in
+  let u : ℚ = reinhardUQ in
+  let e : ℚ = reinhardEQ in
+  let errR : ℚ = u *ℚ qabs qR +ℚ e in
+  let errO : ℚ = u *ℚ qabs qO +ℚ e in
+  let err1 : ℚ = u *ℚ qabs q1 +ℚ e in
+  let errF : ℚ = u *ℚ qabs qF +ℚ e in
+  let A0 : ℚ = ℚ𝟙 +ℚ (Y / H2) in
+  let deltaA : ℚ = errF +ℚ err1 +ℚ ((nat 2 *ℚ (bit 24 *ℚ qabs Y)) / H2) in
+  let deltaQ : ℚ = (nat 2 *ℚ (deltaA +ℚ u *ℚ qabs A0)) / qD in
+  errR +ℚ qabs Y *ℚ (errO +ℚ deltaQ)
+
+pub qOne_nn : ℚ𝟘 ≤ℚ ℚ𝟙
+qOne_nn = qle_of_lt ℚ𝟘 ℚ𝟙 (//_pos 1 1 omega omega)
+
+pub qOne_pos : ℚ𝟘 <ℚ ℚ𝟙
+qOne_pos = //_pos 1 1 omega omega
+
+pub sq_ge_one : (H : ℚ) → ℚ𝟙 ≤ℚ H → ℚ𝟙 ≤ℚ H *ℚ H
+sq_ge_one H h =
+  let Hnn : ℚ𝟘 ≤ℚ H =
+      QL.≤_trans ℚ𝟘 ℚ𝟙 H qOne_nn h in
+  let p : ℚ𝟙 *ℚ ℚ𝟙 ≤ℚ H *ℚ H =
+      mul_mono₂ ℚ_algebra ℚ𝟙 H ℚ𝟙 H qOne_nn qOne_nn h h in
+  subst (λ z. z ≤ℚ H *ℚ H) (QL.mul-one ℚ𝟙) p
+
+pub sq_pos : (H : ℚ) → ℚ𝟙 ≤ℚ H → ℚ𝟘 <ℚ H *ℚ H
+sq_pos H h = lin (qOne_pos & sq_ge_one H h) (reify atom) unfold follows in tt
+
+pub sq_nz : (H : ℚ) → ℚ𝟙 ≤ℚ H → ¬ (H *ℚ H ≡ ℚ𝟘)
+sq_nz H h = qnotzero_of_pos (H *ℚ H) (sq_pos H h)
+
+pub qD_ge_one : (Y : ℚ) → ℚ𝟘 ≤ℚ Y → ℚ𝟙 ≤ℚ ℚ𝟙 +ℚ Y
+qD_ge_one Y h = lin h (reify atom) unfold follows in tt
+
+pub qabs_zero : qabs ℚ𝟘 ≡ ℚ𝟘
+qabs_zero = abs_of_nonneg ℚ_algebra ℚ𝟘 (Lin.≤_of_≡ ℚ_algebra ℚ𝟘 ℚ𝟘 refl)
+
+pub qabs_self_diff : (x : ℚ) → qabs (x -ℚ x) ≡ ℚ𝟘
+qabs_self_diff x =
+  ap qabs (ringℚ (reify atom) unfold alike in tt) ∙ qabs_zero
+
+pub qabs_self_diff_le0 : (x : ℚ) → qabs (x -ℚ x) ≤ℚ ℚ𝟘
+qabs_self_diff_le0 x =
+  Lin.≤_of_≡ ℚ_algebra (qabs (x -ℚ x)) ℚ𝟘 (qabs_self_diff x)
+
+pub hasval_fl_cong : (r : Float) (q q' : ℚ) → q ≡ q' →
+    HasVal r (fl binary32 q) → HasVal r (fl binary32 q')
+hasval_fl_cong r q q' e H =
+  subst (λ z. HasVal r (fl binary32 z)) e H
+
+pub finite_kOneF : VIsFinite kOneF
+finite_kOneF = tt
+
+-- ---- Reinhard: rational-level rounding-error composition -------------------
+
+pub reinhard_q_bound :
+    (y h : Float) →
+    VIsFinite y → VIsFinite h →
+    ℚ𝟘 ≤ℚ val y → ℚ𝟙 ≤ℚ val h →
+    VIsFinite (reinhardHhF h) →
+    VIsFinite (div binary32 y (reinhardHhF h)) →
+    VIsFinite (reinhardFirstF y h) →
+    VIsFinite (reinhardDenF y) →
+    VIsFinite (reinhardOut2F y h) →
+    VIsFinite (reinhardMapF y h) →
+    qabs (val (reinhardMapF y h) -ℚ reinhardSpecQ y h) ≤ℚ reinhardBoundQ y h
+reinhard_q_bound y h yfin hfin hy hhge hhfin div1fin firstfin denfin out2fin resfin =
+  let Y : ℚ = val y in
+  let H : ℚ = val h in
+  let H2 : ℚ = H *ℚ H in
+  let hh : Float = reinhardHhF h in
+  let HHa : ℚ = val hh in
+  let div1 : Float = div binary32 y hh in
+  let V : ℚ = val div1 in
+  let first : Float = reinhardFirstF y h in
+  let F : ℚ = val first in
+  let den : Float = reinhardDenF y in
+  let D : ℚ = val den in
+  let qD : ℚ = ℚ𝟙 +ℚ Y in
+  let out2 : Float = reinhardOut2F y h in
+  let O : ℚ = val out2 in
+  let res : Float = reinhardMapF y h in
+  let R : ℚ = val res in
+  let q1 : ℚ = Y / HHa in
+  let qF : ℚ = ℚ𝟙 +ℚ V in
+  let qO : ℚ = F / D in
+  let qR : ℚ = O *ℚ Y in
+  let A0 : ℚ = ℚ𝟙 +ℚ (Y / H2) in
+  let u : ℚ = bit 24 in
+  let e : ℚ = bit 150 in
+  let errR : ℚ = u *ℚ qabs qR +ℚ e in
+  let errO : ℚ = u *ℚ qabs qO +ℚ e in
+  let err1 : ℚ = u *ℚ qabs q1 +ℚ e in
+  let errF : ℚ = u *ℚ qabs qF +ℚ e in
+  let termI : ℚ = (nat 2 *ℚ (bit 24 *ℚ qabs Y)) / H2 in
+  let deltaA : ℚ = errF +ℚ err1 +ℚ termI in
+  let deltaQ : ℚ = (nat 2 *ℚ (deltaA +ℚ u *ℚ qabs A0)) / qD in
+  let B : ℚ = errR +ℚ qabs Y *ℚ (errO +ℚ deltaQ) in
+  -- hh rounding and denominator facts
+  let hH2_ge : ℚ𝟙 ≤ℚ H2 = sq_ge_one H hhge in
+  let hH2_pos : ℚ𝟘 <ℚ H2 = sq_pos H hhge in
+  let hH2_nn : ℚ𝟘 ≤ℚ H2 = qle_of_lt ℚ𝟘 H2 hH2_pos in
+  let hH2_abs : qabs H2 ≡ H2 = abs_of_nonneg ℚ_algebra H2 hH2_nn in
+  let hH2_oneabs : ℚ𝟙 ≤ℚ qabs H2 =
+      subst (λ z. ℚ𝟙 ≤ℚ z) (sym hH2_abs) hH2_ge in
+  let hH2_norm : least_normal binary32 ≤ℚ qabs H2 =
+      least_normal_le_one H2 hH2_oneabs in
+  let Hhh : HasVal hh (fl binary32 H2) =
+      mul_gives binary32 h h hfin hfin (inr hhfin) in
+  let hflHH : qabs (fl binary32 H2 -ℚ H2) ≤ℚ bit 24 *ℚ qabs H2 =
+      fl_normal_abs H2 hH2_norm in
+  let hflHH2 : qabs (fl binary32 H2 -ℚ H2) ≤ℚ bit 24 *ℚ H2 =
+      subst (λ z. qabs (fl binary32 H2 -ℚ H2) ≤ℚ bit 24 *ℚ z)
+        hH2_abs hflHH in
+  let hdenhh : qabs (HHa -ℚ H2) ≤ℚ bit 24 *ℚ H2 =
+      subst (λ z. qabs (z -ℚ H2) ≤ℚ bit 24 *ℚ H2)
+        (sym Hhh.1) hflHH2 in
+  let hhc = den_conditions H2 hh hH2_pos hH2_ge hdenhh in
+  let hh_pos : ℚ𝟘 <ℚ HHa = hhc.0 in
+  let hh_ble : H2 ≤ℚ nat 2 *ℚ HHa = hhc.1 in
+  let nzHHa : ¬ (HHa ≡ ℚ𝟘) = qnotzero_of_pos HHa hh_pos in
+  -- den rounding and denominator facts
+  let hqD_ge : ℚ𝟙 ≤ℚ qD = qD_ge_one Y hy in
+  let hqD_pos : ℚ𝟘 <ℚ qD = lin (qOne_pos & hqD_ge) (reify atom) unfold follows in tt in
+  let hqD_nn : ℚ𝟘 ≤ℚ qD = qle_of_lt ℚ𝟘 qD hqD_pos in
+  let hqD_abs : qabs qD ≡ qD = abs_of_nonneg ℚ_algebra qD hqD_nn in
+  let hqD_oneabs : ℚ𝟙 ≤ℚ qabs qD =
+      subst (λ z. ℚ𝟙 ≤ℚ z) (sym hqD_abs) hqD_ge in
+  let hqD_norm : least_normal binary32 ≤ℚ qabs qD =
+      least_normal_le_one qD hqD_oneabs in
+  let Hden0 : HasVal den (fl binary32 (val kOneF +ℚ Y)) =
+      made_gives binary32 den (val kOneF +ℚ Y)
+        (add_made binary32 kOneF y finite_kOneF yfin) (inr denfin) in
+  let hqD_rel : val kOneF +ℚ Y ≡ qD =
+      ap₂ (λ a b. a +ℚ b) val_kOneF refl in
+  let Hden : HasVal den (fl binary32 qD) =
+      hasval_fl_cong den (val kOneF +ℚ Y) qD hqD_rel Hden0 in
+  let hflD : qabs (fl binary32 qD -ℚ qD) ≤ℚ bit 24 *ℚ qabs qD =
+      fl_normal_abs qD hqD_norm in
+  let hflD2 : qabs (fl binary32 qD -ℚ qD) ≤ℚ bit 24 *ℚ qD =
+      subst (λ z. qabs (fl binary32 qD -ℚ qD) ≤ℚ bit 24 *ℚ z)
+        hqD_abs hflD in
+  let hdenD : qabs (D -ℚ qD) ≤ℚ bit 24 *ℚ qD =
+      subst (λ z. qabs (z -ℚ qD) ≤ℚ bit 24 *ℚ qD)
+        (sym Hden.1) hflD2 in
+  let hdc = den_conditions qD den hqD_pos hqD_ge hdenD in
+  let D_pos : ℚ𝟘 <ℚ D = hdc.0 in
+  let D_ble : qD ≤ℚ nat 2 *ℚ D = hdc.1 in
+  let nzD : ¬ (D ≡ ℚ𝟘) = qnotzero_of_pos D D_pos in
+  -- per-stage rounding bounds
+  let Hdiv1 : HasVal div1 (fl binary32 q1) =
+      made_gives binary32 div1 q1
+        (div_made binary32 y hh yfin hhfin nzHHa) (inr div1fin) in
+  let err1_h : qabs (V -ℚ q1) ≤ℚ err1 = fl_q_error div1 q1 Hdiv1 in
+  let Hfirst0 : HasVal first (fl binary32 (val kOneF +ℚ V)) =
+      made_gives binary32 first (val kOneF +ℚ V)
+        (add_made binary32 kOneF div1 finite_kOneF div1fin) (inr firstfin) in
+  let hqF_rel : val kOneF +ℚ V ≡ qF =
+      ap₂ (λ a b. a +ℚ b) val_kOneF refl in
+  let Hfirst : HasVal first (fl binary32 qF) =
+      hasval_fl_cong first (val kOneF +ℚ V) qF hqF_rel Hfirst0 in
+  let errF_h : qabs (F -ℚ qF) ≤ℚ errF = fl_q_error first qF Hfirst in
+  let Hout2 : HasVal out2 (fl binary32 qO) =
+      made_gives binary32 out2 qO
+        (div_made binary32 first den firstfin denfin nzD) (inr out2fin) in
+  let errO_h : qabs (O -ℚ qO) ≤ℚ errO = fl_q_error out2 qO Hout2 in
+  let Hres : HasVal res (fl binary32 qR) =
+      mul_gives binary32 out2 y out2fin yfin (inr resfin) in
+  let errR_h : qabs (R -ℚ qR) ≤ℚ errR = fl_q_error res qR Hres in
+  -- composition
+  let hq1_ideal_raw :
+      qabs (q1 -ℚ (Y / H2))
+        ≤ℚ (nat 2 *ℚ (ℚ𝟘 +ℚ bit 24 *ℚ qabs Y)) / H2 =
+      div_abs_perturb Y H2 Y HHa ℚ𝟘 hH2_pos hh_pos hh_ble
+        (qabs_self_diff_le0 Y) hdenhh in
+  let hterm_eq : (nat 2 *ℚ (ℚ𝟘 +ℚ bit 24 *ℚ qabs Y)) / H2 ≡ termI =
+      ringℚ (reify atom) unfold alike in tt in
+  let hq1_ideal : qabs (q1 -ℚ (Y / H2)) ≤ℚ termI =
+      subst (λ z. qabs (q1 -ℚ (Y / H2)) ≤ℚ z) hterm_eq hq1_ideal_raw in
+  let hVideal : qabs (V -ℚ (Y / H2)) ≤ℚ err1 +ℚ termI =
+      let tri : qabs (V -ℚ (Y / H2)) ≤ℚ qabs (V -ℚ q1) +ℚ qabs (q1 -ℚ (Y / H2)) =
+          abs_tri3 V q1 (Y / H2) in
+      let sum : qabs (V -ℚ q1) +ℚ qabs (q1 -ℚ (Y / H2)) ≤ℚ err1 +ℚ termI =
+          add-le-add ℚ_algebra
+            (qabs (V -ℚ q1)) err1
+            (qabs (q1 -ℚ (Y / H2))) termI
+            err1_h hq1_ideal in
+      QL.≤_trans _ _ _ tri sum in
+  let hqFA : qF -ℚ A0 ≡ V -ℚ (Y / H2) =
+      ringℚ (reify atom) unfold alike in tt in
+  let hqF_A0 : qabs (qF -ℚ A0) ≤ℚ err1 +ℚ termI =
+      subst (λ z. z ≤ℚ err1 +ℚ termI) (sym (ap qabs hqFA)) hVideal in
+  let hF_A0_raw : qabs (F -ℚ A0) ≤ℚ errF +ℚ (err1 +ℚ termI) =
+      let tri : qabs (F -ℚ A0) ≤ℚ qabs (F -ℚ qF) +ℚ qabs (qF -ℚ A0) = abs_tri3 F qF A0 in
+      let sum : qabs (F -ℚ qF) +ℚ qabs (qF -ℚ A0)
+          ≤ℚ errF +ℚ (err1 +ℚ termI) =
+          add-le-add ℚ_algebra
+            (qabs (F -ℚ qF)) errF
+            (qabs (qF -ℚ A0)) (err1 +ℚ termI)
+            errF_h hqF_A0 in
+      QL.≤_trans _ _ _ tri sum in
+  let hdeltaA_eq : errF +ℚ (err1 +ℚ termI) ≡ deltaA =
+      ringℚ (reify atom) unfold alike in tt in
+  let hF_A0 : qabs (F -ℚ A0) ≤ℚ deltaA =
+      subst (λ z. qabs (F -ℚ A0) ≤ℚ z) hdeltaA_eq hF_A0_raw in
+  let hQ : qabs (qO -ℚ (A0 / qD)) ≤ℚ deltaQ =
+      let raw : qabs ((F / D) -ℚ (A0 / qD))
+          ≤ℚ (nat 2 *ℚ (deltaA +ℚ bit 24 *ℚ qabs A0)) / qD =
+          div_abs_perturb A0 qD F D deltaA hqD_pos D_pos D_ble hF_A0 hdenD in
+      let hua : bit 24 *ℚ qabs A0 ≡ u *ℚ qabs A0 =
+          ap₂ (λ a b. a *ℚ b) refl refl in
+      -- `u` is `bit 24` definitionally; both sides are the same term
+      raw in
+  let hO_ideal_raw : qabs (O -ℚ (A0 / qD)) ≤ℚ errO +ℚ deltaQ =
+      let tri : qabs (O -ℚ (A0 / qD))
+          ≤ℚ qabs (O -ℚ qO) +ℚ qabs (qO -ℚ (A0 / qD)) =
+          abs_tri3 O qO (A0 / qD) in
+      let sum : qabs (O -ℚ qO) +ℚ qabs (qO -ℚ (A0 / qD))
+          ≤ℚ errO +ℚ deltaQ =
+          add-le-add ℚ_algebra
+            (qabs (O -ℚ qO)) errO
+            (qabs (qO -ℚ (A0 / qD))) deltaQ
+            errO_h hQ in
+      QL.≤_trans _ _ _ tri sum in
+  let hqR_X : qabs (qR -ℚ ((A0 / qD) *ℚ Y)) ≤ℚ qabs Y *ℚ (errO +ℚ deltaQ) =
+      let hprod : qR -ℚ ((A0 / qD) *ℚ Y) ≡ (O -ℚ (A0 / qD)) *ℚ Y =
+          ringℚ (reify atom) unfold alike in tt in
+      let habs : qabs (qR -ℚ ((A0 / qD) *ℚ Y))
+          ≡ qabs (O -ℚ (A0 / qD)) *ℚ qabs Y =
+          ap qabs hprod ∙ abs-mul ℚ_algebra (O -ℚ (A0 / qD)) Y in
+      let hbound0 : qabs (O -ℚ (A0 / qD)) *ℚ qabs Y
+          ≤ℚ (errO +ℚ deltaQ) *ℚ qabs Y =
+          mul_mono ℚ_algebra
+            (qabs (O -ℚ (A0 / qD))) (errO +ℚ deltaQ)
+            (qabs Y) (abs_nonneg ℚ_algebra Y) hO_ideal_raw in
+      let hbound1 : (errO +ℚ deltaQ) *ℚ qabs Y
+          ≤ℚ qabs Y *ℚ (errO +ℚ deltaQ) =
+          Lin.≤_of_≡ ℚ_algebra _ _ (mul_comm (errO +ℚ deltaQ) (qabs Y)) in
+      let hb : qabs (O -ℚ (A0 / qD)) *ℚ qabs Y
+          ≤ℚ qabs Y *ℚ (errO +ℚ deltaQ) =
+          QL.≤_trans _ _ _ hbound0 hbound1 in
+      let hb' : qabs (qR -ℚ ((A0 / qD) *ℚ Y))
+          ≤ℚ qabs Y *ℚ (errO +ℚ deltaQ) =
+          subst (λ z. z ≤ℚ qabs Y *ℚ (errO +ℚ deltaQ)) (sym habs) hb in
+      hb' in
+  -- final triangle
+  let hfinal_raw : qabs (R -ℚ ((A0 / qD) *ℚ Y))
+      ≤ℚ errR +ℚ qabs Y *ℚ (errO +ℚ deltaQ) =
+      let tri : qabs (R -ℚ ((A0 / qD) *ℚ Y))
+          ≤ℚ qabs (R -ℚ qR) +ℚ qabs (qR -ℚ ((A0 / qD) *ℚ Y)) =
+          abs_tri3 R qR ((A0 / qD) *ℚ Y) in
+      let sum : qabs (R -ℚ qR) +ℚ qabs (qR -ℚ ((A0 / qD) *ℚ Y))
+          ≤ℚ errR +ℚ qabs Y *ℚ (errO +ℚ deltaQ) =
+          add-le-add ℚ_algebra
+            (qabs (R -ℚ qR)) errR
+            (qabs (qR -ℚ ((A0 / qD) *ℚ Y))) (qabs Y *ℚ (errO +ℚ deltaQ))
+            errR_h hqR_X in
+      QL.≤_trans _ _ _ tri sum in
+  let hB_eq : errR +ℚ qabs Y *ℚ (errO +ℚ deltaQ) ≡ B =
+      ringℚ (reify atom) unfold alike in tt in
+  subst (λ z. qabs (R -ℚ ((A0 / qD) *ℚ Y)) ≤ℚ z) hB_eq hfinal_raw
+
+-- ---- Rational reading of reinhardMap agrees with specs/ToneMap.antt --------
+
+pub apart_not_zero : (x : ℝ) → (x # ℝ𝟘) → ¬ (x ≡ ℝ𝟘)
+unfolding ◌<ℝ◌ ℝ_field
+apart_not_zero x h same = #_irrefl x (subst (λ z. x # z) (sym same) h)
+
+pub rat_div_rat : (x B : ℚ) → (nzB : ¬ (B ≡ ℚ𝟘)) →
+    rat {R = ℝ} (x / B) ≡
+      rat {R = ℝ} x * inv (rat {R = ℝ} B) (rat_apart ℝ B ℚ𝟘 nzB)
+rat_div_rat x B nzB =
+  let h1 : rat {R = ℝ} (x / B) ≡ rat {R = ℝ} x * rat {R = ℝ} (qinv B) =
+      rat-mul x (qinv B) in
+  let h2 : rat {R = ℝ} x * rat {R = ℝ} (qinv B)
+      ≡ rat {R = ℝ} x * inv (rat {R = ℝ} B) (rat_apart ℝ B ℚ𝟘 nzB) =
+      ap (λ z. rat {R = ℝ} x * z) (rat_qinv_eq_inv B nzB) in
+  h1 ∙ h2
+
+pub reinhard_spec_rat_eq :
+    (y h : Float) →
+    VIsFinite y → VIsFinite h →
+    ℚ𝟘 ≤ℚ val y → ℚ𝟙 ≤ℚ val h →
+    rat {R = ℝ} (reinhardSpecQ y h) ≡ reinhardMap (real y) (real h)
+reinhard_spec_rat_eq y h yfin hfin hy hhge =
+  let Yq : ℚ = val y in
+  let Hq : ℚ = val h in
+  let H2q : ℚ = Hq *ℚ Hq in
+  let D0q : ℚ = ℚ𝟙 +ℚ Yq in
+  let Nq : ℚ = ℚ𝟙 +ℚ (Yq / H2q) in
+  let Yr : ℝ = real y in
+  let Hr : ℝ = real h in
+  let Hr2 : ℝ = Hr * Hr in
+  let hr2_eq : Hr2 ≡ rat {R = ℝ} H2q = sym (rat-mul Hq Hq) in
+  let hH2_ge : ℚ𝟙 ≤ℚ H2q = sq_ge_one Hq hhge in
+  let hH2_pos : ℚ𝟘 <ℚ H2q = sq_pos Hq hhge in
+  let nzH2q : ¬ (H2q ≡ ℚ𝟘) = qnotzero_of_pos H2q hH2_pos in
+  let kH2 : rat {R = ℝ} H2q # ℝ𝟘 = rat_apart ℝ H2q ℚ𝟘 nzH2q in
+  let nzH2r : ¬ (rat {R = ℝ} H2q ≡ ℝ𝟘) = apart_not_zero (rat {R = ℝ} H2q) kH2 in
+  let hqD_ge : ℚ𝟙 ≤ℚ D0q = qD_ge_one Yq hy in
+  let hD_pos : ℚ𝟘 <ℚ D0q = lin (qOne_pos & hqD_ge) (reify atom) unfold follows in tt in
+  let nzD0q : ¬ (D0q ≡ ℚ𝟘) = qnotzero_of_pos D0q hD_pos in
+  let kD0 : rat {R = ℝ} D0q # ℝ𝟘 = rat_apart ℝ D0q ℚ𝟘 nzD0q in
+  let nzD0r : ¬ (rat {R = ℝ} D0q ≡ ℝ𝟘) = apart_not_zero (rat {R = ℝ} D0q) kD0 in
+  -- inner rdiv: y / (h*h)
+  let inner1 : rdiv Yr Hr2 ≡ rdiv Yr (rat {R = ℝ} H2q) =
+      ap (λ z. rdiv Yr z) hr2_eq in
+  let inner2 : rdiv Yr (rat {R = ℝ} H2q)
+      ≡ Yr * inv (rat {R = ℝ} H2q) kH2 =
+      rdiv_eq_mul_inv Yr (rat {R = ℝ} H2q) nzH2r kH2 in
+  let inner3 : Yr * inv (rat {R = ℝ} H2q) kH2
+      ≡ Yr * rat {R = ℝ} (qinv H2q) =
+      ap (λ z. Yr * z) (sym (rat_qinv_eq_inv H2q nzH2q)) in
+  let inner4 : Yr * rat {R = ℝ} (qinv H2q)
+      ≡ rat {R = ℝ} (Yq *ℚ qinv H2q) =
+      sym (rat-mul Yq (qinv H2q)) in
+  let inner_eq : rdiv Yr Hr2 ≡ rat {R = ℝ} (Yq / H2q) =
+      inner1 ∙ inner2 ∙ inner3 ∙ inner4 in
+  -- numerator 1 + y/(h*h)
+  let num_eq : (ℝ𝟙 + rdiv Yr Hr2) ≡ rat {R = ℝ} Nq =
+      ap (λ z. ℝ𝟙 + z) inner_eq
+      ∙ sym (rat-add ℚ𝟙 (Yq / H2q)) in
+  --- denominator 1 + y
+  let den_eq : (ℝ𝟙 + Yr) ≡ rat {R = ℝ} D0q =
+      ap (λ z. ℝ𝟙 + z) refl
+      ∙ sym (rat-add ℚ𝟙 Yq) in
+  let kDreal : (ℝ𝟙 + Yr) # ℝ𝟘 =
+      subst (λ z. z # ℝ𝟘) (sym den_eq) kD0 in
+  let nzDreal : ¬ ((ℝ𝟙 + Yr) ≡ ℝ𝟘) =
+      apart_not_zero (ℝ𝟙 + Yr) kDreal in
+  -- outer quotient
+  let q1 : rdiv (ℝ𝟙 + rdiv Yr Hr2) (ℝ𝟙 + Yr)
+      ≡ rdiv (rat {R = ℝ} Nq) (rat {R = ℝ} D0q) =
+      ap₂ (λ a b. rdiv a b) num_eq den_eq in
+  let q2 : rdiv (rat {R = ℝ} Nq) (rat {R = ℝ} D0q)
+      ≡ rat {R = ℝ} Nq * inv (rat {R = ℝ} D0q) kD0 =
+      rdiv_eq_mul_inv (rat {R = ℝ} Nq) (rat {R = ℝ} D0q) nzD0r kD0 in
+  let q3 : rat {R = ℝ} Nq * inv (rat {R = ℝ} D0q) kD0
+      ≡ rat {R = ℝ} Nq * rat {R = ℝ} (qinv D0q) =
+      ap (λ z. rat {R = ℝ} Nq * z) (sym (rat_qinv_eq_inv D0q nzD0q)) in
+  let q4 : rat {R = ℝ} Nq * rat {R = ℝ} (qinv D0q)
+      ≡ rat {R = ℝ} (Nq *ℚ qinv D0q) =
+      sym (rat-mul Nq (qinv D0q)) in
+  let outer_quot_eq : rdiv (ℝ𝟙 + rdiv Yr Hr2) (ℝ𝟙 + Yr)
+      ≡ rat {R = ℝ} (Nq *ℚ qinv D0q) =
+      q1 ∙ q2 ∙ q3 ∙ q4 in
+  -- final multiply by y
+  let outer1 : (rdiv (ℝ𝟙 + rdiv Yr Hr2) (ℝ𝟙 + Yr)) * Yr
+      ≡ rat {R = ℝ} (Nq *ℚ qinv D0q) * Yr =
+      ap (λ z. z * Yr) outer_quot_eq in
+  let outer2 : rat {R = ℝ} (Nq *ℚ qinv D0q) * Yr
+      ≡ rat {R = ℝ} ((Nq *ℚ qinv D0q) *ℚ Yq) =
+      sym (rat-mul (Nq *ℚ qinv D0q) Yq) in
+  sym (outer1 ∙ outer2)
+
+-- ---- reinhard_map: real-level bound against specs/ToneMap.antt ------------
+
+pub reinhard_map_real_bound :
+    (y h : Float) →
+    VIsFinite y → VIsFinite h →
+    ℚ𝟘 ≤ℚ val y → ℚ𝟙 ≤ℚ val h →
+    VIsFinite (reinhardHhF h) →
+    VIsFinite (div binary32 y (reinhardHhF h)) →
+    VIsFinite (reinhardFirstF y h) →
+    VIsFinite (reinhardDenF y) →
+    VIsFinite (reinhardOut2F y h) →
+    VIsFinite (reinhardMapF y h) →
+    abs (real (reinhardMapF y h) -ℝ reinhardMap (real y) (real h))
+      ≤ℝ rat (reinhardBoundQ y h)
+reinhard_map_real_bound y h yfin hfin hy hhge hhfin div1fin firstfin denfin out2fin resfin =
+  let hq = reinhard_q_bound y h yfin hfin hy hhge
+      hhfin div1fin firstfin denfin out2fin resfin in
+  let hreal : abs (rat {R = ℝ} (val (reinhardMapF y h))
+                    -ℝ rat {R = ℝ} (reinhardSpecQ y h))
+      ≤ℝ rat {R = ℝ} (reinhardBoundQ y h) =
+      rat_abs_le_real (val (reinhardMapF y h)) (reinhardSpecQ y h)
+        (reinhardBoundQ y h) hq in
+  let heq : rat {R = ℝ} (reinhardSpecQ y h)
+      ≡ reinhardMap (real y) (real h) =
+      reinhard_spec_rat_eq y h yfin hfin hy hhge in
+  subst (λ z. abs (real (reinhardMapF y h) -ℝ z)
+            ≤ℝ rat {R = ℝ} (reinhardBoundQ y h))
+    heq hreal
