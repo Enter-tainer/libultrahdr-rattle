@@ -1,0 +1,288 @@
+//! JPEGR image range extraction from MPF entries (primary + secondary).
+
+ghost { from Rattle.uhdr.specs.MpfParse use mpfSigOk, beMarker, leMarker, versionValueOk, rd16End, rd32End };
+ghost { from Rattle.uhdr.specs.Extract use finalRangesOk, scanRangesOk, jpegrRanges };
+
+use crate::misc::{byte_at, rd16_be, rd16_le, rd32_be, rd32_le};
+
+/// Primary and secondary image byte ranges (absolute offsets into the image
+/// byte slice).
+#[derive(Clone, Copy)]
+pub struct ImageRanges {
+    pub primary_begin: usize,
+    pub primary_size: usize,
+    pub secondary_begin: usize,
+    pub secondary_size: usize,
+}
+
+/// Endian-aware u16 at byte offset p.
+#[total]
+fn x_rd16(bytes: &[u8], p: usize, be: bool) -> u16
+    requires { p + 2 ≤ length bytes.now }
+    ensures { result ≡ rd16End be bytes.now p }
+{
+    if be { rd16_be(bytes, p) } else { rd16_le(bytes, p) }
+}
+
+/// Endian-aware u32 at byte offset p.
+#[total]
+fn x_rd32(bytes: &[u8], p: usize, be: bool) -> u32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rd32End be bytes.now p }
+{
+    if be { rd32_be(bytes, p) } else { rd32_le(bytes, p) }
+}
+
+/// `"MPF\0"` at offset `sig`.
+#[total]
+fn x_sig_ok(bytes: &[u8], sig: usize) -> bool
+    requires { sig + 4 ≤ length bytes.now }
+    ensures { result ≡ mpfSigOk bytes.now sig }
+{
+    byte_at(bytes, sig) == 0x4D
+        && byte_at(bytes, sig + 1) == 0x50
+        && byte_at(bytes, sig + 2) == 0x46
+        && byte_at(bytes, sig + 3) == 0x00
+}
+
+/// TIFF marker `MM\0*`.
+#[total]
+fn x_be_marker(bytes: &[u8], t: usize) -> bool
+    requires { t + 4 ≤ length bytes.now }
+    ensures { result ≡ beMarker bytes.now t }
+{
+    byte_at(bytes, t) == 0x4D
+        && byte_at(bytes, t + 1) == 0x4D
+        && byte_at(bytes, t + 2) == 0x00
+        && byte_at(bytes, t + 3) == 0x2A
+}
+
+/// TIFF marker `II*\0`.
+#[total]
+fn x_le_marker(bytes: &[u8], t: usize) -> bool
+    requires { t + 4 ≤ length bytes.now }
+    ensures { result ≡ leMarker bytes.now t }
+{
+    byte_at(bytes, t) == 0x49
+        && byte_at(bytes, t + 1) == 0x49
+        && byte_at(bytes, t + 2) == 0x2A
+        && byte_at(bytes, t + 3) == 0x00
+}
+
+/// Value bytes of tag 0xB000 are exactly `"0100"`.
+#[total]
+fn x_version_value_ok(bytes: &[u8], tag: usize) -> bool
+    requires { tag + 12 ≤ length bytes.now }
+    ensures { result ≡ versionValueOk bytes.now tag }
+{
+    byte_at(bytes, tag + 8) == 0x30
+        && byte_at(bytes, tag + 9) == 0x31
+        && byte_at(bytes, tag + 10) == 0x30
+        && byte_at(bytes, tag + 11) == 0x30
+}
+
+/// Final checks once the tag table is exhausted (jpegr.cpp:2125-2152), with
+/// both MP entry ranges returned in `ImageRanges`.
+#[total]
+fn final_ranges(
+    bytes: &[u8],
+    data_sz: usize,
+    mpf_end: usize,
+    tiff: usize,
+    be: bool,
+    seen_v: bool,
+    seen_i: bool,
+    seen_e: bool,
+    image_count: u32,
+    entries_off: u32,
+    entries_size: u32,
+) -> Option<ImageRanges>
+    requires { mpf_end ≤ length bytes.now }
+    ensures {
+        result ≡ finalRangesOk bytes.now data_sz mpf_end tiff be
+                   seen_v seen_i seen_e image_count entries_off entries_size
+    }
+{
+    if !seen_v || !seen_i || !seen_e {
+        return None;
+    }
+    if image_count != 2 {
+        return None;
+    }
+    if entries_size != 32 {
+        return None;
+    }
+    let off = entries_off as usize;
+    if tiff > mpf_end || off > mpf_end - tiff {
+        return None;
+    }
+    let start = tiff + off;
+    if mpf_end - start < 32 {
+        return None;
+    }
+    let pa = x_rd32(bytes, start, be);
+    let ps = x_rd32(bytes, start + 4, be);
+    let po = x_rd32(bytes, start + 8, be);
+    let sa = x_rd32(bytes, start + 16, be);
+    let ss = x_rd32(bytes, start + 20, be);
+    let so = x_rd32(bytes, start + 24, be);
+    if (pa & 0x0fffffff) != 0x030000 {
+        return None;
+    }
+    if (sa & 0x0fffffff) != 0 {
+        return None;
+    }
+    if po != 0 {
+        return None;
+    }
+    let ps_usize = ps as usize;
+    let ss_usize = ss as usize;
+    if ps_usize == 0 || ss_usize == 0 {
+        return None;
+    }
+    let so_usize = so as usize;
+    if tiff > data_sz || so_usize > data_sz - tiff {
+        return None;
+    }
+    let sec_begin = tiff + so_usize;
+    if ps_usize > data_sz || sec_begin > data_sz || ss_usize > data_sz - sec_begin {
+        return None;
+    }
+    if ps_usize > sec_begin {
+        return None;
+    }
+    Some(ImageRanges {
+        primary_begin: 0,
+        primary_size: ps_usize,
+        secondary_begin: sec_begin,
+        secondary_size: ss_usize,
+    })
+}
+
+/// Scan `n` 12-byte tag entries starting at `tag`, inside `[0, mpf_end)`, and
+/// return both image ranges once the table is exhausted (jpegr.cpp:2090-2124).
+/// Returns `None` as soon as an entry is truncated, a known tag repeats, or a
+/// known tag is malformed.
+#[total]
+fn scan_ranges(
+    bytes: &[u8],
+    data_sz: usize,
+    mpf_end: usize,
+    tiff: usize,
+    be: bool,
+    tag: usize,
+    n: usize,
+    seen_v: bool,
+    seen_i: bool,
+    seen_e: bool,
+    image_count: u32,
+    entries_off: u32,
+    entries_size: u32,
+) -> Option<ImageRanges>
+    requires { mpf_end ≤ length bytes.now }
+    ensures {
+        result ≡ scanRangesOk bytes.now data_sz mpf_end tiff be
+                   tag n seen_v seen_i seen_e image_count entries_off entries_size
+    }
+{
+    if n == 0 {
+        return final_ranges(
+            bytes, data_sz, mpf_end, tiff, be,
+            seen_v, seen_i, seen_e, image_count, entries_off, entries_size,
+        );
+    }
+    if mpf_end < tag || mpf_end - tag < 12 {
+        return None;
+    }
+    let id = x_rd16(bytes, tag, be);
+    let ty = x_rd16(bytes, tag + 2, be);
+    let cnt = x_rd32(bytes, tag + 4, be);
+    let val = x_rd32(bytes, tag + 8, be);
+    if id == 0xB000 {
+        if seen_v || ty != 7 || cnt != 4 || !x_version_value_ok(bytes, tag) {
+            return None;
+        }
+        return scan_ranges(
+            bytes, data_sz, mpf_end, tiff, be,
+            tag + 12, n - 1, true, seen_i, seen_e, image_count, entries_off, entries_size,
+        );
+    } else if id == 0xB001 {
+        if seen_i || ty != 4 || cnt != 1 {
+            return None;
+        }
+        return scan_ranges(
+            bytes, data_sz, mpf_end, tiff, be,
+            tag + 12, n - 1, seen_v, true, seen_e, val, entries_off, entries_size,
+        );
+    } else if id == 0xB002 {
+        if seen_e || ty != 7 || cnt < 32 {
+            return None;
+        }
+        return scan_ranges(
+            bytes, data_sz, mpf_end, tiff, be,
+            tag + 12, n - 1, seen_v, seen_i, true, image_count, val, cnt,
+        );
+    }
+    scan_ranges(
+        bytes, data_sz, mpf_end, tiff, be,
+        tag + 12, n - 1, seen_v, seen_i, seen_e, image_count, entries_off, entries_size,
+    )
+}
+
+/// Extract the primary and secondary image byte ranges from the MPF APP2
+/// segment `[mpf_begin, mpf_end)` inside `bytes` (whose first `data_sz` bytes
+/// are image data).  On success returns `ImageRanges` with absolute ranges:
+/// primary at `[0, primary_size)` and secondary at
+/// `[secondary_begin, secondary_begin + secondary_size)` (the MP entry offset
+/// is relative to the TIFF header at `mpf_begin + 8`).  Returns `None` when any
+/// MPF check fails (two images, tag table, entry fields/masks, primary offset
+/// zero, nonzero sizes, ranges within `data_sz`, primary before secondary).
+/// Total and bounds-safe: every read is guarded.
+#[total]
+pub fn jpegr_ranges(
+    bytes: &[u8],
+    data_sz: usize,
+    mpf_begin: usize,
+    mpf_end: usize,
+) -> Option<ImageRanges>
+    ensures { result ≡ jpegrRanges bytes.now data_sz mpf_begin mpf_end }
+{
+    if data_sz > bytes.len() {
+        return None;
+    }
+    if mpf_end > data_sz || mpf_begin > mpf_end {
+        return None;
+    }
+    if mpf_begin > mpf_end || mpf_end - mpf_begin < 8 {
+        return None;
+    }
+    let sig = mpf_begin + 4;
+    if !x_sig_ok(bytes, sig) {
+        return None;
+    }
+    let tiff = sig + 4;
+    if tiff > mpf_end || mpf_end - tiff < 8 {
+        return None;
+    }
+    let be = x_be_marker(bytes, tiff);
+    if !be && !x_le_marker(bytes, tiff) {
+        return None;
+    }
+    let ifd_off = x_rd32(bytes, tiff + 4, be);
+    let ifd_off_usize = ifd_off as usize;
+    if ifd_off_usize > mpf_end - tiff {
+        return None;
+    }
+    let ifd = tiff + ifd_off_usize;
+    if ifd > mpf_end || mpf_end - ifd < 2 {
+        return None;
+    }
+    let tag_count = x_rd16(bytes, ifd, be);
+    if tag_count > 64 {
+        return None;
+    }
+    scan_ranges(
+        bytes, data_sz, mpf_end, tiff, be,
+        ifd + 2, tag_count as usize, false, false, false, 0, 0, 0,
+    )
+}
