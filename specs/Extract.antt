@@ -1,0 +1,121 @@
+-- JPEGR image range extraction from the MPF entries (notes/formats-metadata.md
+-- §5.3, lib/src/jpegr.cpp:2032-2153 plus the MPF entry layout of
+-- lib/src/multipictureformat.cpp:70-82).
+--
+-- `jpegrRanges` runs the same MPF header and tag-table validation as
+-- `mpfAssocDetails`, then reads BOTH MP entries and returns the primary and
+-- secondary image byte ranges in `ImageRanges`:
+--   primaryBegin   = 0 (the MP entry's primary offset must be 0, and the
+--                    primary image starts at the beginning of the file),
+--   primarySize    = primary MP entry image size (nonzero),
+--   secondaryBegin = tiff + secondaryOff (MP entry offset relative to the
+--                    TIFF header at `mpfBegin + 8`),
+--   secondarySize  = secondary MP entry image size (nonzero).
+-- Both ranges must lie inside the first `dataSz` bytes, and the primary range
+-- `[0, primarySize)` must end no later than the secondary range begins
+-- (primary before secondary, no overlap).  It is `none` when any check fails.
+
+from Prim.Native.Nat use ℕ, zero, suc, bit_and, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from native.Bool use eqb, leb
+from native.List use length
+from Rattle.uhdr.types use extract-ImageRanges as ImageRanges
+from Rattle.uhdr.specs.Meta use rd8, rd16, rd32
+from Rattle.uhdr.specs.Mpf use
+    kVersionTag, kNumberOfImagesTag, kMPEntryTag, kNumPictures,
+    kMPEntryAttributeFormatJpeg, kMPEntryAttributeTypePrimary
+from Rattle.uhdr.specs.MpfParse use
+    kMpfFormatAndTypeMask, kMpfEntriesSize,
+    rd16End, rd32End, mpfSigOk, beMarker, leMarker, versionValueOk,
+    versionTagOk, imageTagOk, entryTagOk
+
+-- Final checks once the tag table is exhausted (jpegr.cpp:2125-2152), returning
+-- both MP entries' ranges as an `ImageRanges` record, or none.
+abbrev pub finalRangesOk :
+    (bs : List ℕ) → (dataSz mpfEnd tiff : ℕ) → (be : Bool)
+  → (seenV seenI seenE : Bool)
+  → (imageCount entriesOff entriesSize : ℕ) → Option ImageRanges
+finalRangesOk bs dataSz mpfEnd tiff be seenV seenI seenE imageCount entriesOff entriesSize =
+    cond (seenV && seenI && seenE
+          && eqb imageCount kNumPictures
+          && eqb entriesSize kMpfEntriesSize
+          && leb (tiff + entriesOff) mpfEnd
+          && leb (tiff + entriesOff + entriesSize) mpfEnd)
+      (let pa = rd32End be bs (tiff + entriesOff) in
+       let ps = rd32End be bs (tiff + entriesOff + 4) in
+       let po = rd32End be bs (tiff + entriesOff + 8) in
+       let sa = rd32End be bs (tiff + entriesOff + 16) in
+       let ss = rd32End be bs (tiff + entriesOff + 20) in
+       let so = rd32End be bs (tiff + entriesOff + 24) in
+       cond (eqb (bit_and pa kMpfFormatAndTypeMask) kMPEntryAttributeTypePrimary
+             && eqb (bit_and sa kMpfFormatAndTypeMask) kMPEntryAttributeFormatJpeg
+             && eqb po 0
+             && not (eqb ps 0)
+             && not (eqb ss 0)
+             && leb tiff dataSz
+             && leb (tiff + so) dataSz
+             && leb ps dataSz
+             && leb (tiff + so + ss) dataSz
+             && leb ps (tiff + so))
+         (some (record {
+           primary_begin = 0;
+           primary_size = ps;
+           secondary_begin = tiff + so;
+           secondary_size = ss
+         }))
+         none)
+      none
+
+-- The tag-table scan returning both image ranges (jpegr.cpp:2090-2124): `n`
+-- tag entries remain starting at byte `tag`; each entry must lie inside
+-- `mpfEnd` and must not repeat a tag seen before.  On n = 0 the final checks
+-- run.
+abbrev pub scanRangesOk :
+    (bs : List ℕ) → (dataSz mpfEnd tiff : ℕ) → (be : Bool)
+  → (tag : ℕ) → (n : ℕ) → (seenV seenI seenE : Bool)
+  → (imageCount entriesOff entriesSize : ℕ) → Option ImageRanges
+scanRangesOk bs dataSz mpfEnd tiff be tag zero seenV seenI seenE imageCount entriesOff entriesSize =
+    finalRangesOk bs dataSz mpfEnd tiff be seenV seenI seenE imageCount entriesOff entriesSize
+scanRangesOk bs dataSz mpfEnd tiff be tag (suc rest) seenV seenI seenE imageCount entriesOff entriesSize =
+    cond (not (leb (tag + 12) mpfEnd)) none
+    (cond (eqb (rd16End be bs tag) kVersionTag)
+      (cond (versionTagOk seenV (rd16End be bs (tag + 2)) (rd32End be bs (tag + 4)) bs tag)
+        (scanRangesOk bs dataSz mpfEnd tiff be (tag + 12) rest
+          true seenI seenE imageCount entriesOff entriesSize)
+        none)
+      (cond (eqb (rd16End be bs tag) kNumberOfImagesTag)
+        (cond (imageTagOk seenI (rd16End be bs (tag + 2)) (rd32End be bs (tag + 4)))
+          (scanRangesOk bs dataSz mpfEnd tiff be (tag + 12) rest
+            seenV true seenE (rd32End be bs (tag + 8)) entriesOff entriesSize)
+          none)
+        (cond (eqb (rd16End be bs tag) kMPEntryTag)
+          (cond (entryTagOk seenE (rd16End be bs (tag + 2)) (rd32End be bs (tag + 4)))
+            (scanRangesOk bs dataSz mpfEnd tiff be (tag + 12) rest
+              seenV seenI true imageCount (rd32End be bs (tag + 8)) (rd32End be bs (tag + 4)))
+            none)
+          (scanRangesOk bs dataSz mpfEnd tiff be (tag + 12) rest
+            seenV seenI seenE imageCount entriesOff entriesSize))))
+
+-- The JPEGR image range extractor over the byte list: parses the MPF APP2
+-- segment `[mpfBegin, mpfEnd)` inside `bs` (whose first `dataSz` bytes are
+-- image data) and returns the primary and secondary image ranges, or none.
+abbrev pub jpegrRanges :
+    (bs : List ℕ) → (dataSz mpfBegin mpfEnd : ℕ) → Option ImageRanges
+jpegrRanges bs dataSz mpfBegin mpfEnd =
+    cond (not (leb dataSz (length bs))) none
+    (cond (not (leb mpfEnd dataSz) || not (leb mpfBegin mpfEnd)) none
+    (cond (not (leb (mpfBegin + 8) mpfEnd)) none
+    (cond (not (mpfSigOk bs (mpfBegin + 4))) none
+    (cond (not (leb (mpfBegin + 16) mpfEnd)) none
+    (cond (not (beMarker bs (mpfBegin + 8) || leMarker bs (mpfBegin + 8))) none
+    (cond (not (leb (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12)) mpfEnd)) none
+    (cond (not (leb (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12) + 2) mpfEnd)) none
+    (cond (not (leb (rd16End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12))) 64)) none
+      (scanRangesOk bs dataSz mpfEnd (mpfBegin + 8)
+        (beMarker bs (mpfBegin + 8))
+        (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12) + 2)
+        (rd16End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12)))
+        false false false 0 0 0)))))))))
