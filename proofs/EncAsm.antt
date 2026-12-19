@@ -1,0 +1,299 @@
+-- Proofs and concrete vectors for the full JPEGR container assembly
+-- (specs/EncAsm.antt, src/encasm.rt).
+--
+-- Main obligation: `assemble_jpegr` returns the full both-metadata assembly
+-- relation.  Helpers bridge the code's length arithmetic to
+-- `secondaryImageSize`, which the existing `append_gain_map` proof uses.
+
+from RattleGenerated.Prelude use ThisTarget
+mod EncAsm ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use
+    ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, cond, ◌&&◌
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌, ◌<◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use not
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use append-nil, append_assoc
+from native.List use length, take, drop, length-append, length-drop
+from std.Option use Option, some, none
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from Rattle.uhdr.types use GainMapMetaReal, MetaFrac, ChanFrac, HeadFrac
+from Rattle.uhdr.specs.Meta use encodeBytes, allSame, chanBytes, headBytes, flagsByte
+from Rattle.uhdr.specs.Container use
+    kMarkerApp1, kMarkerApp2, kXmpNamespace, kIsoNamespace, kIccSignature,
+    kXmpNameSpaceLen, kIsoNameSpaceLen, jpegSeg, be16,
+    xmpApp1, isoGainmapApp2, secondaryImageSize
+from Rattle.uhdr.specs.ExifApple use kExifPrefix
+from Rattle.uhdr.specs.Markerext use findMarkerPrefix
+from Rattle.uhdr.specs.Extract use jpegrRanges
+from Rattle.uhdr.types use extract-ImageRanges as ImageRanges
+from Rattle.uhdr.crate.proofs.Vectors use singleEqual
+from Rattle.uhdr.specs.JpegR use appendGainMap
+from Rattle.uhdr.specs.XmpWrite use xmpPrimaryPacket, xmpSecondaryPacketOf
+from Rattle.uhdr.specs.EncAsm use
+    same3, channelsIdentical, payloadOf, exifOf, iccOf,
+    encAsmBoth, AssembleBothOut, encAsmIso, AssembleIsoOut
+from Rattle.uhdr.crate.proofs.XmpSem use bool_cases
+from Rattle.uhdr.crate.needs use encasm-assemble_jpegr-returns-goal
+
+-- ---- Length lemmas ----
+
+be16_len2 : (x : ℕ) → length (be16 x) ≡ 2
+be16_len2 x = refl
+
+jpegSeg_len2 : (marker : ℕ) (payload : List ℕ) →
+    length (jpegSeg marker payload) ≡ 4 + length payload
+jpegSeg_len2 marker payload =
+    simp (jpegSeg, length-append, be16_len2) omega
+
+kXmpNamespace_len29 : length kXmpNamespace ≡ 29
+kXmpNamespace_len29 = refl
+
+kIsoNamespace_len28 : length kIsoNamespace ≡ 28
+kIsoNamespace_len28 = refl
+
+pub xmpApp1_len : (xml : List ℕ) → length (xmpApp1 xml) ≡ 33 + length xml
+xmpApp1_len xml =
+    simp (xmpApp1, jpegSeg_len2, length-append, kXmpNamespace_len29) omega
+
+pub isoGainmapApp2_len : (body : List ℕ) →
+    length (isoGainmapApp2 body) ≡ 32 + length body
+isoGainmapApp2_len body =
+    simp (isoGainmapApp2, jpegSeg_len2, length-append, kIsoNamespace_len28) omega
+
+pub encodeBytes_len_le141 : (m : MetaFrac) → length (encodeBytes m) ≤ 141
+encodeBytes_len_le141 m =
+    elim (bool_cases (allSame m)) [
+      | inl h ↦
+          let shape : encodeBytes m ≡
+              [ 0, 0, 0, 0 ] ++ [ flagsByte m ]
+                ++ (headBytes m.hr ++ chanBytes m.c0) =
+              simp (encodeBytes, append_assoc, h) refl in
+          let hn : length (headBytes m.hr) ≡ 16 = refl in
+          let hc : length (chanBytes m.c0) ≡ 40 = refl in
+          let e : length (encodeBytes m) ≡ 61 =
+              ap length shape ∙ simp (length-append, hn, hc) omega in
+          simp (e) omega
+      | inr h ↦
+          let shape : encodeBytes m ≡
+              [ 0, 0, 0, 0 ] ++ [ flagsByte m ]
+                ++ (headBytes m.hr
+                    ++ (chanBytes m.c0 ++ (chanBytes m.c1 ++ chanBytes m.c2))) =
+              simp (encodeBytes, append_assoc, h) refl in
+          let hn : length (headBytes m.hr) ≡ 16 = refl in
+          let hc0 : length (chanBytes m.c0) ≡ 40 = refl in
+          let hc1 : length (chanBytes m.c1) ≡ 40 = refl in
+          let hc2 : length (chanBytes m.c2) ≡ 40 = refl in
+          let e : length (encodeBytes m) ≡ 141 =
+              ap length shape ∙ simp (length-append, hn, hc0, hc1, hc2) omega in
+          simp (e) omega
+    ]
+
+pub secLenBridge : (g : ℕ) (xmp iso : List ℕ) →
+    (g + length (xmpApp1 xmp)) + length (isoGainmapApp2 iso)
+    ≡ secondaryImageSize g xmp iso true true
+secLenBridge g xmp iso = refl
+
+-- ---- Goal answer for `assemble_jpegr` ----
+
+pub encasm-assemble_jpegr-returns {𝓁} : encasm-assemble_jpegr-returns-goal {𝓁}
+encasm-assemble_jpegr-returns known =
+  let meta = known.args.meta.now in
+  let frac = known.args.frac.now in
+  let primary = known.args.primary.now in
+  let gainmap = known.args.gainmap.now in
+  let (minA, maxA, capMinA, capMaxA, n1, n2, n3, n4, eqPkt) =
+      known.xmp_secondary_packet-xmp_sec.ensures.value in
+  let huse : meta.use_base_cg ≡ true = known.if-not-use_base_cg.is in
+  let hciR : known.channels_identical.result ≡ channelsIdentical meta =
+      known.channels_identical.ensures.value in
+  let hciT : known.channels_identical.result ≡ true =
+      known.if-not-channels_identical.is in
+  let hci : channelsIdentical meta ≡ true = sym hciR ∙ hciT in
+  let hgate : (meta.use_base_cg && channelsIdentical meta) ≡ true =
+      rw (huse, hci) refl in
+  let d0 : known.deref.result.now ≡ known.xmp_secondary_packet-xmp_sec.result =
+      known.deref.ensures.value in
+  let d2 : known.deref-2.result.now ≡ known.encode_layout_a-iso_body.result =
+      known.deref-2.ensures.value in
+  let d3 : known.deref-3.result.now ≡ known.extract_exif-exif.result =
+      known.deref-3.ensures.value in
+  let d4 : known.deref-4.result.now ≡ known.extract_icc-icc.result =
+      known.deref-4.ensures.value in
+  let d5 : known.deref-5.result.now ≡ known.xmp_primary_packet-xmp_prim.result =
+      known.deref-5.ensures.value in
+  let d6 : known.deref-6.result.now ≡ known.xmp_secondary_packet-xmp_sec.result =
+      known.deref-6.ensures.value in
+  let d7 : known.deref-7.result.now ≡ known.encode_layout_a-iso_body.result =
+      known.deref-7.ensures.value in
+  let hExifV : known.extract_exif-exif.result ≡ exifOf primary =
+      known.extract_exif-exif.ensures.value in
+  let hExif : known.deref-3.result.now ≡ exifOf primary = d3 ∙ hExifV in
+  let hIccV : known.extract_icc-icc.result ≡ iccOf primary =
+      known.extract_icc-icc.ensures.value in
+  let hIcc : known.deref-4.result.now ≡ iccOf primary = d4 ∙ hIccV in
+  let hIsoV : known.encode_layout_a-iso_body.result ≡ encodeBytes frac =
+      known.encode_layout_a-iso_body.ensures.value in
+  let hIso : known.deref-7.result.now ≡ encodeBytes frac = d7 ∙ hIsoV in
+  let hIso2 : known.deref-2.result.now ≡ encodeBytes frac = d2 ∙ hIsoV in
+  let hPkt : known.deref-6.result.now ≡
+      xmpSecondaryPacketOf meta minA maxA capMinA capMaxA = d6 ∙ eqPkt in
+  let hDerefPkt : known.deref.result.now ≡
+      xmpSecondaryPacketOf meta minA maxA capMinA capMaxA = d0 ∙ eqPkt in
+  let hXLenR : known.xmp_wrapper_len.result ≡
+      length (xmpApp1 known.deref.result.now) =
+      known.xmp_wrapper_len.ensures.value in
+  let hXLen : known.xmp_wrapper_len.result ≡
+      33 + length (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA) =
+      hXLenR
+      ∙ ap (λ l. length (xmpApp1 l)) hDerefPkt
+      ∙ xmpApp1_len (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA) in
+  let hIsoLenR : known.iso_wrapper_len.result ≡
+      length (isoGainmapApp2 known.deref-2.result.now) =
+      known.iso_wrapper_len.ensures.value in
+  let hIsoLen : known.iso_wrapper_len.result ≡
+      32 + length (encodeBytes frac) =
+      hIsoLenR
+      ∙ ap (λ l. length (isoGainmapApp2 l)) hIso2
+      ∙ isoGainmapApp2_len (encodeBytes frac) in
+  let hLen : known.len.result ≡ length gainmap = known.len.ensures.value in
+  let hSec0 : known.sec_len.result ≡
+      (known.len.result + known.xmp_wrapper_len.result) + known.iso_wrapper_len.result =
+      known.sec_len.is in
+  let hSecNat : known.sec_len.result ≡
+      (length gainmap + (33 + length (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA)))
+        + (32 + length (encodeBytes frac)) =
+      hSec0
+      ∙ ap (λ a. (a + known.xmp_wrapper_len.result) + known.iso_wrapper_len.result) hLen
+      ∙ ap (λ b. (length gainmap + b) + known.iso_wrapper_len.result) hXLen
+      ∙ ap (λ c. (length gainmap + (33 + length (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA))) + c) hIsoLen in
+  let hSecNat' : known.sec_len.result ≡
+      (length gainmap + length (xmpApp1 (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA)))
+        + length (isoGainmapApp2 (encodeBytes frac)) =
+      hSecNat
+      ∙ ap (λ a. (length gainmap + a) + (32 + length (encodeBytes frac)))
+          (sym (xmpApp1_len (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA)))
+      ∙ ap (λ b. (length gainmap + length (xmpApp1 (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA))) + b)
+          (sym (isoGainmapApp2_len (encodeBytes frac))) in
+  let hSecFinal : known.sec_len.result ≡
+      secondaryImageSize (length gainmap)
+        (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA)
+        (encodeBytes frac) true true =
+      hSecNat'
+      ∙ secLenBridge (length gainmap)
+          (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA)
+          (encodeBytes frac) in
+  let hPrimV : known.xmp_primary_packet-xmp_prim.result ≡
+      xmpPrimaryPacket known.sec_len.result =
+      known.xmp_primary_packet-xmp_prim.ensures.value in
+  let hPrimPkt : known.xmp_primary_packet-xmp_prim.result ≡
+      xmpPrimaryPacket (secondaryImageSize (length gainmap)
+        (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA)
+        (encodeBytes frac) true true) =
+      hPrimV ∙ ap xmpPrimaryPacket hSecFinal in
+  let hPrimSlice : known.deref-5.result.now ≡
+      xmpPrimaryPacket (secondaryImageSize (length gainmap)
+        (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA)
+        (encodeBytes frac) true true) =
+      d5 ∙ hPrimPkt in
+  let hApp : known.append_gain_map.result ≡
+      appendGainMap primary gainmap known.deref-3.result.now known.deref-4.result.now
+        known.deref-5.result.now known.deref-6.result.now known.deref-7.result.now
+        true true =
+      known.append_gain_map.ensures.value in
+  let hApp2 : known.append_gain_map.result ≡
+      appendGainMap primary gainmap (exifOf primary) (iccOf primary)
+        (xmpPrimaryPacket (secondaryImageSize (length gainmap)
+          (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA)
+          (encodeBytes frac) true true))
+        (xmpSecondaryPacketOf meta minA maxA capMinA capMaxA)
+        (encodeBytes frac) true true =
+      rw (sym hExif, sym hIcc, sym hPrimSlice, sym hPkt, sym hIso) hApp in
+  rw (hgate) (minA, maxA, capMinA, capMaxA, n1, n2, n3, n4, hApp2)
+
+-- ---- Concrete vectors on tiny synthetic JPEG blobs ----
+
+-- Metadata APP1/APP2 payload extraction from a tiny SOI + segment JPEG.
+abbrev pub tinyExifSeg : List ℕ
+tinyExifSeg = [ 255, 216 ] ++ jpegSeg kMarkerApp1 (kExifPrefix ++ [ 1, 2 ])
+
+pub exifOf_seg : exifOf tinyExifSeg ≡ kExifPrefix ++ [ 1, 2 ]
+exifOf_seg = refl
+
+abbrev pub tinyIccSeg : List ℕ
+tinyIccSeg = [ 255, 216 ] ++ jpegSeg kMarkerApp2 (kIccSignature ++ [ 1, 1, 2, 3 ])
+
+pub iccOf_seg : iccOf tinyIccSeg ≡ kIccSignature ++ [ 1, 1, 2, 3 ]
+iccOf_seg = refl
+
+-- SOI + EOI tiny blob carries no EXIF/ICC segments.
+pub exif_icc_soi_eoi : exifOf [ 255, 216, 255, 217 ] ≡ []
+exif_icc_soi_eoi = refl
+
+pub icc_soi_eoi : iccOf [ 255, 216, 255, 217 ] ≡ []
+icc_soi_eoi = refl
+
+-- Minimal primary needs an SOS marker for MPF insertion; the gain map only
+-- needs a 2-byte SOI.  Primary = SOI, SOS, EOI; gain map = SOI, EOI.
+abbrev pub tinyPrimary : List ℕ
+tinyPrimary = [ 255, 216, 255, 218, 255, 217 ]
+
+abbrev pub tinyGm : List ℕ
+tinyGm = [ 255, 216, 255, 217 ]
+
+-- ISO-only assembly of tinyPrimary/tinyGm with the 61-byte singleEqual
+-- fraction vector: SOI | APP2 ISO-primary (version placeholder) |
+-- APP2 MPF (primary 132, secondary 97, offset 86) | SOS..EOI |
+-- SOI | APP2 ISO-secondary (namespace + 61-byte stream) | gain-map body.
+-- Total 229 bytes; MPF segment at [38, 128); secondary image at [132, 229).
+abbrev pub tinyAssembledIso : List ℕ
+tinyAssembledIso = [
+    255, 216, 255, 226, 0, 34, 117, 114, 110, 58, 105, 115, 111, 58, 115, 116,
+    100, 58, 105, 115, 111, 58, 116, 115, 58, 50, 49, 52, 57, 54, 58, 45,
+    49, 0, 0, 0, 0, 0, 255, 226, 0, 88, 77, 80, 70, 0, 77, 77,
+    0, 42, 0, 0, 0, 8, 0, 3, 176, 0, 0, 7, 0, 0, 0, 4,
+    48, 49, 48, 48, 176, 1, 0, 4, 0, 0, 0, 1, 0, 0, 0, 2,
+    176, 2, 0, 7, 0, 0, 0, 32, 0, 0, 0, 50, 0, 0, 0, 0,
+    0, 3, 0, 0, 0, 0, 0, 132, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 97, 0, 0, 0, 86, 0, 0, 0, 0,
+    255, 218, 255, 217, 255, 216, 255, 226, 0, 91, 117, 114, 110, 58, 105, 115,
+    111, 58, 115, 116, 100, 58, 105, 115, 111, 58, 116, 115, 58, 50, 49, 52,
+    57, 54, 58, 45, 49, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0,
+    0, 0, 64, 0, 0, 0, 192, 0, 0, 0, 64, 255, 255, 255, 192, 0,
+    0, 0, 64, 0, 0, 0, 128, 0, 0, 0, 64, 0, 0, 0, 64, 0,
+    0, 0, 64, 0, 0, 0, 1, 0, 0, 0, 64, 0, 0, 0, 2, 0,
+    0, 0, 64, 255, 217
+]
+
+pub encAsmIso_tiny : encAsmIso tinyPrimary tinyGm singleEqual ≡ some tinyAssembledIso
+encAsmIso_tiny = refl
+
+-- SOI+EOI-only primary has no SOS marker -> assembly rejected (none).
+pub encAsmIso_no_sos : encAsmIso tinyGm tinyGm singleEqual ≡ none
+encAsmIso_no_sos = refl
+
+-- Gain-map blob shorter than its SOI -> assembly rejected (none).
+pub encAsmIso_short_gm : encAsmIso tinyPrimary [ 255 ] singleEqual ≡ none
+encAsmIso_short_gm = refl
+
+-- Primary ISO APP2 payload prefix appears at payload offset 6, length 32
+-- (28-byte namespace + 4 zero version bytes).
+pub isoPrefix_tiny :
+    findMarkerPrefix tinyAssembledIso kMarkerApp2 kIsoNamespace ≡ some (6, 32)
+isoPrefix_tiny = refl
+
+abbrev pub tinyRanges : ImageRanges
+tinyRanges = record {
+  primary_begin = 0;
+  primary_size = 132;
+  secondary_begin = 132;
+  secondary_size = 97
+}
+
+-- Round-trip sanity: the MPF block written into the assembled stream parses
+-- to the exact primary/secondary ranges declared by the size arithmetic.
+pub jpegrRanges_tiny :
+    jpegrRanges tinyAssembledIso 229 38 128 ≡ some tinyRanges
+jpegrRanges_tiny = refl
