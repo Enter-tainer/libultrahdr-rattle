@@ -1,0 +1,1586 @@
+//! Public C API state machine and API-0..4 scenario resolution, pure control
+//! logic (no image buffers).  Mirrors `specs/Api.antt`, which is the source of
+//! truth for the state records, reset behaviour, validation order, mode and
+//! effect resolution, dispatch and getter gates (lib/src/ultrahdr_api.cpp,
+//! notes/api-pipeline.md).
+//!
+//! State codes are raw `u32` mirrors of the public C enums (spec-side ℕ
+//! constants): img fmt kFmt..., codec kCodec..., color transfer/gamut/range,
+//! preset, mirror direction and error codes kErr... .  The `*_code` helpers
+//! at the bottom of this module map the `crate::types` Rust enums to those raw
+//! codes.
+
+use crate::types::{
+    Codec, CodecErr, ColorGamut, ColorRange, ColorTransfer, EncPreset, ImgFmt, MirrorDirection,
+};
+
+ghost {
+    from Rattle.uhdr.specs.Api use
+        encFresh, encReset, decFresh, decReset,
+        apiModeOf, apiModeOfState, supportedEffects, encEffectGate, encDispatch,
+        rawFmtOk, rawCgOk, rawCtOk, rawAspectOk,
+        encSetConfig, encSetQuality, encSetExif, encSetScale, encSetMulti, encSetPreset,
+        encSetOutputFormat, encSetRaw, encSetCompressed, encSetGainmap,
+        encAddEffect, encSetGpu,
+        encEncodeFirst, encEncode, encStreamVisible,
+        decSettable, decSetConfig, decSetImage, outFmtOk, decSetOutFmt,
+        outCtOk, decSetOutCt, decSetBoost, decAddEffect, decSetGpu,
+        decProbe, decodeOutPairOk, decDecodeAfterProbe, decDecode,
+        decProbeVisible, decDimsVisible, decMetaVisible, decExifVisible, decIccVisible,
+        decBaseImageVisible, decGainmapImageVisible, decDecodedVisible,
+        decSailedImpliesProbed,
+        kErrOk, kErrInvalidParam, kErrInvalidOperation, kErrUnsupported,
+        kApi0, kApi1, kApi2, kApi3, kApi4, kApiNone,
+        kEffNone, kEffMirror, kEffRotate, kEffCrop, kEffResize, kEffAll,
+        kFmtP010, kFmtYuv420, kFmtYuv400, kFmtRgba8888, kFmtRgbaHalfFloat,
+        kFmtRgba1010102, kFmtYuv444, kFmtYuv422, kFmtYuv440, kFmtYuv411,
+        kFmtYuv410, kFmtRgb888, kFmtYuv444_10,
+        kCgBt709, kCgDisplayP3, kCgBt2100,
+        kCtLinear, kCtHlg, kCtPq, kCtSrgb,
+        kCrLimited, kCrFull,
+        kCodecJpg, kCodecHeif, kCodecAvif,
+        kLabelHdr, kLabelSdr, kLabelBase, kLabelGainMap,
+        kPresetRealtime, kPresetBest,
+        kMirrorVertical, kMirrorHorizontal
+};
+ghost {
+    from Rattle.uhdr.specs.State use
+        encOfC, decOfC, encStepOfC, decStepOfC
+};
+
+// ---- Code-side state records mirroring specs/Api.antt ---------------------
+
+/// Code mirror of spec `EncState`; the spec conversion `encOfC` maps every
+/// field to the Api.antt record.
+#[derive(Clone, Copy)]
+pub struct EncStateC {
+    pub sailed: bool,
+    pub has_raw_hdr: bool,
+    pub has_raw_sdr: bool,
+    pub has_comp_sdr: bool,
+    pub has_base: bool,
+    pub has_gain_map: bool,
+    pub has_metadata: bool,
+    pub has_exif: bool,
+    pub effects: u32,
+    pub output_fmt: u32,
+    pub encode_status: u32,
+    pub preset: u32,
+    pub scale_factor: u32,
+    pub multi_channel: bool,
+    pub quality_base: u32,
+    pub quality_gain_map: u32,
+    pub gpu_enabled: bool,
+    pub has_output: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct EncStepC {
+    pub code: u32,
+    pub state: EncStateC,
+}
+
+/// Code mirror of spec `DecState`.
+#[derive(Clone, Copy)]
+pub struct DecStateC {
+    pub probed: bool,
+    pub sailed: bool,
+    pub has_input: bool,
+    pub output_fmt: u32,
+    pub output_ct: u32,
+    pub probe_status: u32,
+    pub decode_status: u32,
+    pub effects: u32,
+    pub probe_base_block: bool,
+    pub probe_gainmap_block: bool,
+    pub has_decoded: bool,
+    pub has_decoded_gainmap: bool,
+    pub gpu_enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct DecStepC {
+    pub code: u32,
+    pub state: DecStateC,
+}
+
+// Code-side numeric mirrors of the header enum constants.
+pub const ERR_OK: u32 = 0;
+pub const ERR_ERROR: u32 = 1;
+pub const ERR_UNKNOWN: u32 = 2;
+pub const ERR_INVALID_PARAM: u32 = 3;
+pub const ERR_MEM: u32 = 4;
+pub const ERR_INVALID_OPERATION: u32 = 5;
+pub const ERR_UNSUPPORTED: u32 = 6;
+pub const ERR_LIST_END: u32 = 7;
+pub const LABEL_HDR: u32 = 0;
+pub const LABEL_SDR: u32 = 1;
+pub const LABEL_BASE: u32 = 2;
+pub const LABEL_GAIN_MAP: u32 = 3;
+pub const API_NONE: u32 = 255;
+pub const EFF_ALL: u32 = 15;
+pub const FMT_RGBA8888: u32 = 3;
+pub const FMT_RGBA_HALF_FLOAT: u32 = 4;
+pub const FMT_RGBA1010102: u32 = 5;
+pub const CT_LINEAR: u32 = 0;
+pub const CT_HLG: u32 = 1;
+pub const CT_PQ: u32 = 2;
+pub const CT_SRGB: u32 = 3;
+pub const COD_CODEC_JPG: u32 = 0;
+pub const COD_CODEC_HEIF: u32 = 1;
+pub const COD_CODEC_AVIF: u32 = 2;
+pub const COD_PRESET_BEST: u32 = 1;
+
+// ---- Encoder state: fresh/reset ------------------------------------------
+
+/// `uhdr_create_encoder` / reset defaults (`encFresh`), including the
+/// source quirk that reset preserves `has_metadata` (see `enc_reset`).
+#[total]
+pub fn enc_fresh() -> EncStateC
+    ensures { encOfC result ≡ encFresh }
+{
+    EncStateC {
+        sailed: false,
+        has_raw_hdr: false,
+        has_raw_sdr: false,
+        has_comp_sdr: false,
+        has_base: false,
+        has_gain_map: false,
+        has_metadata: false,
+        has_exif: false,
+        effects: 0,
+        output_fmt: 0,
+        encode_status: 0,
+        preset: 1,
+        scale_factor: 1,
+        multi_channel: true,
+        quality_base: 95,
+        quality_gain_map: 95,
+        gpu_enabled: false,
+        has_output: false,
+    }
+}
+
+/// Encoder reset (`encReset`): clears all state except `has_metadata`
+/// (ultrahdr_api.cpp:1808-1840 does not touch `m_metadata`), so stale
+/// metadata stays inert until the gainmap image setter overwrites it.
+#[total]
+pub fn enc_reset(s: EncStateC) -> EncStateC
+    ensures { encOfC result ≡ encReset (encOfC s) }
+{
+    EncStateC {
+        sailed: false,
+        has_raw_hdr: false,
+        has_raw_sdr: false,
+        has_comp_sdr: false,
+        has_base: false,
+        has_gain_map: false,
+        has_metadata: s.has_metadata,
+        has_exif: false,
+        effects: 0,
+        output_fmt: 0,
+        encode_status: 0,
+        preset: 1,
+        scale_factor: 1,
+        multi_channel: true,
+        quality_base: 95,
+        quality_gain_map: 95,
+        gpu_enabled: false,
+        has_output: false,
+    }
+}
+
+/// Encoder configurable iff not sailed (`encConfigurable`).
+#[total]
+pub fn enc_configurable(s: EncStateC) -> bool
+    ensures { result ≡ not (s.sailed) }
+{
+    !s.sailed
+}
+
+// ---- API mode / effect resolution and dispatch ---------------------------
+
+/// Scenario label API-0..4 (255 none) from the input presence flags.
+#[total]
+pub fn api_mode_of(
+    has_base: bool,
+    has_gain_map: bool,
+    has_raw_hdr: bool,
+    has_raw_sdr: bool,
+    has_comp_sdr: bool,
+) -> u32
+    ensures {
+        result ≡ apiModeOf has_base has_gain_map has_raw_hdr has_raw_sdr has_comp_sdr
+    }
+{
+    if has_base && has_gain_map {
+        4
+    } else if has_raw_hdr {
+        if !has_comp_sdr && !has_raw_sdr {
+            0
+        } else if has_comp_sdr && !has_raw_sdr {
+            3
+        } else if has_raw_sdr && !has_comp_sdr {
+            1
+        } else if has_raw_sdr && has_comp_sdr {
+            2
+        } else {
+            255
+        }
+    } else {
+        255
+    }
+}
+
+/// Scenario label for an encoder state (`apiModeOfState`).
+#[total]
+pub fn api_mode_of_state(s: EncStateC) -> u32
+    ensures { result ≡ apiModeOfState (encOfC s) }
+{
+    api_mode_of(
+        s.has_base,
+        s.has_gain_map,
+        s.has_raw_hdr,
+        s.has_raw_sdr,
+        s.has_comp_sdr,
+    )
+}
+
+/// Effects allowed by a scenario: API-0/1 all four bits, else none.
+#[total]
+pub fn supported_effects(mode: u32) -> u32
+    ensures { result ≡ supportedEffects mode }
+{
+    if mode == 0 || mode == 1 { 15 } else { 0 }
+}
+
+/// Encoder effect gating before resource dispatch (`encEffectGate`).
+#[total]
+pub fn enc_effect_gate(mode: u32, effects: u32) -> u32
+    ensures { result ≡ encEffectGate mode effects }
+{
+    if effects == 0 {
+        0
+    } else if mode == 0 || mode == 1 {
+        0
+    } else if mode == 255 {
+        0
+    } else {
+        5
+    }
+}
+
+/// Codec dispatch error code (`encDispatch`): JPEG accepts API-0..4, HEIF/AVIF
+/// accept only API-0/1; missing resources are INVALID_OPERATION.
+#[total]
+pub fn enc_dispatch(codec: u32, mode: u32) -> u32
+    ensures { result ≡ encDispatch codec mode }
+{
+    if codec == 0 {
+        if mode == 255 { 5 } else { 0 }
+    } else if codec == 1 || codec == 2 {
+        if mode == 0 || mode == 1 {
+            0
+        } else if mode == 255 {
+            5
+        } else {
+            6
+        }
+    } else {
+        5
+    }
+}
+
+// ---- Raw-input aspect predicates -----------------------------------------
+
+#[total]
+pub fn raw_fmt_ok(intent: u32, fmt: u32) -> bool
+    ensures { result ≡ rawFmtOk intent fmt }
+{
+    if intent == 0 {
+        fmt == 0 || fmt == 5 || fmt == 4
+    } else if intent == 1 {
+        fmt == 1 || fmt == 3
+    } else {
+        false
+    }
+}
+
+#[total]
+pub fn raw_cg_ok(cg: u32) -> bool
+    ensures { result ≡ rawCgOk cg }
+{
+    cg == 0 || cg == 1 || cg == 2
+}
+
+#[total]
+pub fn raw_ct_ok(intent: u32, fmt: u32, ct: u32) -> bool
+    ensures { result ≡ rawCtOk intent fmt ct }
+{
+    if intent == 1 {
+        ct == 3
+    } else if fmt == 4 {
+        ct == 0
+    } else {
+        ct == 1 || ct == 2
+    }
+}
+
+#[total]
+pub fn raw_aspect_ok(intent: u32, fmt: u32, cg: u32, ct: u32) -> bool
+    ensures { result ≡ rawAspectOk intent fmt cg ct }
+{
+    raw_fmt_ok(intent, fmt) && raw_cg_ok(cg) && raw_ct_ok(intent, fmt, ct)
+}
+
+// ---- Encoder setters (validation order preserved) ------------------------
+
+/// Generic encoder config setter: `encSetConfig` — argument validation
+/// precedes the sailed check.
+#[total]
+pub fn enc_set_config(s: EncStateC, arg_ok: bool, next: EncStateC) -> EncStepC
+    ensures { encStepOfC result ≡ encSetConfig (encOfC s) arg_ok (encOfC next) }
+{
+    if !arg_ok {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else {
+        EncStepC { code: 0, state: next }
+    }
+}
+
+/// Quality setter (`encSetQuality`): mutates only BASE/GAIN_MAP entries.
+#[total]
+pub fn enc_set_quality(s: EncStateC, arg_ok: bool, intent: u32, q: u32) -> EncStepC
+    ensures {
+        encStepOfC result ≡ encSetQuality (encOfC s) arg_ok intent q
+    }
+{
+    if !arg_ok {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else if intent == 2 {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: q,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    } else if intent == 3 {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: q,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    } else {
+        EncStepC { code: 0, state: s }
+    }
+}
+
+#[total]
+pub fn enc_set_exif(s: EncStateC, arg_ok: bool) -> EncStepC
+    ensures { encStepOfC result ≡ encSetExif (encOfC s) arg_ok }
+{
+    if !arg_ok {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: true,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    }
+}
+
+#[total]
+pub fn enc_set_scale(s: EncStateC, arg_ok: bool, factor: u32) -> EncStepC
+    ensures { encStepOfC result ≡ encSetScale (encOfC s) arg_ok factor }
+{
+    if !arg_ok {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    }
+}
+
+/// Multi-channel gainmap flag: any int accepted, 0 -> false, nonzero -> true.
+#[total]
+pub fn enc_set_multi(s: EncStateC, arg_ok: bool, v: u32) -> EncStepC
+    ensures { encStepOfC result ≡ encSetMulti (encOfC s) arg_ok v }
+{
+    if !arg_ok {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: v != 0,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    }
+}
+
+#[total]
+pub fn enc_set_preset(s: EncStateC, arg_ok: bool, p: u32) -> EncStepC
+    ensures { encStepOfC result ≡ encSetPreset (encOfC s) arg_ok p }
+{
+    if !arg_ok {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: p,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    }
+}
+
+/// Output format: invalid codec returns UNSUPPORTED_FEATURE before sailed
+/// (`encSetOutputFormat`).
+#[total]
+pub fn enc_set_output_fmt(s: EncStateC, codec_ok: bool, codec: u32) -> EncStepC
+    ensures {
+        encStepOfC result ≡ encSetOutputFormat (encOfC s) codec_ok codec
+    }
+{
+    if !codec_ok {
+        EncStepC { code: 6, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: codec,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    }
+}
+
+/// Raw image setter (`encSetRaw`): param/cross-intent validation precedes
+/// sailed; stores the intent flag.
+#[total]
+pub fn enc_set_raw(
+    s: EncStateC,
+    intent: u32,
+    param_ok: bool,
+    dims_match: bool,
+) -> EncStepC
+    ensures {
+        encStepOfC result ≡ encSetRaw (encOfC s) intent param_ok dims_match
+    }
+{
+    let intent_ok = intent == 0 || intent == 1;
+    let cross_needed = (intent == 0 && s.has_raw_sdr) || (intent == 1 && s.has_raw_hdr);
+    let cross_ok = if cross_needed { dims_match } else { true };
+    if !(intent_ok && param_ok && cross_ok) {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else if intent == 0 {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: true,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    } else {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: true,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    }
+}
+
+/// Compressed image setter (`encSetCompressed`): HDR/SDR/BASE intent and
+/// params before sailed; JPEG validity after sailed.
+#[total]
+pub fn enc_set_compressed(
+    s: EncStateC,
+    intent: u32,
+    param_ok: bool,
+    jpeg_ok: bool,
+) -> EncStepC
+    ensures {
+        encStepOfC result ≡ encSetCompressed (encOfC s) intent param_ok jpeg_ok
+    }
+{
+    let intent_ok = intent == 0 || intent == 1 || intent == 2;
+    if !(intent_ok && param_ok) {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else if !jpeg_ok {
+        EncStepC { code: 3, state: s }
+    } else if intent == 1 {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: true,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    } else if intent == 2 {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: true,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    } else {
+        EncStepC { code: 0, state: s }
+    }
+}
+
+/// Gainmap image setter (`encSetGainmap`): metadata validation happens FIRST
+/// (INVALID_PARAM even on a sailed encoder), then image params, sailed, JPEG,
+/// and finally stores the image plus metadata.
+#[total]
+pub fn enc_set_gainmap(
+    s: EncStateC,
+    meta_ok: bool,
+    img_param_ok: bool,
+    jpeg_ok: bool,
+) -> EncStepC
+    ensures {
+        encStepOfC result ≡ encSetGainmap (encOfC s) meta_ok img_param_ok jpeg_ok
+    }
+{
+    if !meta_ok {
+        EncStepC { code: 3, state: s }
+    } else if !img_param_ok {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else if !jpeg_ok {
+        EncStepC { code: 3, state: s }
+    } else {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: true,
+                has_metadata: true,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    }
+}
+
+/// Effect add (`encAddEffect`): argument check before sailed, ORs the bit.
+#[total]
+pub fn enc_add_effect(s: EncStateC, arg_ok: bool, bit: u32) -> EncStepC
+    ensures { encStepOfC result ≡ encAddEffect (encOfC s) arg_ok bit }
+{
+    if !arg_ok {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects | bit,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: s.gpu_enabled,
+                has_output: s.has_output,
+            },
+        }
+    }
+}
+
+#[total]
+pub fn enc_set_gpu(s: EncStateC, arg_ok: bool, enable: bool) -> EncStepC
+    ensures { encStepOfC result ≡ encSetGpu (encOfC s) arg_ok enable }
+{
+    if !arg_ok {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: 5, state: s }
+    } else {
+        EncStepC {
+            code: 0,
+            state: EncStateC {
+                sailed: s.sailed,
+                has_raw_hdr: s.has_raw_hdr,
+                has_raw_sdr: s.has_raw_sdr,
+                has_comp_sdr: s.has_comp_sdr,
+                has_base: s.has_base,
+                has_gain_map: s.has_gain_map,
+                has_metadata: s.has_metadata,
+                has_exif: s.has_exif,
+                effects: s.effects,
+                output_fmt: s.output_fmt,
+                encode_status: s.encode_status,
+                preset: s.preset,
+                scale_factor: s.scale_factor,
+                multi_channel: s.multi_channel,
+                quality_base: s.quality_base,
+                quality_gain_map: s.quality_gain_map,
+                gpu_enabled: enable,
+                has_output: s.has_output,
+            },
+        }
+    }
+}
+
+/// First `uhdr_encode` after latching sailed (`encEncodeFirst`): effect gate,
+/// post-effect status, codec dispatch; latches sailed and cached status.
+#[total]
+pub fn enc_encode_first(s: EncStateC, effect_run: u32) -> EncStepC
+    ensures { encStepOfC result ≡ encEncodeFirst (encOfC s) effect_run }
+{
+    let mode = api_mode_of_state(s);
+    let gate = enc_effect_gate(mode, s.effects);
+    let eff_err = if gate == 0 && s.effects != 0 && (mode == 0 || mode == 1) {
+        effect_run
+    } else {
+        0
+    };
+    let code = if gate != 0 {
+        gate
+    } else if eff_err != 0 {
+        eff_err
+    } else {
+        enc_dispatch(s.output_fmt, mode)
+    };
+    EncStepC {
+        code,
+        state: EncStateC {
+            sailed: true,
+            has_raw_hdr: s.has_raw_hdr,
+            has_raw_sdr: s.has_raw_sdr,
+            has_comp_sdr: s.has_comp_sdr,
+            has_base: s.has_base,
+            has_gain_map: s.has_gain_map,
+            has_metadata: s.has_metadata,
+            has_exif: s.has_exif,
+            effects: s.effects,
+            output_fmt: s.output_fmt,
+            encode_status: code,
+            preset: s.preset,
+            scale_factor: s.scale_factor,
+            multi_channel: s.multi_channel,
+            quality_base: s.quality_base,
+            quality_gain_map: s.quality_gain_map,
+            gpu_enabled: s.gpu_enabled,
+            has_output: code == 0,
+        },
+    }
+}
+
+/// `uhdr_encode` (`encEncode`): invalid handle unchanged; sailed returns cached
+/// status; otherwise latches sailed first.
+#[total]
+pub fn enc_encode(s: EncStateC, handle_ok: bool, effect_run: u32) -> EncStepC
+    ensures { encStepOfC result ≡ encEncode (encOfC s) handle_ok effect_run }
+{
+    if !handle_ok {
+        EncStepC { code: 3, state: s }
+    } else if s.sailed {
+        EncStepC { code: s.encode_status, state: s }
+    } else {
+        enc_encode_first(s, effect_run)
+    }
+}
+
+/// `uhdr_get_encoded_stream` gate: visible iff sailed and status OK.
+#[total]
+pub fn enc_can_get_stream(s: EncStateC) -> bool
+    ensures { result ≡ encStreamVisible (encOfC s) }
+{
+    s.sailed && s.encode_status == 0
+}
+
+// ---- Decoder state: fresh/reset ------------------------------------------
+
+/// `uhdr_create_decoder` / reset defaults (`decFresh`).
+#[total]
+pub fn dec_fresh() -> DecStateC
+    ensures { decOfC result ≡ decFresh }
+{
+    DecStateC {
+        probed: false,
+        sailed: false,
+        has_input: false,
+        output_fmt: 4,
+        output_ct: 0,
+        probe_status: 0,
+        decode_status: 0,
+        effects: 0,
+        probe_base_block: false,
+        probe_gainmap_block: false,
+        has_decoded: false,
+        has_decoded_gainmap: false,
+        gpu_enabled: false,
+    }
+}
+
+/// `uhdr_reset_decoder` (`decReset`): full fresh state.
+#[total]
+pub fn dec_reset(_s: DecStateC) -> DecStateC
+    ensures { decOfC result ≡ decReset (decOfC _s) }
+{
+    DecStateC {
+        probed: false,
+        sailed: false,
+        has_input: false,
+        output_fmt: 4,
+        output_ct: 0,
+        probe_status: 0,
+        decode_status: 0,
+        effects: 0,
+        probe_base_block: false,
+        probe_gainmap_block: false,
+        has_decoded: false,
+        has_decoded_gainmap: false,
+        gpu_enabled: false,
+    }
+}
+
+/// Decoder settable iff not probed (`decSettable`), unlike encoder's sailed.
+#[total]
+pub fn dec_settable(s: DecStateC) -> bool
+    ensures { result ≡ decSettable (decOfC s) }
+{
+    !s.probed
+}
+
+#[total]
+pub fn dec_set_config(s: DecStateC, arg_ok: bool, next: DecStateC) -> DecStepC
+    ensures { decStepOfC result ≡ decSetConfig (decOfC s) arg_ok (decOfC next) }
+{
+    if !arg_ok {
+        DecStepC { code: 3, state: s }
+    } else if s.probed {
+        DecStepC { code: 5, state: s }
+    } else {
+        DecStepC { code: 0, state: next }
+    }
+}
+
+#[total]
+pub fn dec_set_image(s: DecStateC, arg_ok: bool) -> DecStepC
+    ensures { decStepOfC result ≡ decSetImage (decOfC s) arg_ok }
+{
+    if !arg_ok {
+        DecStepC { code: 3, state: s }
+    } else if s.probed {
+        DecStepC { code: 5, state: s }
+    } else {
+        DecStepC {
+            code: 0,
+            state: DecStateC {
+                probed: s.probed,
+                sailed: s.sailed,
+                has_input: true,
+                output_fmt: s.output_fmt,
+                output_ct: s.output_ct,
+                probe_status: s.probe_status,
+                decode_status: s.decode_status,
+                effects: s.effects,
+                probe_base_block: s.probe_base_block,
+                probe_gainmap_block: s.probe_gainmap_block,
+                has_decoded: s.has_decoded,
+                has_decoded_gainmap: s.has_decoded_gainmap,
+                gpu_enabled: s.gpu_enabled,
+            },
+        }
+    }
+}
+
+/// Decoder output fmt predicate: RGBA8888, RGBAHalfFloat or RGBA1010102.
+#[total]
+pub fn out_fmt_ok(fmt: u32) -> bool
+    ensures { result ≡ outFmtOk fmt }
+{
+    fmt == 3 || fmt == 4 || fmt == 5
+}
+
+/// Output format setter (`decSetOutFmt`).
+#[total]
+pub fn dec_set_output_fmt(s: DecStateC, arg_ok: bool, fmt: u32) -> DecStepC
+    ensures { decStepOfC result ≡ decSetOutFmt (decOfC s) arg_ok fmt }
+{
+    if !arg_ok {
+        DecStepC { code: 3, state: s }
+    } else if s.probed {
+        DecStepC { code: 5, state: s }
+    } else {
+        DecStepC {
+            code: 0,
+            state: DecStateC {
+                probed: s.probed,
+                sailed: s.sailed,
+                has_input: s.has_input,
+                output_fmt: fmt,
+                output_ct: s.output_ct,
+                probe_status: s.probe_status,
+                decode_status: s.decode_status,
+                effects: s.effects,
+                probe_base_block: s.probe_base_block,
+                probe_gainmap_block: s.probe_gainmap_block,
+                has_decoded: s.has_decoded,
+                has_decoded_gainmap: s.has_decoded_gainmap,
+                gpu_enabled: s.gpu_enabled,
+            },
+        }
+    }
+}
+
+/// Decoder output transfer predicate: LINEAR, HLG, PQ or SRGB.
+#[total]
+pub fn out_ct_ok(ct: u32) -> bool
+    ensures { result ≡ outCtOk ct }
+{
+    ct == 0 || ct == 1 || ct == 2 || ct == 3
+}
+
+/// Output transfer setter (`decSetOutCt`).
+#[total]
+pub fn dec_set_output_ct(s: DecStateC, arg_ok: bool, ct: u32) -> DecStepC
+    ensures { decStepOfC result ≡ decSetOutCt (decOfC s) arg_ok ct }
+{
+    if !arg_ok {
+        DecStepC { code: 3, state: s }
+    } else if s.probed {
+        DecStepC { code: 5, state: s }
+    } else {
+        DecStepC {
+            code: 0,
+            state: DecStateC {
+                probed: s.probed,
+                sailed: s.sailed,
+                has_input: s.has_input,
+                output_fmt: s.output_fmt,
+                output_ct: ct,
+                probe_status: s.probe_status,
+                decode_status: s.decode_status,
+                effects: s.effects,
+                probe_base_block: s.probe_base_block,
+                probe_gainmap_block: s.probe_gainmap_block,
+                has_decoded: s.has_decoded,
+                has_decoded_gainmap: s.has_decoded_gainmap,
+                gpu_enabled: s.gpu_enabled,
+            },
+        }
+    }
+}
+
+#[total]
+pub fn dec_set_boost(s: DecStateC, arg_ok: bool) -> DecStepC
+    ensures { decStepOfC result ≡ decSetBoost (decOfC s) arg_ok }
+{
+    if !arg_ok {
+        DecStepC { code: 3, state: s }
+    } else if s.probed {
+        DecStepC { code: 5, state: s }
+    } else {
+        DecStepC { code: 0, state: s }
+    }
+}
+
+/// Decoder effects gate on sailed, NOT on probed (`decAddEffect`).
+#[total]
+pub fn dec_add_effect(s: DecStateC, arg_ok: bool, bit: u32) -> DecStepC
+    ensures { decStepOfC result ≡ decAddEffect (decOfC s) arg_ok bit }
+{
+    if !arg_ok {
+        DecStepC { code: 3, state: s }
+    } else if s.sailed {
+        DecStepC { code: 5, state: s }
+    } else {
+        DecStepC {
+            code: 0,
+            state: DecStateC {
+                probed: s.probed,
+                sailed: s.sailed,
+                has_input: s.has_input,
+                output_fmt: s.output_fmt,
+                output_ct: s.output_ct,
+                probe_status: s.probe_status,
+                decode_status: s.decode_status,
+                effects: s.effects | bit,
+                probe_base_block: s.probe_base_block,
+                probe_gainmap_block: s.probe_gainmap_block,
+                has_decoded: s.has_decoded,
+                has_decoded_gainmap: s.has_decoded_gainmap,
+                gpu_enabled: s.gpu_enabled,
+            },
+        }
+    }
+}
+
+#[total]
+pub fn dec_set_gpu(s: DecStateC, arg_ok: bool, enable: bool) -> DecStepC
+    ensures { decStepOfC result ≡ decSetGpu (decOfC s) arg_ok enable }
+{
+    if !arg_ok {
+        DecStepC { code: 3, state: s }
+    } else if s.sailed {
+        DecStepC { code: 5, state: s }
+    } else {
+        DecStepC {
+            code: 0,
+            state: DecStateC {
+                probed: s.probed,
+                sailed: s.sailed,
+                has_input: s.has_input,
+                output_fmt: s.output_fmt,
+                output_ct: s.output_ct,
+                probe_status: s.probe_status,
+                decode_status: s.decode_status,
+                effects: s.effects,
+                probe_base_block: s.probe_base_block,
+                probe_gainmap_block: s.probe_gainmap_block,
+                has_decoded: s.has_decoded,
+                has_decoded_gainmap: s.has_decoded_gainmap,
+                gpu_enabled: enable,
+            },
+        }
+    }
+}
+
+/// Probe (`decProbe`): probed latches BEFORE input/parse validation, so failure
+/// is sticky; repeat probe returns cached probeStatus.
+#[total]
+pub fn dec_probe(
+    s: DecStateC,
+    handle_ok: bool,
+    parse_code: u32,
+    is_jpeg: bool,
+) -> DecStepC
+    ensures {
+        decStepOfC result ≡ decProbe (decOfC s) handle_ok parse_code is_jpeg
+    }
+{
+    if !handle_ok {
+        DecStepC { code: 3, state: s }
+    } else if s.probed {
+        DecStepC { code: s.probe_status, state: s }
+    } else if !s.has_input {
+        DecStepC {
+            code: 5,
+            state: DecStateC {
+                probed: true,
+                sailed: s.sailed,
+                has_input: s.has_input,
+                output_fmt: s.output_fmt,
+                output_ct: s.output_ct,
+                probe_status: 5,
+                decode_status: s.decode_status,
+                effects: s.effects,
+                probe_base_block: false,
+                probe_gainmap_block: false,
+                has_decoded: s.has_decoded,
+                has_decoded_gainmap: s.has_decoded_gainmap,
+                gpu_enabled: s.gpu_enabled,
+            },
+        }
+    } else if parse_code != 0 {
+        DecStepC {
+            code: parse_code,
+            state: DecStateC {
+                probed: true,
+                sailed: s.sailed,
+                has_input: s.has_input,
+                output_fmt: s.output_fmt,
+                output_ct: s.output_ct,
+                probe_status: parse_code,
+                decode_status: s.decode_status,
+                effects: s.effects,
+                probe_base_block: false,
+                probe_gainmap_block: false,
+                has_decoded: s.has_decoded,
+                has_decoded_gainmap: s.has_decoded_gainmap,
+                gpu_enabled: s.gpu_enabled,
+            },
+        }
+    } else {
+        DecStepC {
+            code: 0,
+            state: DecStateC {
+                probed: true,
+                sailed: s.sailed,
+                has_input: s.has_input,
+                output_fmt: s.output_fmt,
+                output_ct: s.output_ct,
+                probe_status: 0,
+                decode_status: s.decode_status,
+                effects: s.effects,
+                probe_base_block: is_jpeg,
+                probe_gainmap_block: is_jpeg,
+                has_decoded: s.has_decoded,
+                has_decoded_gainmap: s.has_decoded_gainmap,
+                gpu_enabled: s.gpu_enabled,
+            },
+        }
+    }
+}
+
+/// Allowed decoder output (fmt, ct) pairs (`decodeOutPairOk`).
+#[total]
+pub fn decode_out_pair_ok(fmt: u32, ct: u32) -> bool
+    ensures { result ≡ decodeOutPairOk fmt ct }
+{
+    (fmt == 3 && ct == 3)
+        || (fmt == 4 && ct == 0)
+        || (fmt == 5 && (ct == 1 || ct == 2))
+}
+
+#[total]
+pub fn dec_decode_after_probe(s: DecStateC, decode_run: u32, effect_run: u32) -> DecStepC
+    ensures {
+        decStepOfC result ≡ decDecodeAfterProbe (decOfC s) decode_run effect_run
+    }
+{
+    if !decode_out_pair_ok(s.output_fmt, s.output_ct) {
+        DecStepC {
+            code: 3,
+            state: DecStateC {
+                probed: s.probed,
+                sailed: true,
+                has_input: s.has_input,
+                output_fmt: s.output_fmt,
+                output_ct: s.output_ct,
+                probe_status: s.probe_status,
+                decode_status: 3,
+                effects: s.effects,
+                probe_base_block: s.probe_base_block,
+                probe_gainmap_block: s.probe_gainmap_block,
+                has_decoded: false,
+                has_decoded_gainmap: false,
+                gpu_enabled: s.gpu_enabled,
+            },
+        }
+    } else if decode_run != 0 {
+        DecStepC {
+            code: decode_run,
+            state: DecStateC {
+                probed: s.probed,
+                sailed: true,
+                has_input: s.has_input,
+                output_fmt: s.output_fmt,
+                output_ct: s.output_ct,
+                probe_status: s.probe_status,
+                decode_status: decode_run,
+                effects: s.effects,
+                probe_base_block: s.probe_base_block,
+                probe_gainmap_block: s.probe_gainmap_block,
+                has_decoded: false,
+                has_decoded_gainmap: false,
+                gpu_enabled: s.gpu_enabled,
+            },
+        }
+    } else {
+        let eff_code = if s.effects != 0 { effect_run } else { 0 };
+        if eff_code != 0 {
+            DecStepC {
+                code: eff_code,
+                state: DecStateC {
+                    probed: s.probed,
+                    sailed: true,
+                    has_input: s.has_input,
+                    output_fmt: s.output_fmt,
+                    output_ct: s.output_ct,
+                    probe_status: s.probe_status,
+                    decode_status: eff_code,
+                    effects: s.effects,
+                    probe_base_block: s.probe_base_block,
+                    probe_gainmap_block: s.probe_gainmap_block,
+                    has_decoded: false,
+                    has_decoded_gainmap: false,
+                    gpu_enabled: s.gpu_enabled,
+                },
+            }
+        } else {
+            DecStepC {
+                code: 0,
+                state: DecStateC {
+                    probed: s.probed,
+                    sailed: true,
+                    has_input: s.has_input,
+                    output_fmt: s.output_fmt,
+                    output_ct: s.output_ct,
+                    probe_status: s.probe_status,
+                    decode_status: 0,
+                    effects: s.effects,
+                    probe_base_block: s.probe_base_block,
+                    probe_gainmap_block: s.probe_gainmap_block,
+                    has_decoded: true,
+                    has_decoded_gainmap: true,
+                    gpu_enabled: s.gpu_enabled,
+                },
+            }
+        }
+    }
+}
+
+/// `uhdr_decode` (`decDecode`): cached status if sailed; failed probe returns
+/// its error without sailing; probe OK sails immediately.
+#[total]
+pub fn dec_decode(
+    s: DecStateC,
+    handle_ok: bool,
+    parse_code: u32,
+    is_jpeg: bool,
+    decode_run: u32,
+    effect_run: u32,
+) -> DecStepC
+    ensures {
+        decStepOfC result
+            ≡ decDecode (decOfC s) handle_ok parse_code is_jpeg decode_run effect_run
+    }
+{
+    if !handle_ok {
+        DecStepC { code: 3, state: s }
+    } else if s.sailed {
+        DecStepC { code: s.decode_status, state: s }
+    } else {
+        let p = dec_probe(s, handle_ok, parse_code, is_jpeg);
+        if p.code != 0 {
+            DecStepC {
+                code: p.code,
+                state: DecStateC {
+                    probed: p.state.probed,
+                    sailed: false,
+                    has_input: p.state.has_input,
+                    output_fmt: p.state.output_fmt,
+                    output_ct: p.state.output_ct,
+                    probe_status: p.state.probe_status,
+                    decode_status: p.code,
+                    effects: p.state.effects,
+                    probe_base_block: p.state.probe_base_block,
+                    probe_gainmap_block: p.state.probe_gainmap_block,
+                    has_decoded: p.state.has_decoded,
+                    has_decoded_gainmap: p.state.has_decoded_gainmap,
+                    gpu_enabled: p.state.gpu_enabled,
+                },
+            }
+        } else {
+            dec_decode_after_probe(p.state, decode_run, effect_run)
+        }
+    }
+}
+
+// ---- Decoder getter gates -------------------------------------------------
+
+#[total]
+pub fn dec_probe_visible(s: DecStateC) -> bool
+    ensures { result ≡ decProbeVisible (decOfC s) }
+{
+    s.probed && s.probe_status == 0
+}
+
+#[total]
+pub fn dec_dims_visible(s: DecStateC) -> bool
+    ensures { result ≡ decDimsVisible (decOfC s) }
+{
+    dec_probe_visible(s)
+}
+
+#[total]
+pub fn dec_meta_visible(s: DecStateC) -> bool
+    ensures { result ≡ decMetaVisible (decOfC s) }
+{
+    dec_probe_visible(s)
+}
+
+#[total]
+pub fn dec_exif_visible(s: DecStateC) -> bool
+    ensures { result ≡ decExifVisible (decOfC s) }
+{
+    dec_probe_visible(s)
+}
+
+#[total]
+pub fn dec_icc_visible(s: DecStateC) -> bool
+    ensures { result ≡ decIccVisible (decOfC s) }
+{
+    dec_probe_visible(s)
+}
+
+#[total]
+pub fn dec_base_image_visible(s: DecStateC) -> bool
+    ensures { result ≡ decBaseImageVisible (decOfC s) }
+{
+    dec_probe_visible(s) && s.probe_base_block
+}
+
+#[total]
+pub fn dec_gainmap_image_visible(s: DecStateC) -> bool
+    ensures { result ≡ decGainmapImageVisible (decOfC s) }
+{
+    dec_probe_visible(s) && s.probe_gainmap_block
+}
+
+/// Compressed base/gainmap getter gate (`dec_probe_ok && block nonempty`).
+#[total]
+pub fn dec_can_get_compressed(s: DecStateC) -> bool
+    ensures { result ≡ decBaseImageVisible (decOfC s) }
+{
+    dec_base_image_visible(s)
+}
+
+#[total]
+pub fn dec_can_get_gainmap_compressed(s: DecStateC) -> bool
+    ensures { result ≡ decGainmapImageVisible (decOfC s) }
+{
+    dec_gainmap_image_visible(s)
+}
+
+/// Decoded image/gainmap getter gate: sailed && decodeStatus OK.
+#[total]
+pub fn dec_can_get_decoded(s: DecStateC) -> bool
+    ensures { result ≡ decDecodedVisible (decOfC s) }
+{
+    s.sailed && s.decode_status == 0
+}
+
+#[total]
+pub fn dec_decoded_visible(s: DecStateC) -> bool
+    ensures { result ≡ decDecodedVisible (decOfC s) }
+{
+    dec_can_get_decoded(s)
+}
+
+#[total]
+pub fn dec_sailed_implies_probed(s: DecStateC) -> bool
+    ensures { result ≡ decSailedImpliesProbed (decOfC s) }
+{
+    !s.sailed || s.probed
+}
+
+// ---- Enum -> raw code mappings (ultrahdr_api.h values) --------------------
+
+/// uhdr_img_fmt_t values kFmtP010=0 .. kFmtYuv444_10=12.
+#[total]
+pub fn img_fmt_code(fmt: ImgFmt) -> u32 {
+    match fmt {
+        ImgFmt::YCbCrP010 => 0,
+        ImgFmt::YCbCr420 => 1,
+        ImgFmt::YCbCr400 => 2,
+        ImgFmt::RGBA8888 => 3,
+        ImgFmt::RGBAHalfFloat => 4,
+        ImgFmt::RGBA1010102 => 5,
+        ImgFmt::YCbCr444 => 6,
+        ImgFmt::YCbCr422 => 7,
+        ImgFmt::YCbCr440 => 8,
+        ImgFmt::YCbCr411 => 9,
+        ImgFmt::YCbCr410 => 10,
+        ImgFmt::RGB888 => 11,
+        ImgFmt::YCbCr444_10 => 12,
+    }
+}
+
+/// uhdr_color_gamut_t values kCgBt709=0, kCgDisplayP3=1, kCgBt2100=2;
+/// Unspecified maps to kUnspec=255 (C header -1 sentinel).
+#[total]
+pub fn color_gamut_code(cg: ColorGamut) -> u32 {
+    match cg {
+        ColorGamut::Bt709 => 0,
+        ColorGamut::DisplayP3 => 1,
+        ColorGamut::Bt2100 => 2,
+        ColorGamut::Unspecified => 255,
+    }
+}
+
+/// uhdr_color_transfer_t values kCtLinear=0, kCtHlg=1, kCtPq=2, kCtSrgb=3;
+/// Unspecified maps to kUnspec=255.
+#[total]
+pub fn color_transfer_code(ct: ColorTransfer) -> u32 {
+    match ct {
+        ColorTransfer::Linear => 0,
+        ColorTransfer::Hlg => 1,
+        ColorTransfer::Pq => 2,
+        ColorTransfer::Srgb => 3,
+        ColorTransfer::Unspecified => 255,
+    }
+}
+
+/// uhdr_color_range_t values kCrLimited=0, kCrFull=1; Unspecified -> 255.
+#[total]
+pub fn color_range_code(range: ColorRange) -> u32 {
+    match range {
+        ColorRange::Limited => 0,
+        ColorRange::Full => 1,
+        ColorRange::Unspecified => 255,
+    }
+}
+
+/// uhdr_codec_t values kCodecJpg=0, kCodecHeif=1, kCodecAvif=2.
+#[total]
+pub fn codec_code(codec: Codec) -> u32 {
+    match codec {
+        Codec::Jpg => 0,
+        Codec::Heif => 1,
+        Codec::Avif => 2,
+    }
+}
+
+/// uhdr_enc_preset_t values kPresetRealtime=0, kPresetBest=1.
+#[total]
+pub fn enc_preset_code(preset: EncPreset) -> u32 {
+    match preset {
+        EncPreset::Realtime => 0,
+        EncPreset::BestQuality => 1,
+    }
+}
+
+/// uhdr_mirror_direction_t values kMirrorVertical=0, kMirrorHorizontal=1.
+#[total]
+pub fn mirror_direction_code(dir: MirrorDirection) -> u32 {
+    match dir {
+        MirrorDirection::Vertical => 0,
+        MirrorDirection::Horizontal => 1,
+    }
+}
+
+/// uhdr_codec_err_t values kErrOk=0 .. kErrListEnd=7.
+#[total]
+pub fn codec_err_code(err: CodecErr) -> u32 {
+    match err {
+        CodecErr::Ok => 0,
+        CodecErr::Error => 1,
+        CodecErr::UnknownError => 2,
+        CodecErr::InvalidParam => 3,
+        CodecErr::MemError => 4,
+        CodecErr::InvalidOperation => 5,
+        CodecErr::UnsupportedFeature => 6,
+        CodecErr::ListEnd => 7,
+    }
+}
