@@ -1,0 +1,240 @@
+-- GainLUT precomputed lookup table (libultrahdr
+-- lib/include/ultrahdr/gainmapmath.h:461-501; lib/src/gainmapmath.cpp:838-841,
+-- 879-886; lib/src/jpegr.cpp:1873-1946; notes/gainmap-math.md §5.3.1-5.3.2).
+--
+-- Float-level (deterministic IEEE binary32) view of the C++ GainLUT:
+--   * kGainFactorPrecision = 10, kGainFactorNumEntries = 1 << 10 = 1024,
+--     last index 1023
+--   * for each channel i and idx in 0..1023:
+--       value    = (float)idx / (float)1023
+--       logBoost = log2(min_content_boost[i]) * (1.0f - value)
+--                + log2(max_content_boost[i]) * value
+--       table[i][idx] = exp2(logBoost * gainmapWeight)
+--   * gammaInv[i] = 1.0f / gamma[i]
+--   * single-channel metadata uses channel 0 for all three tables/gammaInv
+--   * lookup getGainFactor(gain, index):
+--       if gammaInv[index] != 1.0f: gain = pow(gain, gammaInv[index])
+--       idx = (int32_t)(gain * 1023.0f + 0.5f), clamped to [0, 1023]
+--       result = table[index][idx]
+--   * applyGainLUT:
+--       scalar: ((e_c + offset_sdr[0]) * getGainFactor(gain, 0)) - offset_hdr[0]
+--       Color:  per-channel factor getGainFactor(gain.c, c) with channel c offsets
+--
+-- The C++ static_cast<int32_t> then CLIP3 to [0,1023] is written here as the
+-- saturating, truncating `float_as_unsigned 32` followed by `min 1023`; for a
+-- negative value both forms clamp to 0, and for large values both clamp to 1023.
+
+from Prim.Native.Nat use ℕ, min, suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, cond, not, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some
+from std.Path use ◌≡◌
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Arithmetic use add, sub, mul, div
+from RattleIeee.Compare use eq, ne
+from RattleIeee.Convert use of_int
+from RattleIntegers.Integer use pos
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.core.specs.Numbers.Elementary use
+    Near32, log2 as elemLog2, exp2 as elemExp2, powf as elemPowf
+from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
+from Rattle.uhdr.specs.GainF use kZeroF, kHalfF, kOneF, applyGainWithFactorF
+from Rattle.uhdr.specs.PixelF use normY8f
+from native.Bool use eqb
+from native.List use get_elem?
+
+-- ---- GainLUT constants (gainmapmath.h:461-462) -----------------------------
+
+abbrev pub kGainFactorPrecision : ℕ
+kGainFactorPrecision = 10
+
+abbrev pub kGainFactorNumEntries : ℕ
+kGainFactorNumEntries = 1024
+
+abbrev pub kGainFactorLastIndex : ℕ
+kGainFactorLastIndex = 1023
+
+-- 1023.0f (0x447fc000, bits 1149222912)
+abbrev pub k1023F : Float
+k1023F = of_bits binary32 1149222912
+
+-- ---- Entry and interpolation arithmetic (gainmapmath.h:469-474) ------------
+
+-- `static_cast<float>(idx) / static_cast<float>(1023)`
+abbrev pub lutValueF : ℕ → Float
+lutValueF idx = div binary32 (of_int binary32 (pos idx)) k1023F
+
+-- `1.0f / gamma`
+abbrev pub lutGammaInvF : Float → Float
+lutGammaInvF gamma = div binary32 kOneF gamma
+
+-- `log2(min) * (1.0f - value) + log2(max) * value`
+abbrev pub lutBoostF : (minLog maxLog value : Float) → Float
+lutBoostF minLog maxLog value =
+    add binary32
+      (mul binary32 minLog (sub binary32 kOneF value))
+      (mul binary32 maxLog value)
+
+-- `logBoost * gainmapWeight`
+abbrev pub lutScaleF : (boost weight : Float) → Float
+lutScaleF boost weight = mul binary32 boost weight
+
+-- One table entry: value, log2(min/max) witnesses, logBoost, scale, exp2.
+abbrev pub LutEntryOut :
+    (weight minB maxB : Float) → (idx : ℕ) → (result : Float) → Type 0
+LutEntryOut weight minB maxB idx result =
+    (minLog : Float) × (maxLog : Float) × (value : Float) × (boost : Float) × (scaled : Float)
+  × (value ≡ lutValueF idx)
+  × Near32 (elemLog2 minB) minLog
+  × Near32 (elemLog2 maxB) maxLog
+  × (boost ≡ lutBoostF minLog maxLog value)
+  × (scaled ≡ lutScaleF boost weight)
+  × Near32 (elemExp2 scaled) result
+
+-- Row of `rem` entries starting at table index `idx`: recursive loop spec
+-- mirroring `for (int32_t idx = 0; idx < 1024; idx++)` with a forward push.
+abbrev pub LutRowOut :
+    (weight minB maxB : Float) → (idx rem : ℕ) → (out : List ℕ) → Type 0
+LutRowOut weight minB maxB idx zero out = out ≡ []
+LutRowOut weight minB maxB idx (suc n) out =
+    (entry : Float) × (rest : List ℕ)
+  × LutEntryOut weight minB maxB idx entry
+  × (out ≡ to_bits binary32 entry ∷ rest)
+  × LutRowOut weight minB maxB (idx + 1) n rest
+
+abbrev pub LutRowAppendOut :
+    (weight minB maxB : Float) → (idx rem : ℕ) → (old new : List ℕ) → Type 0
+LutRowAppendOut weight minB maxB idx rem old new =
+    (row : List ℕ)
+  × (new ≡ old ++ row)
+  × LutRowOut weight minB maxB idx rem row
+
+-- ---- Channel equality (ultrahdrcommon.h:246-255) ---------------------------
+
+-- `metadata->are_all_channels_identical()`: all five 3-element fields equal.
+abbrev pub channelsIdentical : GainMapMetaReal → Bool
+channelsIdentical meta =
+    eq meta.max_content_boost.0 meta.max_content_boost.1
+  && eq meta.max_content_boost.0 meta.max_content_boost.2
+  && eq meta.min_content_boost.0 meta.min_content_boost.1
+  && eq meta.min_content_boost.0 meta.min_content_boost.2
+  && eq meta.gamma.0 meta.gamma.1
+  && eq meta.gamma.0 meta.gamma.2
+  && eq meta.offset_sdr.0 meta.offset_sdr.1
+  && eq meta.offset_sdr.0 meta.offset_sdr.2
+  && eq meta.offset_hdr.0 meta.offset_hdr.1
+  && eq meta.offset_hdr.0 meta.offset_hdr.2
+
+-- ---- Channel parameter selection (single-channel alias) --------------------
+
+-- Three per-channel `(min_content_boost, max_content_boost, gamma)` tuples:
+-- single-channel metadata uses channel 0 for all three, otherwise channels 0/1/2.
+abbrev pub LutChannelParamsOut :
+    (meta : GainMapMetaReal) → (single : Bool)
+    → (result : Float × Float × Float × Float × Float × Float × Float × Float × Float) → Type 0
+LutChannelParamsOut meta single result =
+    cond single
+      (result ≡ ( meta.min_content_boost.0, meta.max_content_boost.0, meta.gamma.0,
+                  meta.min_content_boost.0, meta.max_content_boost.0, meta.gamma.0,
+                  meta.min_content_boost.0, meta.max_content_boost.0, meta.gamma.0 ))
+      (result ≡ ( meta.min_content_boost.0, meta.max_content_boost.0, meta.gamma.0,
+                  meta.min_content_boost.1, meta.max_content_boost.1, meta.gamma.1,
+                  meta.min_content_boost.2, meta.max_content_boost.2, meta.gamma.2 ))
+
+-- ---- Whole table build (gainmapmath.h:465-482) -----------------------------
+
+abbrev pub LutBuildOut :
+    (meta : GainMapMetaReal) → (weight : Float) →
+    (t0 t1 t2 : List ℕ) → (gi0 gi1 gi2 : Float) → Type 0
+LutBuildOut meta weight t0 t1 t2 gi0 gi1 gi2 =
+    cond (channelsIdentical meta)
+      ( LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+      × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t1
+      × LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t2
+      × (gi0 ≡ lutGammaInvF meta.gamma.0)
+      × (gi1 ≡ lutGammaInvF meta.gamma.0)
+      × (gi2 ≡ lutGammaInvF meta.gamma.0))
+      ( LutRowOut weight meta.min_content_boost.0 meta.max_content_boost.0 0 kGainFactorNumEntries t0
+      × LutRowOut weight meta.min_content_boost.1 meta.max_content_boost.1 0 kGainFactorNumEntries t1
+      × LutRowOut weight meta.min_content_boost.2 meta.max_content_boost.2 0 kGainFactorNumEntries t2
+      × (gi0 ≡ lutGammaInvF meta.gamma.0)
+      × (gi1 ≡ lutGammaInvF meta.gamma.1)
+      × (gi2 ≡ lutGammaInvF meta.gamma.2))
+
+-- ---- Lookup (`getGainFactor`, gainmapmath.h:495-501) -----------------------
+
+-- `if gammaInv != 1.0f: gain = pow(gain, gammaInv) else gain`.
+abbrev pub LutPowOut : (gain gammaInv p : Float) → Type 0
+LutPowOut gain gammaInv p =
+    cond (ne gammaInv kOneF)
+      ((q : Float) × Near32 (elemPowf gain gammaInv) q × (p ≡ q))
+      (p ≡ gain)
+
+-- `gain * 1023.0f + 0.5f`
+abbrev pub lutRoundedF : Float → Float
+lutRoundedF p = add binary32 (mul binary32 p k1023F) kHalfF
+
+-- `CLIP3((int32_t)(gain * 1023.0f + 0.5f), 0, 1023)` as the total saturating
+-- unsigned truncation then `min 1023`.
+abbrev pub lutIndexF : Float → ℕ
+lutIndexF p = min kGainFactorLastIndex (float_as_unsigned 32 (lutRoundedF p))
+
+abbrev pub HasLutAt : (table : List ℕ) → (idx bits : ℕ) → Type 0
+HasLutAt table idx bits = get_elem? table idx ≡ some bits
+
+abbrev pub LutLookupOut :
+    (table : List ℕ) → (gain gammaInv : Float) → (result : Float) → Type 0
+LutLookupOut table gain gammaInv result =
+    (p : Float) × (idx : ℕ) × (bits : ℕ)
+  × LutPowOut gain gammaInv p
+  × (idx ≡ lutIndexF p)
+  × (idx ≤ kGainFactorLastIndex)
+  × HasLutAt table idx bits
+  × (result ≡ of_bits binary32 bits)
+
+-- 8-bit gain-map byte (`normY8f` = byte / 255) fed into the same lookup:
+-- in applyGainMap the sampled gain comes from these normalised map bytes.
+abbrev pub LutLookupU8Out :
+    (table : List ℕ) → (byte : ℕ) → (gammaInv : Float) → (result : Float) → Type 0
+LutLookupU8Out table byte gammaInv result =
+    (g : Float) × (g ≡ normY8f byte) × LutLookupOut table g gammaInv result
+
+-- GainLUT::getGainFactor(gain, index): choose table/gammaInv by channel index.
+abbrev pub LutGetFactorOut :
+    (t0 t1 t2 : List ℕ) → (gain : Float) → (gi0 gi1 gi2 : Float)
+    → (index : ℕ) → (result : Float) → Type 0
+LutGetFactorOut t0 t1 t2 gain gi0 gi1 gi2 index result =
+    cond (eqb index 0) (LutLookupOut t0 gain gi0 result)
+      (cond (eqb index 1) (LutLookupOut t1 gain gi1 result)
+        (LutLookupOut t2 gain gi2 result))
+
+-- ---- applyGainLUT (gainmapmath.cpp:838-841, 879-886) -----------------------
+
+abbrev pub ApplyGainLutChannelOut :
+    (ec gain gammaInv : Float) → (table : List ℕ) → (offSdr offHdr : Float)
+    → (result : Float) → Type 0
+ApplyGainLutChannelOut ec gain gammaInv table offSdr offHdr result =
+    (f : Float) × LutLookupOut table gain gammaInv f
+  × (result ≡ applyGainWithFactorF ec f offSdr offHdr)
+
+-- Scalar: one factor from channel 0 for r/g/b, channel-0 offsets.
+abbrev pub ApplyGainLutScalarOut :
+    (er eg eb gain : Float) → (table : List ℕ) → (gammaInv offSdr offHdr : Float)
+    → (rr rg rb : Float) → Type 0
+ApplyGainLutScalarOut er eg eb gain table gammaInv offSdr offHdr rr rg rb =
+    (f : Float) × LutLookupOut table gain gammaInv f
+  × (rr ≡ applyGainWithFactorF er f offSdr offHdr)
+  × (rg ≡ applyGainWithFactorF eg f offSdr offHdr)
+  × (rb ≡ applyGainWithFactorF eb f offSdr offHdr)
+
+-- Color: per-channel factor/table/gammaInv and per-channel offsets.
+abbrev pub ApplyGainLutColorOut :
+    (er eg eb gr gg gb : Float) → (t0 t1 t2 : List ℕ) → (gi0 gi1 gi2 : Float)
+    → (sdr0 sdr1 sdr2 hdr0 hdr1 hdr2 : Float)
+    → (rr rg rb : Float) → Type 0
+ApplyGainLutColorOut er eg eb gr gg gb t0 t1 t2 gi0 gi1 gi2
+    sdr0 sdr1 sdr2 hdr0 hdr1 hdr2 rr rg rb =
+    ApplyGainLutChannelOut er gr gi0 t0 sdr0 hdr0 rr
+  × ApplyGainLutChannelOut eg gg gi1 t1 sdr1 hdr1 rg
+  × ApplyGainLutChannelOut eb gb gi2 t2 sdr2 hdr2 rb

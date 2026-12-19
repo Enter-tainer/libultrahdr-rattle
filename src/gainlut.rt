@@ -1,0 +1,402 @@
+//! GainLUT precomputed lookup-table path (libultrahdr
+//! lib/include/ultrahdr/gainmapmath.h:461-507; lib/src/gainmapmath.cpp:838-841,
+//! 879-886; lib/src/jpegr.cpp:1873-1946; notes/gainmap-math.md §5.3.1-5.3.2).
+//!
+//! Mirrors the C++ `GainLUT` constructor and lookup exactly at the binary32
+//! level:
+//!   * table entry `idx` in 0..1023: `value = idx / 1023`, `logBoost =
+//!     log2(min)*(1-value) + log2(max)*value`, entry = `exp2(logBoost*weight)`;
+//!   * `gammaInv = 1.0f / gamma`;
+//!   * single-channel metadata (all channels identical) uses channel 0 for
+//!     all three tables and gammaInvs;
+//!   * lookup: optional `pow(gain, gammaInv)`, index
+//!     `clamp((int32)(gain*1023 + 0.5), 0, 1023)`, table entry at that index;
+//!   * `applyGainLUT`: `((e + offset_sdr) * factor) - offset_hdr`, scalar
+//!     path shares channel-0 factor/offsets across r/g/b, colour path uses
+//!     per-channel tables/gammaInvs/offsets.
+//!
+//! Tables are stored as `Vec<u32>` holding the exact IEEE binary32 bit
+//! patterns of the C++ `float` entries (bit-for-bit equal values).  All
+//! functions are total; `specs/GainLut.antt` has the Float-level loop/lookup
+//! predicates and `proofs/GainLut.antt` the concrete vectors and length/bound
+//! proofs.
+
+use crate::color::Color;
+use crate::floats::u32_to_f32;
+use crate::gain::{exp2_f32, log2_f32, powf_f32};
+use crate::pixel::norm_y8;
+use crate::GainMapMetaReal;
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+ghost {
+    from Rattle.uhdr.specs.GainLut use
+        kGainFactorNumEntries, kGainFactorLastIndex, k1023F,
+        lutValueF, lutGammaInvF, lutBoostF, lutScaleF, lutRoundedF, lutIndexF,
+        LutEntryOut, LutRowOut, LutRowAppendOut, channelsIdentical, LutChannelParamsOut, LutBuildOut,
+        LutPowOut, HasLutAt, LutLookupOut, LutLookupU8Out, LutGetFactorOut,
+        ApplyGainLutChannelOut, ApplyGainLutScalarOut, ApplyGainLutColorOut
+};
+ghost { from Rattle.uhdr.specs.GainF use kOneF, kHalfF, applyGainWithFactorF };
+ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits };
+ghost { from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned };
+ghost { from RattleIeee.Arithmetic use add, sub, mul, div };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from RattleIeee.Bits use to_bits };
+
+// ---- Canonical binary32 arithmetic helpers ---------------------------------
+//
+// The C++ uses plain binary32 arithmetic; Rattle's plain f32 operators require
+// non-NaN proof obligations, so the same IEEE operations run through
+// `MaybeNan<f32>` (no NaN precondition) and unpack with the NaN payload
+// normalised to the canonical NaN, matching the Float-level specs.
+
+/// Unpack a `MaybeNan<f32>` as an `f32` with canonical NaN (0x7fc00000).
+#[total]
+fn canon_bits(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forget_nan_bits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// `add binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn add_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm + ym)
+}
+
+/// `sub binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn sub_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ sub binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm - ym)
+}
+
+/// `mul binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn mul_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm * ym)
+}
+
+/// `div binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn div_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm / ym)
+}
+
+/// `(ec + offset_sdr) * f - offset_hdr`.
+#[total]
+fn apply_factor(ec: f32, f: f32, off_sdr: f32, off_hdr: f32) -> f32
+    ensures { result ≡ applyGainWithFactorF ec f off_sdr off_hdr }
+{
+    let shifted = add_f32(ec, off_sdr);
+    let scaled = mul_f32(shifted, f);
+    sub_f32(scaled, off_hdr)
+}
+
+// ---- GainLUT value type -----------------------------------------------------
+
+/// Precomputed gain factor tables and gamma inverses.  Table entries hold the
+/// exact binary32 bit patterns stored in the C++ `float` arrays; for
+/// single-channel metadata all three tables are populated with the channel-0
+/// table and all three gamma inverses with `1/gamma[0]`.
+#[derive(Drop)]
+pub struct GainLut {
+    pub table0: Vec<u32>,
+    pub table1: Vec<u32>,
+    pub table2: Vec<u32>,
+    pub gamma_inv0: f32,
+    pub gamma_inv1: f32,
+    pub gamma_inv2: f32,
+}
+
+// ---- Channel equality -------------------------------------------------------
+
+/// `metadata->are_all_channels_identical()` (ultrahdrcommon.h:246-255).
+#[total]
+pub fn channels_identical(meta: &GainMapMetaReal) -> bool
+    ensures { result ≡ channelsIdentical meta.now }
+{
+    meta.max_content_boost.0 == meta.max_content_boost.1
+        && meta.max_content_boost.0 == meta.max_content_boost.2
+        && meta.min_content_boost.0 == meta.min_content_boost.1
+        && meta.min_content_boost.0 == meta.min_content_boost.2
+        && meta.gamma.0 == meta.gamma.1
+        && meta.gamma.0 == meta.gamma.2
+        && meta.offset_sdr.0 == meta.offset_sdr.1
+        && meta.offset_sdr.0 == meta.offset_sdr.2
+        && meta.offset_hdr.0 == meta.offset_hdr.1
+        && meta.offset_hdr.0 == meta.offset_hdr.2
+}
+
+/// `1.0f / gamma`.
+#[total]
+pub fn gamma_inv(gamma: f32) -> f32
+    ensures { result ≡ lutGammaInvF gamma }
+{
+    div_f32(1.0, gamma)
+}
+
+// ---- Table construction loop ------------------------------------------------
+
+/// One table entry for channel `(min_b, max_b)`, table column `idx`:
+/// `value = idx / 1023.0f`, `logBoost = log2(min_b)*(1-value) +
+/// log2(max_b)*value`, entry = `exp2(logBoost * weight)`.
+#[total]
+fn lut_entry(weight: f32, min_b: f32, max_b: f32, idx: usize) -> f32
+    requires { idx < 4294967296 }
+    ensures { LutEntryOut weight min_b max_b idx result }
+{
+    let value = div_f32(u32_to_f32(idx as u32), 1023.0);
+    let log_min = log2_f32(min_b);
+    let log_max = log2_f32(max_b);
+    let one_minus = sub_f32(1.0, value);
+    let t0 = mul_f32(log_min, one_minus);
+    let t1 = mul_f32(log_max, value);
+    let log_boost = add_f32(t0, t1);
+    let scaled = mul_f32(log_boost, weight);
+    exp2_f32(scaled)
+}
+
+/// Append `rem` table entries (columns `idx .. idx+rem-1`) to `out`.
+#[total]
+fn fill_lut_row(
+    weight: f32, min_b: f32, max_b: f32,
+    idx: usize, rem: usize, out: &mut Vec<u32>,
+) -> ()
+    requires { idx + rem ≡ kGainFactorNumEntries }
+    requires { idx < 4294967296 }
+    ensures { LutRowAppendOut weight min_b max_b idx rem out.old out.new }
+{
+    if rem == 0 {
+        return;
+    }
+    let entry = lut_entry(weight, min_b, max_b, idx);
+    let bits: u32 = entry.to_bits();
+    out.push(bits);
+    fill_lut_row(weight, min_b, max_b, idx + 1, rem - 1, out);
+}
+
+/// Channel parameters `(min, max, gamma)` for the three LUT channels:
+/// single-channel metadata selects channel 0 for all three tables, otherwise
+/// channels 0/1/2 (GainLUT constructor loop bound `isSingleChannel ? 1 : 3`).
+#[total]
+fn lut_channel_params(
+    meta: &GainMapMetaReal, single: bool,
+) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32)
+    ensures { LutChannelParamsOut meta.now single result }
+{
+    if single {
+        let m0 = meta.min_content_boost.0;
+        let x0 = meta.max_content_boost.0;
+        let g0 = meta.gamma.0;
+        (m0, x0, g0, m0, x0, g0, m0, x0, g0)
+    } else {
+        (
+            meta.min_content_boost.0, meta.max_content_boost.0, meta.gamma.0,
+            meta.min_content_boost.1, meta.max_content_boost.1, meta.gamma.1,
+            meta.min_content_boost.2, meta.max_content_boost.2, meta.gamma.2,
+        )
+    }
+}
+
+/// Build the 1024-entry per-channel tables and gamma inverses for
+/// `GainLUT(metadata, gainmapWeight)` (gainmapmath.h:465-482).
+#[total]
+pub fn build_gain_lut(meta: &GainMapMetaReal, weight: f32) -> GainLut
+    ensures {
+        LutBuildOut meta.now weight
+            result.table0 result.table1 result.table2
+            result.gamma_inv0 result.gamma_inv1 result.gamma_inv2
+    }
+    ensures { length result.table0 ≡ kGainFactorNumEntries }
+    ensures { length result.table1 ≡ kGainFactorNumEntries }
+    ensures { length result.table2 ≡ kGainFactorNumEntries }
+{
+    let single = channels_identical(meta);
+    let p = lut_channel_params(meta, single);
+    let mut table0 = Vec::new();
+    fill_lut_row(weight, p.0, p.1, 0, 1024, &mut table0);
+    let gi0 = gamma_inv(p.2);
+    let mut table1 = Vec::new();
+    fill_lut_row(weight, p.3, p.4, 0, 1024, &mut table1);
+    let gi1 = gamma_inv(p.5);
+    let mut table2 = Vec::new();
+    fill_lut_row(weight, p.6, p.7, 0, 1024, &mut table2);
+    let gi2 = gamma_inv(p.8);
+    GainLut {
+        table0,
+        table1,
+        table2,
+        gamma_inv0: gi0,
+        gamma_inv1: gi1,
+        gamma_inv2: gi2,
+    }
+}
+
+// ---- Lookup path (getGainFactor, gainmapmath.h:495-501) --------------------
+
+/// Optional gamma inverse power: `gamma_inv != 1.0f` -> `powf(gain, gamma_inv)`.
+#[total]
+pub fn lut_pow_gain(gain: f32, gamma_inv: f32) -> f32
+    ensures { LutPowOut gain gamma_inv result }
+{
+    if gamma_inv != 1.0 {
+        powf_f32(gain, gamma_inv)
+    } else {
+        gain
+    }
+}
+
+/// Table index for a (gamma-adjusted) gain:
+/// `CLIP3((int32_t)(gain * 1023.0f + 0.5f), 0, 1023)`.
+#[total]
+pub fn lut_index_of(gain: f32) -> u32
+    ensures { result ≡ lutIndexF gain }
+    ensures { result ≤ kGainFactorLastIndex }
+{
+    let scaled = mul_f32(gain, 1023.0);
+    let shifted = add_f32(scaled, 0.5);
+    let raw: u32 = FloatCast::cast(shifted);
+    if raw > 1023 {
+        1023
+    } else {
+        raw
+    }
+}
+
+/// `GainLUT::getGainFactor(gain, index)` on an explicit channel table and
+/// gamma inverse: optional pow, index computation, clamp, and table read.
+#[total]
+pub fn lut_lookup(table: &[u32], gain: f32, gamma_inv: f32) -> f32
+    requires { kGainFactorNumEntries ≤ length table.now }
+    ensures { LutLookupOut table.now gain gamma_inv result }
+{
+    let p = lut_pow_gain(gain, gamma_inv);
+    let idx32 = lut_index_of(p);
+    let idx: usize = idx32 as usize;
+    let bits: u32 = table[idx];
+    f32::from_bits(bits)
+}
+
+/// 8-bit gain-map byte (`byte / 255`) fed to the table lookup; this is the
+/// direct (same-size) map path where the C++ sampler returns `Color`/`f32` from
+/// the u8 map byte before `applyGainLUT` runs (jpegr.cpp:1927-1944).
+#[total]
+pub fn lut_lookup_u8(table: &[u32], byte: u8, gamma_inv: f32) -> f32
+    requires { kGainFactorNumEntries ≤ length table.now }
+    ensures { LutLookupU8Out table.now byte gamma_inv result }
+{
+    let g = norm_y8(byte);
+    lut_lookup(table, g, gamma_inv)
+}
+
+/// `GainLUT::getGainFactor(gain, index)` selecting table/gammaInv by channel
+/// index 0..2 from a built `GainLut`.
+#[total]
+pub fn get_gain_factor(lut: &GainLut, index: u32, gain: f32) -> f32
+    requires { index < 3 }
+    requires { kGainFactorNumEntries ≤ length lut.now.table0 }
+    requires { kGainFactorNumEntries ≤ length lut.now.table1 }
+    requires { kGainFactorNumEntries ≤ length lut.now.table2 }
+    ensures {
+        LutGetFactorOut
+            lut.now.table0 lut.now.table1 lut.now.table2
+            gain lut.now.gamma_inv0 lut.now.gamma_inv1 lut.now.gamma_inv2
+            index result
+    }
+{
+    if index == 0 {
+        lut_lookup(&lut.table0, gain, lut.gamma_inv0)
+    } else if index == 1 {
+        lut_lookup(&lut.table1, gain, lut.gamma_inv1)
+    } else {
+        lut_lookup(&lut.table2, gain, lut.gamma_inv2)
+    }
+}
+
+// ---- Per-pixel apply branch (applyGainLUT) ----------------------------------
+
+/// `applyGainLUT` on one base channel: `((e + offset_sdr) * factor) -
+/// offset_hdr` with the table lookup factor.
+#[total]
+pub fn apply_gain_lut_channel(
+    ec: f32, gain: f32, gamma_inv: f32, table: &[u32], off_sdr: f32, off_hdr: f32,
+) -> f32
+    requires { kGainFactorNumEntries ≤ length table.now }
+    ensures { ApplyGainLutChannelOut ec gain gamma_inv table.now off_sdr off_hdr result }
+{
+    let f = lut_lookup(table, gain, gamma_inv);
+    apply_factor(ec, f, off_sdr, off_hdr)
+}
+
+/// Scalar `applyGainLUT(e, float gain, gainLUT, metadata)` (gainmapmath.cpp:
+/// 838-841): one shared channel-0 factor/table/gammaInv and channel-0 offsets
+/// applied to r, g and b.
+#[total]
+pub fn apply_gain_lut_scalar(
+    e: Color, gain: f32, lut: &GainLut, meta: &GainMapMetaReal,
+) -> Color
+    requires { kGainFactorNumEntries ≤ length lut.now.table0 }
+    ensures {
+        ApplyGainLutScalarOut e.r e.g e.b gain lut.now.table0 lut.now.gamma_inv0
+            meta.now.offset_sdr.0 meta.now.offset_hdr.0
+            result.r result.g result.b
+    }
+{
+    let f = lut_lookup(&lut.table0, gain, lut.gamma_inv0);
+    Color {
+        r: apply_factor(e.r, f, meta.offset_sdr.0, meta.offset_hdr.0),
+        g: apply_factor(e.g, f, meta.offset_sdr.0, meta.offset_hdr.0),
+        b: apply_factor(e.b, f, meta.offset_sdr.0, meta.offset_hdr.0),
+    }
+}
+
+/// Colour `applyGainLUT(e, Color gain, gainLUT, metadata)` (gainmapmath.cpp:
+/// 879-886): per-channel factors from tables 0/1/2 with gammaInvs 0/1/2 and
+/// per-channel offsets.
+#[total]
+pub fn apply_gain_lut_color(
+    e: Color, gain: Color, lut: &GainLut, meta: &GainMapMetaReal,
+) -> Color
+    requires { kGainFactorNumEntries ≤ length lut.now.table0 }
+    requires { kGainFactorNumEntries ≤ length lut.now.table1 }
+    requires { kGainFactorNumEntries ≤ length lut.now.table2 }
+    ensures {
+        ApplyGainLutColorOut e.r e.g e.b gain.r gain.g gain.b
+            lut.now.table0 lut.now.table1 lut.now.table2
+            lut.now.gamma_inv0 lut.now.gamma_inv1 lut.now.gamma_inv2
+            meta.now.offset_sdr.0 meta.now.offset_sdr.1 meta.now.offset_sdr.2
+            meta.now.offset_hdr.0 meta.now.offset_hdr.1 meta.now.offset_hdr.2
+            result.r result.g result.b
+    }
+{
+    let fr = lut_lookup(&lut.table0, gain.r, lut.gamma_inv0);
+    let fg = lut_lookup(&lut.table1, gain.g, lut.gamma_inv1);
+    let fb = lut_lookup(&lut.table2, gain.b, lut.gamma_inv2);
+    Color {
+        r: apply_factor(e.r, fr, meta.offset_sdr.0, meta.offset_hdr.0),
+        g: apply_factor(e.g, fg, meta.offset_sdr.1, meta.offset_hdr.1),
+        b: apply_factor(e.b, fb, meta.offset_sdr.2, meta.offset_hdr.2),
+    }
+}
