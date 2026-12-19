@@ -1,10 +1,598 @@
 //! Colour value type shared by the pixel/colour/gain-map code (libultrahdr `Color`,
 //! gainmapmath.h). Mirrors the three f32 channels only; conversion helpers live in
 //! `src/color.rt`.
+//! A YUV value's (y,u,v) are stored in the (r,g,b) fields, as in the C++ Color union.
+
+use std::num::MaybeNan;
 
 #[derive(Clone, Copy)]
 pub struct Color {
     pub r: f32,
     pub g: f32,
     pub b: f32,
+}
+
+ghost {
+    from Rattle.uhdr.specs.ColorF use clampPixelFloatF, clampPixelFloatLinearF,
+        clampPixelFloatColorF, clampPixelFloatLinearColorF, clipNegativesF, clipNegativesColorF,
+        rowF, srgbLuminanceF, srgbRgbToYuvF, srgbYuvToRgbF,
+        p3LuminanceF, p3RgbToYuvF, p3YuvToRgbF,
+        bt2100LuminanceF, bt2100RgbToYuvF, bt2100YuvToRgbF,
+        mapNonFiniteFloatsF, sanitizeChannelF, sanitizePixelF,
+        matApplyF, bt709ToP3F, bt709ToBt2100F, p3ToBt709F, p3ToBt2100F,
+        bt2100ToBt709F, bt2100ToP3F,
+        yuv709To601F, yuv709ToBt2100F, yuv601To709F, yuv601ToBt2100F,
+        yuvBt2100To709F, yuvBt2100To601F
+};
+ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits };
+
+/// Plain f32 -> MaybeNan<f32>: arithmetic on MaybeNan has no NaN precondition.
+/// A NaN's payload canonicalises to the model's canonical NaN.
+#[total]
+fn as_mn(x: f32) -> MaybeNan<f32>
+    ensures { result ≡ forget_nan_bits x }
+{
+    MaybeNan::<f32>::new(x)
+}
+
+/// MaybeNan<f32> -> plain f32. A NaN result gets arbitrary NaN bits, so the clause
+/// only fixes its canonicalised value.
+#[total]
+fn as_f32(x: MaybeNan<f32>) -> f32
+    ensures { forget_nan_bits result ≡ x }
+{
+    f32::from_bits(x.to_bits())
+}
+
+/// clamp(x, 0, 1) (gainmapmath.h:575-577): C++ ternary, NaN passes through.
+#[total]
+pub fn clamp_pixel_float(x: f32) -> f32
+    ensures { result ≡ clampPixelFloatF x }
+{
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+/// clampPixelFloat(Color) (gainmapmath.h:579-581): per channel.
+#[total]
+pub fn clamp_pixel_float_color(e: Color) -> Color
+    ensures {
+        result.r ≡ clampPixelFloatF e.r
+      × result.g ≡ clampPixelFloatF e.g
+      × result.b ≡ clampPixelFloatF e.b
+    }
+{
+    Color {
+        r: clamp_pixel_float(e.r),
+        g: clamp_pixel_float(e.g),
+        b: clamp_pixel_float(e.b),
+    }
+}
+
+/// kMaxPixelFloatHdrLinear = 10000.0f / 203.0f (gainmapmath.h:584); exact binary32 0x42450b5a.
+const k_max_pixel_float_hdr_linear: f32 = 49.2610855;
+
+/// clamp(x, 0, 10000/203) (gainmapmath.h:586-588, CLIP3): C++ ternary.
+#[total]
+pub fn clamp_pixel_float_linear(x: f32) -> f32
+    ensures { result ≡ clampPixelFloatLinearF x }
+{
+    if x < 0.0 {
+        0.0
+    } else if x > k_max_pixel_float_hdr_linear {
+        k_max_pixel_float_hdr_linear
+    } else {
+        x
+    }
+}
+
+/// clampPixelFloatLinear(Color) (gainmapmath.h:590-592): per channel.
+#[total]
+pub fn clamp_pixel_float_linear_color(e: Color) -> Color
+    ensures {
+        result.r ≡ clampPixelFloatLinearF e.r
+      × result.g ≡ clampPixelFloatLinearF e.g
+      × result.b ≡ clampPixelFloatLinearF e.b
+    }
+{
+    Color {
+        r: clamp_pixel_float_linear(e.r),
+        g: clamp_pixel_float_linear(e.g),
+        b: clamp_pixel_float_linear(e.b),
+    }
+}
+
+/// clipNegatives(x) (gainmapmath.h:566-570): negative -> 0, NaN stays NaN.
+#[total]
+pub fn clip_negatives(x: f32) -> f32
+    ensures { result ≡ clipNegativesF x }
+{
+    if x < 0.0 { 0.0 } else { x }
+}
+
+/// clipNegatives(Color) (gainmapmath.h:568-570): per channel.
+#[total]
+pub fn clip_negatives_color(e: Color) -> Color
+    ensures {
+        result.r ≡ clipNegativesF e.r
+      × result.g ≡ clipNegativesF e.g
+      × result.b ≡ clipNegativesF e.b
+    }
+{
+    Color { r: clip_negatives(e.r), g: clip_negatives(e.g), b: clip_negatives(e.b) }
+}
+
+/// mapNonFiniteFloats (gainmapmath.h:594-601): +inf -> max linear, -inf/NaN -> 0.
+#[total]
+pub fn map_non_finite_floats(v: f32) -> f32
+    ensures { result ≡ mapNonFiniteFloatsF v }
+{
+    if v.is_infinite() {
+        if v > 0.0 { k_max_pixel_float_hdr_linear } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
+/// sanitizePixel (gainmapmath.h:602-607): finite -> clampPixelFloatLinear, else non-finite map.
+#[total]
+pub fn sanitize_pixel(e: Color) -> Color
+    ensures {
+        result.r ≡ sanitizeChannelF e.r
+      × result.g ≡ sanitizeChannelF e.g
+      × result.b ≡ sanitizeChannelF e.b
+    }
+{
+    let r = if e.r.is_finite() { clamp_pixel_float_linear(e.r) } else { map_non_finite_floats(e.r) };
+    let g = if e.g.is_finite() { clamp_pixel_float_linear(e.g) } else { map_non_finite_floats(e.g) };
+    let b = if e.b.is_finite() { clamp_pixel_float_linear(e.b) } else { map_non_finite_floats(e.b) };
+    Color { r: r, g: g, b: b }
+}
+
+// ---- sRGB / BT.709 constants (gainmapmath.cpp:93,101,111-112)
+
+const k_srgb_r: f32 = 0.212639;
+const k_srgb_g: f32 = 0.715169;
+const k_srgb_b: f32 = 0.072192;
+/// 2 * (1 - kSrgbB); exact binary32 0x3fed84d3.
+const k_srgb_cb: f32 = 1.85561597;
+/// 2 * (1 - kSrgbR); exact binary32 0x3fc9907e.
+const k_srgb_cr: f32 = 1.57472205;
+/// kSrgbB * kSrgbCb / kSrgbG; exact binary32 0x3e3fcf0a.
+const k_srgb_g_cb: f32 = 0.187313229;
+/// kSrgbR * kSrgbCr / kSrgbG; exact binary32 0x3eefb8dd.
+const k_srgb_g_cr: f32 = 0.46820727;
+
+/// srgbLuminance (gainmapmath.cpp:95).
+#[total]
+pub fn srgb_luminance(e: Color) -> f32
+    ensures { forget_nan_bits result ≡ srgbLuminanceF e }
+{
+    let r = as_mn(e.r);
+    let g = as_mn(e.g);
+    let b = as_mn(e.b);
+    as_f32(as_mn(k_srgb_r) * r + as_mn(k_srgb_g) * g + as_mn(k_srgb_b) * b)
+}
+
+/// srgbRgbToYuv (gainmapmath.cpp:103-106).
+#[total]
+pub fn srgb_rgb_to_yuv(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (srgbRgbToYuvF e).r
+      × forget_nan_bits result.g ≡ (srgbRgbToYuvF e).g
+      × forget_nan_bits result.b ≡ (srgbRgbToYuvF e).b
+    }
+{
+    let y = srgb_luminance(e);
+    let b = as_mn(e.b);
+    let r = as_mn(e.r);
+    Color {
+        r: y,
+        g: as_f32((b - as_mn(y)) / as_mn(k_srgb_cb)),
+        b: as_f32((r - as_mn(y)) / as_mn(k_srgb_cr)),
+    }
+}
+
+/// srgbYuvToRgb (gainmapmath.cpp:114-118): (y,u,v) live in (r,g,b) (C++ union).
+#[total]
+pub fn srgb_yuv_to_rgb(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (srgbYuvToRgbF e).r
+      × forget_nan_bits result.g ≡ (srgbYuvToRgbF e).g
+      × forget_nan_bits result.b ≡ (srgbYuvToRgbF e).b
+    }
+{
+    let y = as_mn(e.r);
+    let u = as_mn(e.g);
+    let v = as_mn(e.b);
+    Color {
+        r: clamp_pixel_float(as_f32(y + as_mn(k_srgb_cr) * v)),
+        g: clamp_pixel_float(as_f32(y - as_mn(k_srgb_g_cb) * u - as_mn(k_srgb_g_cr) * v)),
+        b: clamp_pixel_float(as_f32(y + as_mn(k_srgb_cb) * u)),
+    }
+}
+
+// ---- Display P3 constants (gainmapmath.cpp:169,176-177,187-188)
+
+const k_p3_r: f32 = 0.2289746;
+const k_p3_g: f32 = 0.6917385;
+const k_p3_b: f32 = 0.0792869;
+const k_p3_yr: f32 = 0.299;
+const k_p3_yg: f32 = 0.587;
+const k_p3_yb: f32 = 0.114;
+const k_p3_cb: f32 = 1.772;
+const k_p3_cr: f32 = 1.402;
+/// kP3YB * kP3Cb / kP3YG; exact binary32 0x3eb032a1.
+const k_p3_g_cb: f32 = 0.344136268;
+/// kP3YR * kP3Cr / kP3YG; exact binary32 0x3f36d1a2.
+const k_p3_g_cr: f32 = 0.714136243;
+
+/// p3Luminance (gainmapmath.cpp:171): EG 432-1 weights.
+#[total]
+pub fn p3_luminance(e: Color) -> f32
+    ensures { forget_nan_bits result ≡ p3LuminanceF e }
+{
+    let r = as_mn(e.r);
+    let g = as_mn(e.g);
+    let b = as_mn(e.b);
+    as_f32(as_mn(k_p3_r) * r + as_mn(k_p3_g) * g + as_mn(k_p3_b) * b)
+}
+
+/// p3RgbToYuv (gainmapmath.cpp:179-182): Y uses BT.601 luma coefficients.
+#[total]
+pub fn p3_rgb_to_yuv(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (p3RgbToYuvF e).r
+      × forget_nan_bits result.g ≡ (p3RgbToYuvF e).g
+      × forget_nan_bits result.b ≡ (p3RgbToYuvF e).b
+    }
+{
+    let r = as_mn(e.r);
+    let g = as_mn(e.g);
+    let b = as_mn(e.b);
+    let y = as_mn(k_p3_yr) * r + as_mn(k_p3_yg) * g + as_mn(k_p3_yb) * b;
+    Color {
+        r: as_f32(y),
+        g: as_f32((b - y) / as_mn(k_p3_cb)),
+        b: as_f32((r - y) / as_mn(k_p3_cr)),
+    }
+}
+
+/// p3YuvToRgb (gainmapmath.cpp:190-194).
+#[total]
+pub fn p3_yuv_to_rgb(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (p3YuvToRgbF e).r
+      × forget_nan_bits result.g ≡ (p3YuvToRgbF e).g
+      × forget_nan_bits result.b ≡ (p3YuvToRgbF e).b
+    }
+{
+    let y = as_mn(e.r);
+    let u = as_mn(e.g);
+    let v = as_mn(e.b);
+    Color {
+        r: clamp_pixel_float(as_f32(y + as_mn(k_p3_cr) * v)),
+        g: clamp_pixel_float(as_f32(y - as_mn(k_p3_g_cb) * u - as_mn(k_p3_g_cr) * v)),
+        b: clamp_pixel_float(as_f32(y + as_mn(k_p3_cb) * u)),
+    }
+}
+
+// ---- BT.2100 constants (gainmapmath.cpp:200,207,239-240)
+
+const k_bt2100_r: f32 = 0.2627;
+const k_bt2100_g: f32 = 0.677998;
+const k_bt2100_b: f32 = 0.059302;
+/// 2 * (1 - kBt2100B); exact binary32 0x3ff0d196.
+const k_bt2100_cb: f32 = 1.88139606;
+/// 2 * (1 - kBt2100R); exact binary32 0x3fbcbfb2.
+const k_bt2100_cr: f32 = 1.47460008;
+/// kBt2100B * kBt2100Cb / kBt2100G; exact binary32 0x3e28821b.
+const k_bt2100_g_cb: f32 = 0.164558813;
+/// kBt2100R * kBt2100Cr / kBt2100G; exact binary32 0x3f124450.
+const k_bt2100_g_cr: f32 = 0.571354866;
+
+/// bt2100Luminance (gainmapmath.cpp:202).
+#[total]
+pub fn bt2100_luminance(e: Color) -> f32
+    ensures { forget_nan_bits result ≡ bt2100LuminanceF e }
+{
+    let r = as_mn(e.r);
+    let g = as_mn(e.g);
+    let b = as_mn(e.b);
+    as_f32(as_mn(k_bt2100_r) * r + as_mn(k_bt2100_g) * g + as_mn(k_bt2100_b) * b)
+}
+
+/// bt2100RgbToYuv (gainmapmath.cpp:209-212).
+#[total]
+pub fn bt2100_rgb_to_yuv(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (bt2100RgbToYuvF e).r
+      × forget_nan_bits result.g ≡ (bt2100RgbToYuvF e).g
+      × forget_nan_bits result.b ≡ (bt2100RgbToYuvF e).b
+    }
+{
+    let y = bt2100_luminance(e);
+    let b = as_mn(e.b);
+    let r = as_mn(e.r);
+    Color {
+        r: y,
+        g: as_f32((b - as_mn(y)) / as_mn(k_bt2100_cb)),
+        b: as_f32((r - as_mn(y)) / as_mn(k_bt2100_cr)),
+    }
+}
+
+/// bt2100YuvToRgb (gainmapmath.cpp:242-246).
+#[total]
+pub fn bt2100_yuv_to_rgb(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (bt2100YuvToRgbF e).r
+      × forget_nan_bits result.g ≡ (bt2100YuvToRgbF e).g
+      × forget_nan_bits result.b ≡ (bt2100YuvToRgbF e).b
+    }
+{
+    let y = as_mn(e.r);
+    let u = as_mn(e.g);
+    let v = as_mn(e.b);
+    Color {
+        r: clamp_pixel_float(as_f32(y + as_mn(k_bt2100_cr) * v)),
+        g: clamp_pixel_float(as_f32(y - as_mn(k_bt2100_g_cb) * u - as_mn(k_bt2100_g_cr) * v)),
+        b: clamp_pixel_float(as_f32(y + as_mn(k_bt2100_cb) * u)),
+    }
+}
+
+// ---- 3x3 gamut matrices and transforms (gainmapmath.cpp:627-708)
+
+#[derive(Clone, Copy)]
+pub struct Mat3 {
+    pub m0: f32,
+    pub m1: f32,
+    pub m2: f32,
+    pub m3: f32,
+    pub m4: f32,
+    pub m5: f32,
+    pub m6: f32,
+    pub m7: f32,
+    pub m8: f32,
+}
+
+/// ConvertGamut(e, coeffs) (gainmapmath.cpp:641-651), row-major.
+#[total]
+pub fn mat_apply(m: &Mat3, e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ rowF m.now.m0 m.now.m1 m.now.m2 e.r e.g e.b
+      × forget_nan_bits result.g ≡ rowF m.now.m3 m.now.m4 m.now.m5 e.r e.g e.b
+      × forget_nan_bits result.b ≡ rowF m.now.m6 m.now.m7 m.now.m8 e.r e.g e.b
+    }
+{
+    let r = as_mn(e.r);
+    let g = as_mn(e.g);
+    let b = as_mn(e.b);
+    Color {
+        r: as_f32(as_mn(m.m0) * r + as_mn(m.m1) * g + as_mn(m.m2) * b),
+        g: as_f32(as_mn(m.m3) * r + as_mn(m.m4) * g + as_mn(m.m5) * b),
+        b: as_f32(as_mn(m.m6) * r + as_mn(m.m7) * g + as_mn(m.m8) * b),
+    }
+}
+
+// Exact f32 literals from gainmapmath.cpp:631-639.
+pub const k_bt709_to_p3: Mat3 = Mat3 {
+    m0: 0.822462, m1: 0.177537, m2: 0.000001,
+    m3: 0.033194, m4: 0.966807, m5: -0.000001,
+    m6: 0.017083, m7: 0.072398, m8: 0.91052,
+};
+
+pub const k_bt709_to_bt2100: Mat3 = Mat3 {
+    m0: 0.627404, m1: 0.329282, m2: 0.043314,
+    m3: 0.069097, m4: 0.919541, m5: 0.011362,
+    m6: 0.016392, m7: 0.088013, m8: 0.895595,
+};
+
+pub const k_p3_to_bt709: Mat3 = Mat3 {
+    m0: 1.22494, m1: -0.22494, m2: 0.0,
+    m3: -0.042057, m4: 1.042057, m5: 0.0,
+    m6: -0.019638, m7: -0.078636, m8: 1.098274,
+};
+
+pub const k_p3_to_bt2100: Mat3 = Mat3 {
+    m0: 0.753833, m1: 0.198597, m2: 0.04757,
+    m3: 0.045744, m4: 0.941777, m5: 0.012479,
+    m6: -0.00121, m7: 0.017601, m8: 0.983608,
+};
+
+pub const k_bt2100_to_bt709: Mat3 = Mat3 {
+    m0: 1.660491, m1: -0.587641, m2: -0.07285,
+    m3: -0.124551, m4: 1.1329, m5: -0.008349,
+    m6: -0.018151, m7: -0.100579, m8: 1.11873,
+};
+
+pub const k_bt2100_to_p3: Mat3 = Mat3 {
+    m0: 1.343578, m1: -0.282179, m2: -0.061399,
+    m3: -0.065298, m4: 1.075788, m5: -0.01049,
+    m6: 0.002822, m7: -0.019598, m8: 1.016777,
+};
+
+// YUV-domain matrices (gainmapmath.cpp:658-708); exact f32 literals.
+pub const k_yuv_709_to_601: Mat3 = Mat3 {
+    m0: 1.0, m1: 0.101579, m2: 0.196076,
+    m3: 0.0, m4: 0.989854, m5: -0.110653,
+    m6: 0.0, m7: -0.072453, m8: 0.983398,
+};
+
+pub const k_yuv_709_to_bt2100: Mat3 = Mat3 {
+    m0: 1.0, m1: -0.016969, m2: 0.096312,
+    m3: 0.0, m4: 0.995306, m5: -0.051192,
+    m6: 0.0, m7: 0.011507, m8: 1.002637,
+};
+
+pub const k_yuv_601_to_709: Mat3 = Mat3 {
+    m0: 1.0, m1: -0.118188, m2: -0.212685,
+    m3: 0.0, m4: 1.01864, m5: 0.114618,
+    m6: 0.0, m7: 0.075049, m8: 1.025327,
+};
+
+pub const k_yuv_601_to_bt2100: Mat3 = Mat3 {
+    m0: 1.0, m1: -0.128245, m2: -0.115879,
+    m3: 0.0, m4: 1.010016, m5: 0.061592,
+    m6: 0.0, m7: 0.086969, m8: 1.02935,
+};
+
+pub const k_yuv_bt2100_to_709: Mat3 = Mat3 {
+    m0: 1.0, m1: 0.018149, m2: -0.095132,
+    m3: 0.0, m4: 1.004123, m5: 0.051267,
+    m6: 0.0, m7: -0.011524, m8: 0.996782,
+};
+
+pub const k_yuv_bt2100_to_601: Mat3 = Mat3 {
+    m0: 1.0, m1: 0.117887, m2: 0.105521,
+    m3: 0.0, m4: 0.995211, m5: -0.059549,
+    m6: 0.0, m7: -0.084085, m8: 0.976518,
+};
+
+/// bt709ToP3 (gainmapmath.cpp:648).
+#[total]
+pub fn bt709_to_p3(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (bt709ToP3F e).r
+      × forget_nan_bits result.g ≡ (bt709ToP3F e).g
+      × forget_nan_bits result.b ≡ (bt709ToP3F e).b
+    }
+{
+    mat_apply(&k_bt709_to_p3, e)
+}
+
+/// bt709ToBt2100 (gainmapmath.cpp:648).
+#[total]
+pub fn bt709_to_bt2100(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (bt709ToBt2100F e).r
+      × forget_nan_bits result.g ≡ (bt709ToBt2100F e).g
+      × forget_nan_bits result.b ≡ (bt709ToBt2100F e).b
+    }
+{
+    mat_apply(&k_bt709_to_bt2100, e)
+}
+
+/// p3ToBt709 (gainmapmath.cpp:649).
+#[total]
+pub fn p3_to_bt709(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (p3ToBt709F e).r
+      × forget_nan_bits result.g ≡ (p3ToBt709F e).g
+      × forget_nan_bits result.b ≡ (p3ToBt709F e).b
+    }
+{
+    mat_apply(&k_p3_to_bt709, e)
+}
+
+/// p3ToBt2100 (gainmapmath.cpp:649).
+#[total]
+pub fn p3_to_bt2100(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (p3ToBt2100F e).r
+      × forget_nan_bits result.g ≡ (p3ToBt2100F e).g
+      × forget_nan_bits result.b ≡ (p3ToBt2100F e).b
+    }
+{
+    mat_apply(&k_p3_to_bt2100, e)
+}
+
+/// bt2100ToBt709 (gainmapmath.cpp:650).
+#[total]
+pub fn bt2100_to_bt709(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (bt2100ToBt709F e).r
+      × forget_nan_bits result.g ≡ (bt2100ToBt709F e).g
+      × forget_nan_bits result.b ≡ (bt2100ToBt709F e).b
+    }
+{
+    mat_apply(&k_bt2100_to_bt709, e)
+}
+
+/// bt2100ToP3 (gainmapmath.cpp:650).
+#[total]
+pub fn bt2100_to_p3(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (bt2100ToP3F e).r
+      × forget_nan_bits result.g ≡ (bt2100ToP3F e).g
+      × forget_nan_bits result.b ≡ (bt2100ToP3F e).b
+    }
+{
+    mat_apply(&k_bt2100_to_p3, e)
+}
+
+/// yuvColorGamutConversion (gainmapmath.cpp:700-708): YUV in (r,g,b).
+#[total]
+pub fn yuv_709_to_601(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (yuv709To601F e).r
+      × forget_nan_bits result.g ≡ (yuv709To601F e).g
+      × forget_nan_bits result.b ≡ (yuv709To601F e).b
+    }
+{
+    mat_apply(&k_yuv_709_to_601, e)
+}
+
+/// yuvColorGamutConversion (gainmapmath.cpp:700-708).
+#[total]
+pub fn yuv_709_to_bt2100(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (yuv709ToBt2100F e).r
+      × forget_nan_bits result.g ≡ (yuv709ToBt2100F e).g
+      × forget_nan_bits result.b ≡ (yuv709ToBt2100F e).b
+    }
+{
+    mat_apply(&k_yuv_709_to_bt2100, e)
+}
+
+/// yuvColorGamutConversion (gainmapmath.cpp:700-708).
+#[total]
+pub fn yuv_601_to_709(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (yuv601To709F e).r
+      × forget_nan_bits result.g ≡ (yuv601To709F e).g
+      × forget_nan_bits result.b ≡ (yuv601To709F e).b
+    }
+{
+    mat_apply(&k_yuv_601_to_709, e)
+}
+
+/// yuvColorGamutConversion (gainmapmath.cpp:700-708).
+#[total]
+pub fn yuv_601_to_bt2100(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (yuv601ToBt2100F e).r
+      × forget_nan_bits result.g ≡ (yuv601ToBt2100F e).g
+      × forget_nan_bits result.b ≡ (yuv601ToBt2100F e).b
+    }
+{
+    mat_apply(&k_yuv_601_to_bt2100, e)
+}
+
+/// yuvColorGamutConversion (gainmapmath.cpp:700-708).
+#[total]
+pub fn yuv_bt2100_to_709(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (yuvBt2100To709F e).r
+      × forget_nan_bits result.g ≡ (yuvBt2100To709F e).g
+      × forget_nan_bits result.b ≡ (yuvBt2100To709F e).b
+    }
+{
+    mat_apply(&k_yuv_bt2100_to_709, e)
+}
+
+/// yuvColorGamutConversion (gainmapmath.cpp:700-708).
+#[total]
+pub fn yuv_bt2100_to_601(e: Color) -> Color
+    ensures {
+        forget_nan_bits result.r ≡ (yuvBt2100To601F e).r
+      × forget_nan_bits result.g ≡ (yuvBt2100To601F e).g
+      × forget_nan_bits result.b ≡ (yuvBt2100To601F e).b
+    }
+{
+    mat_apply(&k_yuv_bt2100_to_601, e)
 }
