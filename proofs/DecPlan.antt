@@ -1,0 +1,204 @@
+-- Proofs and concrete vectors for the decoder probe plan
+-- (specs/DecPlan.antt, src/decplan.rt): structural stage classification over
+-- DecodeDrv (no MPF / ranges) and ApiValid (metadata descriptor code).
+
+from RattleGenerated.Prelude use ThisTarget
+mod DecPlan ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, true, false
+from RattleIntegers.Integer use ℤ, pos
+from std.Option use none, some
+from std.Path use refl
+from Rattle.uhdr.types use ChanFrac, HeadFrac, MetaFrac
+from Rattle.uhdr.specs.DecPlan use
+    probePlanSpec, probeStageClass, probeStageSpec, decodeHeaderMetaHas,
+    kProbeOk, kProbeInvalidParam
+from Rattle.uhdr.specs.DecodeDrv use decodeHeaderSpec, decodeHeaderHas
+from Rattle.uhdr.specs.Meta use metaRealOf, encodeBytes, decodeBytes
+from Rattle.uhdr.specs.FracValid use fracChecked
+from Rattle.uhdr.specs.Container use isoGainmapApp2
+from Rattle.uhdr.specs.Mpf use mpfApp2Be
+from Rattle.uhdr.crate.proofs.Vectors use threeEqual, threeEqualBytes
+
+-- ---- Valid metadata container ----------------------------------------------
+-- Secondary gain-map image: SOI + APP2 ISO segment with the 141-byte
+-- three-channel reference vector (secondary size 175).
+abbrev pub secIso : List ℕ
+secIso = [ 0xFF, 0xD8 ] ++ isoGainmapApp2 threeEqualBytes
+
+-- Full container: SOI, 90-byte MPF APP2 segment, 175-byte secondary image
+-- at offset 92.  primarySize 92, secondarySize 175, secondaryOffset 82.
+abbrev pub fullIso : List ℕ
+fullIso = [ 0xFF, 0xD8 ] ++ mpfApp2Be 92 175 82 ++ secIso
+
+pub decodeHeaderSpec_fullIso :
+    decodeHeaderSpec fullIso ≡
+      some (record {
+        ranges = record {
+          primary_begin = 0;
+          primary_size = 92;
+          secondary_begin = 92;
+          secondary_size = 175
+        };
+        meta = some (metaRealOf threeEqual)
+      })
+decodeHeaderSpec_fullIso = refl
+
+-- ---- Descriptor-bad metadata that still parses as gain-map metadata --------
+-- All channels identical; min 0/1, max 2^31-1/1, gamma 1/1, offsets 0/1,
+-- base headroom 0/1, alternate headroom 1/1, useBaseColorSpace true.
+-- fracChecked holds (max >= min, gamma > 0, offsets >= 0, capMax > capMin),
+-- but the max content boost is exp2(2147483647) which overflows binary32 to
+-- infinity, so validate_meta_real rejects it with INVALID_PARAM (3).
+abbrev pub badChan : ChanFrac
+badChan = record {
+  min_n = pos 0; min_d = 1;
+  max_n = pos 2147483647; max_d = 1;
+  gamma_n = 1; gamma_d = 1;
+  base_off_n = pos 0; base_off_d = 1;
+  alt_off_n = pos 0; alt_off_d = 1
+}
+
+abbrev pub badHead : HeadFrac
+badHead = record { base_n = 0; base_d = 1; alt_n = 1; alt_d = 1 }
+
+abbrev pub badSingle : MetaFrac
+badSingle = record {
+  c0 = badChan; c1 = badChan; c2 = badChan;
+  hr = badHead; backward = false; use_base_cg = true
+}
+
+-- Layout-A bytes, 61 bytes (flags 0x40 = use base colour space, allSame).
+abbrev pub badSingleBytes : List ℕ
+badSingleBytes = [
+  0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0,
+  1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+  0, 0, 0, 0, 1, 127, 255, 255, 255, 0, 0, 0,
+  1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+  0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+  1
+]
+
+pub badSingle_encodes : encodeBytes badSingle ≡ badSingleBytes
+badSingle_encodes = refl
+
+pub badSingle_decodes : decodeBytes badSingleBytes ≡ some badSingle
+badSingle_decodes = refl
+
+pub fracChecked_bad : fracChecked badSingle ≡ true
+fracChecked_bad = refl
+
+abbrev pub badSecIso : List ℕ
+badSecIso = [ 0xFF, 0xD8 ] ++ isoGainmapApp2 badSingleBytes
+
+-- Secondary size 2 + 4 + 28 + 61 = 95; MPF primary 92, offset 82.
+abbrev pub badFull : List ℕ
+badFull = [ 0xFF, 0xD8 ] ++ mpfApp2Be 92 95 82 ++ badSecIso
+
+pub decodeHeaderSpec_badFull :
+    decodeHeaderSpec badFull ≡
+      some (record {
+        ranges = record {
+          primary_begin = 0;
+          primary_size = 92;
+          secondary_begin = 92;
+          secondary_size = 95
+        };
+        meta = some (metaRealOf badSingle)
+      })
+decodeHeaderSpec_badFull = refl
+
+-- ---- No MPF segment (SOI only) ---------------------------------------------
+pub decodeHeaderSpec_no_mpf : decodeHeaderSpec [ 0xFF, 0xD8 ] ≡ none
+decodeHeaderSpec_no_mpf = refl
+
+pub decodeHeaderHas_no_mpf : decodeHeaderHas [ 0xFF, 0xD8 ] ≡ false
+decodeHeaderHas_no_mpf = refl
+
+pub probeStage_no_mpf : probeStageSpec [ 0xFF, 0xD8 ] kProbeOk ≡ kProbeInvalidParam
+probeStage_no_mpf = refl
+
+pub probePlan_no_mpf :
+    probePlanSpec [ 0xFF, 0xD8 ] kProbeOk ≡
+      record {
+        ranges = none;
+        meta = none;
+        metaCode = 0;
+        stage = kProbeInvalidParam
+      }
+probePlan_no_mpf = refl
+
+pub probeStageClass_no_mpf : probeStageClass false false 0 ≡ kProbeInvalidParam
+probeStageClass_no_mpf = refl
+
+pub decodeHeaderMetaHas_no_mpf : decodeHeaderMetaHas [ 0xFF, 0xD8 ] ≡ false
+decodeHeaderMetaHas_no_mpf = refl
+
+-- ---- Empty input ------------------------------------------------------------
+pub decodeHeaderSpec_empty : decodeHeaderSpec [] ≡ none
+decodeHeaderSpec_empty = refl
+
+pub decodeHeaderHas_empty : decodeHeaderHas [] ≡ false
+decodeHeaderHas_empty = refl
+
+pub probeStage_empty : probeStageSpec [] kProbeOk ≡ kProbeInvalidParam
+probeStage_empty = refl
+
+pub probePlan_empty :
+    probePlanSpec [] kProbeOk ≡
+      record {
+        ranges = none;
+        meta = none;
+        metaCode = 0;
+        stage = kProbeInvalidParam
+      }
+probePlan_empty = refl
+
+-- ---- Good MPF + valid metadata descriptor (metaCode 0) ----------------------
+pub probeStage_fullIso_ok : probeStageSpec fullIso kProbeOk ≡ kProbeOk
+probeStage_fullIso_ok = refl
+
+pub decodeHeaderMetaHas_fullIso : decodeHeaderMetaHas fullIso ≡ true
+decodeHeaderMetaHas_fullIso = refl
+
+pub probeStageClass_ok : probeStageClass true true 0 ≡ kProbeOk
+probeStageClass_ok = refl
+
+pub probePlan_fullIso :
+    probePlanSpec fullIso kProbeOk ≡
+      record {
+        ranges = some (record {
+          primary_begin = 0;
+          primary_size = 92;
+          secondary_begin = 92;
+          secondary_size = 175
+        });
+        meta = some (metaRealOf threeEqual);
+        metaCode = kProbeOk;
+        stage = kProbeOk
+      }
+probePlan_fullIso = refl
+
+-- ---- Good MPF + invalid metadata descriptor (metaCode 3) --------------------
+pub probeStage_badFull_bad : probeStageSpec badFull kProbeInvalidParam ≡ kProbeInvalidParam
+probeStage_badFull_bad = refl
+
+pub decodeHeaderMetaHas_badFull : decodeHeaderMetaHas badFull ≡ true
+decodeHeaderMetaHas_badFull = refl
+
+pub probeStageClass_bad : probeStageClass true true 3 ≡ kProbeInvalidParam
+probeStageClass_bad = refl
+
+pub probePlan_badFull :
+    probePlanSpec badFull kProbeInvalidParam ≡
+      record {
+        ranges = some (record {
+          primary_begin = 0;
+          primary_size = 92;
+          secondary_begin = 92;
+          secondary_size = 95
+        });
+        meta = some (metaRealOf badSingle);
+        metaCode = kProbeInvalidParam;
+        stage = kProbeInvalidParam
+      }
+probePlan_badFull = refl
