@@ -1,0 +1,239 @@
+-- Refinement lemmas for the C++ `%g`-6 binary32 formatter (`src/xmpfmt.rt`).
+--
+-- This file links the runtime's `Magnitude::of (x as f64)` bit extraction to
+-- the spec magnitude `magOfBits` (the exact binary32 value in units of 2^-1074,
+-- widened into binary64 bits), and the six-digit rounding / carry / tail
+-- rendering in `render_six` to `renderSix`.
+--
+-- Status (honest partial):
+--   closed here:
+--     * refineMagBits_split : the exact binary32 magnitude in units of 2^-1074
+--       is `wideQ b * 2 ^ wideK b` for every finite bit pattern `b`;
+--     * refineHasValue : `of_bits binary32 b` has exactly that value and sign,
+--       `HasValue (of_bits binary32 b) (magSign b) (magOfBits b) (2 ^ 1074)`.
+--   still open:
+--     * the runtime `Magnitude::of (x as f64)` contract exposes
+--       `magnitude_of (to_bits binary64 args.x)`; the missing bridge is
+--       `magnitude_of (to_bits binary64 (of_bits binary32 b)) ≡ magOfBits b`
+--       (for finite `b`) via `to_bits-scaled` / `pattern_of`;
+--     * the `render_six` -> `renderSix` correspondence (carry, trailing-zero
+--       tail, scientific/fixed branches);
+--     * the remaining universal formatter goal is exactly:
+--       `goal returns, line 289 : result ≡ fmtG6 x`
+--       (where `x = args.x`, `result = match-rounded_word.value`, in the
+--       non-NaN, non-infinite, non-zero branch; the `None` arm of
+--       `match-rounded_word` is documented unreachable for binary32 but is
+--       not ruled out by the current core `rounded_word` contract).
+--   No src contracts were changed, so `fmt_g6` still has no formal ensures;
+--   the four public goal names for adding one would be
+--   `xmpfmt-fmt_g6-returns-then-is_nan`, `...-then-is_infinite`,
+--   `...-then-frac-eq0`, and `xmpfmt-fmt_g6-returns`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod RefineFmt ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use
+    ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleIeee.Float use Float, Format, binary32, binary64, fin, inf, nan, prec, low, up, down
+from RattleIeee.Bits use hid, ones, of_bits, of_fields, to_bits, top
+from RattleIeee.Round use count_trailing_zeros, minus, odd, size
+from RattleSep.Proofs.Ieee.Exact use HasValue, odd_sign
+from RattleSep.Proofs.Ieee.Fields use pattern_of, InFields
+from RattleSep.Proofs.Ieee.Digits use
+    size-gt, size-le, size-lt, size_reaches, size_exact
+from RattleSep.Proofs.Ieee.Numbers use pow_pos, pow_mono
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from Rattle.core.specs.Numbers.FloatPlaces use magnitude_of
+from Rattle.uhdr.specs.XmpFmt use magOfBits
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Nat use
+    div-add-mod, div-add-mod', mod-lt, mul-pos, one-mul, one-le-pow,
+    eq-zero-or-pos, mul_assoc, mul-le-mul_right, mul-lt-mul_of_pos_right,
+    pow-suc, pow-add, eq_of_mul-eq-mul_right, div-eq_of_eq-mul_left,
+    mul-div_cancel, pow-zero, mul-one
+from std.Bool use cond
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+
+-- ---- Binary32 field extraction and widened binary64 field quotient ----
+
+abbrev pub magField : ℕ → ℕ
+magField b = b % 2147483648 / 8388608
+abbrev pub magFrac : ℕ → ℕ
+magFrac b = b % 8388608
+abbrev pub magSign : ℕ → Bool
+magSign b = leb 2147483648 b
+
+abbrev pub wideK : ℕ → ℕ
+wideK b =
+    cond (eqb (magField b) 0)
+      (cond (eqb (magFrac b) 0) 0 (size (magFrac b) + 872))
+      (magField b + 895)
+
+abbrev pub wideQ : ℕ → ℕ
+wideQ b =
+    cond (eqb (magField b) 0)
+      (cond (eqb (magFrac b) 0) 0 (magFrac b * 2 ^ (53 - size (magFrac b))))
+      ((8388608 + magFrac b) * 2 ^ 29)
+
+mul_pow_add : (c a d : ℕ) → c * 2 ^ (a + d) ≡ c * 2 ^ a * 2 ^ d
+mul_pow_add c a d =
+    ap (λ t. c * t) (pow-add 2 a d) ∙ sym (mul_assoc c (2 ^ a) (2 ^ d))
+
+frac_lt : (b : ℕ) → b < 2 ^ 32 → magFrac b < 8388608
+frac_lt b within = omega only within
+
+eqb_false_lt : (a b : ℕ) → a < b → eqb a b ≡ false
+eqb_false_lt a b lt =
+    (eqb-eq-false_iff a b).1 (λ same. absurd (omega only (lt, same)))
+
+-- Local copies of the private core lemmas we need (their statements are
+-- public facts about the same abbreviations).
+
+cond_not : {S : Type 0} (b : Bool) (x y : S) → b ≡ false → cond b x y ≡ y
+unfolding cond
+cond_not b x y nb = subst (λ z. cond z x y ≡ y) (sym nb) refl
+
+mul_pow_zero : (c : ℕ) → c * 2 ^ 0 ≡ c
+mul_pow_zero c = rw (pow-zero 2, mul-one c) refl
+
+cond_false_zero : (x : ℕ) → cond false 0 x ≡ x
+unfolding cond
+cond_false_zero x = refl
+
+ofFieldsSuc : (f : Format) (s : Bool) (x t : ℕ)
+    → suc x < ones f
+    → of_fields f s (suc x) t ≡ odd (prec f) s (hid f + t) x (low f)
+unfolding of_fields
+ofFieldsSuc f s x t below =
+    let nb : eqb (suc x) (ones f) ≡ false = eqb_false_lt (suc x) (ones f) below in
+    cond_not (eqb (suc x) (ones f)) _ _ nb
+
+sameValue : (x : Float) (s : Bool) (a c num den : ℕ)
+    → 0 < c → num * c ≡ a * den
+    → HasValue x s a c
+    → HasValue x s num den
+unfolding HasValue
+sameValue (nan _ _ _) _ _ _ _ _ _ _ never = absurd never
+sameValue (inf _) _ _ _ _ _ _ _ never = absurd never
+sameValue (fin _ m e) s a c num den positive same (sign, value) = (sign,
+    eq_of_mul-eq-mul_right c positive (m * up e * den) (num * down e)
+      (omega only (ap (◌* den) value, ap (◌* down e) same)))
+
+-- The widened binary64 significand quotient `wideQ b` times `2 ^ wideK b`
+-- is exactly the binary32 magnitude in units of 2^-1074.
+pub refineMagBits_split :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255
+    → magOfBits b ≡ wideQ b * 2 ^ wideK b
+unfolding magOfBits wideQ wideK magField magFrac cond
+refineMagBits_split b within below =
+    let field = magField b in
+    let frac = magFrac b in
+    elim (eq-zero-or-pos field) [
+      | inl f0 ↦
+          let z0 : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+          simp (f0, z0, cond) (elim (eq-zero-or-pos frac) [
+              | inl r0 ↦
+                  let r0b : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+                  simp (r0, r0b, cond) (omega only)
+              | inr rpos ↦
+                  let nr : eqb frac 0 ≡ false =
+                    (eqb-eq-false_iff frac 0).1
+                      (λ same. absurd (omega only (rpos, same))) in
+                  let flt : frac < 8388608 = frac_lt b within in
+                  let flt2 : frac < 2 ^ 23 = subst (λ z. frac < z) (omega only) flt in
+                  let z = size frac in
+                  let zle : z ≤ 23 = size-le frac 23 flt2 in
+                  let ex : 53 - z + (z + 872) ≡ 925 = omega only zle in
+                  simp (nr, cond)
+                    (sym (ap (λ e. frac * 2 ^ e) ex) ∙ mul_pow_add frac (53 - z) (z + 872))
+            ])
+      | inr fpos ↦
+          let nf : eqb field 0 ≡ false =
+            (eqb-eq-false_iff field 0).1
+              (λ same. absurd (omega only (fpos, same))) in
+          let n255 : eqb field 255 ≡ false = eqb_false_lt field 255 below in
+          let ex : 29 + (field + 895) ≡ field + 924 = omega only in
+          simp (nf, n255, cond)
+            (sym (ap (λ e. (8388608 + frac) * 2 ^ e) ex)
+              ∙ mul_pow_add (8388608 + frac) 29 (field + 895))
+    ]
+
+-- The binary32 value (sign s, magnitude `magOfBits b`) in binary64 units.
+pub refineHasValue :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255
+    → HasValue (of_bits binary32 b) (magSign b) (magOfBits b) (2 ^ 1074)
+unfolding of_bits of_fields hid ones top prec low magField magFrac magSign magOfBits cond
+refineHasValue b within below =
+    let field = magField b in
+    let frac = magFrac b in
+    let s = magSign b in
+    elim (eq-zero-or-pos field) [
+      | inl f0 ↦
+          let ofbits : of_bits binary32 b ≡ odd 24 s frac 0 149 =
+            rw (f0) refl in
+          let oddV : HasValue (odd 24 s frac 0 149) s frac (2 ^ 149) =
+            subst (λ z. HasValue (odd 24 s frac 0 149) s z (2 ^ 149))
+              (mul_pow_zero frac) (odd_sign 24 s frac 0 149) in
+          let ex2 : 925 + 149 ≡ 1074 = omega only in
+          let eq : frac * 2 ^ 925 * 2 ^ 149 ≡ frac * 2 ^ 1074 =
+            sym (mul_pow_add frac 925 149) ∙ ap (λ e. frac * 2 ^ e) ex2 in
+          let second : HasValue (odd 24 s frac 0 149) s (frac * 2 ^ 925) (2 ^ 1074) =
+            sameValue (odd 24 s frac 0 149) s frac (2 ^ 149) (frac * 2 ^ 925) (2 ^ 1074)
+              (pow_pos 149) eq oddV in
+          let mag : magOfBits b ≡ frac * 2 ^ 925 = rw (f0) refl in
+          rw (ofbits, mag) second
+      | inr fpos ↦
+          let sucf : field ≡ suc (field - 1) = omega only fpos in
+          let x = field - 1 in
+          let below2550 : suc x < 255 = omega only (fpos, below, sucf) in
+          let below255 : suc x < ones binary32 = subst (λ z. suc x < z) (refl) below2550 in
+          let oddV : HasValue (odd 24 s (8388608 + frac) x 149) s
+              ((8388608 + frac) * 2 ^ x) (2 ^ 149) =
+            odd_sign 24 s (8388608 + frac) x 149 in
+          let obdef : of_bits binary32 b ≡
+              of_fields binary32 (leb (top binary32) b)
+                (b % 2147483648 / 8388608) (b % 8388608) = refl in
+          let sgn_eq : leb (top binary32) b ≡ s = refl in
+          let frac_eq : b % 8388608 ≡ frac = refl in
+          let fld_eq : b % 2147483648 / 8388608 ≡ suc x = sucf in
+          let eq1 : of_fields binary32 (leb (top binary32) b)
+                (b % 2147483648 / 8388608) (b % 8388608)
+              ≡ of_fields binary32 s (suc x) frac =
+            ap (λ z. of_fields binary32 z (b % 2147483648 / 8388608) (b % 8388608)) sgn_eq
+            ∙ ap (λ z. of_fields binary32 s (b % 2147483648 / 8388608) z) frac_eq
+            ∙ ap (λ z. of_fields binary32 s z frac) fld_eq in
+          let prec_eq : prec binary32 ≡ 24 = refl in
+          let low_eq : low binary32 ≡ 149 = refl in
+          let hid_eq : hid binary32 ≡ 8388608 = refl in
+          let raw2 : of_fields binary32 s (suc x) frac
+              ≡ odd 24 s (8388608 + frac) x 149 =
+            (ofFieldsSuc binary32 s x frac below255)
+            ∙ ap (λ d. odd d s (hid binary32 + frac) x (low binary32)) prec_eq
+            ∙ ap (λ h. odd 24 s (h + frac) x (low binary32)) hid_eq
+            ∙ ap (λ l. odd 24 s (8388608 + frac) x l) low_eq in
+          let ofbits = obdef ∙ eq1 ∙ raw2 in
+          let nfs : eqb (suc x) 0 ≡ false =
+            (eqb-eq-false_iff (suc x) 0).1
+              (λ same. absurd (omega only same)) in
+          let n255s : eqb (suc x) 255 ≡ false =
+            eqb_false_lt (suc x) 255 below2550 in
+          let exmag : suc x + 924 ≡ suc x - 1 + 925 = omega only in
+          let cf : cond false 0 ((8388608 + frac) * 2 ^ (suc x + 924))
+              ≡ (8388608 + frac) * 2 ^ (suc x + 924) =
+            cond_false_zero ((8388608 + frac) * 2 ^ (suc x + 924)) in
+          let mag : magOfBits b ≡ (8388608 + frac) * 2 ^ (x + 925) =
+            rw (sucf, nfs, n255s, cf)
+              (ap (λ e. (8388608 + frac) * 2 ^ e) exmag) in
+          let q = 8388608 + frac in
+          let ex1 : x + 925 + 149 ≡ x + 1074 = omega only in
+          let eq : q * 2 ^ (x + 925) * 2 ^ 149 ≡ q * 2 ^ x * 2 ^ 1074 =
+            sym (mul_pow_add q (x + 925) 149)
+            ∙ ap (λ e. q * 2 ^ e) ex1
+            ∙ mul_pow_add q x 1074 in
+          rw (ofbits, mag)
+            (sameValue (odd 24 s (8388608 + frac) x 149) s
+              ((8388608 + frac) * 2 ^ x) (2 ^ 149)
+              ((8388608 + frac) * 2 ^ (x + 925)) (2 ^ 1074)
+              (pow_pos 149) eq oddV)
+    ]
