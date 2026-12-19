@@ -1,0 +1,94 @@
+-- Whole-image RGBA8888 tone-mapping loop (libultrahdr jpegr.cpp:2282-2320,
+-- 2454-2537; notes/gainmap-math.md §6).
+--
+-- Composes:
+--   * specs/PixelF: RGBA8888 pixel normalisation (`rgba8888f` via baseColorAtF)
+--   * specs/TransferF: sRGB inverse OETF (`SrgbInvOetfColorOut`) and sRGB OETF
+--     (`SrgbOetfColorOut`, relational with the Near32 power witness)
+--   * specs/ToneF: `toneMapFromLinearF` / `toneMapFromLinearNormalizedF`
+--     (globalTonemap -> BT.709->Display P3 -> clampPixelFloat)
+--   * specs/PixWrF: `quantU8f` and `pack8888F` for the RGBA8888 output word
+--
+-- The C++ per-pixel order is:
+--   gamma = rgba8888 pixel; lin = srgbInvOetf(gamma);
+--   tm = globalTonemap(lin, headroom, normalized) -> bt709ToP3 -> clamp [0,1];
+--   out = srgbOetf(tm); word = packRgba8888(quantU8f out);
+--   append little-endian bytes.
+-- The row/image list predicates are in increasing x/y order, row-major.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌
+from std.Bool use Bool, cond
+from RattleIeee.Float use Float, binary32
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
+from Rattle.uhdr.types use color-Color as Color32
+from Rattle.uhdr.specs.ImApply use baseColorAtF, le32BytesF
+from Rattle.uhdr.specs.TransferF use SrgbInvOetfColorOut, SrgbOetfColorOut
+from Rattle.uhdr.specs.ToneF use toneMapFromLinearF, toneMapFromLinearNormalizedF
+from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F
+
+-- Linear / normalized tone-map choice (C++ `is_normalized`).
+abbrev pub toneChoiceF : Bool → Float → Float → Float → Float → Float × Float × Float
+toneChoiceF normalized r g b headroom =
+    cond normalized
+      (toneMapFromLinearNormalizedF r g b headroom)
+      (toneMapFromLinearF r g b headroom)
+
+-- ---- One output pixel word --------------------------------------------------
+
+abbrev pub ToneMapImgPixelWordOut :
+    (base : List ℕ) → (width height x y : ℕ) → (normalized : Bool)
+    → (headroom : Float) → (word : ℕ) → Type 0
+ToneMapImgPixelWordOut base width height x y normalized headroom word =
+    (lin : Color32) × (tm : Color32) × (o : Color32)
+  × let bc = baseColorAtF base ((y * width + x) * 4) in
+    SrgbInvOetfColorOut bc.r bc.g bc.b lin.r lin.g lin.b
+  × (tm.r ≡ (toneChoiceF normalized lin.r lin.g lin.b headroom).0)
+  × (tm.g ≡ (toneChoiceF normalized lin.r lin.g lin.b headroom).1)
+  × (tm.b ≡ (toneChoiceF normalized lin.r lin.g lin.b headroom).2)
+  × SrgbOetfColorOut tm.r tm.g tm.b o.r o.g o.b
+  × (word ≡ pack8888F (quantU8f o.r) (quantU8f o.g) (quantU8f o.b))
+
+-- ---- Row append: x = x0 .. x0 + rem - 1 in increasing order ----------------
+
+abbrev pub ToneMapImgRowOut :
+    (base : List ℕ) → (width height y x rem : ℕ) → (normalized : Bool)
+    → (headroom : Float) → (out : List ℕ) → Type 0
+ToneMapImgRowOut base width height y x zero normalized headroom out =
+    out ≡ []
+ToneMapImgRowOut base width height y x (suc n) normalized headroom out =
+    (word : ℕ) × (rest : List ℕ)
+  × (out ≡ le32BytesF word ++ rest)
+  × ToneMapImgPixelWordOut base width height x y normalized headroom word
+  × ToneMapImgRowOut base width height y (x + 1) n normalized headroom rest
+
+-- ---- Whole image: rows y = y0 .. y0 + rem - 1 ------------------------------
+
+abbrev pub ToneMapImgMapOut :
+    (base : List ℕ) → (width height y rem : ℕ) → (normalized : Bool)
+    → (headroom : Float) → (out : List ℕ) → Type 0
+ToneMapImgMapOut base width height y zero normalized headroom out =
+    out ≡ []
+ToneMapImgMapOut base width height y (suc n) normalized headroom out =
+    (row : List ℕ) × (rest : List ℕ)
+  × (out ≡ row ++ rest)
+  × ToneMapImgRowOut base width height y 0 width normalized headroom row
+  × ToneMapImgMapOut base width height (y + 1) n normalized headroom rest
+
+-- ---- Append forms for the in-place Vec builders ----------------------------
+
+abbrev pub ToneMapImgRowAppendOut :
+    (base : List ℕ) → (width height y x rem : ℕ) → (normalized : Bool)
+    → (headroom : Float) → (old new : List ℕ) → Type 0
+ToneMapImgRowAppendOut base width height y x rem normalized headroom old new =
+    (row : List ℕ)
+  × (new ≡ old ++ row)
+  × ToneMapImgRowOut base width height y x rem normalized headroom row
+
+abbrev pub ToneMapImgMapAppendOut :
+    (base : List ℕ) → (width height y rem : ℕ) → (normalized : Bool)
+    → (headroom : Float) → (old new : List ℕ) → Type 0
+ToneMapImgMapAppendOut base width height y rem normalized headroom old new =
+    (rows : List ℕ)
+  × (new ≡ old ++ rows)
+  × ToneMapImgMapOut base width height y rem normalized headroom rows

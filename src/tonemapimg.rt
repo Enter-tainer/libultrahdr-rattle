@@ -1,0 +1,377 @@
+//! Whole-image RGBA8888 tone-mapping loop (libultrahdr jpegr.cpp:2282-2320,
+//! 2454-2537; notes/gainmap-math.md §6).
+//!
+//! Mirrors the per-pixel sequence of `UltraHdr::toneMap` for an RGBA8888 byte
+//! buffer (row-major little-endian words, R=[7:0] G=[15:8] B=[23:16]):
+//!   for y in [0, height): for x in [0, width):
+//!     gamma = rgba8888 pixel (r/255, g/255, b/255)           [getPixelFn RGB]
+//!     lin   = srgbInvOetf(gamma)                            [hdrInvOetf; OOTF identity]
+//!     tm    = globalTonemap(lin, headroom, normalized)       [scale if normalized,
+//!                                                            Reinhard + per-channel]
+//!     p3    = bt709ToP3(tm)                                  [hdrGamutConversionFn]
+//!     cl    = clampPixelFloat(p3)                            [hard clip 0..1]
+//!     out   = srgbOetf(cl)                                   [sdrRGB gamma = srgbOetf]
+//!     word  = pack8888F(quantU8f(out.r), quantU8f(out.g),
+//!                       quantU8f(out.b))                    [putRgba8888Pixel]
+//!     append four little-endian bytes
+//!
+//! The C++ `toneMap` accepts HDR-intent P010 / YUV444 / RGBA1010102 / F16 and
+//! writes RGBA8888 SDR (Display P3, sRGB transfer, full range).  This module
+//! provides the RGBA8888-in / RGBA8888-out loop (the byte-level path used with
+//! `apply_gainmap`'s RGBA8888 linearisation) with the same per-pixel tone-map,
+//! gamut, clamp, sRGB OETF and quant/pack order.  `headroom` is
+//! `hdr_white_nits / kSdrWhiteNits`; `normalized` is the C++
+//! `hdr->ct != UHDR_CT_LINEAR` flag.
+//!
+//! The f32 stages run through `MaybeNan` wrappers (canonical NaN) so the loop
+//! is total on arbitrary input pixels without finiteness preconditions; the
+//! Float-level spec lives in `specs/ToneMapImg.antt`.  Every slice read is
+//! proved in bounds; output length is `width * height * 4`.
+
+use crate::color::Color;
+use crate::misc::rd32_le;
+use crate::pixel::rgba8888_color;
+use crate::pixwr::{clamp_f32, pack_rgba8888};
+use crate::tone::{clamp_pixel_color, rgb_max};
+use crate::transfer::{srgb_inv_oetf_color, srgb_oetf_color};
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+ghost {
+    from Rattle.uhdr.specs.ToneMapImg use
+        ToneMapImgPixelWordOut, ToneMapImgRowOut, ToneMapImgRowAppendOut,
+        ToneMapImgMapOut, ToneMapImgMapAppendOut
+};
+ghost {
+    from Rattle.uhdr.specs.ToneF use
+        scaleColorF, reinhardMapF, tonemapChanF, globalTonemapF, bt709ToP3F,
+        toneMapFromLinearF, toneMapFromLinearNormalizedF
+};
+ghost { from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F };
+ghost { from Rattle.uhdr.specs.ImApply use baseColorAtF, le32BytesF };
+ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits };
+ghost { from RattleIeee.Arithmetic use add, mul, div };
+ghost { from RattleIeee.Float use binary32 };
+
+// ---- Canonical binary32 arithmetic helpers --------------------------------
+
+/// Unpack a `MaybeNan<f32>` as an `f32` with canonical NaN (0x7fc00000).
+#[total]
+fn canon_bits(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forget_nan_bits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// `mul binary32 x y` on arbitrary f32s.
+#[total]
+fn mul_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm * ym)
+}
+
+/// `add binary32 x y` on arbitrary f32s.
+#[total]
+fn add_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm + ym)
+}
+
+/// `div binary32 x y` on arbitrary f32s.
+#[total]
+fn div_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm / ym)
+}
+
+// ---- Total scalar tone-map pipeline (arbitrary floats) ---------------------
+
+/// Reinhard tone curve (jpegr.cpp:2282-2287), NaN-safe total form.
+#[total]
+fn reinhard_total(y: f32, headroom: f32) -> f32
+    ensures { result ≡ reinhardMapF y headroom }
+{
+    let hh = mul_f32(headroom, headroom);
+    let first = add_f32(1.0, div_f32(y, hh));
+    let den = add_f32(1.0, y);
+    let out2 = div_f32(first, den);
+    mul_f32(out2, y)
+}
+
+/// Per-channel compression (jpegr.cpp:2302-2307), NaN-safe total form.
+#[total]
+fn tone_chan_total(x: f32, max_hdr: f32, max_sdr: f32) -> f32
+    ensures { result ≡ tonemapChanF x max_hdr max_sdr }
+{
+    if x > 0.0 {
+        div_f32(mul_f32(x, max_sdr), max_hdr)
+    } else {
+        0.0
+    }
+}
+
+/// `globalTonemap` on an already-headroom-scaled linear HDR color
+/// (jpegr.cpp:2289-2314), NaN-safe total form.
+#[total]
+fn global_tonemap_total(c: Color, headroom: f32) -> Color
+    ensures {
+        result.r ≡ (globalTonemapF c.r c.g c.b headroom).0
+      × result.g ≡ (globalTonemapF c.r c.g c.b headroom).1
+      × result.b ≡ (globalTonemapF c.r c.g c.b headroom).2
+    }
+{
+    let max_hdr = rgb_max(c);
+    let max_sdr = reinhard_total(max_hdr, headroom);
+    Color {
+        r: tone_chan_total(c.r, max_hdr, max_sdr),
+        g: tone_chan_total(c.g, max_hdr, max_sdr),
+        b: tone_chan_total(c.b, max_hdr, max_sdr),
+    }
+}
+
+/// Scale each channel by `k` (globalTonemap's normalized-input branch).
+#[total]
+fn scale_color_total(k: f32, c: Color) -> Color
+    ensures {
+        result.r ≡ (scaleColorF k c.r c.g c.b).0
+      × result.g ≡ (scaleColorF k c.r c.g c.b).1
+      × result.b ≡ (scaleColorF k c.r c.g c.b).2
+    }
+{
+    Color { r: mul_f32(k, c.r), g: mul_f32(k, c.g), b: mul_f32(k, c.b) }
+}
+
+/// BT.709 -> Display P3 gamut conversion (gainmapmath.cpp:630-650),
+/// NaN-safe total form with the C++ matrix coefficients.
+#[total]
+fn bt709_to_p3_total(c: Color) -> Color
+    ensures {
+        result.r ≡ (bt709ToP3F c.r c.g c.b).0
+      × result.g ≡ (bt709ToP3F c.r c.g c.b).1
+      × result.b ≡ (bt709ToP3F c.r c.g c.b).2
+    }
+{
+    let m0: f32 = 0.822462;
+    let m1: f32 = 0.177537;
+    let m2: f32 = 0.000001;
+    let m3: f32 = 0.033194;
+    let m4: f32 = 0.966807;
+    let m5: f32 = -0.000001;
+    let m6: f32 = 0.017083;
+    let m7: f32 = 0.072398;
+    let m8: f32 = 0.91052;
+    Color {
+        r: add_f32(add_f32(mul_f32(m0, c.r), mul_f32(m1, c.g)), mul_f32(m2, c.b)),
+        g: add_f32(add_f32(mul_f32(m3, c.r), mul_f32(m4, c.g)), mul_f32(m5, c.b)),
+        b: add_f32(add_f32(mul_f32(m6, c.r), mul_f32(m7, c.g)), mul_f32(m8, c.b)),
+    }
+}
+
+/// `toneMap` from a linearized HDR color to clamped linear Display P3
+/// (jpegr.cpp:2508-2512), NaN-safe total form.
+#[total]
+fn tone_map_linear_total(c: Color, headroom: f32) -> Color
+    ensures {
+        result.r ≡ (toneMapFromLinearF c.r c.g c.b headroom).0
+      × result.g ≡ (toneMapFromLinearF c.r c.g c.b headroom).1
+      × result.b ≡ (toneMapFromLinearF c.r c.g c.b headroom).2
+    }
+{
+    let tm = global_tonemap_total(c, headroom);
+    let p3 = bt709_to_p3_total(tm);
+    clamp_pixel_color(p3)
+}
+
+/// `toneMap` from a normalized HDR color: multiply by headroom first.
+#[total]
+fn tone_map_normalized_total(c: Color, headroom: f32) -> Color
+    ensures {
+        result.r ≡ (toneMapFromLinearNormalizedF c.r c.g c.b headroom).0
+      × result.g ≡ (toneMapFromLinearNormalizedF c.r c.g c.b headroom).1
+      × result.b ≡ (toneMapFromLinearNormalizedF c.r c.g c.b headroom).2
+    }
+{
+    let sc = scale_color_total(headroom, c);
+    tone_map_linear_total(sc, headroom)
+}
+
+// ---- Output quantisation and packing ---------------------------------------
+
+/// Total `quantU8f`: `(x * 255.0f + 0.5f)` clipped to [0,255] then cast to u8.
+#[total]
+fn quant_u8_total(x: f32) -> u8
+    ensures { result ≡ quantU8f x }
+{
+    let scaled = mul_f32(x, 255.0);
+    let biased = add_f32(scaled, 0.5);
+    let clipped = clamp_f32(biased, 0.0, 255.0);
+    let r: u8 = FloatCast::cast(clipped);
+    r
+}
+
+/// `putRgba8888Pixel` packing on arbitrary channels.
+#[total]
+fn write_rgba8888_total(r: f32, g: f32, b: f32) -> u32
+    ensures { result ≡ pack8888F (quantU8f r) (quantU8f g) (quantU8f b) }
+{
+    pack_rgba8888(quant_u8_total(r), quant_u8_total(g), quant_u8_total(b))
+}
+
+/// Append the four little-endian bytes of a u32 word.
+#[total]
+fn push_le32(out: &mut Vec<u8>, w: u32)
+    ensures { out.new ≡ out.old ++ le32BytesF w }
+{
+    out.push((w & 0xFF) as u8);
+    out.push(((w >> 8) & 0xFF) as u8);
+    out.push(((w >> 16) & 0xFF) as u8);
+    out.push(((w >> 24) & 0xFF) as u8);
+}
+
+// ---- Per-pixel helper ------------------------------------------------------
+
+/// RGBA8888 HDR-intent pixel at byte offset `off` -> normalized gamma Color.
+#[total]
+fn base_color_at(base: &[u8], off: usize) -> Color
+    requires { off + 4 ≤ length base.now }
+    ensures {
+        result.r ≡ (baseColorAtF base.now off).r
+      × result.g ≡ (baseColorAtF base.now off).g
+      × result.b ≡ (baseColorAtF base.now off).b
+    }
+{
+    rgba8888_color(rd32_le(base, off))
+}
+
+/// One output pixel word: read RGBA8888, sRGB inverse OETF, tone map (linear
+/// or normalized) to clamped Display P3, sRGB OETF, quant + pack RGBA8888.
+#[total]
+fn tone_pixel(
+    base: &[u8], width: usize, height: usize, x: usize, y: usize,
+    headroom: f32, normalized: bool,
+) -> u32
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { x < width }
+    requires { y < height }
+    requires { width * height * 4 < 18446744073709551616 }
+    requires { (y * width + x) * 4 + 4 ≤ length base.now }
+    ensures {
+        ToneMapImgPixelWordOut base.now width height x y normalized headroom result
+    }
+{
+    let off = (y * width + x) * 4;
+    let base_gamma = base_color_at(base, off);
+    let lin = srgb_inv_oetf_color(base_gamma);
+    let tm = if normalized {
+        tone_map_normalized_total(lin, headroom)
+    } else {
+        tone_map_linear_total(lin, headroom)
+    };
+    let o = srgb_oetf_color(tm);
+    write_rgba8888_total(o.r, o.g, o.b)
+}
+
+// ---- Row builder: x = x0 .. x0 + rem - 1 -----------------------------------
+
+/// Append `rem` output pixels of row `y` starting at column `x`.
+#[total]
+fn tone_row(
+    rem: usize, x: usize, y: usize,
+    base: &[u8], width: usize, height: usize,
+    headroom: f32, normalized: bool, out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { x + rem ≡ width }
+    requires { y < height }
+    requires { width * height * 4 < 18446744073709551616 }
+    requires { (y * width + x) * 4 + rem * 4 ≤ length base.now }
+    ensures {
+        ToneMapImgRowAppendOut base.now width height y x rem
+            normalized headroom out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem * 4 }
+{
+    if rem == 0 {
+        ()
+    } else {
+        let word = tone_pixel(base, width, height, x, y, headroom, normalized);
+        push_le32(out, word);
+        tone_row(rem - 1, x + 1, y, base, width, height, headroom, normalized, out);
+    }
+}
+
+// ---- Whole image: y = y0 .. y0 + rem - 1 -----------------------------------
+
+/// Append `rem` full rows starting at row `y`, row-major.
+#[total]
+fn tone_rows(
+    rem: usize, y: usize,
+    base: &[u8], width: usize, height: usize,
+    headroom: f32, normalized: bool, out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { y + rem ≡ height }
+    requires { width * height * 4 < 18446744073709551616 }
+    requires { width * height * 4 ≤ length base.now }
+    ensures {
+        ToneMapImgMapAppendOut base.now width height y rem
+            normalized headroom out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem * width * 4 }
+{
+    if rem == 0 {
+        ()
+    } else {
+        tone_row(width, 0, y, base, width, height, headroom, normalized, out);
+        tone_rows(rem - 1, y + 1, base, width, height, headroom, normalized, out);
+    }
+}
+
+// ---- Whole image -----------------------------------------------------------
+
+/// Tone-map an RGBA8888 image to RGBA8888 SDR (clamped Display P3 linear ->
+/// sRGB OETF), row-major little-endian output of length `width * height * 4`.
+/// `headroom = hdr_white_nits / kSdrWhiteNits`; `normalized = true` for a
+/// non-LINEAR HDR transfer (mirrors the C++ `hdr->ct != UHDR_CT_LINEAR`).
+#[total]
+pub fn tonemap_rgba8888(
+    bytes: &[u8], width: usize, height: usize, headroom: f32, normalized: bool,
+) -> Vec<u8>
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { width * height * 4 < 18446744073709551616 }
+    requires { width * height * 4 ≤ length bytes.now }
+    ensures {
+        ToneMapImgMapOut bytes.now width height 0 height normalized headroom result
+    }
+    ensures { length result ≡ width * height * 4 }
+{
+    let mut out = Vec::new();
+    tone_rows(height, 0, bytes, width, height, headroom, normalized, &mut out);
+    out
+}
