@@ -1,0 +1,98 @@
+-- Decoder probe plan over complete JPEGR bytes: classify the probe outcome
+-- from the header stage (`decodeHeaderSpec`, specs/DecodeDrv.antt: MPF
+-- segments, image ranges and gain-map metadata presence) and the descriptor
+-- validation code (`metaDescriptorCode`, specs/ApiValid.antt).
+--
+-- Source order mirrored from `uhdr_dec_probe` (lib/src/ultrahdr_api.cpp:
+-- 2031-2207) and the JPEG probe helpers:
+--   1. primary validation: input must start with SOI (FF D8); a missing or
+--      invalid primary header yields no image ranges → INVALID_PARAM (3);
+--   2. MPF presence/association and range bounds (`getJPEGRInfo` /
+--      `extractPrimaryImageAndGainMap`, jpegr.cpp:1541-1567, 2157-2234): no
+--      valid ranges → INVALID_PARAM (3);
+--   3. gain-map metadata presence (`parseGainMapMetadata`, jpegr.cpp:1569-1603):
+--      no ISO/XMP metadata → INVALID_PARAM (3);
+--   4. metadata descriptor validation (`validate_meta_real`, ApiValid.antt):
+--      passed through its code; OK (0) or INVALID_PARAM (3).
+-- Only probe-stage checks appear here.  Effect support and output `(fmt, ct)`
+-- checks happen later in `uhdr_decode` (ultrahdr_api.cpp:2344-2359) and are
+-- modelled by specs/Api.antt / src/state.rt, not by this byte-level plan.
+
+from Prim.Native.Nat use ℕ
+from std.List use List
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from native.Bool use eqb
+from std.Option use Option, none, some
+from Rattle.uhdr.types use extract-ImageRanges as ImageRanges, GainMapMetaReal
+from Rattle.uhdr.specs.DecodeDrv use decodeHeaderSpec
+from Rattle.uhdr.specs.ApiValid use metaDescriptorCode, kValErrOk, kValErrInvalidParam
+from Rattle.uhdr.specs.Meta use MetaReal
+
+-- Probe-stage status codes (`uhdr_codec_err_t`, ultrahdr_api.h:181-207).
+abbrev pub kProbeOk : ℕ
+kProbeOk = kValErrOk
+
+abbrev pub kProbeInvalidParam : ℕ
+kProbeInvalidParam = kValErrInvalidParam
+
+-- Stage classification from the structural summary: a plan is OK iff the header
+-- stage produced ranges, the gain-map metadata is present, and the metadata
+-- descriptor validated OK.  Every other combination is INVALID_PARAM (3),
+-- matching the first failing probe stage in source order.
+abbrev pub probeStageClass : (hasRanges hasMeta : Bool) → (metaCode : ℕ) → ℕ
+probeStageClass hasRanges hasMeta metaCode =
+    cond (hasRanges && hasMeta && eqb metaCode kValErrOk)
+      kProbeOk kProbeInvalidParam
+
+-- Spec probe-plan record: ranges and metadata selected by the header stage,
+-- the descriptor code from ApiValid (0 when metadata is absent), and the stage
+-- classification.
+pub record ProbePlanSpec : Type 1 where
+  pub ranges : Option ImageRanges
+  pub meta : Option MetaReal
+  pub metaCode : ℕ
+  pub stage : ℕ
+
+-- Metadata presence of the header spec result as a Bool.
+abbrev pub decodeHeaderMetaHas : List ℕ → Bool
+decodeHeaderMetaHas bs =
+    elim (decodeHeaderSpec bs) [
+      | none ↦ false
+      | some h ↦ elim h.meta [ none ↦ false | some _ ↦ true ]
+    ]
+
+-- Complete probe-plan predicate over the input bytes.  `metaCode` is the
+-- ApiValid `metaDescriptorCode` of the metadata selected by the header stage;
+-- it is consulted only when metadata is present (when absent the code reported
+-- here is 0 and the stage is INVALID_PARAM).
+abbrev pub probePlanSpec : (bs : List ℕ) → (metaCode : ℕ) → ProbePlanSpec
+probePlanSpec bs metaCode =
+    elim (decodeHeaderSpec bs) [
+      | none ↦ record {
+          ranges = none;
+          meta = none;
+          metaCode = 0;
+          stage = probeStageClass false false 0
+        }
+      | some h ↦
+          elim h.meta [
+            | none ↦ record {
+                ranges = some h.ranges;
+                meta = none;
+                metaCode = 0;
+                stage = probeStageClass true false 0
+              }
+            | some m ↦ record {
+                ranges = some h.ranges;
+                meta = some m;
+                metaCode = metaCode;
+                stage = probeStageClass true true metaCode
+              }
+          ]
+    ]
+
+-- Stage of the probe plan directly from header presence and the metadata code.
+abbrev pub probeStageSpec : (bs : List ℕ) → (metaCode : ℕ) → ℕ
+probeStageSpec bs metaCode =
+    probeStageClass (elim (decodeHeaderSpec bs) [ none ↦ false | some _ ↦ true ])
+      (decodeHeaderMetaHas bs) metaCode

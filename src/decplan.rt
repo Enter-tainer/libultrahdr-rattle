@@ -1,0 +1,130 @@
+//! Decoder probe plan over complete JPEGR bytes.
+//!
+//! Composes the header stage (`decode_header`: MPF segment, primary/secondary
+//! image ranges, gain-map metadata selection) with the float metadata
+//! descriptor validator (`validate_meta_real`), and classifies the probe
+//! outcome exactly as the first failing probe stage in `uhdr_dec_probe`
+//! (lib/src/ultrahdr_api.cpp:2031-2207; `getJPEGRInfo` jpegr.cpp:1541-1567,
+//! `extractPrimaryImageAndGainMap` 2157-2234, `parseGainMapMetadata`
+//! 1569-1603):
+//!   1. primary validation: SOI (`FF D8`) must be present; otherwise no image
+//!      ranges → INVALID_PARAM (3);
+//!   2. MPF presence, valid association and ranges → missing ranges (3);
+//!   3. gain-map metadata presence → missing metadata (3);
+//!   4. metadata descriptor validation → `validate_meta_real` (0 OK / 3 bad).
+//! Probe-stage checks stop there; effect support and output `(fmt, ct)` checks
+//! happen later in `uhdr_decode` (ultrahdr_api.cpp:2344-2359) and are modelled
+//! in `state`/`specs/Api.antt`.
+//!
+//! `meta_code` is 0 when metadata is absent (no descriptor to validate) and
+//! otherwise the exact `validate_meta_real` code.  `stage` is the probe status
+//! code: 0 when ranges and metadata are present and the descriptor is valid,
+//! else 3 (INVALID_PARAM).  Total and bounds-safe on arbitrary byte slices.
+
+ghost {
+    from Rattle.uhdr.specs.DecPlan use
+        probeStageClass, kProbeOk, kProbeInvalidParam
+};
+ghost {
+    from Rattle.uhdr.specs.ApiValid use metaDescriptorCode
+};
+ghost {
+    from Rattle.uhdr.specs.DecodeDrv use decodeHeaderHas, decodeHeaderSpec
+};
+ghost { from std.Option use none, some };
+
+use crate::apivalid::validate_meta_real;
+use crate::decodedrv::decode_header;
+use crate::extract::ImageRanges;
+use crate::GainMapMetaReal;
+
+/// Probe plan: selected ranges and metadata, descriptor code when metadata is
+/// present, and the probe stage classification (0 OK / 3 INVALID_PARAM).
+#[derive(Clone, Copy)]
+pub struct ProbePlan {
+    pub ranges: Option<ImageRanges>,
+    pub meta: Option<GainMapMetaReal>,
+    pub meta_code: u32,
+    pub stage: u8,
+}
+
+/// Decoder probe plan on a complete compressed-image byte slice.
+#[total]
+pub fn probe_plan(bytes: &[u8]) -> ProbePlan
+    ensures {
+        elim result.ranges [
+          | none ↦ decodeHeaderHas bytes.now ≡ false
+          | some _ ↦ decodeHeaderHas bytes.now ≡ true
+        ]
+    }
+    ensures {
+        elim result.ranges [
+          | some r ↦
+              elim (decodeHeaderSpec bytes.now) [
+                | some s ↦ r ≡ s.ranges
+                | none ↦ ⊤
+              ]
+          | none ↦ ⊤
+        ]
+    }
+    ensures {
+        result.meta_code ≡
+          elim result.meta [
+            | none ↦ 0
+            | some m ↦ metaDescriptorCode m
+          ]
+    }
+    ensures {
+        result.stage ≡ probeStageClass
+          (elim result.ranges [ none ↦ false | some _ ↦ true ])
+          (elim result.meta [ none ↦ false | some _ ↦ true ])
+          result.meta_code
+    }
+{
+    // Primary validation: SOI must be present before any JPEGR structure can
+    // yield image ranges (C++ scanner sees no valid image otherwise).
+    if bytes.len() < 2 {
+        return ProbePlan {
+            ranges: None,
+            meta: None,
+            meta_code: 0,
+            stage: 3,
+        };
+    }
+    if bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return ProbePlan {
+            ranges: None,
+            meta: None,
+            meta_code: 0,
+            stage: 3,
+        };
+    }
+
+    let Some(h) = decode_header(bytes) else {
+        return ProbePlan {
+            ranges: None,
+            meta: None,
+            meta_code: 0,
+            stage: 3,
+        };
+    };
+
+    match h.meta {
+        None => ProbePlan {
+            ranges: Some(h.ranges),
+            meta: None,
+            meta_code: 0,
+            stage: 3,
+        },
+        Some(m) => {
+            let code = validate_meta_real(&m);
+            let stage: u8 = if code == 0 { 0 } else { 3 };
+            ProbePlan {
+                ranges: Some(h.ranges),
+                meta: Some(m),
+                meta_code: code,
+                stage,
+            }
+        }
+    }
+}
