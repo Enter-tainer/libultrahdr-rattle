@@ -1,0 +1,565 @@
+-- Public C API state machine and API-0..4 scenario resolution.
+-- Source of truth: lib/src/ultrahdr_api.cpp (line refs below), public enums in
+-- ultrahdr_api.h, state fields lib/include/ultrahdr/ultrahdrcommon.h:388-446.
+-- Notes: notes/api-pipeline.md §1-§4, §6, §10.
+--
+-- IMPORTANT header finding: ultrahdr_api.h defines NO API-mode enum and NO
+-- uhdr_codec_effect_t enum (the only `effect_t` hits are the four descriptor
+-- structs in lib/include/ultrahdr/editorhelper.h:42-96: uhdr_mirror_effect_t,
+-- uhdr_rotate_effect_t, uhdr_crop_effect_t, uhdr_resize_effect_t).  API-0..4
+-- are documentation scenario labels (README.md:33-47, ultrahdr_api.h:507-585),
+-- here numbered 0..4.  Effect mask bits below are likewise spec-local.
+
+from Prim.Native.Nat use ℕ, bit_or
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+
+-- ── Header enum values (ultrahdr_api.h:106-213) ──────────────────────────────────────────
+-- C enums are sequential from 0; all UHDR_*_UNSPECIFIED are -1 in the header.
+-- ℕ cannot hold -1, so kUnspec = 255 stands for the unspecified sentinel; the
+-- C++ only tests explicit valid-value sets {0,1,2,...}.
+abbrev pub kUnspec : ℕ
+kUnspec = 255
+
+-- uhdr_img_fmt_t (106-133): P010=0, YCbCr420=1, YCbCr400=2, RGBA8888=3,
+-- RGBAHalfFloat=4, RGBA1010102=5, YCbCr444=6, YCbCr422=7, YCbCr440=8,
+-- YCbCr411=9, YCbCr410=10, RGB888=11, YCbCr444_10=12.
+abbrev pub kFmtP010 : ℕ
+kFmtP010 = 0
+abbrev pub kFmtYuv420 : ℕ
+kFmtYuv420 = 1
+abbrev pub kFmtYuv400 : ℕ
+kFmtYuv400 = 2
+abbrev pub kFmtRgba8888 : ℕ
+kFmtRgba8888 = 3
+abbrev pub kFmtRgbaHalfFloat : ℕ
+kFmtRgbaHalfFloat = 4
+abbrev pub kFmtRgba1010102 : ℕ
+kFmtRgba1010102 = 5
+abbrev pub kFmtYuv444 : ℕ
+kFmtYuv444 = 6
+abbrev pub kFmtYuv422 : ℕ
+kFmtYuv422 = 7
+abbrev pub kFmtYuv440 : ℕ
+kFmtYuv440 = 8
+abbrev pub kFmtYuv411 : ℕ
+kFmtYuv411 = 9
+abbrev pub kFmtYuv410 : ℕ
+kFmtYuv410 = 10
+abbrev pub kFmtRgb888 : ℕ
+kFmtRgb888 = 11
+abbrev pub kFmtYuv444_10 : ℕ
+kFmtYuv444_10 = 12
+
+-- uhdr_color_gamut_t (136-141), uhdr_color_transfer_t (144-150),
+-- uhdr_color_range_t (153-157).
+abbrev pub kCgBt709 : ℕ
+kCgBt709 = 0
+abbrev pub kCgDisplayP3 : ℕ
+kCgDisplayP3 = 1
+abbrev pub kCgBt2100 : ℕ
+kCgBt2100 = 2
+abbrev pub kCtLinear : ℕ
+kCtLinear = 0
+abbrev pub kCtHlg : ℕ
+kCtHlg = 1
+abbrev pub kCtPq : ℕ
+kCtPq = 2
+abbrev pub kCtSrgb : ℕ
+kCtSrgb = 3
+abbrev pub kCrLimited : ℕ
+kCrLimited = 0
+abbrev pub kCrFull : ℕ
+kCrFull = 1
+
+-- uhdr_codec_t (160-164), uhdr_img_label_t (167-172),
+-- uhdr_enc_preset_t (175-178), uhdr_mirror_direction_t (210-213).
+abbrev pub kCodecJpg : ℕ
+kCodecJpg = 0
+abbrev pub kCodecHeif : ℕ
+kCodecHeif = 1
+abbrev pub kCodecAvif : ℕ
+kCodecAvif = 2
+abbrev pub kLabelHdr : ℕ
+kLabelHdr = 0
+abbrev pub kLabelSdr : ℕ
+kLabelSdr = 1
+abbrev pub kLabelBase : ℕ
+kLabelBase = 2
+abbrev pub kLabelGainMap : ℕ
+kLabelGainMap = 3
+abbrev pub kPresetRealtime : ℕ
+kPresetRealtime = 0
+abbrev pub kPresetBest : ℕ
+kPresetBest = 1
+abbrev pub kMirrorVertical : ℕ
+kMirrorVertical = 0
+abbrev pub kMirrorHorizontal : ℕ
+kMirrorHorizontal = 1
+
+-- uhdr_codec_err_t (181-207).
+abbrev pub kErrOk : ℕ
+kErrOk = 0
+abbrev pub kErrError : ℕ
+kErrError = 1
+abbrev pub kErrUnknown : ℕ
+kErrUnknown = 2
+abbrev pub kErrInvalidParam : ℕ
+kErrInvalidParam = 3
+abbrev pub kErrMem : ℕ
+kErrMem = 4
+abbrev pub kErrInvalidOperation : ℕ
+kErrInvalidOperation = 5
+abbrev pub kErrUnsupported : ℕ
+kErrUnsupported = 6
+abbrev pub kErrListEnd : ℕ
+kErrListEnd = 7
+
+-- API-0..4 labels and spec-local effect bits (bit set = effect kind present;
+-- nonzero mask means nonempty deque for gating).
+abbrev pub kApi0 : ℕ
+kApi0 = 0
+abbrev pub kApi1 : ℕ
+kApi1 = 1
+abbrev pub kApi2 : ℕ
+kApi2 = 2
+abbrev pub kApi3 : ℕ
+kApi3 = 3
+abbrev pub kApi4 : ℕ
+kApi4 = 4
+abbrev pub kApiNone : ℕ
+kApiNone = 255
+abbrev pub kEffNone : ℕ
+kEffNone = 0
+abbrev pub kEffMirror : ℕ
+kEffMirror = 1
+abbrev pub kEffRotate : ℕ
+kEffRotate = 2
+abbrev pub kEffCrop : ℕ
+kEffCrop = 4
+abbrev pub kEffResize : ℕ
+kEffResize = 8
+abbrev pub kEffAll : ℕ
+kEffAll = 15
+
+-- ── Raw input aspect/format predicates (ultrahdr_api.cpp:1170-1334) ─────────────────────
+abbrev pub rawFmtOk : (intent : ℕ) → (fmt : ℕ) → Bool
+rawFmtOk intent fmt =
+  cond (eqb intent kLabelHdr)
+    (eqb fmt kFmtP010 || eqb fmt kFmtRgba1010102 || eqb fmt kFmtRgbaHalfFloat)
+    (cond (eqb intent kLabelSdr)
+      (eqb fmt kFmtYuv420 || eqb fmt kFmtRgba8888)
+      false)
+
+abbrev pub rawCgOk : ℕ → Bool
+rawCgOk cg = eqb cg kCgBt709 || eqb cg kCgDisplayP3 || eqb cg kCgBt2100
+
+-- HDR: HalfFloat ⇔ LINEAR; P010 / RGBA1010102 ⇒ HLG or PQ.  SDR: SRGB only.
+abbrev pub rawCtOk : (intent : ℕ) → (fmt : ℕ) → (ct : ℕ) → Bool
+rawCtOk intent fmt ct =
+  cond (eqb intent kLabelSdr)
+    (eqb ct kCtSrgb)
+    (cond (eqb fmt kFmtRgbaHalfFloat)
+      (eqb ct kCtLinear)
+      (eqb ct kCtHlg || eqb ct kCtPq))
+
+abbrev pub rawAspectOk : (intent : ℕ) → (fmt : ℕ) → (cg : ℕ) → (ct : ℕ) → Bool
+rawAspectOk intent fmt cg ct = rawFmtOk intent fmt && rawCgOk cg && rawCtOk intent fmt ct
+
+-- ── Encoder state ───────────────────────────────────────────────────────────────────────
+-- Fields mirror uhdr_codec_private + uhdr_encoder_private
+-- (ultrahdrcommon.h:388-419).  Bool flags replace maps; scalar setter values
+-- not affecting transition order are abstracted into argOk predicates.
+-- hasOutput mirrors m_compressed_output_buffer; encodeStatus mirrors
+-- m_encode_call_status.
+pub record EncState : Type 0 where
+  pub sailed : Bool
+  pub hasRawHdr : Bool
+  pub hasRawSdr : Bool
+  pub hasCompSdr : Bool
+  pub hasBase : Bool
+  pub hasGainMap : Bool
+  pub hasMetadata : Bool
+  pub hasExif : Bool
+  pub effects : ℕ
+  pub outputFmt : ℕ
+  pub encodeStatus : ℕ
+  pub preset : ℕ
+  pub scaleFactor : ℕ
+  pub multiChannel : Bool
+  pub qualityBase : ℕ
+  pub qualityGainMap : ℕ
+  pub gpuEnabled : Bool
+  pub hasOutput : Bool
+
+pub record EncStep : Type 0 where
+  pub code : ℕ
+  pub state : EncState
+
+abbrev pub encStep : (code : ℕ) → EncState → EncStep
+encStep code state = record { code = code; state = state }
+
+-- Reset defaults: ultrahdr_api.cpp:1808-1840, 925-932; constants
+-- ultrahdrcommon.h:452-475.  Source omits m_metadata in reset (notes §2.6,
+-- §10.2 item 2): hasMetadata is preserved while hasGainMap is cleared, so
+-- stale metadata is inert until set_gainmap_image overwrites it.
+abbrev pub encFresh : EncState
+encFresh = record {
+  sailed = false; hasRawHdr = false; hasRawSdr = false;
+  hasCompSdr = false; hasBase = false; hasGainMap = false;
+  hasMetadata = false; hasExif = false; effects = kEffNone;
+  outputFmt = kCodecJpg; encodeStatus = kErrOk; preset = kPresetBest;
+  scaleFactor = 1; multiChannel = true; qualityBase = 95;
+  qualityGainMap = 95; gpuEnabled = false; hasOutput = false }
+
+abbrev pub encReset : EncState → EncState
+encReset s = record {
+  sailed = false; hasRawHdr = false; hasRawSdr = false;
+  hasCompSdr = false; hasBase = false; hasGainMap = false;
+  hasMetadata = s.hasMetadata; hasExif = false; effects = kEffNone;
+  outputFmt = kCodecJpg; encodeStatus = kErrOk; preset = kPresetBest;
+  scaleFactor = 1; multiChannel = true; qualityBase = 95;
+  qualityGainMap = 95; gpuEnabled = false; hasOutput = false }
+
+abbrev pub encConfigurable : EncState → Bool
+encConfigurable s = not s.sailed
+
+-- Generic setter: argument validation precedes sailed check (1416-1493,
+-- 941-1164).  Only BASE and GAIN_MAP quality entries are consumed by encode.
+abbrev pub encSetConfig : (s : EncState) → (argOk : Bool) → EncState → EncStep
+encSetConfig s argOk next =
+  cond (not argOk) (encStep kErrInvalidParam s)
+    (cond s.sailed (encStep kErrInvalidOperation s)
+      (encStep kErrOk next))
+
+abbrev pub encSetQuality : (s : EncState) → (argOk : Bool) → (intent : ℕ) → (q : ℕ) → EncStep
+encSetQuality s argOk intent q =
+  encSetConfig s argOk
+    (cond (eqb intent kLabelBase) (record s { qualityBase = q })
+      (cond (eqb intent kLabelGainMap) (record s { qualityGainMap = q }) s))
+
+abbrev pub encSetExif : (s : EncState) → (argOk : Bool) → EncStep
+encSetExif s argOk = encSetConfig s argOk (record s { hasExif = true })
+
+abbrev pub encSetScale : (s : EncState) → (argOk : Bool) → (factor : ℕ) → EncStep
+encSetScale s argOk factor = encSetConfig s argOk (record s { scaleFactor = factor })
+
+-- Multi-channel: only handle check, any int accepted as bool (941-966).
+abbrev pub encSetMulti : (s : EncState) → (argOk : Bool) → (v : ℕ) → EncStep
+encSetMulti s argOk v =
+  encSetConfig s argOk (record s { multiChannel = cond (eqb v 0) false true })
+
+abbrev pub encSetPreset : (s : EncState) → (argOk : Bool) → (p : ℕ) → EncStep
+encSetPreset s argOk p = encSetConfig s argOk (record s { preset = p })
+
+-- Output format: invalid codec returns UNSUPPORTED_FEATURE before sailed
+-- (1495-1536).  codecOk encodes build capability (UHDR_ENABLE_HEIF ⇒
+-- {JPG,HEIF,AVIF}, else {JPG}).
+abbrev pub encSetOutputFormat : (s : EncState) → (codecOk : Bool) → (codec : ℕ) → EncStep
+encSetOutputFormat s codecOk codec =
+  cond (not codecOk) (encStep kErrUnsupported s)
+    (cond s.sailed (encStep kErrInvalidOperation s)
+      (encStep kErrOk (record s { outputFmt = codec })))
+
+-- Raw image (1166-1382): image validation (paramOk: null, intent, fmt/cg/ct,
+-- odd dims, [8,8192], planes/strides/range) -> cross-intent dims check ->
+-- sailed check -> copy/store.  rawAspectOk is paramOk's aspect component.
+abbrev pub encSetRaw : (s : EncState) → (intent : ℕ) → (paramOk : Bool) → (dimsMatch : Bool) → EncStep
+encSetRaw s intent paramOk dimsMatch =
+  let intentOk = eqb intent kLabelHdr || eqb intent kLabelSdr in
+  let crossNeeded = (eqb intent kLabelHdr && s.hasRawSdr) || (eqb intent kLabelSdr && s.hasRawHdr) in
+  let crossOk = cond crossNeeded dimsMatch true in
+  cond (not (intentOk && paramOk && crossOk)) (encStep kErrInvalidParam s)
+    (cond s.sailed (encStep kErrInvalidOperation s)
+      (encStep kErrOk (cond (eqb intent kLabelHdr)
+        (record s { hasRawHdr = true })
+        (record s { hasRawSdr = true }))))
+
+-- Compressed image (1384-1399, validator 848-923): intent ∈ {HDR,SDR,BASE}
+-- and handle/img/data/capacity checks → sailed check → JPEG scan (>=1 valid
+-- JPEG, first stored).  Compressed HDR is accepted but unused by encode.
+abbrev pub encSetCompressed : (s : EncState) → (intent : ℕ) → (paramOk : Bool) → (jpegOk : Bool) → EncStep
+encSetCompressed s intent paramOk jpegOk =
+  let intentOk = eqb intent kLabelHdr || eqb intent kLabelSdr || eqb intent kLabelBase in
+  cond (not (intentOk && paramOk)) (encStep kErrInvalidParam s)
+    (cond s.sailed (encStep kErrInvalidOperation s)
+      (cond (not jpegOk) (encStep kErrInvalidParam s)
+        (encStep kErrOk (cond (eqb intent kLabelSdr) (record s { hasCompSdr = true })
+          (cond (eqb intent kLabelBase) (record s { hasBase = true }) s)))))
+
+-- Gainmap image (1401-1414, metadata validator 533-605): metadata validation
+-- FIRST (INVALID_PARAM even on sailed), then compressed validator (params →
+-- sailed → JPEG), then store image + metadata.
+abbrev pub encSetGainmap : (s : EncState) → (metaOk : Bool) → (imgParamOk : Bool) → (jpegOk : Bool) → EncStep
+encSetGainmap s metaOk imgParamOk jpegOk =
+  cond (not metaOk) (encStep kErrInvalidParam s)
+    (cond (not imgParamOk) (encStep kErrInvalidParam s)
+      (cond s.sailed (encStep kErrInvalidOperation s)
+        (cond (not jpegOk) (encStep kErrInvalidParam s)
+          (encStep kErrOk (record s { hasGainMap = true; hasMetadata = true })))))
+
+-- Effects (2523-2640): mirror/rotate validate enum before sailed; crop/resize
+-- only check handle.  No coordinate/size validation at add time (deferred to
+-- apply_effects during encode/decode).
+abbrev pub encAddEffect : (s : EncState) → (argOk : Bool) → (bit : ℕ) → EncStep
+encAddEffect s argOk bit =
+  cond (not argOk) (encStep kErrInvalidParam s)
+    (cond s.sailed (encStep kErrInvalidOperation s)
+      (encStep kErrOk (record s { effects = bit_or s.effects bit })))
+
+-- GPU acceleration: nonnull check then sailed; no other validation (2495-2521).
+abbrev pub encSetGpu : (s : EncState) → (argOk : Bool) → (enable : Bool) → EncStep
+encSetGpu s argOk enable =
+  cond (not argOk) (encStep kErrInvalidParam s)
+    (cond s.sailed (encStep kErrInvalidOperation s)
+      (encStep kErrOk (record s { gpuEnabled = enable })))
+
+-- ── API mode/effect resolution and encode dispatch ──────────────────────────────────────
+-- Scenario resolution (1614-1671 JPEG; 1680-1730, 1738-1788 HEIF/AVIF; notes
+-- §4.2-4.3).  Order: compressed BASE+GAIN_MAP first; else raw HDR gives
+-- 0/1/2/3; otherwise none.
+abbrev pub apiModeOf : (hasBase : Bool) → (hasGainMap : Bool) → (hasRawHdr : Bool) → (hasRawSdr : Bool) → (hasCompSdr : Bool) → ℕ
+apiModeOf hasBase hasGainMap hasRawHdr hasRawSdr hasCompSdr =
+  cond (hasBase && hasGainMap) kApi4
+    (cond hasRawHdr
+      (cond (not hasCompSdr && not hasRawSdr) kApi0
+        (cond (hasCompSdr && not hasRawSdr) kApi3
+          (cond (hasRawSdr && not hasCompSdr) kApi1
+            (cond (hasRawSdr && hasCompSdr) kApi2 kApiNone))))
+      kApiNone)
+
+abbrev pub apiModeOfState : EncState → ℕ
+apiModeOfState s = apiModeOf s.hasBase s.hasGainMap s.hasRawHdr s.hasRawSdr s.hasCompSdr
+
+-- API-0/1 allow every effect; API-2/3/4 reject any effect at encode.
+abbrev pub supportedEffects : ℕ → ℕ
+supportedEffects mode =
+  cond (eqb mode kApi0 || eqb mode kApi1) kEffAll kEffNone
+
+-- Encoder effect gating (1557-1600).  With no scenario the gating block is
+-- skipped, so gate is OK and dispatch later returns INVALID_OPERATION.
+abbrev pub encEffectGate : (mode : ℕ) → (effects : ℕ) → ℕ
+encEffectGate mode effects =
+  cond (eqb effects kEffNone) kErrOk
+    (cond (eqb mode kApi0 || eqb mode kApi1) kErrOk
+      (cond (eqb mode kApiNone) kErrOk kErrInvalidOperation))
+
+-- Codec dispatch (1608-1671, 1673-1790): JPEG accepts API-0..4; HEIF/AVIF
+-- accept API-0/1 only, API-2/3/4 → UNSUPPORTED_FEATURE; missing resources →
+-- INVALID_OPERATION.  Unknown codec unreachable via set_output_format.
+abbrev pub encDispatch : (codec : ℕ) → (mode : ℕ) → ℕ
+encDispatch codec mode =
+  cond (eqb codec kCodecJpg)
+    (cond (eqb mode kApiNone) kErrInvalidOperation kErrOk)
+    (cond (eqb codec kCodecHeif || eqb codec kCodecAvif)
+      (cond (eqb mode kApi0 || eqb mode kApi1) kErrOk
+        (cond (eqb mode kApiNone) kErrInvalidOperation kErrUnsupported))
+      kErrInvalidOperation)
+
+-- First encode sails before later validation/dispatch failures (1553-1555).
+-- effectRun abstracts apply_effects result (called only API-0/1 with effects).
+abbrev pub encEncodeFirst : (s : EncState) → (effectRun : ℕ) → EncStep
+encEncodeFirst s effectRun =
+  let mode = apiModeOfState s in
+  let gate = encEffectGate mode s.effects in
+  let effErr =
+    cond (eqb gate kErrOk && not (eqb s.effects kEffNone) &&
+          (eqb mode kApi0 || eqb mode kApi1))
+      effectRun kErrOk in
+  let code =
+    cond (not (eqb gate kErrOk)) gate
+      (cond (not (eqb effErr kErrOk)) effErr
+        (encDispatch s.outputFmt mode)) in
+  encStep code (record s { sailed = true; encodeStatus = code;
+                           hasOutput = eqb code kErrOk })
+
+-- uhdr_encode (1538-1793): invalid handle unchanged; sailed returns cached
+-- status unchanged; else latch sailed first.
+abbrev pub encEncode : (s : EncState) → (handleOk : Bool) → (effectRun : ℕ) → EncStep
+encEncode s handleOk effectRun =
+  cond (not handleOk) (encStep kErrInvalidParam s)
+    (cond s.sailed (encStep s.encodeStatus s)
+      (encEncodeFirst s effectRun))
+
+-- uhdr_get_encoded_stream gate (1795-1806): pointer iff sailed and status OK.
+abbrev pub encStreamVisible : EncState → Bool
+encStreamVisible s = s.sailed && eqb s.encodeStatus kErrOk
+
+-- ── Decoder state ───────────────────────────────────────────────────────────────────────
+-- Fields mirror uhdr_decoder_private (ultrahdrcommon.h:421-446).
+-- probeBaseBlock/probeGainmapBlock mean nonempty compressed base/gainmap
+-- blocks populated only by JPEG probe (HEIF probe fills dims/metadata, leaves
+-- them empty).  Max display boost default FLT_MAX is an untracked scalar.
+pub record DecState : Type 0 where
+  pub probed : Bool
+  pub sailed : Bool
+  pub hasInput : Bool
+  pub outputFmt : ℕ
+  pub outputCt : ℕ
+  pub probeStatus : ℕ
+  pub decodeStatus : ℕ
+  pub effects : ℕ
+  pub probeBaseBlock : Bool
+  pub probeGainmapBlock : Bool
+  pub hasDecoded : Bool
+  pub hasDecodedGainmap : Bool
+  pub gpuEnabled : Bool
+
+pub record DecStep : Type 0 where
+  pub code : ℕ
+  pub state : DecState
+
+abbrev pub decStep : (code : ℕ) → DecState → DecStep
+decStep code state = record { code = code; state = state }
+
+-- Reset defaults (1876-1883, 2455-2493): F16/LINEAR, statuses OK, flags
+-- false, buffers/metadata/blocks cleared.
+abbrev pub decFresh : DecState
+decFresh = record {
+  probed = false; sailed = false; hasInput = false;
+  outputFmt = kFmtRgbaHalfFloat; outputCt = kCtLinear;
+  probeStatus = kErrOk; decodeStatus = kErrOk; effects = kEffNone;
+  probeBaseBlock = false; probeGainmapBlock = false;
+  hasDecoded = false; hasDecodedGainmap = false; gpuEnabled = false }
+
+abbrev pub decReset : DecState → DecState
+decReset _ = decFresh
+
+-- Setter guards check m_probed (1916-2029), not m_sailed.
+abbrev pub decSettable : DecState → Bool
+decSettable s = not s.probed
+
+abbrev pub decSetConfig : (s : DecState) → (argOk : Bool) → DecState → DecStep
+decSetConfig s argOk next =
+  cond (not argOk) (decStep kErrInvalidParam s)
+    (cond s.probed (decStep kErrInvalidOperation s)
+      (decStep kErrOk next))
+
+abbrev pub decSetImage : (s : DecState) → (argOk : Bool) → DecStep
+decSetImage s argOk = decSetConfig s argOk (record s { hasInput = true })
+
+-- Output fmt allowed {RGBA8888, RGBAHalfFloat, RGBA1010102}.
+abbrev pub outFmtOk : ℕ → Bool
+outFmtOk fmt =
+  eqb fmt kFmtRgba8888 || eqb fmt kFmtRgbaHalfFloat || eqb fmt kFmtRgba1010102
+
+abbrev pub decSetOutFmt : (s : DecState) → (argOk : Bool) → (fmt : ℕ) → DecStep
+decSetOutFmt s argOk fmt = decSetConfig s argOk (record s { outputFmt = fmt })
+
+-- Output ct allowed {LINEAR, HLG, PQ, SRGB}.
+abbrev pub outCtOk : ℕ → Bool
+outCtOk ct =
+  eqb ct kCtLinear || eqb ct kCtHlg || eqb ct kCtPq || eqb ct kCtSrgb
+
+abbrev pub decSetOutCt : (s : DecState) → (argOk : Bool) → (ct : ℕ) → DecStep
+decSetOutCt s argOk ct = decSetConfig s argOk (record s { outputCt = ct })
+
+-- Max display boost (2000-2029): finite && >= 1.0f then probed guard.
+abbrev pub decSetBoost : (s : DecState) → (argOk : Bool) → DecStep
+decSetBoost s argOk = decSetConfig s argOk s
+
+-- Shared effect API checks m_sailed (2523-2640), NOT m_probed: effects can
+-- still be added in D-Probed before decode.
+abbrev pub decAddEffect : (s : DecState) → (argOk : Bool) → (bit : ℕ) → DecStep
+decAddEffect s argOk bit =
+  cond (not argOk) (decStep kErrInvalidParam s)
+    (cond s.sailed (decStep kErrInvalidOperation s)
+      (decStep kErrOk (record s { effects = bit_or s.effects bit })))
+
+abbrev pub decSetGpu : (s : DecState) → (argOk : Bool) → (enable : Bool) → DecStep
+decSetGpu s argOk enable =
+  cond (not argOk) (decStep kErrInvalidParam s)
+    (cond s.sailed (decStep kErrInvalidOperation s)
+      (decStep kErrOk (record s { gpuEnabled = enable })))
+
+-- Probe (2031-2207): probed set true BEFORE input/parse validation, so
+-- failure is sticky; repeat probe returns cached probeStatus.  parseCode
+-- abstracts container parse; isJpeg says compressed blocks were populated.
+abbrev pub decProbe : (s : DecState) → (handleOk : Bool) → (parseCode : ℕ) → (isJpeg : Bool) → DecStep
+decProbe s handleOk parseCode isJpeg =
+  cond (not handleOk) (decStep kErrInvalidParam s)
+    (cond s.probed (decStep s.probeStatus s)
+      (cond (not s.hasInput)
+        (decStep kErrInvalidOperation
+          (record s { probed = true; probeStatus = kErrInvalidOperation;
+                      probeBaseBlock = false; probeGainmapBlock = false }))
+        (cond (not (eqb parseCode kErrOk))
+          (decStep parseCode
+            (record s { probed = true; probeStatus = parseCode;
+                        probeBaseBlock = false; probeGainmapBlock = false }))
+          (decStep kErrOk
+            (record s { probed = true; probeStatus = kErrOk;
+                        probeBaseBlock = isJpeg; probeGainmapBlock = isJpeg })))))
+
+-- Decode output pairs (2349-2359; notes §6.2): RGBA8888+SRGB,
+-- RGBAHalfFloat+LINEAR, RGBA1010102+HLG/PQ.
+abbrev pub decodeOutPairOk : (fmt : ℕ) → (ct : ℕ) → Bool
+decodeOutPairOk fmt ct =
+  (eqb fmt kFmtRgba8888 && eqb ct kCtSrgb) ||
+  (eqb fmt kFmtRgbaHalfFloat && eqb ct kCtLinear) ||
+  (eqb fmt kFmtRgba1010102 && (eqb ct kCtHlg || eqb ct kCtPq))
+
+abbrev pub decDecodeAfterProbe : (s : DecState) → (decodeRun : ℕ) → (effectRun : ℕ) → DecStep
+decDecodeAfterProbe s decodeRun effectRun =
+  cond (not (decodeOutPairOk s.outputFmt s.outputCt))
+    (decStep kErrInvalidParam
+      (record s { sailed = true; decodeStatus = kErrInvalidParam;
+                  hasDecoded = false; hasDecodedGainmap = false }))
+    (cond (not (eqb decodeRun kErrOk))
+      (decStep decodeRun
+        (record s { sailed = true; decodeStatus = decodeRun;
+                    hasDecoded = false; hasDecodedGainmap = false }))
+      (let effCode = cond (not (eqb s.effects kEffNone)) effectRun kErrOk in
+       cond (not (eqb effCode kErrOk))
+         (decStep effCode
+           (record s { sailed = true; decodeStatus = effCode;
+                       hasDecoded = false; hasDecodedGainmap = false }))
+         (decStep kErrOk
+           (record s { sailed = true; decodeStatus = kErrOk;
+                       hasDecoded = true; hasDecodedGainmap = true }))))
+
+-- uhdr_decode (2329-2426): invalid handle unchanged; sailed returns cached
+-- decode status; else probe failure returns its error without sailing (still
+-- D-Probed); probe OK sails immediately, then output-pair validation,
+-- container decode and post-decode effects.  decodeRun/effectRun abstract
+-- decode and apply_effects results.
+abbrev pub decDecode : (s : DecState) → (handleOk : Bool) → (parseCode : ℕ) → (isJpeg : Bool) → (decodeRun : ℕ) → (effectRun : ℕ) → DecStep
+decDecode s handleOk parseCode isJpeg decodeRun effectRun =
+  cond (not handleOk) (decStep kErrInvalidParam s)
+    (cond s.sailed (decStep s.decodeStatus s)
+      (let p = decProbe s handleOk parseCode isJpeg in
+       cond (not (eqb p.code kErrOk))
+         (decStep p.code (record p.state { decodeStatus = p.code; sailed = false }))
+         (decDecodeAfterProbe p.state decodeRun effectRun)))
+
+-- ── Decoder getter gates (2209-2326, 2429-2453; notes §3.3) ────────────────────────────
+abbrev pub decProbeVisible : DecState → Bool
+decProbeVisible s = s.probed && eqb s.probeStatus kErrOk
+
+-- dims/metadata/exif/icc (block pointer, even empty) gate on probed && OK.
+abbrev pub decDimsVisible : DecState → Bool
+decDimsVisible s = decProbeVisible s
+
+abbrev pub decMetaVisible : DecState → Bool
+decMetaVisible s = decProbeVisible s
+
+abbrev pub decExifVisible : DecState → Bool
+decExifVisible s = decProbeVisible s
+
+abbrev pub decIccVisible : DecState → Bool
+decIccVisible s = decProbeVisible s
+
+-- base/gainmap blocks additionally require nonempty data (JPEG probe only).
+abbrev pub decBaseImageVisible : DecState → Bool
+decBaseImageVisible s = decProbeVisible s && s.probeBaseBlock
+
+abbrev pub decGainmapImageVisible : DecState → Bool
+decGainmapImageVisible s = decProbeVisible s && s.probeGainmapBlock
+
+-- decoded image/gainmap gate on sailed && decodeStatus OK.
+abbrev pub decDecodedVisible : DecState → Bool
+decDecodedVisible s = s.sailed && eqb s.decodeStatus kErrOk
+
+-- Invariant shape: sailed implies probed (always after probe OK).
+abbrev pub decSailedImpliesProbed : DecState → Bool
+decSailedImpliesProbed s = not s.sailed || s.probed
