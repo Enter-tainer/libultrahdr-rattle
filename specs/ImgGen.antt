@@ -1,0 +1,121 @@
+-- Image-level RGBA8888 gain-map generation loop
+-- (libultrahdr jpegr.cpp:794-808 map dimensions, 856-937 one-pass scalar
+-- generation; notes/gainmap-math.md §3.2 and §5.2).
+--
+-- Float-level relation for the one-pass scalar RGBA8888 loop:
+--   for y < map_height: for x < map_width:
+--     sdr_px = sampleRgba8888(sdr, width, s, x, y)
+--     hdr_px = sampleRgba8888(hdr, width, s, x, y)
+--     byte   = uint8(encodeGainScaled(luma(sdr_px), luma(hdr_px)))
+-- where map_width = width / s, map_height = height / s.  The per-pixel
+-- relation composes Frame-level predicates:
+--   * specs/PixLoop.antt   sampleRgba8888F
+--   * specs/GainFlow.antt  GenerateGainEncodedOut (encodeGain on nits luma)
+--   * specs/PixWrF.antt    float_as_unsigned 8 (saturating truncating cast,
+--                          the same cast used by pixwr.quant_u8 after unpacking
+--                          the flagged value; encodeGain already scaled by
+--                          255.0f, so no second * 255 + 0.5 is applied).
+-- The transfer/gamut linearization before the gain map loop is not composed
+-- here (see src/imggen.rt header).
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
+from Rattle.uhdr.types use color-Color as Color32
+from Rattle.uhdr.specs.PixLoop use sampleRgba8888F
+from Rattle.uhdr.specs.GainFlow use GenerateGainEncodedOut
+
+-- ---- Map dimensions -------------------------------------------------------
+
+-- floor(image_width / s), floor(image_height / s) (jpegr.cpp:794-795).
+abbrev pub mapWidthF : ℕ → ℕ → ℕ
+mapWidthF width s = width / s
+
+abbrev pub mapHeightF : ℕ → ℕ → ℕ
+mapHeightF height s = height / s
+
+-- Number of gain-map bytes (one scalar byte per map pixel).
+abbrev pub mapCountF : ℕ → ℕ → ℕ → ℕ
+mapCountF width height s = mapWidthF width s * mapHeightF height s
+
+-- ---- Sampling colour view (specs/PixLoop.antt) -----------------------------
+
+abbrev pub sampleRgba8888ColorF :
+    (bs : List ℕ) → (width s x y : ℕ) → Color32
+sampleRgba8888ColorF bs width s x y =
+    let p = sampleRgba8888F bs width s x y in
+    record { r = p.0; g = p.1; b = p.2 }
+
+-- ---- One pixel: encodeGain + u8 truncation ---------------------------------
+
+-- `byte` is the C++ `static_cast<uint8_t>(gain_normalized_gamma * 255.0f)`
+-- from encodeGain for the scalar (channel 0) path: a witness float from the
+-- GainFlow relational spec, truncated toward zero and saturated to [0,255].
+-- `static_cast<uint8_t>` as the saturating truncating float-to-byte cast
+-- (Rattle core `float_as_unsigned 8`, same rule as PixWrF.quantU8f's cast).
+abbrev pub quantByteF : Float → ℕ
+quantByteF x = float_as_unsigned 8 x
+
+abbrev pub GenPixelByteOut :
+    (sdr : Color32) → (hdr : Color32) → (useLuma : Bool)
+    → (minB : Float) → (maxB : Float) → (gamma : Float)
+    → (hdrFactor : Float) → (byte : ℕ) → Type 0
+GenPixelByteOut sdr hdr useLuma minB maxB gamma hdrFactor byte =
+    (f : Float)
+  × GenerateGainEncodedOut sdr hdr useLuma minB maxB gamma hdrFactor f
+  × (byte ≡ quantByteF f)
+
+-- ---- Row stitches: x = x0 .. x0 + rem - 1 in increasing x order -----------
+
+abbrev pub GenRowOut :
+    (sdr hdr : List ℕ) → (width s y x rem : ℕ)
+    → (useLuma : Bool) → (minB maxB gamma hdrFactor : Float)
+    → (out : List ℕ) → Type 0
+GenRowOut sdr hdr width s y x zero useLuma minB maxB gamma hdrFactor out =
+    out ≡ []
+GenRowOut sdr hdr width s y x (suc n) useLuma minB maxB gamma hdrFactor out =
+    (b : ℕ) × (rest : List ℕ)
+  × (out ≡ b ∷ rest)
+  × GenPixelByteOut
+      (sampleRgba8888ColorF sdr width s x y)
+      (sampleRgba8888ColorF hdr width s x y)
+      useLuma minB maxB gamma hdrFactor b
+  × GenRowOut sdr hdr width s y (x + 1) n useLuma minB maxB gamma hdrFactor rest
+
+-- ---- Whole map: rows y = y0 .. y0 + rem - 1, row-major --------------------
+
+abbrev pub GenMapOut :
+    (sdr hdr : List ℕ) → (width s mw y rem : ℕ)
+    → (useLuma : Bool) → (minB maxB gamma hdrFactor : Float)
+    → (out : List ℕ) → Type 0
+GenMapOut sdr hdr width s mw y zero useLuma minB maxB gamma hdrFactor out =
+    out ≡ []
+GenMapOut sdr hdr width s mw y (suc n) useLuma minB maxB gamma hdrFactor out =
+    (row : List ℕ) × (rest : List ℕ)
+  × (out ≡ row ++ rest)
+  × GenRowOut sdr hdr width s y 0 mw useLuma minB maxB gamma hdrFactor row
+  × GenMapOut sdr hdr width s mw (y + 1) n useLuma minB maxB gamma hdrFactor rest
+
+-- ---- Append forms for the in-place Vec builders ---------------------------
+
+abbrev pub GenRowAppendOut :
+    (sdr hdr : List ℕ) → (width s y x rem : ℕ)
+    → (useLuma : Bool) → (minB maxB gamma hdrFactor : Float)
+    → (old new : List ℕ) → Type 0
+GenRowAppendOut sdr hdr width s y x rem useLuma minB maxB gamma hdrFactor old new =
+    (row : List ℕ)
+  × (new ≡ old ++ row)
+  × GenRowOut sdr hdr width s y x rem useLuma minB maxB gamma hdrFactor row
+
+abbrev pub GenMapAppendOut :
+    (sdr hdr : List ℕ) → (width s mw y rem : ℕ)
+    → (useLuma : Bool) → (minB maxB gamma hdrFactor : Float)
+    → (old new : List ℕ) → Type 0
+GenMapAppendOut sdr hdr width s mw y rem useLuma minB maxB gamma hdrFactor old new =
+    (rows : List ℕ)
+  × (new ≡ old ++ rows)
+  × GenMapOut sdr hdr width s mw y rem useLuma minB maxB gamma hdrFactor rows
