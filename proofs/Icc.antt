@@ -1,0 +1,164 @@
+-- Proofs and concrete vectors for the bounds-safe ICC gamut reader
+-- (specs/Icc.antt, src/lib.rt).  Synthetic ICC payloads check the spec's
+-- 14-byte identifier, 132-byte header/tag-count bound, CICP primaries
+-- mapping, s15Fixed16 colourant-tag matrix comparison and the embedding
+-- chunk header.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Icc ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌
+from Prim.Native.Nat use ◌+◌, ◌-◌
+from std.List use replicate
+from native.List use drop
+from std.Path use refl
+from Rattle.uhdr.specs.Container use kIccSignature
+from Rattle.uhdr.specs use put_be32
+from Rattle.uhdr.specs.Icc use
+    iccGamut, iccChunk, kCgUnspecified, kCgBt709, kCgDisplayP3, kCgBt2100
+
+-- ── Identifier / length checks ───────────────────────────────────────────────
+
+-- Too short to hold the 14-byte chunk header and the 132-byte profile header.
+pub iccGamut_empty : iccGamut [] ≡ kCgUnspecified
+iccGamut_empty = refl
+
+-- 14 + 131 = 145 bytes (< 146): rejected before reading the profile.
+pub iccGamut_short : iccGamut (kIccSignature ++ [ 1, 1 ] ++ replicate 131 0) ≡ kCgUnspecified
+iccGamut_short = refl
+
+-- Wrong identifier bytes (the 12-byte "ICC_PROFILE\0" check).
+abbrev pub badSigPayload : List ℕ
+badSigPayload = (0x48 ∷ drop 1 kIccSignature) ++ [ 1, 1 ] ++ replicate 156 0
+
+pub iccGamut_bad_sig : iccGamut badSigPayload ≡ kCgUnspecified
+iccGamut_bad_sig = refl
+
+-- Header + tag count = 1 but no tag table bytes (tag_count > max_tags = 1).
+abbrev pub badTagCountProfile : List ℕ
+badTagCountProfile = replicate 128 0 ++ [ 0, 0, 0, 5 ] ++ replicate 24 0
+
+pub iccGamut_bad_tag_count :
+    iccGamut (iccChunk badTagCountProfile) ≡ kCgUnspecified
+iccGamut_bad_tag_count = refl
+
+-- ── CICP tag vectors ─────────────────────────────────────────────────────────
+
+-- Tag table entry for a 12-byte CICP tag at profile offset 144.
+abbrev pub iccCicpEntry : List ℕ
+iccCicpEntry = [ 0x63, 0x69, 0x63, 0x70, 0, 0, 0, 144, 0, 0, 0, 12 ]
+
+abbrev pub iccCicpTag : ℕ → List ℕ
+iccCicpTag prim = [ 0x63, 0x69, 0x63, 0x70, 0, 0, 0, 0, prim, 1, 0, 1 ]
+
+abbrev pub cicpProfile : ℕ → List ℕ
+cicpProfile prim =
+    replicate 128 0 ++ [ 0, 0, 0, 1 ] ++ iccCicpEntry ++ iccCicpTag prim
+
+pub iccGamut_cicp_srgb : iccGamut (iccChunk (cicpProfile 1)) ≡ kCgBt709
+iccGamut_cicp_srgb = refl
+
+pub iccGamut_cicp_p3 : iccGamut (iccChunk (cicpProfile 12)) ≡ kCgDisplayP3
+iccGamut_cicp_p3 = refl
+
+pub iccGamut_cicp_rec2020 : iccGamut (iccChunk (cicpProfile 9)) ≡ kCgBt2100
+iccGamut_cicp_rec2020 = refl
+
+-- Unrecognised CICP primaries falls through to the matrix path; no matrix
+-- tags present, so the result is unspecified.
+pub iccGamut_cicp_unknown : iccGamut (iccChunk (cicpProfile 2)) ≡ kCgUnspecified
+iccGamut_cicp_unknown = refl
+
+-- CICP tag with wrong size (11 != 12) is ignored; matrix path fails -> unspecified.
+abbrev pub badCicpSizeEntry : List ℕ
+badCicpSizeEntry = [ 0x63, 0x69, 0x63, 0x70, 0, 0, 0, 144, 0, 0, 0, 11 ]
+
+abbrev pub badCicpSizeProfile : List ℕ
+badCicpSizeProfile =
+    replicate 128 0 ++ [ 0, 0, 0, 1 ] ++ badCicpSizeEntry ++ iccCicpTag 12
+
+pub iccGamut_cicp_bad_size :
+    iccGamut (iccChunk badCicpSizeProfile) ≡ kCgUnspecified
+iccGamut_cicp_bad_size = refl
+
+-- ── Colourant (XYZ) tag vectors ──────────────────────────────────────────────
+
+-- 20-byte XYZ tag: type 'XYZ ', reserved 4 bytes, three s15Fixed16 values
+-- supplied as raw big-endian u32 bit patterns.
+abbrev pub iccXyzTag : ℕ → ℕ → ℕ → List ℕ
+iccXyzTag x y z =
+    [ 0x58, 0x59, 0x5A, 0x20, 0, 0, 0, 0 ]
+    ++ put_be32 x ++ put_be32 y ++ put_be32 z
+
+-- Profile with tag count 3: rXYZ at 168, gXYZ at 188, bXYZ at 208.
+abbrev pub matrixProfile :
+    ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+matrixProfile rx ry rz gx gy gz bx by bz =
+    replicate 128 0 ++ [ 0, 0, 0, 3 ]
+    ++ [ 0x72, 0x58, 0x59, 0x5A, 0, 0, 0, 168, 0, 0, 0, 20 ]
+    ++ [ 0x67, 0x58, 0x59, 0x5A, 0, 0, 0, 188, 0, 0, 0, 20 ]
+    ++ [ 0x62, 0x58, 0x59, 0x5A, 0, 0, 0, 208, 0, 0, 0, 20 ]
+    ++ iccXyzTag rx ry rz ++ iccXyzTag gx gy gz ++ iccXyzTag bx by bz
+
+-- Exact kSRGB fixed-point columns (icc.h:125-133).
+abbrev pub srgbProfile : List ℕ
+srgbProfile =
+    matrixProfile 28578 14581 912 25241 46981 6362 9376 3972 46799
+
+pub iccGamut_matrix_srgb : iccGamut (iccChunk srgbProfile) ≡ kCgBt709
+iccGamut_matrix_srgb = refl
+
+-- One coordinate 65/65536 = 0.000992 below tolerance (0.001): still matches.
+pub iccGamut_matrix_srgb_tol_ok :
+    iccGamut (iccChunk (matrixProfile 28643 14581 912 25241 46981 6362 9376 3972 46799))
+        ≡ kCgBt709
+iccGamut_matrix_srgb_tol_ok = refl
+
+-- 66/65536 = 0.001007 exceeds tolerance: no gamut matches -> unspecified.
+pub iccGamut_matrix_srgb_tol_bad :
+    iccGamut (iccChunk (matrixProfile 28644 14581 912 25241 46981 6362 9376 3972 46799))
+        ≡ kCgUnspecified
+iccGamut_matrix_srgb_tol_bad = refl
+
+-- A totally wrong matrix matches none of the three known gamuts.
+pub iccGamut_matrix_unknown :
+    iccGamut (iccChunk (matrixProfile 0 0 0 0 0 0 0 0 0)) ≡ kCgUnspecified
+iccGamut_matrix_unknown = refl
+
+-- Colorant tags with wrong size (19 != 20) are rejected.
+abbrev pub badSizeMatrixProfile : List ℕ
+badSizeMatrixProfile =
+    replicate 128 0 ++ [ 0, 0, 0, 3 ]
+    ++ [ 0x72, 0x58, 0x59, 0x5A, 0, 0, 0, 168, 0, 0, 0, 19 ]
+    ++ [ 0x67, 0x58, 0x59, 0x5A, 0, 0, 0, 188, 0, 0, 0, 20 ]
+    ++ [ 0x62, 0x58, 0x59, 0x5A, 0, 0, 0, 208, 0, 0, 0, 20 ]
+    ++ iccXyzTag 28578 14581 912 ++ iccXyzTag 25241 46981 6362
+    ++ iccXyzTag 9376 3972 46799
+
+pub iccGamut_matrix_bad_size :
+    iccGamut (iccChunk badSizeMatrixProfile) ≡ kCgUnspecified
+iccGamut_matrix_bad_size = refl
+
+-- kDisplayP3 columns rounded to s15Fixed16: r 33758/15806/-69,
+-- g 19134/45366/2745, b 10299/4364/51405.
+pub iccGamut_matrix_p3 :
+    iccGamut (iccChunk (matrixProfile
+        33758 15806 4294967227
+        19134 45366 2745
+        10299 4364 51405)) ≡ kCgDisplayP3
+iccGamut_matrix_p3 = refl
+
+-- kRec2020 columns rounded to s15Fixed16: r 44136/18287/-127,
+-- g 10857/44259/1965, b 8199/2990/52243.
+pub iccGamut_matrix_rec2020 :
+    iccGamut (iccChunk (matrixProfile
+        44136 18287 4294967169
+        10857 44259 1965
+        8199 2990 52243)) ≡ kCgBt2100
+iccGamut_matrix_rec2020 = refl
+
+-- ── Embedding chunk header ───────────────────────────────────────────────────
+
+pub iccChunk_vector :
+    iccChunk [ 1, 2, 3 ] ≡
+      [ 73, 67, 67, 95, 80, 82, 79, 70, 73, 76, 69, 0, 1, 1, 1, 2, 3 ]
+iccChunk_vector = refl

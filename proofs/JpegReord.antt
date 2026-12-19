@@ -1,0 +1,85 @@
+-- Proofs and concrete vectors for the bounds-safe JPEG base-image segment
+-- reorder scan (specs/JpegReord.antt, src/lib.rt).  The vectors check the
+-- spec against libultrahdr `JpegR::appendGainMap`'s reorder loop
+-- (jpegr.cpp:1409-1472) byte for byte.
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegReord ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from std.Option use Option, none, some
+from std.Path use refl
+from Rattle.uhdr.specs.JpegReord use baseSegments
+
+-- SOI + DQT segment (len 5 = 2 length bytes + 3 payload) + SOS.
+abbrev pub basicBytes : List ℕ
+basicBytes = [ 0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x05, 0x11, 0x22, 0x33, 0xFF, 0xDA, 0, 0 ]
+
+pub baseSegments_keeps_dqt :
+    baseSegments basicBytes ≡ some ([ 0xFF, 0xDB, 0x00, 0x05, 0x11, 0x22, 0x33 ], 9)
+baseSegments_keeps_dqt = refl
+
+-- SOI + APP1 (dropped) + APP13 (kept, resources preserved) + SOS.
+abbrev pub appBytes : List ℕ
+appBytes =
+    [ 0xFF, 0xD8
+    , 0xFF, 0xE1, 0x00, 0x04, 0x01, 0x02
+    , 0xFF, 0xED, 0x00, 0x04, 0x03, 0x04
+    , 0xFF, 0xDA ]
+
+pub baseSegments_drops_app1_keeps_app13 :
+    baseSegments appBytes ≡ some ([ 0xFF, 0xED, 0x00, 0x04, 0x03, 0x04 ], 14)
+baseSegments_drops_app1_keeps_app13 = refl
+
+-- Repeated 0xFF fill bytes before SOS: the final 0xFF is the marker prefix,
+-- so SOS is at offset 4 and nothing is copied.
+abbrev pub fillBytes : List ℕ
+fillBytes = [ 0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xDA ]
+
+pub baseSegments_fill_ff :
+    baseSegments fillBytes ≡ some ([], 4)
+baseSegments_fill_ff = refl
+
+-- SOI + APP0(JFIF, jfif_len 4) + SOS: APP0 is skipped (already rewritten by
+-- the caller), SOS lands at offset 8.
+abbrev pub app0Bytes : List ℕ
+app0Bytes = [ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46, 0xFF, 0xDA ]
+
+pub baseSegments_skips_app0 :
+    baseSegments app0Bytes ≡ some ([], 8)
+baseSegments_skips_app0 = refl
+
+-- APP0 length field overshooting the data is trusted (no bounds check), so
+-- the scan position passes the end and no SOS is found.
+abbrev pub app0OvershootBytes : List ℕ
+app0OvershootBytes = [ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 1, 2 ]
+
+pub baseSegments_app0_overshoot :
+    baseSegments app0OvershootBytes ≡ none
+baseSegments_app0_overshoot = refl
+
+-- Segment length field truncated (only 3 bytes after FF DB).
+pub baseSegments_truncated_seg : baseSegments [ 0xFF, 0xD8, 0xFF, 0xDB, 0x00 ] ≡ none
+baseSegments_truncated_seg = refl
+
+-- Segment declares 16 bytes of payload but the slice ends: rejected.
+pub baseSegments_seg_overshoot :
+    baseSegments [ 0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x10, 1, 2 ] ≡ none
+baseSegments_seg_overshoot = refl
+
+-- Empty segment followed by non-marker garbage and no SOS: failure.
+pub baseSegments_no_sos :
+    baseSegments [ 0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x02, 1, 2 ] ≡ none
+baseSegments_no_sos = refl
+
+-- Stand-alone markers 0x00 and RST1 advance by 2 without copying.
+abbrev pub skipStandaloneBytes : List ℕ
+skipStandaloneBytes = [ 0xFF, 0xD8, 0xFF, 0x00, 0xFF, 0xD1, 0xFF, 0xDA ]
+
+pub baseSegments_skips_00_rst :
+    baseSegments skipStandaloneBytes ≡ some ([], 6)
+baseSegments_skips_00_rst = refl
+
+-- EOI before SOS stops the scan with failure.
+pub baseSegments_eoi : baseSegments [ 0xFF, 0xD8, 0xFF, 0xD9 ] ≡ none
+baseSegments_eoi = refl

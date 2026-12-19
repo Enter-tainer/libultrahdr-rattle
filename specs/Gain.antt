@@ -1,0 +1,138 @@
+-- Gain map generation and application over the exact reals (SPEC §3.1, notes/gainmap-math.md §4-5).
+-- Precise formulas of libultrahdr's scalar reference path; quantization to bytes is stated separately.
+
+from Prim.Native.Nat use ℕ, suc
+from reals.Dedekind use ℝ
+from reals.Analysis.Sqrt use sqrt
+from reals.Analysis.Exp use exp
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use neg, max, min, rat, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from reals.Rational.Rat use ◌//◌
+from reals_classical.Theorems use trichotomy
+from std.Logic use inl, inr
+from std.Path use ◌≡◌
+from Rattle.uhdr.specs.Color use
+    Color, color, clipNeg, clampPixelFloat, clampPixelFloatLinear, rpow, rlog, rinv, rdiv,
+    kSdrWhiteNits, kHlgMaxNits, kPqMaxNits, kSdrOffset, kHdrOffset, kOotfGamma, kMaxPixelFloat,
+    kMaxPixelFloatHdrLinear
+abbrev pub kTwo : ℝ
+kTwo = rat (2 // 1)
+abbrev pub k255 : ℝ
+k255 = rat (255 // 1)
+abbrev pub kHalfR : ℝ
+kHalfR = rat (1 // 2)
+abbrev pub k23 : ℝ
+k23 = rat (23 // 10)
+abbrev pub kThreshSdr : ℝ
+kThreshSdr = rat (2 // 255)
+abbrev pub kMinRange : ℝ
+kMinRange = neg (rat (143 // 10))
+abbrev pub kMaxRange : ℝ
+kMaxRange = rat (78 // 5)
+abbrev pub kPointOne : ℝ
+kPointOne = rat (1 // 10)
+abbrev pub k1023 : ℝ
+k1023 = rat (1023 // 1)
+
+-- log2 and exp2 in the reals (kLn2 = ln 2 exactly).
+abbrev pub kLn2 : ℝ
+kLn2 = rlog (rat (2 // 1))
+
+abbrev pub log2 : ℝ → ℝ
+log2 x = rlog x * rinv kLn2
+
+abbrev pub exp2 : ℝ → ℝ
+exp2 x = rpow (rat (2 // 1)) x
+
+-- clamp x into [lo, hi]
+abbrev pub clampR : ℝ → ℝ → ℝ → ℝ
+clampR lo hi x = max lo (min hi x)
+
+-- C `(uint8_t)(x)` on a value already in [0, 255]: the floor relation.
+abbrev pub FloorNat : ℝ → ℕ → Type 0
+FloorNat x n = (rat (n // 1) ≤ x) × (x < rat (suc n // 1))
+
+-- Round-half-up relation: `floor(x + 1/2)`.
+abbrev pub RoundNat : ℝ → ℕ → Type 0
+RoundNat x n = FloorNat (x + rat (1 // 2)) n
+
+-- Total relation `rdiv` convention: 0/0 = 0, x/0 = 0.
+
+-- encodeGain (gainmapmath.cpp:777-795): single-pass gain in log2 space, quantized to [0, 1].
+abbrev pub encodeGain01 : (y_sdr : ℝ) → (y_hdr : ℝ) → (minB : ℝ) → (maxB : ℝ) → (gamma : ℝ) → ℝ
+encodeGain01 y_sdr y_hdr minB maxB gamma =
+    let raw : ℝ = elim (trichotomy y_sdr 𝟘) [ inl _ ↦ 𝟙 | inr (inl _) ↦ 𝟙 | inr (inr _) ↦ rdiv y_hdr y_sdr ]
+    in
+    let gain : ℝ = clampR minB maxB raw in
+    let gn : ℝ = rdiv (log2 gain - log2 minB) (log2 maxB - log2 minB) in
+    rpow gn gamma
+
+-- Real value the C++ writes after `(uint8_t)(gng * 255.0f)`.
+abbrev pub encodeGainScaled : (y_sdr : ℝ) → (y_hdr : ℝ) → (minB : ℝ) → (maxB : ℝ) → (gamma : ℝ) → ℝ
+encodeGainScaled y_sdr y_hdr minB maxB gamma = k255 * encodeGain01 y_sdr y_hdr minB maxB gamma
+
+-- computeGain (gainmapmath.cpp:801-810): two-pass gain as log2, with the dark-pixel clamp 2.3.
+abbrev pub computeGainLog2 : (sdr : ℝ) → (hdr : ℝ) → (sdr_off_nits : ℝ) → (hdr_off_nits : ℝ) → ℝ
+computeGainLog2 sdr hdr sdr_off_nits hdr_off_nits =
+    let g = log2 (rdiv (hdr + hdr_off_nits) (sdr + sdr_off_nits)) in
+    elim (trichotomy sdr kThreshSdr) [ inl _ ↦ min g k23 | inr (inl _) ↦ g | inr (inr _) ↦ g ]
+
+-- affineMapGain (gainmapmath.cpp:812-820): maps a log2 gain to [0, 255].
+abbrev pub affineMapVal : (gainlog2 : ℝ) → (mingainlog2 : ℝ) → (maxgainlog2 : ℝ) → (gamma : ℝ) → ℝ
+affineMapVal gainlog2 mingainlog2 maxgainlog2 gamma =
+    let mapped = clampR 𝟘 𝟙 (rdiv (gainlog2 - mingainlog2) (maxgainlog2 - mingainlog2)) in
+    let mappedg : ℝ =
+      elim (trichotomy gamma 𝟙) [ inl _ ↦ rpow mapped gamma | inr (inl _) ↦ rpow mapped gamma | inr (inr _) ↦ mapped ] in
+    clampR 𝟘 k255 (k255 * mappedg + rat (1 // 2))
+
+abbrev pub affineMapMid : (gainlog2 : ℝ) → (mingainlog2 : ℝ) → (maxgainlog2 : ℝ) → (gamma : ℝ) → ℝ
+affineMapMid gainlog2 mingainlog2 maxgainlog2 gamma =
+    elim (trichotomy gainlog2 maxgainlog2) [
+      inl _ ↦ affineMapVal gainlog2 mingainlog2 maxgainlog2 gamma
+    | inr (inl _) ↦ k255
+    | inr (inr _) ↦ k255
+    ]
+
+abbrev pub affineMapLive : (gainlog2 : ℝ) → (mingainlog2 : ℝ) → (maxgainlog2 : ℝ) → (gamma : ℝ) → ℝ
+affineMapLive gainlog2 mingainlog2 maxgainlog2 gamma =
+    elim (trichotomy gainlog2 mingainlog2) [
+      inl _ ↦ 𝟘
+    | inr (inl _) ↦ 𝟘
+    | inr (inr _) ↦ affineMapMid gainlog2 mingainlog2 maxgainlog2 gamma
+    ]
+
+abbrev pub affineMapGainReal : (gainlog2 : ℝ) → (mingainlog2 : ℝ) → (maxgainlog2 : ℝ) → (gamma : ℝ) → ℝ
+affineMapGainReal gainlog2 mingainlog2 maxgainlog2 gamma =
+    elim (trichotomy maxgainlog2 mingainlog2) [
+      inl _ ↦ 𝟘
+    | inr (inl _) ↦ 𝟘
+    | inr (inr _) ↦ affineMapLive gainlog2 mingainlog2 maxgainlog2 gamma
+    ]
+
+-- applyGain: (e + offset_sdr) * gainFactor - offset_hdr, with the log2 interpolation between the boosts.
+-- weight is the hdr capacity weight of jpegr.cpp:1875-1884.
+abbrev pub gainFactor : (g : ℝ) → (gamma : ℝ) → (minB : ℝ) → (maxB : ℝ) → (weight : ℝ) → ℝ
+gainFactor g gamma minB maxB weight =
+    let ginv = rdiv 𝟙 gamma in
+    let gg : ℝ = elim (trichotomy gamma 𝟙) [ inl _ ↦ rpow g ginv | inr (inl _) ↦ rpow g ginv | inr (inr _) ↦ g ] in
+    let logBoost = log2 minB * (𝟙 - gg) + log2 maxB * gg in
+    exp2 (logBoost * weight)
+
+abbrev pub applyGainScalar : (e : Color) → (g : ℝ) → (gamma : ℝ) → (minB : ℝ) → (maxB : ℝ) → (offSdr : ℝ) → (offHdr : ℝ) → (weight : ℝ) → Color
+applyGainScalar e g gamma minB maxB offSdr offHdr weight =
+    let f = gainFactor g gamma minB maxB weight in
+    color ((e.r + offSdr) * f - offHdr) ((e.g + offSdr) * f - offHdr) ((e.b + offSdr) * f - offHdr)
+
+abbrev pub applyGainChannel : (ec : ℝ) → (gc : ℝ) → (gamma : ℝ) → (minB : ℝ) → (maxB : ℝ) → (offSdr : ℝ) → (offHdr : ℝ) → (weight : ℝ) → ℝ
+applyGainChannel ec gc gamma minB maxB offSdr offHdr weight =
+    (ec + offSdr) * gainFactor gc gamma minB maxB weight - offHdr
+
+-- Chroma weight of the display (jpegr.cpp:1873-1884); displayMax >= 1 and capMin <= capMax per metadata.
+abbrev pub displayWeight : (displayMax : ℝ) → (capMin : ℝ) → (capMax : ℝ) → ℝ
+displayWeight displayMax capMin capMax =
+    let db = min displayMax capMax in
+    elim (trichotomy db capMax) [
+      inl _ ↦ clampR 𝟘 𝟙 (rdiv (log2 db - log2 capMin) (log2 capMax - log2 capMin))
+    | inr (inl _) ↦ 𝟙
+    | inr (inr _) ↦ 𝟙
+    ]

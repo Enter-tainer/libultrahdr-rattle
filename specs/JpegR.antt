@@ -1,0 +1,94 @@
+-- JPEGR container byte layout: `JpegR::appendGainMap`
+-- (lib/src/jpegr.cpp:1219-1538, notes/formats-metadata.md §3.1).
+--
+-- The output record is composed in this order:
+--   SOI | optional APP0(JFIF) copy | optional EXIF APP1 | optional XMP APP1 |
+--   optional ICC APP2 | optional ISO-primary APP2 | kept base segments |
+--   MPF APP2 (inserted before SOS) | base SOS..EOI tail |
+--   secondary SOI | optional XMP APP1 | optional ISO-secondary APP2 | gain-map body
+--
+-- `appendGainMapCore` is the byte layout given the base image's reorder scan
+-- result (kept segment bytes, SOS offset); `appendGainMap` wraps it with
+-- `baseSegments` and rejects a gain-map JPEG shorter than its SOI.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop
+from std.Option use Option, none, some
+from Rattle.uhdr.specs.Meta use rd8, rd16
+from Rattle.uhdr.specs.Container use
+    kMarkerPrefix, kMarkerSoi, kMarkerApp0, kMarkerApp1, kMarkerApp2,
+    jpegSeg, exifApp1, xmpApp1, iccApp2, isoPrimaryApp2, isoGainmapApp2,
+    primaryImageSize, secondaryImageOffset, secondaryImageSize
+from Rattle.uhdr.specs.Mpf use mpfBlockBe
+from Rattle.uhdr.specs.JpegReord use baseSegments
+
+-- APP0(JFIF) segment copied verbatim right after SOI (jpegr.cpp:1340-1352):
+-- guard base_size >= 6, marker bytes FF E0 at 2..3, then jfif_len at 4..5 and
+-- 4 + jfif_len <= base_size.  The copied bytes are base[2 .. 4 + jfif_len]
+-- (marker + length + payload); [] when any guard fails.
+abbrev pub app0Bytes : List ℕ → List ℕ
+app0Bytes bs =
+    cond (leb 6 (length bs) && eqb (rd8 bs 2) kMarkerPrefix && eqb (rd8 bs 3) kMarkerApp0)
+      (let jfifLen = rd16 bs 4 in
+       cond (leb (4 + jfifLen) (length bs))
+         (take (2 + jfifLen) (drop 2 bs))
+         [])
+      []
+
+-- Primary-image bytes before the MPF segment: SOI, APP0 copy, optional
+-- EXIF/XMP/ICC/ISO-primary segments, and the kept base marker segments.
+abbrev pub gainMapPre :
+    (base : List ℕ) → (exif : List ℕ) → (icc : List ℕ) → (xmpPrimary : List ℕ) →
+    (writeXmp : Bool) → (writeIso : Bool) → (kept : List ℕ) → List ℕ
+gainMapPre base exif icc xmpPrimary writeXmp writeIso kept =
+    [ kMarkerPrefix , kMarkerSoi ]
+    ++ app0Bytes base
+    ++ cond (ltb 0 (length exif)) (exifApp1 exif) []
+    ++ cond writeXmp (xmpApp1 xmpPrimary) []
+    ++ cond (ltb 0 (length icc)) (iccApp2 icc) []
+    ++ cond writeIso isoPrimaryApp2 []
+    ++ kept
+
+-- Byte-exact output layout given the already-scanned base segments and SOS
+-- offset (the caller's `base_segments` result).  Total for any lists.
+abbrev pub appendGainMapCore :
+    (base : List ℕ) → (gm : List ℕ) → (exif : List ℕ) → (icc : List ℕ) →
+    (xmpPrimary : List ℕ) → (xmpSecondary : List ℕ) → (isoSecondary : List ℕ) →
+    (writeXmp : Bool) → (writeIso : Bool) → (kept : List ℕ) → (sos : ℕ) → List ℕ
+appendGainMapCore base gm exif icc xmpPrimary xmpSecondary isoSecondary writeXmp writeIso kept sos =
+    let pre = gainMapPre base exif icc xmpPrimary writeXmp writeIso kept in
+    let pos = length pre in
+    let primarySize = primaryImageSize pos (length base) sos in
+    let secondarySize = secondaryImageSize (length gm) xmpSecondary isoSecondary writeXmp writeIso in
+    let secondaryOff = secondaryImageOffset pos (length base) sos in
+    pre
+    ++ jpegSeg kMarkerApp2 (mpfBlockBe primarySize secondarySize secondaryOff)
+    ++ drop sos base
+    ++ [ kMarkerPrefix , kMarkerSoi ]
+    ++ cond writeXmp (xmpApp1 xmpSecondary) []
+    ++ cond writeIso (isoGainmapApp2 isoSecondary) []
+    ++ drop 2 gm
+
+-- `appendGainMap` overall: none when the base reorder scan finds no SOS or the
+-- gain-map JPEG is shorter than a 2-byte SOI; otherwise the assembled record.
+abbrev pub appendGainMapOpt :
+    (base : List ℕ) → (gm : List ℕ) → (exif : List ℕ) → (icc : List ℕ) →
+    (xmpPrimary : List ℕ) → (xmpSecondary : List ℕ) → (isoSecondary : List ℕ) →
+    (writeXmp : Bool) → (writeIso : Bool) → Option (List ℕ × ℕ) → Option (List ℕ)
+appendGainMapOpt base gm exif icc xmpPrimary xmpSecondary isoSecondary writeXmp writeIso none =
+    none
+appendGainMapOpt base gm exif icc xmpPrimary xmpSecondary isoSecondary writeXmp writeIso (some (kept, sos)) =
+    cond (ltb (length gm) 2)
+      none
+      (some (appendGainMapCore base gm exif icc xmpPrimary xmpSecondary isoSecondary writeXmp writeIso kept sos))
+
+abbrev pub appendGainMap :
+    (base : List ℕ) → (gm : List ℕ) → (exif : List ℕ) → (icc : List ℕ) →
+    (xmpPrimary : List ℕ) → (xmpSecondary : List ℕ) → (isoSecondary : List ℕ) →
+    (writeXmp : Bool) → (writeIso : Bool) → Option (List ℕ)
+appendGainMap base gm exif icc xmpPrimary xmpSecondary isoSecondary writeXmp writeIso =
+    appendGainMapOpt base gm exif icc xmpPrimary xmpSecondary isoSecondary writeXmp writeIso
+      (baseSegments base)

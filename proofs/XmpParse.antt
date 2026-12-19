@@ -1,0 +1,229 @@
+from RattleGenerated.Prelude use ThisTarget
+mod XmpParse ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, Ok, Err, Result
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length, take, drop, drop-take
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use cond, not, ◌&&◌, ◌||◌, and-eq-true_iff
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, ◌∙◌, subst
+from std.List use List, [], ◌∷◌, ◌++◌
+from Rattle.core.specs.Numbers.FloatText use float_of, binary32, ParsesFloat, nearest
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.uhdr.specs.XmpParse use bytesAtIs, bytesMatchAt, kTrueBytes, kFalseBytes
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from RattleIeee.Float use Float
+from Rattle.uhdr.specs.Meta use rd8
+from Rattle.core.specs.Numbers.Bits use to_f32
+from Rattle.uhdr.specs.XmpParse use findAttrValueRange, attrFloat, attrBool, extractRawAttrs
+from Rattle.uhdr.specs.Xmp use
+    kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma,
+    kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr,
+    kAppleGainMapHeadroom
+
+-- A slice range [off, off + len) reads the same bytes as `take len (drop off bs)`.
+pub sliceBetween_eq : (bs : List ℕ) (off len : ℕ) → off + len ≤ length bs →
+    drop off (take (off + len) bs) ≡ take len (drop off bs)
+sliceBetween_eq bs off len bound =
+    drop-take off (off + len) bs
+  ∙ ap (λ k. take k (drop off bs)) (omega only bound)
+
+pub bool_true_false : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_true_false b =
+    elim b as (λ k. (k ≡ true) ⊎ (k ≡ false))
+      [ true ↦ inl refl | false ↦ inr refl ]
+
+-- `is_utf8` decides `IsUtf8`.
+pub utf8_false : (bs : List ℕ) → ¬ IsUtf8 bs → is_utf8 bs ≡ false
+utf8_false bs nope =
+    elim (bool_true_false (is_utf8 bs)) [
+      | inl indeed ↦ absurd (nope (test_out bs indeed))
+      | inr not_yes ↦ not_yes
+    ]
+
+pub utf8_true : {bs : List ℕ} → IsUtf8 bs → is_utf8 bs ≡ true
+utf8_true h = test_in h
+
+-- What core's ParsesFloat tells a caller whose match turns `Ok f` into `some f`
+-- and `Err` into `none`.
+pub parses_ok : {Error : Type 0} {text : List ℕ} {res : Result Float Error} (f : Float)
+    → ParsesFloat binary32 text res → res ≡ Ok f → float_of binary32 text ≡ some f
+parses_ok f h e = (h f).0 e
+
+pub option_cases : {A : Type 0} (o : Option A) →
+    (o ≡ none) ⊎ ((a : A) × (o ≡ some a))
+option_cases none = inl refl
+option_cases (some a) = inr (a, refl)
+
+pub parses_err_none : {Error : Type 0} {text : List ℕ} {res : Result Float Error} {err : Error}
+    → ParsesFloat binary32 text res → res ≡ Err err → float_of binary32 text ≡ none
+parses_err_none {text = text} {res = res} h e =
+    elim (option_cases (float_of binary32 text)) [
+      | inl is_none ↦ is_none
+      | inr w ↦ absurd (grind only (e, (h w.0).1 w.1))
+    ]
+
+
+-- `bytesAtIs` on the two boolean patterns, unfolded to its `rd8` checks.
+pub bytesAtIs_true_form : (bs : List ℕ) (off : ℕ) →
+    bytesAtIs bs off 4 kTrueBytes ≡
+      cond (eqb (rd8 bs off) 84)
+        (cond (eqb (rd8 bs (off + 1)) 114)
+          (cond (eqb (rd8 bs (off + 2)) 117)
+            (cond (eqb (rd8 bs (off + 3)) 101) true false) false) false) false
+bytesAtIs_true_form bs off =
+    let z : (off + 0) ≡ off = omega in rw z refl
+
+pub bytesAtIs_false_form : (bs : List ℕ) (off : ℕ) →
+    bytesAtIs bs off 5 kFalseBytes ≡
+      cond (eqb (rd8 bs off) 70)
+        (cond (eqb (rd8 bs (off + 1)) 97)
+          (cond (eqb (rd8 bs (off + 2)) 108)
+            (cond (eqb (rd8 bs (off + 3)) 115)
+              (cond (eqb (rd8 bs (off + 4)) 101) true false) false) false) false) false
+bytesAtIs_false_form bs off =
+    let z : (off + 0) ≡ off = omega in rw z refl
+
+pub bytesAtIs_true_from : (bs : List ℕ) (off : ℕ) →
+    rd8 bs off ≡ 84 → rd8 bs (off + 1) ≡ 114 → rd8 bs (off + 2) ≡ 117 →
+    rd8 bs (off + 3) ≡ 101 → bytesAtIs bs off 4 kTrueBytes ≡ true
+bytesAtIs_true_from bs off h0 h1 h2 h3 =
+    let e0 : eqb (rd8 bs off) 84 ≡ true = (eqb-eq-true_iff (rd8 bs off) 84).1 h0 in
+    let e1 : eqb (rd8 bs (off + 1)) 114 ≡ true = (eqb-eq-true_iff (rd8 bs (off + 1)) 114).1 h1 in
+    let e2 : eqb (rd8 bs (off + 2)) 117 ≡ true = (eqb-eq-true_iff (rd8 bs (off + 2)) 117).1 h2 in
+    let e3 : eqb (rd8 bs (off + 3)) 101 ≡ true = (eqb-eq-true_iff (rd8 bs (off + 3)) 101).1 h3 in
+    rw (bytesAtIs_true_form bs off, e0, e1, e2, e3) refl
+
+pub bytesAtIs_false_from : (bs : List ℕ) (off : ℕ) →
+    rd8 bs off ≡ 70 → rd8 bs (off + 1) ≡ 97 → rd8 bs (off + 2) ≡ 108 →
+    rd8 bs (off + 3) ≡ 115 → rd8 bs (off + 4) ≡ 101 →
+    bytesAtIs bs off 5 kFalseBytes ≡ true
+bytesAtIs_false_from bs off h0 h1 h2 h3 h4 =
+    let e0 : eqb (rd8 bs off) 70 ≡ true = (eqb-eq-true_iff (rd8 bs off) 70).1 h0 in
+    let e1 : eqb (rd8 bs (off + 1)) 97 ≡ true = (eqb-eq-true_iff (rd8 bs (off + 1)) 97).1 h1 in
+    let e2 : eqb (rd8 bs (off + 2)) 108 ≡ true = (eqb-eq-true_iff (rd8 bs (off + 2)) 108).1 h2 in
+    let e3 : eqb (rd8 bs (off + 3)) 115 ≡ true = (eqb-eq-true_iff (rd8 bs (off + 3)) 115).1 h3 in
+    let e4 : eqb (rd8 bs (off + 4)) 101 ≡ true = (eqb-eq-true_iff (rd8 bs (off + 4)) 101).1 h4 in
+    rw (bytesAtIs_false_form bs off, e0, e1, e2, e3, e4) refl
+
+pub bytesAtIs_false_length : (bs : List ℕ) (off len : ℕ) (pat : List ℕ) →
+    len ≢ length pat → bytesAtIs bs off len pat ≡ false
+bytesAtIs_false_length bs off len pat ne =
+    let e : eqb len (length pat) ≡ false =
+        (eqb-eq-false_iff len (length pat)).1 ne in
+    rw (bytesAtIs, e) refl
+
+
+-- ── Concrete vectors: canonical XMP attribute forms ──────────────────────────
+
+-- <rdf:Description hdrgm:Version="1.0" hdrgm:GainMapMin="-0.5"
+--   hdrgm:GainMapMax="2.0" hdrgm:Gamma="2.0"
+--   hdrgm:BaseRenditionIsHDR="False" />
+abbrev pub xmpBytes : List ℕ
+xmpBytes = [
+  60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112, 116, 105, 111,
+  110, 32, 104, 100, 114, 103, 109, 58, 86, 101, 114, 115, 105, 111, 110,
+  61, 34, 49, 46, 48, 34, 32, 104, 100, 114, 103, 109, 58, 71, 97, 105,
+  110, 77, 97, 112, 77, 105, 110, 61, 34, 45, 48, 46, 53, 34, 32, 104,
+  100, 114, 103, 109, 58, 71, 97, 105, 110, 77, 97, 112, 77, 97, 120,
+  61, 34, 50, 46, 48, 34, 32, 104, 100, 114, 103, 109, 58, 71, 97, 109,
+  109, 97, 61, 34, 50, 46, 48, 34, 32, 104, 100, 114, 103, 109, 58, 66,
+  97, 115, 101, 82, 101, 110, 100, 105, 116, 105, 111, 110, 73, 115, 72,
+  68, 82, 61, 34, 70, 97, 108, 115, 101, 34, 32, 47, 62
+]
+
+pub xmp_version_range :
+    findAttrValueRange xmpBytes kHdrgmVersion ≡ some (32, 3)
+xmp_version_range = refl
+
+pub xmp_min_range :
+    findAttrValueRange xmpBytes kHdrgmGainMapMin ≡ some (55, 4)
+xmp_min_range = refl
+
+pub xmp_max_range :
+    findAttrValueRange xmpBytes kHdrgmGainMapMax ≡ some (79, 3)
+xmp_max_range = refl
+
+pub xmp_gamma_range :
+    findAttrValueRange xmpBytes kHdrgmGamma ≡ some (97, 3)
+xmp_gamma_range = refl
+
+-- An absent attribute is `none`.
+pub xmp_absent :
+    findAttrValueRange xmpBytes kAppleGainMapHeadroom ≡ none
+xmp_absent = refl
+
+-- Names are matched at an XML name boundary: `xKdrgm:Gamma` must not match.
+pub xmp_boundary_reject :
+    findAttrValueRange ([ 120 ] ++ kHdrgmGamma ++ [ 61, 34, 50, 34 ]) kHdrgmGamma ≡ none
+xmp_boundary_reject = refl
+
+-- A truncated / malformed value (unterminated quote) is `none`.
+pub xmp_unterminated :
+    findAttrValueRange (kHdrgmGamma ++ [ 61, 34, 50 ]) kHdrgmGamma ≡ none
+xmp_unterminated = refl
+
+-- Optional XML whitespace around `=` is accepted (`name = "2"`).
+pub xmp_spaced :
+    findAttrValueRange ([ 32 ] ++ kHdrgmGamma ++ [ 32, 61, 32, 34, 50, 34 ])
+      kHdrgmGamma ≡ some (16, 1)
+xmp_spaced = refl
+
+-- Single-quoted values are accepted.
+pub xmp_single_quote :
+    findAttrValueRange ([ 32 ] ++ kHdrgmGamma ++ [ 32, 61, 32, 39, 50, 39 ])
+      kHdrgmGamma ≡ some (16, 1)
+xmp_single_quote = refl
+
+-- Float parsing of "1.0" and "2.0" (binary32 0x3f800000, 0x40000000).
+pub xmp_float_version :
+    attrFloat xmpBytes kHdrgmVersion ≡ some (to_f32 1065353216)
+unfolding float_of nearest
+xmp_float_version = refl
+
+pub xmp_float_gamma :
+    attrFloat xmpBytes kHdrgmGamma ≡ some (to_f32 1073741824)
+unfolding float_of nearest
+xmp_float_gamma = refl
+
+-- Non-float text gives `none`.
+abbrev pub badFloatBytes : List ℕ
+badFloatBytes = kHdrgmGamma ++ [ 61, 34, 97, 98, 99, 34 ]
+
+pub xmp_float_bad : attrFloat badFloatBytes kHdrgmGamma ≡ none
+unfolding float_of
+xmp_float_bad = refl
+
+-- Boolean attributes: exact "False"/"True"; other text is `none`.
+pub xmp_bool_false :
+    attrBool xmpBytes kHdrgmBaseRenditionIsHdr ≡ some false
+xmp_bool_false = refl
+
+abbrev pub baseTrueBytes : List ℕ
+baseTrueBytes = kHdrgmBaseRenditionIsHdr ++ [ 61, 34, 84, 114, 117, 101, 34 ]
+
+pub xmp_bool_true : attrBool baseTrueBytes kHdrgmBaseRenditionIsHdr ≡ some true
+xmp_bool_true = refl
+
+abbrev pub baseLowerBytes : List ℕ
+baseLowerBytes = kHdrgmBaseRenditionIsHdr ++ [ 61, 34, 116, 114, 117, 101, 34 ]
+
+pub xmp_bool_lower : attrBool baseLowerBytes kHdrgmBaseRenditionIsHdr ≡ none
+xmp_bool_lower = refl
+
+
+-- Raw attribute extraction on the snippet: present values parse, absent ones are `none`.
+pub xmp_extract_ver :
+    (extractRawAttrs xmpBytes).ver ≡ some (to_f32 1065353216)
+unfolding float_of nearest
+xmp_extract_ver = refl
+
+pub xmp_extract_base :
+    (extractRawAttrs xmpBytes).base_hdr ≡ some false
+xmp_extract_base = refl
+
+pub xmp_extract_absent_capmin :
+    (extractRawAttrs xmpBytes).capmin ≡ none
+xmp_extract_absent_capmin = refl

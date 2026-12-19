@@ -1,0 +1,534 @@
+-- Among the codec facts for the round trip: lengths of the encoded pieces and how a
+-- big-endian word is read back from a concatenation.
+
+from RattleGenerated.Prelude use ThisTarget
+mod RoundTrip ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌^◌, ◌%◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use ℤ, pos, eqb_ℤ
+from RattleIntegers.Proofs.Integer use eq_of_parts
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Numbers.Int use unsigned, signed, Fits
+from native.List use
+    take, drop, length, length-append, length-take, length-drop, drop_left, take_left,
+    take-append_of_le, drop-append_of_le, take_of_length-le, drop_of_length-le, take-length, drop-length
+from native.Bool use eqb, leb, eqb-eq-true_iff, eqb-eq-false_iff, leb-eq-true_iff
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, and-eq-true_iff, true-and, and-true
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Option use Option, some, none
+from std.Path use ap, ap₂, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.uhdr.types use ChanFrac, HeadFrac, MetaFrac
+from Rattle.uhdr.specs.Meta use
+    u32Bytes, s32Bytes, chanBytes, headBytes, encodeBytes, decodeBytes, decodeBytesA, decodeOk, metaOf, rd8, rd16, rd32, rdS32,
+    chanAt, chansOf, needLen, flagsByte, allSame, chanSame, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy,
+    chanDenOk, denNonzero, ChanValid, HeadValid, MetaValid, FitsChan, FitsMeta, FitsHead, headOf
+
+-- Lengths (the big_endian counts are literals, so these are arithmetic).
+u32_len : (x : ℕ) → length (u32Bytes x) ≡ 4
+u32_len x = refl
+
+s32_len : (z : ℤ) → length (s32Bytes z) ≡ 4
+s32_len z = refl
+
+chan_len : (c : ChanFrac) → length (chanBytes c) ≡ 40
+chan_len c = refl
+
+head_len : (h : HeadFrac) → length (headBytes h) ≡ 16
+head_len h = refl
+
+-- of_big_endian of the big-endian list is the number (omega with the bound).
+big4 : (n : ℕ) → n < 2 ^ 32 → of_big_endian (big_endian 4 n) ≡ n
+big4 n fits = omega only fits
+
+big2 : (n : ℕ) → n < 2 ^ 16 → of_big_endian (big_endian 2 n) ≡ n
+big2 n fits = omega only fits
+
+-- Reading a field out of a concatenation: the offset is the length of the prefix.
+rd32_cat : (pre rest : List ℕ) (x : ℕ) → x < 2 ^ 32
+    → rd32 (pre ++ (u32Bytes x ++ rest)) (length pre) ≡ x
+rd32_cat pre rest x fits =
+    let h4 : 4 ≤ length (u32Bytes x) = omega only (u32_len x) in
+    ap (λ l. of_big_endian (take 4 l)) (drop_left pre (u32Bytes x ++ rest))
+  ∙ ap of_big_endian (take-append_of_le 4 (u32Bytes x) rest h4 ∙ take_of_length-le (u32Bytes x) {i = 4} (omega only (u32_len x)))
+  ∙ big4 x fits
+
+rd16_cat : (pre rest : List ℕ) (x : ℕ) → x < 2 ^ 16
+    → rd16 (pre ++ (big_endian 2 x ++ rest)) (length pre) ≡ x
+rd16_cat pre rest x fits =
+    let h2 : 2 ≤ length (big_endian 2 x) = omega only in
+    ap (λ l. of_big_endian (take 2 l)) (drop_left pre (big_endian 2 x ++ rest))
+  ∙ ap of_big_endian (take-append_of_le 2 (big_endian 2 x) rest h2 ∙ take_of_length-le (big_endian 2 x) {i = 2} (omega only))
+  ∙ big2 x fits
+
+rd8_cat : (pre rest : List ℕ) (e : ℕ) → rd8 (pre ++ (e ∷ rest)) (length pre) ≡ e
+rd8_cat pre rest e =
+    ap (λ l. of_big_endian (take 1 l)) (drop_left pre (e ∷ rest)) ∙ omega
+
+signed_unsigned32 : (z : ℤ) → Fits 32 z → signed 32 (unsigned 32 z) ≡ z
+signed_unsigned32 z fits = grind only fits
+
+unsigned_lt : (z : ℤ) → unsigned 32 z < 2 ^ 32
+unsigned_lt z = grind only
+
+rdS32_cat : (pre rest : List ℕ) (z : ℤ) → Fits 32 z
+    → rdS32 (pre ++ (s32Bytes z ++ rest)) (length pre) ≡ z
+rdS32_cat pre rest z fits =
+    let h4 : 4 ≤ length (s32Bytes z) = omega only (s32_len z) in
+    let list_eq : take 4 (drop (length pre) (pre ++ (s32Bytes z ++ rest))) ≡ u32Bytes (unsigned 32 z) =
+        ap (λ l. take 4 l) (drop_left pre (s32Bytes z ++ rest)) ∙ take-append_of_le 4 (s32Bytes z) rest h4 ∙ take_of_length-le (s32Bytes z) {i = 4} (omega only (s32_len z)) in
+    ap (signed 32) (ap of_big_endian list_eq ∙ big4 (unsigned 32 z) (unsigned_lt z)) ∙ signed_unsigned32 z fits
+
+
+-- ---- Record and predicate helpers for the round trip.
+
+eqb_ℤ_true : (a b : ℤ) → eqb_ℤ a b ≡ true → a ≡ b
+eqb_ℤ_true a b h = eq_of_parts a b ((eqb-eq-true_iff _ _).0 h)
+
+chanSame_eq : (a b : ChanFrac) → chanSame a b ≡ true → a ≡ b
+chanSame_eq a b h = grind (chanSame, eqb-eq-true_iff, and-eq-true_iff, eqb_ℤ_true)
+
+den_true : (d : ℕ) → d ≢ 0 → denNonzero d ≡ true
+den_true d h = ap not ((eqb-eq-false_iff d 0).1 h)
+
+chanDenOk_true : (c : ChanFrac) → ChanValid c → chanDenOk c ≡ true
+chanDenOk_true c h = grind (ChanValid, chanDenOk, den_true)
+
+-- ---- Reading a 32-bit or signed field from an encoded prefix.
+
+rd32_at : (bs : List ℕ) (p : ℕ) (pre rest : List ℕ) (x : ℕ) → x < 2 ^ 32
+  → p ≡ length pre → bs ≡ pre ++ (u32Bytes x ++ rest) → rd32 bs p ≡ x
+rd32_at bs p pre rest x fits hp hbs =
+  ap₂ rd32 hbs hp ∙ rd32_cat pre rest x fits
+
+rdS32_at : (bs : List ℕ) (p : ℕ) (pre rest : List ℕ) (z : ℤ) → Fits 32 z
+  → p ≡ length pre → bs ≡ pre ++ (s32Bytes z ++ rest) → rdS32 bs p ≡ z
+rdS32_at bs p pre rest z fits hp hbs =
+  ap₂ rdS32 hbs hp ∙ rdS32_cat pre rest z fits
+
+rd8_at : (bs : List ℕ) (p : ℕ) (pre rest : List ℕ) (e : ℕ)
+  → p ≡ length pre → bs ≡ pre ++ (e ∷ rest) → rd8 bs p ≡ e
+rd8_at bs p pre rest e hp hbs =
+  ap₂ rd8 hbs hp ∙ rd8_cat pre rest e
+
+-- ---- Reading a channel or the head room from the layout-A pieces.
+
+chanAt_pre : (pre rest : List ℕ) (c : ChanFrac) → FitsChan c
+  → chanAt (pre ++ (chanBytes c ++ rest)) (length pre) ≡ c
+chanAt_pre pre rest c fits =
+  let (mnf, mdf, mxf, mxdf, gnf, gdf, bof, bodf, aof, aodf) = fits in
+  let f0 = rdS32_at (pre ++ (chanBytes c ++ rest)) (length pre) (pre)
+        (u32Bytes c.min_d ++ s32Bytes c.max_n ++ u32Bytes c.max_d ++ u32Bytes c.gamma_n ++ u32Bytes c.gamma_d ++ s32Bytes c.base_off_n ++ u32Bytes c.base_off_d ++ s32Bytes c.alt_off_n ++ u32Bytes c.alt_off_d ++ rest) c.min_n mnf (refl)
+        (simp (append_assoc, chanBytes) refl) in
+  let f1 = rd32_at (pre ++ (chanBytes c ++ rest)) (length pre + 4) (pre ++ s32Bytes c.min_n)
+        (s32Bytes c.max_n ++ u32Bytes c.max_d ++ u32Bytes c.gamma_n ++ u32Bytes c.gamma_d ++ s32Bytes c.base_off_n ++ u32Bytes c.base_off_d ++ s32Bytes c.alt_off_n ++ u32Bytes c.alt_off_d ++ rest) c.min_d mdf (simp (length-append, u32_len, s32_len) omega)
+        (simp (append_assoc, chanBytes) refl) in
+  let f2 = rdS32_at (pre ++ (chanBytes c ++ rest)) (length pre + 8) (pre ++ s32Bytes c.min_n ++ u32Bytes c.min_d)
+        (u32Bytes c.max_d ++ u32Bytes c.gamma_n ++ u32Bytes c.gamma_d ++ s32Bytes c.base_off_n ++ u32Bytes c.base_off_d ++ s32Bytes c.alt_off_n ++ u32Bytes c.alt_off_d ++ rest) c.max_n mxf (simp (length-append, u32_len, s32_len) omega)
+        (simp (append_assoc, chanBytes) refl) in
+  let f3 = rd32_at (pre ++ (chanBytes c ++ rest)) (length pre + 12) (pre ++ s32Bytes c.min_n ++ u32Bytes c.min_d ++ s32Bytes c.max_n)
+        (u32Bytes c.gamma_n ++ u32Bytes c.gamma_d ++ s32Bytes c.base_off_n ++ u32Bytes c.base_off_d ++ s32Bytes c.alt_off_n ++ u32Bytes c.alt_off_d ++ rest) c.max_d mxdf (simp (length-append, u32_len, s32_len) omega)
+        (simp (append_assoc, chanBytes) refl) in
+  let f4 = rd32_at (pre ++ (chanBytes c ++ rest)) (length pre + 16) (pre ++ s32Bytes c.min_n ++ u32Bytes c.min_d ++ s32Bytes c.max_n ++ u32Bytes c.max_d)
+        (u32Bytes c.gamma_d ++ s32Bytes c.base_off_n ++ u32Bytes c.base_off_d ++ s32Bytes c.alt_off_n ++ u32Bytes c.alt_off_d ++ rest) c.gamma_n gnf (simp (length-append, u32_len, s32_len) omega)
+        (simp (append_assoc, chanBytes) refl) in
+  let f5 = rd32_at (pre ++ (chanBytes c ++ rest)) (length pre + 20) (pre ++ s32Bytes c.min_n ++ u32Bytes c.min_d ++ s32Bytes c.max_n ++ u32Bytes c.max_d ++ u32Bytes c.gamma_n)
+        (s32Bytes c.base_off_n ++ u32Bytes c.base_off_d ++ s32Bytes c.alt_off_n ++ u32Bytes c.alt_off_d ++ rest) c.gamma_d gdf (simp (length-append, u32_len, s32_len) omega)
+        (simp (append_assoc, chanBytes) refl) in
+  let f6 = rdS32_at (pre ++ (chanBytes c ++ rest)) (length pre + 24) (pre ++ s32Bytes c.min_n ++ u32Bytes c.min_d ++ s32Bytes c.max_n ++ u32Bytes c.max_d ++ u32Bytes c.gamma_n ++ u32Bytes c.gamma_d)
+        (u32Bytes c.base_off_d ++ s32Bytes c.alt_off_n ++ u32Bytes c.alt_off_d ++ rest) c.base_off_n bof (simp (length-append, u32_len, s32_len) omega)
+        (simp (append_assoc, chanBytes) refl) in
+  let f7 = rd32_at (pre ++ (chanBytes c ++ rest)) (length pre + 28) (pre ++ s32Bytes c.min_n ++ u32Bytes c.min_d ++ s32Bytes c.max_n ++ u32Bytes c.max_d ++ u32Bytes c.gamma_n ++ u32Bytes c.gamma_d ++ s32Bytes c.base_off_n)
+        (s32Bytes c.alt_off_n ++ u32Bytes c.alt_off_d ++ rest) c.base_off_d bodf (simp (length-append, u32_len, s32_len) omega)
+        (simp (append_assoc, chanBytes) refl) in
+  let f8 = rdS32_at (pre ++ (chanBytes c ++ rest)) (length pre + 32) (pre ++ s32Bytes c.min_n ++ u32Bytes c.min_d ++ s32Bytes c.max_n ++ u32Bytes c.max_d ++ u32Bytes c.gamma_n ++ u32Bytes c.gamma_d ++ s32Bytes c.base_off_n ++ u32Bytes c.base_off_d)
+        (u32Bytes c.alt_off_d ++ rest) c.alt_off_n aof (simp (length-append, u32_len, s32_len) omega)
+        (simp (append_assoc, chanBytes) refl) in
+  let f9 = rd32_at (pre ++ (chanBytes c ++ rest)) (length pre + 36) (pre ++ s32Bytes c.min_n ++ u32Bytes c.min_d ++ s32Bytes c.max_n ++ u32Bytes c.max_d ++ u32Bytes c.gamma_n ++ u32Bytes c.gamma_d ++ s32Bytes c.base_off_n ++ u32Bytes c.base_off_d ++ s32Bytes c.alt_off_n)
+        (rest) c.alt_off_d aodf (simp (length-append, u32_len, s32_len) omega)
+        (simp (append_assoc, chanBytes) refl) in
+  grind (f0, f1, f2, f3, f4, f5, f6, f7, f8, f9)
+
+headOf_pre : (pre rest : List ℕ) (h : HeadFrac) → length pre ≡ 5 → FitsHead h
+  → headOf (pre ++ (headBytes h ++ rest)) ≡ h
+headOf_pre pre rest h hlen fits =
+  let (bnf, bdf, anf, adf) = fits in
+  let g0 = rd32_at (pre ++ (headBytes h ++ rest)) (5) (pre)
+        (u32Bytes h.base_d ++ u32Bytes h.alt_n ++ u32Bytes h.alt_d ++ rest) h.base_n bnf (sym hlen)
+        (simp (append_assoc, headBytes) refl) in
+  let g1 = rd32_at (pre ++ (headBytes h ++ rest)) (9) (pre ++ u32Bytes h.base_n)
+        (u32Bytes h.alt_n ++ u32Bytes h.alt_d ++ rest) h.base_d bdf (omega only (hlen, length-append pre (u32Bytes h.base_n), u32_len h.base_n, length-append (pre ++ u32Bytes h.base_n) (u32Bytes h.base_d), u32_len h.base_d, length-append (pre ++ u32Bytes h.base_n ++ u32Bytes h.base_d) (u32Bytes h.alt_n), u32_len h.alt_n))
+        (simp (append_assoc, headBytes) refl) in
+  let g2 = rd32_at (pre ++ (headBytes h ++ rest)) (13) (pre ++ u32Bytes h.base_n ++ u32Bytes h.base_d)
+        (u32Bytes h.alt_d ++ rest) h.alt_n anf (omega only (hlen, length-append pre (u32Bytes h.base_n), u32_len h.base_n, length-append (pre ++ u32Bytes h.base_n) (u32Bytes h.base_d), u32_len h.base_d, length-append (pre ++ u32Bytes h.base_n ++ u32Bytes h.base_d) (u32Bytes h.alt_n), u32_len h.alt_n))
+        (simp (append_assoc, headBytes) refl) in
+  let g3 = rd32_at (pre ++ (headBytes h ++ rest)) (17) (pre ++ u32Bytes h.base_n ++ u32Bytes h.base_d ++ u32Bytes h.alt_n)
+        (rest) h.alt_d adf (omega only (hlen, length-append pre (u32Bytes h.base_n), u32_len h.base_n, length-append (pre ++ u32Bytes h.base_n) (u32Bytes h.base_d), u32_len h.base_d, length-append (pre ++ u32Bytes h.base_n ++ u32Bytes h.base_d) (u32Bytes h.alt_n), u32_len h.alt_n))
+        (simp (append_assoc, headBytes) refl) in
+  grind (g0, g1, g2, g3)
+
+chanAt_at : (bs : List ℕ) (p : ℕ) (pre rest : List ℕ) (c : ChanFrac) → FitsChan c
+  → p ≡ length pre → bs ≡ pre ++ (chanBytes c ++ rest) → chanAt bs p ≡ c
+chanAt_at bs p pre rest c fits hp hbs =
+  ap₂ chanAt hbs hp ∙ chanAt_pre pre rest c fits
+
+headOf_at : (bs : List ℕ) (pre rest : List ℕ) (h : HeadFrac) → length pre ≡ 5 → FitsHead h
+  → bs ≡ pre ++ (headBytes h ++ rest) → headOf bs ≡ h
+headOf_at bs pre rest h hlen fits hbs =
+  ap headOf hbs ∙ headOf_pre pre rest h hlen fits
+
+rd8_flags : (m : MetaFrac) → rd8 (encodeBytes m) 4 ≡ flagsByte m
+rd8_flags m =
+  rd8_at (encodeBytes m) 4 [ 0, 0, 0, 0 ]
+    (headBytes m.hr ++ cond (allSame m) (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2))
+    (flagsByte m) refl (simp (encodeBytes, append_assoc) refl)
+
+flags_multi_byte : (m : MetaFrac) → flagsMulti (flagsByte m) ≡ not (allSame m)
+flags_multi_byte m = grind (flagsByte, flagsMulti, not)
+
+flags_use_byte : (m : MetaFrac) → flagsUseBase (flagsByte m) ≡ m.use_base_cg
+flags_use_byte m = grind (flagsByte, flagsUseBase)
+
+flags_back_byte : (m : MetaFrac) → m.backward ≡ false → flagsBackward (flagsByte m) ≡ false
+flags_back_byte m h = grind (flagsByte, flagsBackward, h)
+
+flags_legacy_byte : (m : MetaFrac) → flagsLegacy (flagsByte m) ≡ false
+flags_legacy_byte m = grind (flagsByte, flagsLegacy)
+
+abbrev hdr21Of : MetaFrac → List ℕ
+hdr21Of m = [ 0, 0, 0, 0 ] ++ [ flagsByte m ] ++ headBytes m.hr
+
+hdr21_len : (m : MetaFrac) → length (hdr21Of m) ≡ 21
+hdr21_len m = refl
+
+cond_chan_split : (b : Bool) (A B C : List ℕ)
+  → cond b A (A ++ B ++ C) ≡ A ++ cond b [] (B ++ C)
+cond_chan_split b A B C =
+  elim b as (λ k. cond k A (A ++ B ++ C) ≡ A ++ cond k [] (B ++ C))
+    [ true ↦ simp (append-nil) refl | false ↦ simp (append_assoc) refl ]
+
+encode_body : (m : MetaFrac)
+  → encodeBytes m ≡ hdr21Of m ++ (cond (allSame m) (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2))
+encode_body m = refl
+
+chanAt_21 : (m : MetaFrac) → FitsChan m.c0 → chanAt (encodeBytes m) 21 ≡ m.c0
+chanAt_21 m fits =
+  let rest : List ℕ = cond (allSame m) [] (chanBytes m.c1 ++ chanBytes m.c2) in
+  let shape : encodeBytes m ≡ hdr21Of m ++ (chanBytes m.c0 ++ rest) =
+    encode_body m ∙ ap (λ l. hdr21Of m ++ l)
+      (cond_chan_split (allSame m) (chanBytes m.c0) (chanBytes m.c1) (chanBytes m.c2)) in
+  let hp : 21 ≡ length (hdr21Of m) = refl in
+  ap₂ chanAt shape hp ∙ chanAt_pre (hdr21Of m) rest m.c0 fits
+
+chan61_shape_diff : (m : MetaFrac) → allSame m ≡ false
+  → encodeBytes m ≡ (hdr21Of m ++ chanBytes m.c0) ++ (chanBytes m.c1 ++ chanBytes m.c2)
+chan61_shape_diff m h =
+  let e : cond (allSame m) (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2)
+        ≡ (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2) =
+        ap (λ b. cond b (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2)) h in
+  simp (encodeBytes, hdr21Of, append_assoc, e) refl
+
+chanAt_61 : (m : MetaFrac) → allSame m ≡ false → FitsChan m.c1
+  → chanAt (encodeBytes m) 61 ≡ m.c1
+chanAt_61 m h fits =
+  let hp : 61 ≡ length (hdr21Of m ++ chanBytes m.c0) =
+    simp (length-append, hdr21_len, chan_len) omega in
+  ap₂ chanAt (chan61_shape_diff m h) hp
+  ∙ chanAt_pre (hdr21Of m ++ chanBytes m.c0) (chanBytes m.c2) m.c1 fits
+
+chan101_shape_diff : (m : MetaFrac) → allSame m ≡ false
+  → encodeBytes m ≡ (hdr21Of m ++ chanBytes m.c0 ++ chanBytes m.c1) ++ (chanBytes m.c2 ++ [])
+chan101_shape_diff m h =
+  let e : cond (allSame m) (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2)
+        ≡ (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2) =
+        ap (λ b. cond b (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2)) h in
+  simp (encodeBytes, hdr21Of, append_assoc, append-nil, e) refl
+
+chanAt_101 : (m : MetaFrac) → allSame m ≡ false → FitsChan m.c2
+  → chanAt (encodeBytes m) 101 ≡ m.c2
+chanAt_101 m h fits =
+  let hp : 101 ≡ length (hdr21Of m ++ chanBytes m.c0 ++ chanBytes m.c1) =
+    simp (length-append, hdr21_len, chan_len) omega in
+  ap₂ chanAt (chan101_shape_diff m h) hp
+  ∙ chanAt_pre (hdr21Of m ++ chanBytes m.c0 ++ chanBytes m.c1) [] m.c2 fits
+
+-- ---- Header, flags and head-room reads on the encoded list.
+
+abbrev hdr5Of : MetaFrac → List ℕ
+hdr5Of m = [ 0, 0, 0, 0 ] ++ [ flagsByte m ]
+
+hdr5_len : (m : MetaFrac) → length (hdr5Of m) ≡ 5
+hdr5_len m = refl
+
+head_shape : (m : MetaFrac)
+  → encodeBytes m ≡ hdr5Of m ++ (headBytes m.hr ++ cond (allSame m) (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2))
+head_shape m = simp (encodeBytes, hdr5Of, append_assoc) refl
+
+headOf_encode : (m : MetaFrac) → FitsHead m.hr → headOf (encodeBytes m) ≡ m.hr
+headOf_encode m fh =
+  headOf_at (encodeBytes m) (hdr5Of m)
+    (cond (allSame m) (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2))
+    m.hr (hdr5_len m) fh (head_shape m)
+
+rd32_9 : (m : MetaFrac) → FitsHead m.hr → rd32 (encodeBytes m) 9 ≡ m.hr.base_d
+rd32_9 m fh = ap (λ (h : HeadFrac). h.base_d) (headOf_encode m fh)
+
+rd32_17 : (m : MetaFrac) → FitsHead m.hr → rd32 (encodeBytes m) 17 ≡ m.hr.alt_d
+rd32_17 m fh = ap (λ (h : HeadFrac). h.alt_d) (headOf_encode m fh)
+
+rd16_encode_0 : (m : MetaFrac) → rd16 (encodeBytes m) 0 ≡ 0
+rd16_encode_0 m = refl
+
+flagsMulti_encode : (m : MetaFrac)
+  → flagsMulti (rd8 (encodeBytes m) 4) ≡ not (allSame m)
+flagsMulti_encode m = ap flagsMulti (rd8_flags m) ∙ flags_multi_byte m
+
+flagsUseBase_encode : (m : MetaFrac)
+  → flagsUseBase (rd8 (encodeBytes m) 4) ≡ m.use_base_cg
+flagsUseBase_encode m = ap flagsUseBase (rd8_flags m) ∙ flags_use_byte m
+
+flagsBackward_encode : (m : MetaFrac) → m.backward ≡ false
+  → flagsBackward (rd8 (encodeBytes m) 4) ≡ false
+flagsBackward_encode m h = ap flagsBackward (rd8_flags m) ∙ flags_back_byte m h
+
+flagsLegacy_encode : (m : MetaFrac)
+  → flagsLegacy (rd8 (encodeBytes m) 4) ≡ false
+flagsLegacy_encode m = ap flagsLegacy (rd8_flags m) ∙ flags_legacy_byte m
+
+-- ---- Branch shapes, lengths and denominators.
+
+encode_shape_same : (m : MetaFrac) → allSame m ≡ true
+  → encodeBytes m ≡ hdr21Of m ++ (chanBytes m.c0 ++ [])
+encode_shape_same m h =
+  let e : cond (allSame m) (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2)
+        ≡ chanBytes m.c0 =
+        ap (λ b. cond b (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2)) h in
+  simp (encodeBytes, hdr21Of, append_assoc, append-nil, e) refl
+
+encode_shape_diff : (m : MetaFrac) → allSame m ≡ false
+  → encodeBytes m ≡ hdr21Of m ++ (chanBytes m.c0 ++ (chanBytes m.c1 ++ chanBytes m.c2))
+encode_shape_diff m h =
+  let e : cond (allSame m) (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2)
+        ≡ (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2) =
+        ap (λ b. cond b (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2)) h in
+  simp (encodeBytes, hdr21Of, append_assoc, e) refl
+
+length_encode_same : (m : MetaFrac) → allSame m ≡ true
+  → length (encodeBytes m) ≡ 61
+length_encode_same m h =
+  ap length (encode_shape_same m h) ∙ simp (length-append, hdr21_len, chan_len) omega
+
+length_encode_diff : (m : MetaFrac) → allSame m ≡ false
+  → length (encodeBytes m) ≡ 141
+length_encode_diff m h =
+  ap length (encode_shape_diff m h) ∙ simp (length-append, hdr21_len, chan_len) omega
+
+flagsMulti_encode_false : (m : MetaFrac) → allSame m ≡ true
+  → flagsMulti (rd8 (encodeBytes m) 4) ≡ false
+flagsMulti_encode_false m h =
+  flagsMulti_encode m ∙ ap not h
+
+flagsMulti_encode_true : (m : MetaFrac) → allSame m ≡ false
+  → flagsMulti (rd8 (encodeBytes m) 4) ≡ true
+flagsMulti_encode_true m h =
+  flagsMulti_encode m ∙ ap not h
+
+needLen_encode_same : (m : MetaFrac) → allSame m ≡ true
+  → needLen (encodeBytes m) ≡ 61
+needLen_encode_same m h =
+  let fm : flagsMulti (rd8 (encodeBytes m) 4) ≡ false = flagsMulti_encode_false m h in
+  simp (needLen, chansOf, fm) refl
+
+needLen_encode_diff : (m : MetaFrac) → allSame m ≡ false
+  → needLen (encodeBytes m) ≡ 141
+needLen_encode_diff m h =
+  let fm : flagsMulti (rd8 (encodeBytes m) 4) ≡ true = flagsMulti_encode_true m h in
+  simp (needLen, chansOf, fm) refl
+
+leb_encode_same : (m : MetaFrac) → allSame m ≡ true
+  → leb (needLen (encodeBytes m)) (length (encodeBytes m)) ≡ true
+leb_encode_same m h =
+  let nl : needLen (encodeBytes m) ≡ 61 = needLen_encode_same m h in
+  let ln : length (encodeBytes m) ≡ 61 = length_encode_same m h in
+  rw (nl, ln) refl
+
+leb_encode_diff : (m : MetaFrac) → allSame m ≡ false
+  → leb (needLen (encodeBytes m)) (length (encodeBytes m)) ≡ true
+leb_encode_diff m h =
+  let nl : needLen (encodeBytes m) ≡ 141 = needLen_encode_diff m h in
+  let ln : length (encodeBytes m) ≡ 141 = length_encode_diff m h in
+  rw (nl, ln) refl
+
+allSame_fst : (m : MetaFrac) → allSame m ≡ true → chanSame m.c0 m.c1 ≡ true
+allSame_fst m h =
+  ((and-eq-true_iff (chanSame m.c0 m.c1) (chanSame m.c0 m.c2)).0 h).0
+
+allSame_snd : (m : MetaFrac) → allSame m ≡ true → chanSame m.c0 m.c2 ≡ true
+allSame_snd m h =
+  ((and-eq-true_iff (chanSame m.c0 m.c1) (chanSame m.c0 m.c2)).0 h).1
+
+den9_encode : (m : MetaFrac) → MetaValid m → FitsMeta m
+  → denNonzero (rd32 (encodeBytes m) 9) ≡ true
+den9_encode m valid fits =
+  let (v0, v1, v2, hv) = valid in
+  let (hbd, had, hle, hlt) = hv in
+  let (f0, f1, f2, fh) = fits in
+  ap denNonzero (rd32_9 m fh) ∙ den_true m.hr.base_d hbd
+
+den17_encode : (m : MetaFrac) → MetaValid m → FitsMeta m
+  → denNonzero (rd32 (encodeBytes m) 17) ≡ true
+den17_encode m valid fits =
+  let (v0, v1, v2, hv) = valid in
+  let (hbd, had, hle, hlt) = hv in
+  let (f0, f1, f2, fh) = fits in
+  ap denNonzero (rd32_17 m fh) ∙ den_true m.hr.alt_d had
+
+chanDenOk_21_encode : (m : MetaFrac) → MetaValid m → FitsMeta m
+  → chanDenOk (chanAt (encodeBytes m) 21) ≡ true
+chanDenOk_21_encode m valid fits =
+  let (v0, v1, v2, hv) = valid in
+  let (f0, f1, f2, fh) = fits in
+  ap chanDenOk (chanAt_21 m f0) ∙ chanDenOk_true m.c0 v0
+
+chanDenOk_61_encode : (m : MetaFrac) → allSame m ≡ false → MetaValid m → FitsMeta m
+  → chanDenOk (chanAt (encodeBytes m) 61) ≡ true
+chanDenOk_61_encode m h valid fits =
+  let (v0, v1, v2, hv) = valid in
+  let (f0, f1, f2, fh) = fits in
+  ap chanDenOk (chanAt_61 m h f1) ∙ chanDenOk_true m.c1 v1
+
+chanDenOk_101_encode : (m : MetaFrac) → allSame m ≡ false → MetaValid m → FitsMeta m
+  → chanDenOk (chanAt (encodeBytes m) 101) ≡ true
+chanDenOk_101_encode m h valid fits =
+  let (v0, v1, v2, hv) = valid in
+  let (f0, f1, f2, fh) = fits in
+  ap chanDenOk (chanAt_101 m h f2) ∙ chanDenOk_true m.c2 v2
+
+-- ---- The layout-A reader on the encoded stream, in the two flag branches.
+
+eqb_rd16_encode_0 : (m : MetaFrac) → eqb (rd16 (encodeBytes m) 0) 0 ≡ true
+eqb_rd16_encode_0 m =
+  ap (λ n. eqb n 0) (rd16_encode_0 m) ∙ (eqb-eq-true_iff 0 0).1 refl
+
+not_legacy_encode : (m : MetaFrac)
+  → not (flagsLegacy (rd8 (encodeBytes m) 4)) ≡ true
+not_legacy_encode m = rw (flagsLegacy_encode m) refl
+
+decodeOk_encode_same : (m : MetaFrac) → MetaValid m → m.backward ≡ false
+  → FitsMeta m → allSame m ≡ true → decodeOk (encodeBytes m) ≡ true
+decodeOk_encode_same m valid hback fits hsame =
+  let lebp = leb_encode_same m hsame in
+  let eq16 = eqb_rd16_encode_0 m in
+  let leg = not_legacy_encode m in
+  let fm : flagsMulti (rd8 (encodeBytes m) 4) ≡ false = flagsMulti_encode_false m hsame in
+  let d21 = chanDenOk_21_encode m valid fits in
+  let cden : chanDenOk (chanAt (encodeBytes m) 21)
+      && cond (flagsMulti (rd8 (encodeBytes m) 4))
+           (chanDenOk (chanAt (encodeBytes m) 61) && chanDenOk (chanAt (encodeBytes m) 101))
+           true ≡ true =
+      simp (fm, d21) refl in
+  let d9 = den9_encode m valid fits in
+  let d17 = den17_encode m valid fits in
+  simp (decodeOk, lebp, eq16, leg, cden, d9, d17) refl
+
+decodeOk_encode_diff : (m : MetaFrac) → MetaValid m → m.backward ≡ false
+  → FitsMeta m → allSame m ≡ false → decodeOk (encodeBytes m) ≡ true
+decodeOk_encode_diff m valid hback fits hdiff =
+  let lebp = leb_encode_diff m hdiff in
+  let eq16 = eqb_rd16_encode_0 m in
+  let leg = not_legacy_encode m in
+  let fm : flagsMulti (rd8 (encodeBytes m) 4) ≡ true = flagsMulti_encode_true m hdiff in
+  let d21 = chanDenOk_21_encode m valid fits in
+  let d61 = chanDenOk_61_encode m hdiff valid fits in
+  let d101 = chanDenOk_101_encode m hdiff valid fits in
+  let cden : chanDenOk (chanAt (encodeBytes m) 21)
+      && cond (flagsMulti (rd8 (encodeBytes m) 4))
+           (chanDenOk (chanAt (encodeBytes m) 61) && chanDenOk (chanAt (encodeBytes m) 101))
+           true ≡ true =
+      simp (fm, d21, d61, d101) refl in
+  let d9 = den9_encode m valid fits in
+  let d17 = den17_encode m valid fits in
+  simp (decodeOk, lebp, eq16, leg, cden, d9, d17) refl
+
+metaOf_encode_same : (m : MetaFrac) → MetaValid m → m.backward ≡ false
+  → FitsMeta m → allSame m ≡ true → metaOf (encodeBytes m) ≡ m
+metaOf_encode_same m valid hback fits hsame =
+  let (v0, v1, v2, hv) = valid in
+  let (f0, f1, f2, fh) = fits in
+  let fm : flagsMulti (rd8 (encodeBytes m) 4) ≡ false = flagsMulti_encode_false m hsame in
+  let f0p : chanAt (encodeBytes m) 21 ≡ m.c0 = chanAt_21 m f0 in
+  let sel1 : cond (flagsMulti (rd8 (encodeBytes m) 4))
+        (chanAt (encodeBytes m) 61) (chanAt (encodeBytes m) 21)
+        ≡ chanAt (encodeBytes m) 21 = simp fm refl in
+  let f1p : cond (flagsMulti (rd8 (encodeBytes m) 4))
+        (chanAt (encodeBytes m) 61) (chanAt (encodeBytes m) 21)
+        ≡ m.c1 =
+      sel1 ∙ f0p ∙ chanSame_eq m.c0 m.c1 (allSame_fst m hsame) in
+  let sel2 : cond (flagsMulti (rd8 (encodeBytes m) 4))
+        (chanAt (encodeBytes m) 101) (chanAt (encodeBytes m) 21)
+        ≡ chanAt (encodeBytes m) 21 = simp fm refl in
+  let f2p : cond (flagsMulti (rd8 (encodeBytes m) 4))
+        (chanAt (encodeBytes m) 101) (chanAt (encodeBytes m) 21)
+        ≡ m.c2 =
+      sel2 ∙ f0p ∙ chanSame_eq m.c0 m.c2 (allSame_snd m hsame) in
+  let hrp = headOf_encode m fh in
+  let bkp : flagsBackward (rd8 (encodeBytes m) 4) ≡ m.backward =
+      flagsBackward_encode m hback ∙ sym hback in
+  let ubp = flagsUseBase_encode m in
+  grind (metaOf, f0p, f1p, f2p, hrp, bkp, ubp)
+
+metaOf_encode_diff : (m : MetaFrac) → MetaValid m → m.backward ≡ false
+  → FitsMeta m → allSame m ≡ false → metaOf (encodeBytes m) ≡ m
+metaOf_encode_diff m valid hback fits hdiff =
+  let (v0, v1, v2, hv) = valid in
+  let (f0, f1, f2, fh) = fits in
+  let fm : flagsMulti (rd8 (encodeBytes m) 4) ≡ true = flagsMulti_encode_true m hdiff in
+  let f0p : chanAt (encodeBytes m) 21 ≡ m.c0 = chanAt_21 m f0 in
+  let sel1 : cond (flagsMulti (rd8 (encodeBytes m) 4))
+        (chanAt (encodeBytes m) 61) (chanAt (encodeBytes m) 21)
+        ≡ chanAt (encodeBytes m) 61 = simp fm refl in
+  let f1p : cond (flagsMulti (rd8 (encodeBytes m) 4))
+        (chanAt (encodeBytes m) 61) (chanAt (encodeBytes m) 21)
+        ≡ m.c1 = sel1 ∙ chanAt_61 m hdiff f1 in
+  let sel2 : cond (flagsMulti (rd8 (encodeBytes m) 4))
+        (chanAt (encodeBytes m) 101) (chanAt (encodeBytes m) 21)
+        ≡ chanAt (encodeBytes m) 101 = simp fm refl in
+  let f2p : cond (flagsMulti (rd8 (encodeBytes m) 4))
+        (chanAt (encodeBytes m) 101) (chanAt (encodeBytes m) 21)
+        ≡ m.c2 = sel2 ∙ chanAt_101 m hdiff f2 in
+  let hrp = headOf_encode m fh in
+  let bkp : flagsBackward (rd8 (encodeBytes m) 4) ≡ m.backward =
+      flagsBackward_encode m hback ∙ sym hback in
+  let ubp = flagsUseBase_encode m in
+  grind (metaOf, f0p, f1p, f2p, hrp, bkp, ubp)
+
+-- ---- Assemble the round trip.
+
+bool_true_false : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_true_false b =
+  elim b as (λ k. (k ≡ true) ⊎ (k ≡ false))
+    [ true ↦ inl refl | false ↦ inr refl ]
+
+decodeOk_encode : (m : MetaFrac) → MetaValid m → m.backward ≡ false → FitsMeta m
+  → decodeOk (encodeBytes m) ≡ true
+decodeOk_encode m valid hback fits =
+  elim (bool_true_false (allSame m))
+    [ inl h ↦ decodeOk_encode_same m valid hback fits h
+    | inr h ↦ decodeOk_encode_diff m valid hback fits h ]
+
+metaOf_encode : (m : MetaFrac) → MetaValid m → m.backward ≡ false → FitsMeta m
+  → metaOf (encodeBytes m) ≡ m
+metaOf_encode m valid hback fits =
+  elim (bool_true_false (allSame m))
+    [ inl h ↦ metaOf_encode_same m valid hback fits h
+    | inr h ↦ metaOf_encode_diff m valid hback fits h ]
+
+pub decode_encode : (m : MetaFrac) → MetaValid m → m.backward ≡ false → FitsMeta m
+  → decodeBytes (encodeBytes m) ≡ some m
+decode_encode m valid hback fits =
+  let ok : decodeOk (encodeBytes m) ≡ true = decodeOk_encode m valid hback fits in
+  let meta : metaOf (encodeBytes m) ≡ m = metaOf_encode m valid hback fits in
+  let aeq : decodeBytesA (encodeBytes m) ≡ some m =
+    simp (decodeBytesA, ok, meta) refl in
+  let deq : decodeBytes (encodeBytes m) ≡ decodeBytesA (encodeBytes m) =
+    simp (decodeBytes, flagsLegacy_encode m) refl in
+  deq ∙ aeq

@@ -1,0 +1,233 @@
+-- Proofs and concrete vectors for the Apple EXIF headroom parser
+-- (specs/ExifApple.antt, src/lib.rt).
+
+from RattleGenerated.Prelude use ThisTarget
+mod ExifApple ⦃this_target : ThisTarget⦄ where
+
+use Prim.Native.Nat as N
+from RattleIntegers.Integer use pos, negsuc, ℤ, ◌<ℤ◌
+from RattleIeee.Float use Float, Format, binary32, binary64, fin, inf, nan, neg, canonicalize, is_nan
+from RattleIeee.Arithmetic use add, mul, div
+from RattleIeee.Convert use of_int
+from RattleFloats.Ieee use fits, of_bits
+from RattleFloats.Value use val, IsFinite as VIsFinite, fl, largest, step, HasVal
+from RattleFloats.Proofs.FloatOps use InRange, Gives, round_gives, val-zero
+from RattleFloats.Proofs.Rounding use fl_of_nonneg, fl_mono
+from RattleFloats.Proofs.RoundRat use fl-nat
+from RattleFloats.Proofs.Fractions use //_same, //_pos
+from RattleSep.Proofs.Ieee.Class use IsFinite, NotNan, NotZero, is_zero, is_finite, is_infinite
+from RattleSep.Proofs.Ieee.Nan use is_nan-of_int, is_nan-mul, is_nan-add, div_finite_nonzero
+from RattleSep.Proofs.Ieee.Numbers use eqb-suc-zero
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌
+from reals.Rational.Rat use nat, neg as qneg, ℚ, 𝟘, 𝟙, ◌<◌, ◌≤◌
+from reals.Rational.RatLaws use //_nonneg, //-mul, nat-mul, nat-add, nat_mono, mul_comm, ℚ_algebra
+from RattleSep.Proofs.Ieee.Fits use of_int-fits, add-fits, mul-fits, div-fits
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool
+from Prim.Native.Nat use suc, ◌+◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.core.specs.Numbers.Int use signed
+from native.List use take, drop, get_elem?
+from std.Option use some, none
+from std.Logic use inl, inr
+from RattleTriples.Tests use T
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from std.Bool use true, false, cond, not, ◌&&◌, ◌||◌, and-false, false-and, and-true, or-false
+from native.Bool use eqb, leb, eqb-eq-true_iff, eqb-eq-false_iff, leb-eq-true_iff
+from native.List use length
+from Rattle.uhdr.specs.ExifApple use rdS32Le, appleHdrOk, exifAppleMakers, appleStopsOf, k1_8_64
+from Rattle.uhdr.types use AppleMakers
+from Rattle.uhdr.crate.needs use rdS32_le-returns-goal
+
+pub rd32le_eq : (bs : List ℕ) (p e0 e1 e2 e3 : ℕ)
+    → get_elem? bs p ≡ some e0
+    → get_elem? bs (p + 1) ≡ some e1
+    → get_elem? bs (p + 2) ≡ some e2
+    → get_elem? bs (p + 3) ≡ some e3
+    → of_little_endian (take 4 (drop p bs)) ≡ of_little_endian [ e0, e1, e2, e3 ]
+rd32le_eq bs p e0 e1 e2 e3 h0 h1 h2 h3 =
+    let n0 : suc p ≡ p + 1 = omega in
+    let n1 : suc (p + 1) ≡ p + 2 = omega in
+    let n2 : suc (p + 2) ≡ p + 3 = omega in
+    ap (λ l. of_little_endian (take 4 l)) (drop_at bs p h0)
+  ∙ ap (λ i. of_little_endian (take 4 (e0 ∷ drop i bs))) n0
+  ∙ ap (λ l. of_little_endian (take 4 (e0 ∷ l))) (drop_at bs (p + 1) h1)
+  ∙ ap (λ i. of_little_endian (take 4 (e0 ∷ e1 ∷ drop i bs))) n1
+  ∙ ap (λ l. of_little_endian (take 4 (e0 ∷ e1 ∷ l))) (drop_at bs (p + 2) h2)
+  ∙ ap (λ i. of_little_endian (take 4 (e0 ∷ e1 ∷ e2 ∷ drop i bs))) n2
+  ∙ ap (λ l. of_little_endian (take 4 (e0 ∷ e1 ∷ e2 ∷ l))) (drop_at bs (p + 3) h3)
+
+rdS32_le-returns {𝓁} : rdS32_le-returns-goal {𝓁}
+rdS32_le-returns known =
+    known.from_le_bytes.ensures.value
+  ∙ ap (signed 32) (sym (rd32le_eq known.args.bytes.now known.args.p
+      known.element-bytes.value known.element-bytes-2.value known.element-bytes-3.value known.element-bytes-4.value
+      known.element-bytes.is known.element-bytes-2.is known.element-bytes-3.is known.element-bytes-4.is))
+
+
+
+-- ---- binary64 facts for the headroom arithmetic (non-NaN obligations).
+
+-- n < 2^32 fits comfortably in binary64's range.
+in_range64 : (n : ℕ) → N.◌<◌ n (2 ^ 32) → InRange binary64 (nat n)
+in_range64 n small =
+    let nonneg : 𝟘 ≤ nat n = //_nonneg n 1 in
+    let big_nonneg : 𝟘 ≤ largest binary64 = //_nonneg (N.◌-◌ (2 ^ 1024) (2 ^ 971)) 1 in
+    let high : nat n ≤ largest binary64 = nat_mono n (N.◌-◌ (2 ^ 1024) (2 ^ 971)) (omega only small) in
+    let low : qneg (largest binary64) ≤ nat n =
+        lin (big_nonneg & nonneg) (reify atom) unfold follows in tt in
+    (low, high)
+
+of_int_finite_pos64 : (d : ℕ) → N.◌<◌ d (2 ^ 32)
+    → HasVal (of_int binary64 (pos d)) (fl binary64 (nat d))
+of_int_finite_pos64 d small =
+    round_gives binary64 false d 1 omega (inl (in_range64 d small))
+
+fl_nat_pos64 : (n : ℕ) → N.◌<◌ 0 n → 𝟘 < fl binary64 (nat n)
+fl_nat_pos64 n positive =
+    let one : fl binary64 (nat 1) ≡ 𝟙 = fl-nat binary64 1 omega in
+    let mono : fl binary64 (nat 1) ≤ fl binary64 (nat n) = fl_mono binary64 (nat 1) (nat n) (nat_mono 1 n positive) in
+    let bound : 𝟙 ≤ fl binary64 (nat n) = subst (λ z. z ≤ fl binary64 (nat n)) one mono in
+    let small : 𝟘 < 𝟙 = //_pos 1 1 omega omega in
+    lin (small & bound) (reify atom) unfold follows in tt
+
+vseg_finite64 : (x : Float) → VIsFinite x → IsFinite x
+unfolding is_finite
+vseg_finite64 (fin _ _ _) _ = tt
+vseg_finite64 (inf _) never = absurd never
+vseg_finite64 (nan _ _ _) never = absurd never
+
+not_nan_of_int64 : (z : ℤ) → NotNan (of_int binary64 z)
+not_nan_of_int64 z = rw (is_nan-of_int binary64 z) tt
+
+mod _ where
+  unfolding is_zero
+  pub not_zero_of_pos64 : (x : Float) → VIsFinite x → 𝟘 < val x → NotZero x
+  not_zero_of_pos64 (fin s N.zero e) finite positive =
+      absurd (lin (positive & val-zero s e) (reify atom) unfold follows in tt)
+  not_zero_of_pos64 (fin s (suc k) e) finite positive = rw (eqb-suc-zero k) tt
+  not_zero_of_pos64 (inf _) never _ = absurd never
+  not_zero_of_pos64 (nan _ _ _) never _ = absurd never
+
+not_true_false : (b : Bool) → T (not b) → b ≡ false
+not_true_false false tt = refl
+not_true_false true never = absurd never
+
+nan_false_of_nn : (x : Float) → NotNan x → is_nan x ≡ false
+nan_false_of_nn x h = not_true_false (is_nan x) h
+
+zero_false_of_nz : (x : Float) → NotZero x → is_zero x ≡ false
+zero_false_of_nz x h = not_true_false (is_zero x) h
+
+pub ratio_not_nan64 : (n : ℤ) (d : ℕ) → N.◌<◌ 0 d → N.◌<◌ d (2 ^ 32)
+    → NotNan (div binary64 (of_int binary64 n) (of_int binary64 (pos d)))
+ratio_not_nan64 n d posd small =
+    let Hd = of_int_finite_pos64 d small in
+    let fin : IsFinite (of_int binary64 (pos d)) = vseg_finite64 _ Hd.0 in
+    let valp : 𝟘 < val (of_int binary64 (pos d)) =
+        rw (Hd.1) (fl_nat_pos64 d (omega only posd)) in
+    let nz : NotZero (of_int binary64 (pos d)) =
+        not_zero_of_pos64 (of_int binary64 (pos d)) Hd.0 valp in
+    div_finite_nonzero binary64 (of_int binary64 n) (of_int binary64 (pos d))
+      (not_nan_of_int64 n) fin nz
+
+pub mul_const_not_nan64 : (k x : Float) → is_nan k ≡ false → is_zero k ≡ false
+    → is_infinite k ≡ false → NotNan x → NotNan (mul binary64 k x)
+mul_const_not_nan64 k x nk zk ik nx =
+    let nx' : is_nan x ≡ false = nan_false_of_nn x nx in
+    rw (is_nan-mul binary64 k x, nk, nx', zk, ik) tt
+
+pub add_const_not_nan64 : (x k : Float) → NotNan x → is_nan k ≡ false
+    → is_infinite k ≡ false → NotNan (add binary64 x k)
+add_const_not_nan64 x k nx nk ik =
+    let nx' : is_nan x ≡ false = nan_false_of_nn x nx in
+    rw (is_nan-add binary64 x k, nx', nk, ik, and-false (is_infinite x)) tt
+
+-- The four f64 constants of the affine branches, by exact binary value.
+abbrev pub kNeg0101F : Float
+kNeg0101F = fin true 3638908498915361 (negsuc 54)
+
+abbrev pub k1601F : Float
+k1601F = fin false 1802565750855041 (negsuc 49)
+
+abbrev pub kNeg0303F : Float
+kNeg0303F = fin true 5458362748373041 (negsuc 53)
+
+abbrev pub k2303F : Float
+k2303F = fin false 2592947485458563 (negsuc 49)
+
+pub kNeg0101F_nan : is_nan kNeg0101F ≡ false
+kNeg0101F_nan = refl
+pub kNeg0101F_zero : is_zero kNeg0101F ≡ false
+unfolding is_zero
+kNeg0101F_zero = refl
+pub kNeg0101F_inf : is_infinite kNeg0101F ≡ false
+unfolding is_infinite
+kNeg0101F_inf = refl
+pub k1601F_nan : is_nan k1601F ≡ false
+k1601F_nan = refl
+pub k1601F_inf : is_infinite k1601F ≡ false
+unfolding is_infinite
+k1601F_inf = refl
+pub kNeg0303F_nan : is_nan kNeg0303F ≡ false
+kNeg0303F_nan = refl
+pub kNeg0303F_zero : is_zero kNeg0303F ≡ false
+unfolding is_zero
+kNeg0303F_zero = refl
+pub kNeg0303F_inf : is_infinite kNeg0303F ≡ false
+unfolding is_infinite
+kNeg0303F_inf = refl
+pub k2303F_nan : is_nan k2303F ≡ false
+k2303F_nan = refl
+pub k2303F_inf : is_infinite k2303F ≡ false
+unfolding is_infinite
+k2303F_inf = refl
+
+-- ---- Concrete vectors (specs/ExifApple.antt).
+
+pub apple_empty_none : exifAppleMakers [] ≡ none
+apple_empty_none = refl
+
+pub apple_short_none : exifAppleMakers [ 1, 2, 3 ] ≡ none
+apple_short_none = refl
+
+-- Raw big-endian TIFF header `MM\0*` with offsetToIfd = 0: no makers.
+pub apple_zero_ifd_none :
+    exifAppleMakers [ 0x4D, 0x4D, 0x00, 0x2A, 0, 0, 0, 0 ] ≡ none
+apple_zero_ifd_none = refl
+
+-- Minimal chain: `"Exif\0\0"` + big-endian TIFF header, IFD0 has one MakerNotes
+-- tag 0x927c pointing at the 14-byte Apple header; the next IFD is the maker
+-- notes IFD with one SRATIONAL tag 33 = 1/2.
+abbrev pub appleChain33 : List ℕ
+appleChain33 = [
+  69, 120, 105, 102, 0, 0,                 -- "Exif\0\0"
+  0x4D, 0x4D, 0x00, 0x2A,                  -- TIFF header at 6
+  0, 0, 0, 8,                              -- offsetToIfd = 8
+  0, 1,                                    -- IFD0: fieldCount = 1
+  0x92, 0x7C, 0, 0, 0, 0, 0, 1, 0, 0, 0, 44, -- tag 0x927c -> Apple header at 50
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -- pad to 50
+  65, 112, 112, 108, 101, 32, 105, 79, 83, 0, 0, 1, 77, 77, -- Apple header at 50
+  0, 1,                                    -- IFD1: fieldCount = 1
+  0, 33, 0, 10, 0, 0, 0, 1, 0, 0, 0, 32,  -- tag 33 SRATIONAL count 1 data 32
+  0, 0, 0, 0,                              -- next IFD offset = 0 (at 78)
+  0, 0, 0, 1, 0, 0, 0, 2                   -- numerator 1, denominator 2 (at 82)
+]
+
+abbrev pub chain33Makers : AppleMakers
+chain33Makers = record {
+  n33 = pos 1;
+  d33 = 2;
+  n48 = pos 0;
+  d48 = 1;
+  has33 = true;
+  has48 = false
+}
+
+pub apple_chain33 :
+    exifAppleMakers appleChain33 ≡ some chain33Makers
+apple_chain33 = refl
+
+-- stops for maker33 = 1/2, maker48 = 0: -20 * 0 + 1.8 = 1.8.
+pub apple_stops_zero48 : appleStopsOf chain33Makers ≡ k1_8_64
+apple_stops_zero48 = refl

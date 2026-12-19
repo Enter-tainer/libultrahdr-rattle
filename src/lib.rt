@@ -1,0 +1,2435 @@
+#![targets("x86_64-linux")]
+
+use std::str;
+
+pub mod types;
+pub mod color;
+
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, u32Cast32, fracDiv32, natDiv32, rd16, chanAt, chanAtB, chanDenOk, decodeOk, decodeOkB, decodeBytesA, decodeBytesB, decodeBytes, chanSame, allSame, flagsByte, u32Bytes, s32Bytes, chanBytes, encodeBytes, rd8, rd32, rdS32, headOf, headOfB, metaOf, metaOfB, chansOf, needLen, needLenB, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy, denNonzero };
+ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
+ghost { from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc, scanTags, finalOk, entriesFieldsOk, versionValueOk, beMarker, leMarker, mpfSigOk, rd16End, rd32End, rd16Le, rd32Le };
+ghost { from Rattle.uhdr.specs.JpegScan use findMarkerPayload, scanFrom, skipFill, payloadEqFrom };
+ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, scanPrefixFrom, prefixAt };
+ghost { from Rattle.uhdr.specs.IsoMeta use isoBody, isoDecode };
+ghost { from Rattle.uhdr.specs.FracValid use chanFracOk, headFracOk, fracChecked };
+ghost { from Rattle.uhdr.specs.Icc use iccGamut, iccGamutProfile, iccScan, iccFromTags, iccMatrixGamut, tagMatches, tagsMatchSrgb, tagsMatchDisplayP3, tagsMatchRec2020, fixedMatch, cicpGamut, iccSigOk, iccChunk };
+ghost { from Rattle.uhdr.specs.JpegReord use baseSegments, copyFrom, skipFF, skipApp0, segBytes, prependSeg };
+ghost { from Rattle.uhdr.specs.JpegR use appendGainMap, appendGainMapCore, gainMapPre, app0Bytes };
+ghost { from Rattle.uhdr.specs.XmpParse use kCharEquals, kCharDoubleQuote, kCharSingleQuote, ws?, isNameChar, nameBoundary, skipWs, findQuote, attrValueAfter, scanAttrFrom, findAttrValueRange, attrValueBytes, attrFloat, attrBool, bytesMatchAt, bytesAtIs, extractRawAttrs, kTrueBytes, kFalseBytes };
+ghost { from Rattle.uhdr.specs.Xmp use kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.uhdr.specs.ExifApple use kExifPrefix, kTiffLe, kTiffBe, kAppleHdr, kAppleHdrSize, kU32Max, rdS32Le, rdS32End, exifPrefixOk, tiffMarkerAt, findTiffFrom, locateTiff, exifFinish, walkFields, walkIfds, exifAppleMakers, appleHdrOk, appleTagCond, appleTagBounds, flt64, fle64, appleM33F, appleM48F, appleStopsOf, applePowOutcomeOf, applePowModelOf };
+ghost { from std.Option use none };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2, Near64 };
+ghost { from Rattle.uhdr.specs.Container use kMarkerPrefix, kMarkerSoi, kMarkerApp0, kMarkerApp1, kMarkerApp2, jpegSeg, exifApp1, xmpApp1, iccApp2, isoPrimaryApp2, isoGainmapApp2, kXmpNamespace, kIsoNamespace, primaryImageSize, secondaryImageOffset, secondaryImageSize };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
+ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
+
+// libultrahdr in Rattle. SPEC.md v1 (locked).
+// Layer 0: small integer helpers used everywhere. Functional specs live in specs/ (AnTT).
+
+/// Clamp x into [lo, hi].
+#[total]
+pub fn clamp(x: u32, lo: u32, hi: u32) -> u32
+    requires { lo ≤ hi }
+    ensures { result ≡ specs.clamp_nat lo hi x }
+{
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Round-half-up quantisation of `x` in the 8-bit range: `floor(x + 0.5)` on exact numbers,
+/// evaluated here on the integer part `x` and whether the fraction reaches one half.
+#[total]
+pub fn quant_u8_from_int_half(x: u32, frac_ge_half: bool) -> u32
+    requires { x ≤ 255 }
+    ensures { result ≡ specs.quant_u8_half x frac_ge_half }
+{
+    let y = if frac_ge_half { x + 1 } else { x };
+    if y > 255 { 255 } else { y }
+}
+
+/// Big-endian u32 -> 4 bytes.
+#[total]
+pub fn put_be32(x: u32) -> [u8; 4]
+    ensures { result ≡ specs.put_be32 x }
+{
+    [
+        ((x >> 24) & 0xFF) as u8,
+        ((x >> 16) & 0xFF) as u8,
+        ((x >> 8) & 0xFF) as u8,
+        (x & 0xFF) as u8,
+    ]
+}
+
+// ---- ISO/IEC 21496-1 gain map metadata, fraction form (uhdr_gainmap_metadata_frac).
+
+#[derive(Clone, Copy)]
+pub struct ChanFrac {
+    pub min_n: i32,
+    pub min_d: u32,
+    pub max_n: i32,
+    pub max_d: u32,
+    pub gamma_n: u32,
+    pub gamma_d: u32,
+    pub base_off_n: i32,
+    pub base_off_d: u32,
+    pub alt_off_n: i32,
+    pub alt_off_d: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct HeadFrac {
+    pub base_n: u32,
+    pub base_d: u32,
+    pub alt_n: u32,
+    pub alt_d: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct MetaFrac {
+    pub c0: ChanFrac,
+    pub c1: ChanFrac,
+    pub c2: ChanFrac,
+    pub hr: HeadFrac,
+    pub backward: bool,
+    pub use_base_cg: bool,
+}
+
+/// Bytes of the ISO 21496-1 fraction stream: 21 header bytes plus 40 per channel.
+#[total]
+pub fn wire_len(channels: u8) -> u32
+    requires { channels ≡ 1 ⊎ channels ≡ 3 }
+    ensures { result ≡ 21 + 40 * channels }
+{
+    if channels == 1 { 61 } else { 141 }
+}
+
+
+// ---- ISO 21496-1 layout A encoder (gainmapmetadata.cpp:168-191).
+
+/// All 10 fields of two channels equal (chanSame in specs/Meta.antt).
+#[total]
+pub fn chan_same(a: &ChanFrac, b: &ChanFrac) -> bool
+    ensures { result ≡ chanSame a.now b.now }
+{
+    a.min_n == b.min_n && a.max_n == b.max_n && a.min_d == b.min_d && a.max_d == b.max_d
+        && a.gamma_n == b.gamma_n && a.gamma_d == b.gamma_d
+        && a.base_off_n == b.base_off_n && a.base_off_d == b.base_off_d
+        && a.alt_off_n == b.alt_off_n && a.alt_off_d == b.alt_off_d
+}
+
+#[total]
+pub fn all_same(m: &MetaFrac) -> bool
+    ensures { result ≡ allSame m.now }
+{
+    chan_same(&m.c0, &m.c1) && chan_same(&m.c0, &m.c2)
+}
+
+#[total]
+pub fn flags_byte(m: &MetaFrac) -> u8
+    ensures { result ≡ flagsByte m.now }
+{
+    let mut f: u8 = 0;
+    if !all_same(m) {
+        f = f + 128;
+    }
+    if m.use_base_cg {
+        f = f + 64;
+    }
+    if m.backward {
+        f = f + 4;
+    }
+    f
+}
+
+/// Append the four big-endian bytes of a u32.
+#[total]
+pub fn push_u32_be(out: &mut Vec<u8>, x: u32)
+    ensures { out.new ≡ out.old ++ u32Bytes x }
+{
+    let b = x.to_be_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+    out.push(b[2]);
+    out.push(b[3]);
+}
+
+/// Append the four big-endian bytes of an i32.
+#[total]
+pub fn push_s32_be(out: &mut Vec<u8>, x: i32)
+    ensures { out.new ≡ out.old ++ s32Bytes x }
+{
+    let b = x.to_be_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+    out.push(b[2]);
+    out.push(b[3]);
+}
+
+#[total]
+fn push_chan(out: &mut Vec<u8>, c: &ChanFrac)
+    ensures { out.new ≡ out.old ++ chanBytes c.now }
+{
+    push_s32_be(out, c.min_n);
+    push_u32_be(out, c.min_d);
+    push_s32_be(out, c.max_n);
+    push_u32_be(out, c.max_d);
+    push_u32_be(out, c.gamma_n);
+    push_u32_be(out, c.gamma_d);
+    push_s32_be(out, c.base_off_n);
+    push_u32_be(out, c.base_off_d);
+    push_s32_be(out, c.alt_off_n);
+    push_u32_be(out, c.alt_off_d);
+}
+
+/// Layout A: header (2+2+1 bytes), 16 headroom bytes, then 1 or 3 channel records of 40 bytes.
+#[total]
+pub fn encode_layout_a(m: &MetaFrac) -> Vec<u8>
+    requires { MetaValid m.now }
+    requires { m.now.backward ≡ false }
+    ensures { result ≡ encodeBytes m.now }
+{
+    let mut out = Vec::new();
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(flags_byte(m));
+    push_u32_be(&mut out, m.hr.base_n);
+    push_u32_be(&mut out, m.hr.base_d);
+    push_u32_be(&mut out, m.hr.alt_n);
+    push_u32_be(&mut out, m.hr.alt_d);
+    push_chan(&mut out, &m.c0);
+    if !all_same(m) {
+        push_chan(&mut out, &m.c1);
+        push_chan(&mut out, &m.c2);
+    }
+    out
+}
+
+// ---- ISO 21496-1 layout A decoder (gainmapmetadata.cpp:218-320).
+
+/// Big-endian u32 at byte offset p.
+#[total]
+fn rd32_be(bytes: &[u8], p: usize) -> u32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rd32 bytes.now p }
+{
+    u32::from_be_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
+}
+
+/// Big-endian u16 at byte offset p.
+#[total]
+fn rd16_be(bytes: &[u8], p: usize) -> u16
+    requires { p + 2 ≤ length bytes.now }
+    ensures { result ≡ rd16 bytes.now p }
+{
+    u16::from_be_bytes([bytes[p], bytes[p + 1]])
+}
+
+/// The byte at offset p.
+#[total]
+fn byte_at(bytes: &[u8], p: usize) -> u8
+    requires { p + 1 ≤ length bytes.now }
+    ensures { result ≡ rd8 bytes.now p }
+{
+    bytes[p]
+}
+
+/// Big-endian i32 at byte offset p (two's complement).
+#[total]
+fn rdS32_be(bytes: &[u8], p: usize) -> i32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rdS32 bytes.now p }
+{
+    i32::from_be_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
+}
+
+/// One 40-byte channel record at offset p (layout A).
+#[total]
+fn read_chan(bytes: &[u8], p: usize) -> ChanFrac
+    requires { p + 40 ≤ length bytes.now }
+    ensures { result ≡ chanAt bytes.now p }
+{
+    ChanFrac {
+        min_n: rdS32_be(bytes, p),
+        min_d: rd32_be(bytes, p + 4),
+        max_n: rdS32_be(bytes, p + 8),
+        max_d: rd32_be(bytes, p + 12),
+        gamma_n: rd32_be(bytes, p + 16),
+        gamma_d: rd32_be(bytes, p + 20),
+        base_off_n: rdS32_be(bytes, p + 24),
+        base_off_d: rd32_be(bytes, p + 28),
+        alt_off_n: rdS32_be(bytes, p + 32),
+        alt_off_d: rd32_be(bytes, p + 36),
+    }
+}
+
+/// The five denominators of a channel record are nonzero (chanDenOk in specs/Meta.antt).
+#[total]
+fn chan_den_ok(c: &ChanFrac) -> bool
+    ensures { result ≡ chanDenOk c.now }
+{
+    c.min_d != 0 && c.max_d != 0 && c.gamma_d != 0 && c.base_off_d != 0 && c.alt_off_d != 0
+}
+
+/// ISO/IEC 21496-1 layout A decoder: independent fraction pairs, big-endian.
+/// Accepts only min_version 0, bit 3 clear (layout A), enough bytes, nonzero denominators.
+#[total]
+pub fn decode_layout_a(bytes: &[u8]) -> Option<MetaFrac>
+    ensures { result ≡ decodeBytesA bytes.now }
+{
+    if bytes.len() < 21 {
+        return None;
+    }
+    let v = rd16_be(bytes, 0);
+    if v != 0 {
+        return None;
+    }
+    let flags = byte_at(bytes, 4);
+    if (flags / 8) % 2 == 1 {
+        return None;
+    }
+    let multi = (flags / 128) % 2 == 1;
+    let need: usize = if multi { 141 } else { 61 };
+    if bytes.len() < need {
+        return None;
+    }
+    let base_n = rd32_be(bytes, 5);
+    let base_d = rd32_be(bytes, 9);
+    let alt_n = rd32_be(bytes, 13);
+    let alt_d = rd32_be(bytes, 17);
+    let c0 = read_chan(bytes, 21);
+    if !chan_den_ok(&c0) {
+        return None;
+    }
+    let (c1, c2) = if multi {
+        let c1 = read_chan(bytes, 61);
+        let c2 = read_chan(bytes, 101);
+        if !chan_den_ok(&c1) {
+            return None;
+        }
+        if !chan_den_ok(&c2) {
+            return None;
+        }
+        (c1, c2)
+    } else {
+        (c0, c0)
+    };
+    if base_d == 0 {
+        return None;
+    }
+    if alt_d == 0 {
+        return None;
+    }
+    Some(MetaFrac {
+        c0,
+        c1,
+        c2,
+        hr: HeadFrac { base_n, base_d, alt_n, alt_d },
+        backward: (flags / 4) % 2 == 1,
+        use_base_cg: (flags / 64) % 2 == 1,
+    })
+}
+
+// ---- ISO 21496-1 layout B decoder (gainmapmetadata.cpp:236-264): legacy common denominator.
+/// One 20-byte channel record at offset p (layout B): numerators only, all denominators
+/// are the common denominator at byte offset 5.
+#[total]
+fn read_chan_b(bytes: &[u8], p: usize) -> ChanFrac
+    requires { 9 ≤ length bytes.now }
+    requires { p + 20 ≤ length bytes.now }
+    ensures { result ≡ chanAtB bytes.now p }
+{
+    let d = rd32_be(bytes, 5);
+    ChanFrac {
+        min_n: rdS32_be(bytes, p),
+        min_d: d,
+        max_n: rdS32_be(bytes, p + 4),
+        max_d: d,
+        gamma_n: rd32_be(bytes, p + 8),
+        gamma_d: d,
+        base_off_n: rdS32_be(bytes, p + 12),
+        base_off_d: d,
+        alt_off_n: rdS32_be(bytes, p + 16),
+        alt_off_d: d,
+    }
+}
+/// ISO/IEC 21496-1 layout B (legacy) decoder: flags bit 3 set, one common denominator.
+/// Accepts only min_version 0, enough bytes, nonzero common denominator.
+#[total]
+pub fn decode_layout_b(bytes: &[u8]) -> Option<MetaFrac>
+    ensures { result ≡ decodeBytesB bytes.now }
+{
+    if bytes.len() < 17 {
+        return None;
+    }
+    let flags = byte_at(bytes, 4);
+    let multi = (flags / 128) % 2 == 1;
+    let need: usize = if multi { 77 } else { 37 };
+    if bytes.len() < need {
+        return None;
+    }
+    let v = rd16_be(bytes, 0);
+    if v != 0 {
+        return None;
+    }
+    let common = rd32_be(bytes, 5);
+    if common == 0 {
+        return None;
+    }
+    let base_n = rd32_be(bytes, 9);
+    let alt_n = rd32_be(bytes, 13);
+    let c0 = read_chan_b(bytes, 17);
+    let (c1, c2) = if multi {
+        (read_chan_b(bytes, 37), read_chan_b(bytes, 57))
+    } else {
+        (c0, c0)
+    };
+    Some(MetaFrac {
+        c0,
+        c1,
+        c2,
+        hr: HeadFrac { base_n, base_d: common, alt_n, alt_d: common },
+        backward: (flags / 4) % 2 == 1,
+        use_base_cg: (flags / 64) % 2 == 1,
+    })
+}
+/// ISO/IEC 21496-1 metadata decoder routing on the legacy bit (flags & 8).
+#[total]
+pub fn decode_meta(bytes: &[u8]) -> Option<MetaFrac>
+    ensures { result ≡ decodeBytes bytes.now }
+{
+    if bytes.len() < 5 {
+        return None;
+    }
+    let flags = byte_at(bytes, 4);
+    if (flags / 8) % 2 == 1 {
+        decode_layout_b(bytes)
+    } else {
+        decode_layout_a(bytes)
+    }
+}
+
+/// Decode ISO/IEC 21496-1 gain map metadata from an ISO APP2 segment payload:
+/// reject a payload shorter than the 28-byte namespace, then decode the body
+/// bytes after the namespace (lib/src/jpegr.cpp:1569-1594).
+#[total]
+pub fn metadata_from_iso_payload(payload: &[u8]) -> Option<MetaFrac>
+    ensures { result ≡ isoDecode payload.now }
+{
+    if payload.len() < 28 {
+        return None;
+    }
+    decode_meta(&payload[28..])
+}
+
+// ---- Correctly rounded int -> f32 conversions (C++ `(float)x`).
+
+const k65536: f32 = 65536.0;
+
+/// The nearest-even binary32 to an unsigned 32-bit word: two exact 16-bit halves,
+/// the high one scaled by 2^16, then one rounded addition.
+#[total]
+pub fn u32_to_f32(x: u32) -> f32
+    ensures { result ≡ of_int binary32 (pos x) }
+{
+    let hi: u16 = (x >> 16) as u16;
+    let lo: u16 = (x % 65536) as u16;
+    f32::from(hi) * k65536 + f32::from(lo)
+}
+
+/// The nearest-even binary32 to a signed 32-bit integer.
+#[total]
+pub fn i32_to_f32(x: i32) -> f32
+    ensures { result ≡ of_int binary32 x }
+{
+    let m: u32 = x.unsigned_abs();
+    if x < 0 {
+        -u32_to_f32(m)
+    } else {
+        u32_to_f32(m)
+    }
+}
+
+/// `(float)n / (float)d` for a signed numerator and a positive unsigned denominator.
+#[total]
+pub fn frac_div_f32(n: i32, d: u32) -> f32
+    requires { 0 < d }
+    ensures { result ≡ fracDiv32 n d }
+{
+    i32_to_f32(n) / u32_to_f32(d)
+}
+
+/// `(float)n / (float)d` for two unsigned words and a positive denominator.
+#[total]
+pub fn nat_div_f32(n: u32, d: u32) -> f32
+    requires { 0 < d }
+    ensures { result ≡ natDiv32 n d }
+{
+    u32_to_f32(n) / u32_to_f32(d)
+}
+
+/// `f32::exp2` with its core contract (Rattle's f32 method).
+#[total]
+pub fn exp2_f32(x: f32) -> f32
+    ensures near { Near32 (elemExp2 x) result }
+    ensures same { F64NotNan x → forgetNanBits result ≡ narrowed32 (elemExp2Model x) }
+{
+    x.exp2()
+}
+
+// ---- ISO/IEC 21496-1 fraction metadata -> float metadata (gainmapmetadata.cpp:340-405).
+
+#[derive(Clone, Copy)]
+pub struct GainMapMetaReal {
+    pub max_content_boost: (f32, f32, f32),
+    pub min_content_boost: (f32, f32, f32),
+    pub gamma: (f32, f32, f32),
+    pub offset_sdr: (f32, f32, f32),
+    pub offset_hdr: (f32, f32, f32),
+    pub hdr_capacity_max: f32,
+    pub hdr_capacity_min: f32,
+    pub use_base_cg: bool,
+}
+
+/// `uhdr_gainmap_metadata_frac::gainmapMetadataFractionToFloat`: fractions to f32 metadata.
+#[total]
+pub fn fraction_to_float(m: &MetaFrac) -> GainMapMetaReal
+    requires { MetaValid m.now }
+    requires { m.now.backward ≡ false }
+    ensures {
+        Near32 (elemExp2 (fracDiv32 m.now.c0.max_n m.now.c0.max_d)) result.max_content_boost.0
+      × Near32 (elemExp2 (fracDiv32 m.now.c1.max_n m.now.c1.max_d)) result.max_content_boost.1
+      × Near32 (elemExp2 (fracDiv32 m.now.c2.max_n m.now.c2.max_d)) result.max_content_boost.2
+      × Near32 (elemExp2 (fracDiv32 m.now.c0.min_n m.now.c0.min_d)) result.min_content_boost.0
+      × Near32 (elemExp2 (fracDiv32 m.now.c1.min_n m.now.c1.min_d)) result.min_content_boost.1
+      × Near32 (elemExp2 (fracDiv32 m.now.c2.min_n m.now.c2.min_d)) result.min_content_boost.2
+      × (result.gamma.0 ≡ natDiv32 m.now.c0.gamma_n m.now.c0.gamma_d)
+      × (result.gamma.1 ≡ natDiv32 m.now.c1.gamma_n m.now.c1.gamma_d)
+      × (result.gamma.2 ≡ natDiv32 m.now.c2.gamma_n m.now.c2.gamma_d)
+      × (result.offset_sdr.0 ≡ fracDiv32 m.now.c0.base_off_n m.now.c0.base_off_d)
+      × (result.offset_sdr.1 ≡ fracDiv32 m.now.c1.base_off_n m.now.c1.base_off_d)
+      × (result.offset_sdr.2 ≡ fracDiv32 m.now.c2.base_off_n m.now.c2.base_off_d)
+      × (result.offset_hdr.0 ≡ fracDiv32 m.now.c0.alt_off_n m.now.c0.alt_off_d)
+      × (result.offset_hdr.1 ≡ fracDiv32 m.now.c1.alt_off_n m.now.c1.alt_off_d)
+      × (result.offset_hdr.2 ≡ fracDiv32 m.now.c2.alt_off_n m.now.c2.alt_off_d)
+      × Near32 (elemExp2 (natDiv32 m.now.hr.alt_n m.now.hr.alt_d)) result.hdr_capacity_max
+      × Near32 (elemExp2 (natDiv32 m.now.hr.base_n m.now.hr.base_d)) result.hdr_capacity_min
+      × (result.use_base_cg ≡ m.now.use_base_cg)
+    }
+{
+    let max0 = exp2_f32(frac_div_f32(m.c0.max_n, m.c0.max_d));
+    let max1 = exp2_f32(frac_div_f32(m.c1.max_n, m.c1.max_d));
+    let max2 = exp2_f32(frac_div_f32(m.c2.max_n, m.c2.max_d));
+    let min0 = exp2_f32(frac_div_f32(m.c0.min_n, m.c0.min_d));
+    let min1 = exp2_f32(frac_div_f32(m.c1.min_n, m.c1.min_d));
+    let min2 = exp2_f32(frac_div_f32(m.c2.min_n, m.c2.min_d));
+    let gam0 = nat_div_f32(m.c0.gamma_n, m.c0.gamma_d);
+    let gam1 = nat_div_f32(m.c1.gamma_n, m.c1.gamma_d);
+    let gam2 = nat_div_f32(m.c2.gamma_n, m.c2.gamma_d);
+    let sdr0 = frac_div_f32(m.c0.base_off_n, m.c0.base_off_d);
+    let sdr1 = frac_div_f32(m.c1.base_off_n, m.c1.base_off_d);
+    let sdr2 = frac_div_f32(m.c2.base_off_n, m.c2.base_off_d);
+    let hdr0 = frac_div_f32(m.c0.alt_off_n, m.c0.alt_off_d);
+    let hdr1 = frac_div_f32(m.c1.alt_off_n, m.c1.alt_off_d);
+    let hdr2 = frac_div_f32(m.c2.alt_off_n, m.c2.alt_off_d);
+    let capmax = exp2_f32(nat_div_f32(m.hr.alt_n, m.hr.alt_d));
+    let capmin = exp2_f32(nat_div_f32(m.hr.base_n, m.hr.base_d));
+    GainMapMetaReal {
+        max_content_boost: (max0, max1, max2),
+        min_content_boost: (min0, min1, min2),
+        gamma: (gam0, gam1, gam2),
+        offset_sdr: (sdr0, sdr1, sdr2),
+        offset_hdr: (hdr0, hdr1, hdr2),
+        hdr_capacity_max: capmax,
+        hdr_capacity_min: capmin,
+        use_base_cg: m.use_base_cg,
+    }
+}
+
+
+// ---- Fraction validity (gainmapmetadata.cpp:342-371 + float metadata validator).
+
+/// Per-channel fraction checks: nonzero denominators, max boost >= min boost
+/// by int64 cross-multiplication, gamma > 0, offsets >= 0.
+#[total]
+fn chan_frac_ok(c: &ChanFrac) -> bool
+    ensures { result ≡ chanFracOk c.now }
+{
+    let max_prod: i64 = (c.max_n as i64) * (c.min_d as i64);
+    let min_prod: i64 = (c.min_n as i64) * (c.max_d as i64);
+    c.min_d != 0 && c.max_d != 0 && c.gamma_d != 0
+        && c.base_off_d != 0 && c.alt_off_d != 0
+        && !(max_prod < min_prod)
+        && c.gamma_n > 0
+        && c.base_off_n >= 0
+        && c.alt_off_n >= 0
+}
+
+/// Headroom checks: nonzero denominators, max capacity > min.
+#[total]
+fn head_frac_ok(h: &HeadFrac) -> bool
+    ensures { result ≡ headFracOk h.now }
+{
+    let base_prod: u64 = (h.base_n as u64) * (h.alt_d as u64);
+    let alt_prod: u64 = (h.alt_n as u64) * (h.base_d as u64);
+    h.base_d != 0 && h.alt_d != 0
+        && base_prod < alt_prod
+}
+
+/// The fraction metadata validity check: all channels, headroom, and no
+/// backward direction.
+#[total]
+pub fn frac_valid(m: &MetaFrac) -> bool
+    ensures { result ≡ fracChecked m.now }
+{
+    chan_frac_ok(&m.c0) && chan_frac_ok(&m.c1) && chan_frac_ok(&m.c2)
+        && head_frac_ok(&m.hr)
+        && !m.backward
+}
+
+
+// ---- Multi-Picture Format (MPF) APP2 block (multipictureformat.cpp:24-85).
+
+/// The 86-byte big-endian MPF block that `generateMpf` emits on the default
+/// `USE_BIG_ENDIAN_IN_MPF = true` path, with primary image offset fixed to 0
+/// (as `appendGainMap` passes it). Layout per notes/formats-metadata.md §5.2:
+/// 4 signature + 4 endian + 4 index-IFD offset + 2 tag count + 3*12 tags
+/// + 4 attribute-IFD offset + 2*16 MP entries = 86 bytes.
+#[total]
+pub fn mpf_block_be(primary_size: u32, secondary_size: u32, secondary_offset: u32) -> Vec<u8>
+    ensures { result ≡ mpfBlockBe primary_size secondary_size secondary_offset }
+    ensures { length result ≡ 86 }
+{
+    let mut out = Vec::new();
+    // "MPF\0" signature.
+    out.push(0x4D);
+    out.push(0x50);
+    out.push(0x46);
+    out.push(0x00);
+    // TIFF big-endian marker "MM\0*".
+    out.push(0x4D);
+    out.push(0x4D);
+    out.push(0x00);
+    out.push(0x2A);
+    // Index IFD offset = 8 (relative to the TIFF header at byte 4).
+    push_u32_be(&mut out, 8);
+    // Tag count = 3.
+    out.push(0);
+    out.push(3);
+    // Version tag: id 0xB000, type undefined (7), count 4, value "0100".
+    out.push(0xB0);
+    out.push(0x00);
+    out.push(0);
+    out.push(7);
+    push_u32_be(&mut out, 4);
+    out.push(0x30);
+    out.push(0x31);
+    out.push(0x30);
+    out.push(0x30);
+    // Number of images tag: id 0xB001, type LONG (4), count 1, value 2.
+    out.push(0xB0);
+    out.push(0x01);
+    out.push(0);
+    out.push(4);
+    push_u32_be(&mut out, 1);
+    push_u32_be(&mut out, 2);
+    // MP entries tag: id 0xB002, type undefined (7), count 32, entries offset 50.
+    out.push(0xB0);
+    out.push(0x02);
+    out.push(0);
+    out.push(7);
+    push_u32_be(&mut out, 32);
+    push_u32_be(&mut out, 50);
+    // Attribute IFD offset = 0.
+    push_u32_be(&mut out, 0);
+    // Primary MP entry: JPEG format | primary type, size, offset 0, no dependents.
+    push_u32_be(&mut out, 0x00030000);
+    push_u32_be(&mut out, primary_size);
+    push_u32_be(&mut out, 0);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    // Secondary MP entry: JPEG format, size, offset, no dependents.
+    push_u32_be(&mut out, 0);
+    push_u32_be(&mut out, secondary_size);
+    push_u32_be(&mut out, secondary_offset);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out
+}
+
+// ---- Multi-Picture Format (MPF) association parser (jpegr.cpp:2032-2153).
+
+/// Little-endian u16 at byte offset p.
+#[total]
+fn rd16_le(bytes: &[u8], p: usize) -> u16
+    requires { p + 2 ≤ length bytes.now }
+    ensures { result ≡ rd16Le bytes.now p }
+{
+    u16::from_le_bytes([bytes[p], bytes[p + 1]])
+}
+
+/// Little-endian u32 at byte offset p.
+#[total]
+fn rd32_le(bytes: &[u8], p: usize) -> u32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rd32Le bytes.now p }
+{
+    u32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
+}
+
+/// Endian-aware u16 at byte offset p.
+#[total]
+fn rd16_mpf(bytes: &[u8], p: usize, be: bool) -> u16
+    requires { p + 2 ≤ length bytes.now }
+    ensures { result ≡ rd16End be bytes.now p }
+{
+    if be { rd16_be(bytes, p) } else { rd16_le(bytes, p) }
+}
+
+/// Endian-aware u32 at byte offset p.
+#[total]
+fn rd32_mpf(bytes: &[u8], p: usize, be: bool) -> u32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rd32End be bytes.now p }
+{
+    if be { rd32_be(bytes, p) } else { rd32_le(bytes, p) }
+}
+
+/// `"MPF\0"` at offset `sig`.
+#[total]
+fn mpf_sig_ok(bytes: &[u8], sig: usize) -> bool
+    requires { sig + 4 ≤ length bytes.now }
+    ensures { result ≡ mpfSigOk bytes.now sig }
+{
+    byte_at(bytes, sig) == 0x4D
+        && byte_at(bytes, sig + 1) == 0x50
+        && byte_at(bytes, sig + 2) == 0x46
+        && byte_at(bytes, sig + 3) == 0x00
+}
+
+/// TIFF marker `MM\0*`.
+#[total]
+fn be_marker(bytes: &[u8], t: usize) -> bool
+    requires { t + 4 ≤ length bytes.now }
+    ensures { result ≡ beMarker bytes.now t }
+{
+    byte_at(bytes, t) == 0x4D
+        && byte_at(bytes, t + 1) == 0x4D
+        && byte_at(bytes, t + 2) == 0x00
+        && byte_at(bytes, t + 3) == 0x2A
+}
+
+/// TIFF marker `II*\0`.
+#[total]
+fn le_marker(bytes: &[u8], t: usize) -> bool
+    requires { t + 4 ≤ length bytes.now }
+    ensures { result ≡ leMarker bytes.now t }
+{
+    byte_at(bytes, t) == 0x49
+        && byte_at(bytes, t + 1) == 0x49
+        && byte_at(bytes, t + 2) == 0x2A
+        && byte_at(bytes, t + 3) == 0x00
+}
+
+/// Value bytes of tag 0xB000 are exactly `"0100"`.
+#[total]
+fn version_value_ok(bytes: &[u8], tag: usize) -> bool
+    requires { tag + 12 ≤ length bytes.now }
+    ensures { result ≡ versionValueOk bytes.now tag }
+{
+    byte_at(bytes, tag + 8) == 0x30
+        && byte_at(bytes, tag + 9) == 0x31
+        && byte_at(bytes, tag + 10) == 0x30
+        && byte_at(bytes, tag + 11) == 0x30
+}
+
+/// Checks after the tag table is exhausted (jpegr.cpp:2125-2152).
+#[total]
+fn final_check(
+    bytes: &[u8],
+    data_sz: usize,
+    mpf_end: usize,
+    tiff: usize,
+    sec_begin: usize,
+    sec_size: usize,
+    be: bool,
+    seen_v: bool,
+    seen_i: bool,
+    seen_e: bool,
+    image_count: u32,
+    entries_off: u32,
+    entries_size: u32,
+) -> bool
+    requires { mpf_end ≤ length bytes.now }
+    ensures {
+        result ≡ finalOk bytes.now data_sz mpf_end tiff sec_begin sec_size be
+                   seen_v seen_i seen_e image_count entries_off entries_size
+    }
+{
+    if !seen_v || !seen_i || !seen_e {
+        return false;
+    }
+    if image_count != 2 {
+        return false;
+    }
+    if entries_size != 32 {
+        return false;
+    }
+    let off = entries_off as usize;
+    if tiff > mpf_end || off > mpf_end - tiff {
+        return false;
+    }
+    let start = tiff + off;
+    if mpf_end - start < 32 {
+        return false;
+    }
+    let pa = rd32_mpf(bytes, start, be);
+    let po = rd32_mpf(bytes, start + 8, be);
+    let sa = rd32_mpf(bytes, start + 16, be);
+    let ss = rd32_mpf(bytes, start + 20, be);
+    let so = rd32_mpf(bytes, start + 24, be);
+    if (pa & 0x0fffffff) != 0x030000 {
+        return false;
+    }
+    if (sa & 0x0fffffff) != 0 {
+        return false;
+    }
+    if po != 0 {
+        return false;
+    }
+    let so_usize = so as usize;
+    if tiff > data_sz || so_usize > data_sz - tiff {
+        return false;
+    }
+    tiff + so_usize == sec_begin && (ss as usize) == sec_size
+}
+
+/// Scan `n` 12-byte tag entries starting at `tag`, inside `[0, mpf_end)`
+/// (jpegr.cpp:2090-2124).  Returns false as soon as an entry is truncated, a
+/// known tag repeats, or a known tag is malformed.
+#[total]
+fn scan_tags(
+    bytes: &[u8],
+    data_sz: usize,
+    mpf_end: usize,
+    tiff: usize,
+    sec_begin: usize,
+    sec_size: usize,
+    be: bool,
+    tag: usize,
+    n: usize,
+    seen_v: bool,
+    seen_i: bool,
+    seen_e: bool,
+    image_count: u32,
+    entries_off: u32,
+    entries_size: u32,
+) -> bool
+    requires { mpf_end ≤ length bytes.now }
+    ensures {
+        result ≡ scanTags bytes.now data_sz mpf_end tiff sec_begin sec_size be
+                     tag n seen_v seen_i seen_e image_count entries_off entries_size
+    }
+{
+    if n == 0 {
+        return final_check(
+            bytes, data_sz, mpf_end, tiff, sec_begin, sec_size, be,
+            seen_v, seen_i, seen_e, image_count, entries_off, entries_size,
+        );
+    }
+    if mpf_end < tag || mpf_end - tag < 12 {
+        return false;
+    }
+    let id = rd16_mpf(bytes, tag, be);
+    let ty = rd16_mpf(bytes, tag + 2, be);
+    let cnt = rd32_mpf(bytes, tag + 4, be);
+    let val = rd32_mpf(bytes, tag + 8, be);
+    if id == 0xB000 {
+        if seen_v || ty != 7 || cnt != 4 || !version_value_ok(bytes, tag) {
+            return false;
+        }
+        return scan_tags(
+            bytes, data_sz, mpf_end, tiff, sec_begin, sec_size, be,
+            tag + 12, n - 1, true, seen_i, seen_e, image_count, entries_off, entries_size,
+        );
+    } else if id == 0xB001 {
+        if seen_i || ty != 4 || cnt != 1 {
+            return false;
+        }
+        return scan_tags(
+            bytes, data_sz, mpf_end, tiff, sec_begin, sec_size, be,
+            tag + 12, n - 1, seen_v, true, seen_e, val, entries_off, entries_size,
+        );
+    } else if id == 0xB002 {
+        if seen_e || ty != 7 || cnt < 32 {
+            return false;
+        }
+        return scan_tags(
+            bytes, data_sz, mpf_end, tiff, sec_begin, sec_size, be,
+            tag + 12, n - 1, seen_v, seen_i, true, image_count, val, cnt,
+        );
+    }
+    scan_tags(
+        bytes, data_sz, mpf_end, tiff, sec_begin, sec_size, be,
+        tag + 12, n - 1, seen_v, seen_i, seen_e, image_count, entries_off, entries_size,
+    )
+}
+
+/// `hasValidMpfAssociation` (jpegr.cpp:2053-2153): validates the MPF APP2
+/// segment `[mpf_begin, mpf_end)` inside `bytes` (whose first `data_sz` bytes
+/// are image data) for a two-image association with the secondary image at
+/// `[sec_begin, sec_begin + sec_size)`.  Total and bounds-safe: every read is
+/// guarded, so adversarial bytes cannot index past the slice.
+#[total]
+pub fn has_valid_mpf_assoc(
+    bytes: &[u8],
+    data_sz: usize,
+    mpf_begin: usize,
+    mpf_end: usize,
+    sec_begin: usize,
+    sec_size: usize,
+) -> bool
+    ensures { result ≡ hasValidMpfAssoc bytes.now data_sz mpf_begin mpf_end sec_begin sec_size }
+{
+    if data_sz > bytes.len() {
+        return false;
+    }
+    if mpf_end > data_sz || mpf_begin > mpf_end {
+        return false;
+    }
+    if mpf_begin > mpf_end || mpf_end - mpf_begin < 8 {
+        return false;
+    }
+    let sig = mpf_begin + 4;
+    if !mpf_sig_ok(bytes, sig) {
+        return false;
+    }
+    let tiff = sig + 4;
+    if tiff > mpf_end || mpf_end - tiff < 8 {
+        return false;
+    }
+    let be = be_marker(bytes, tiff);
+    if !be && !le_marker(bytes, tiff) {
+        return false;
+    }
+    let ifd_off = rd32_mpf(bytes, tiff + 4, be);
+    let ifd_off_usize = ifd_off as usize;
+    if ifd_off_usize > mpf_end - tiff {
+        return false;
+    }
+    let ifd = tiff + ifd_off_usize;
+    if ifd > mpf_end || mpf_end - ifd < 2 {
+        return false;
+    }
+    let tag_count = rd16_mpf(bytes, ifd, be);
+    if tag_count > 64 {
+        return false;
+    }
+    scan_tags(
+        bytes, data_sz, mpf_end, tiff, sec_begin, sec_size, be,
+        ifd + 2, tag_count as usize, false, false, false, 0, 0, 0,
+    )
+}
+
+// ---- JPEG marker payload scanner (jpegdecoderhelper.cpp:143-178).
+
+/// Skip a run of 0xFF fill bytes starting at `pos`.  Fuel `bytes.len()` reaches
+/// the first non-0xFF byte or the end of the slice.
+#[total]
+fn skip_fill(fuel: usize, bytes: &[u8], pos: usize) -> usize
+    ensures { result ≡ skipFill fuel bytes.now pos }
+{
+    if fuel == 0 {
+        return pos;
+    }
+    if pos >= bytes.len() {
+        return pos;
+    }
+    if byte_at(bytes, pos) == 0xFF {
+        return skip_fill(fuel - 1, bytes, pos + 1);
+    }
+    pos
+}
+
+/// Compare the payload bytes from `i` onward with `bytes[off + i ..]`.
+#[total]
+fn payload_eq_from(
+    bytes: &[u8],
+    off: usize,
+    payload: &[u8],
+    i: usize,
+    n: usize,
+) -> bool
+    requires { off + length payload.now ≤ length bytes.now }
+    requires { i + n ≤ length payload.now }
+    ensures { result ≡ payloadEqFrom n bytes.now off payload.now i }
+{
+    if n == 0 {
+        return true;
+    }
+    if i >= payload.len() {
+        return true;
+    }
+    if byte_at(bytes, off + i) == byte_at(payload, i) {
+        return payload_eq_from(bytes, off, payload, i + 1, n - 1);
+    }
+    false
+}
+
+/// Walk JPEG segments from `pos` (jpegdecoderhelper.cpp:150-177).  Every byte
+/// read is guarded, so adversarial bytes cannot index past the slice.
+#[total]
+fn scan_from(
+    fuel: usize,
+    bytes: &[u8],
+    pos: usize,
+    marker: u8,
+    payload: &[u8],
+) -> Option<usize>
+    requires { pos ≤ length bytes.now }
+    ensures { result ≡ scanFrom fuel bytes.now pos marker payload.now }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if bytes.len() - pos < 2 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    let p1 = skip_fill(bytes.len(), bytes, pos);
+    if p1 >= bytes.len() {
+        return None;
+    }
+    let m = byte_at(bytes, p1);
+    let p2 = p1 + 1;
+    if m == 0xD9 || m == 0xDA {
+        return None;
+    }
+    if m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7) {
+        return scan_from(fuel - 1, bytes, p2, marker, payload);
+    }
+    if bytes.len() - p2 < 2 {
+        return None;
+    }
+    let seg = rd16_be(bytes, p2) as usize;
+    if seg < 2 {
+        return None;
+    }
+    if seg > bytes.len() - p2 {
+        return None;
+    }
+    let plen = seg - 2;
+    let poff = p2 + 2;
+    if m == marker && plen == payload.len() {
+        if payload_eq_from(bytes, poff, payload, 0, payload.len()) {
+            return Some(poff);
+        }
+    }
+    scan_from(fuel - 1, bytes, p2 + seg, marker, payload)
+}
+
+/// `findMarkerPayloadOffset` (jpegdecoderhelper.cpp:143-178): locate `payload`
+/// as the body of the first `marker` segment after SOI, or `None`.
+#[total]
+pub fn find_marker_payload(bytes: &[u8], marker: u8, payload: &[u8]) -> Option<usize>
+    ensures { result ≡ findMarkerPayload bytes.now marker payload.now }
+{
+    if bytes.len() < 2 {
+        return None;
+    }
+    if byte_at(bytes, 0) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, 1) != 0xD8 {
+        return None;
+    }
+    scan_from(bytes.len(), bytes, 2, marker, payload)
+}
+
+// ---- JPEG marker payload prefix scanner (jpegdecoderhelper.cpp:121-141).
+
+/// Does `prefix` start at byte `off` of `bytes`?  True only when all bytes
+/// `off .. off + prefix.len()` are in range and equal the prefix bytes.
+#[total]
+fn prefix_at(bytes: &[u8], off: usize, prefix: &[u8]) -> bool
+    ensures { result ≡ prefixAt bytes.now off prefix.now }
+{
+    if off > bytes.len() {
+        return false;
+    }
+    if bytes.len() - off < prefix.len() {
+        return false;
+    }
+    payload_eq_from(bytes, off, prefix, 0, prefix.len())
+}
+
+/// Walk JPEG segments from `pos`, looking for the first segment of `marker`
+/// whose payload is strictly longer than `prefix` and starts with it
+/// (jpegdecoderhelper.cpp:121-141).  Every byte read is guarded.
+#[total]
+fn scan_prefix_from(
+    fuel: usize,
+    bytes: &[u8],
+    pos: usize,
+    marker: u8,
+    prefix: &[u8],
+) -> Option<(usize, usize)>
+    requires { pos ≤ length bytes.now }
+    ensures { result ≡ scanPrefixFrom fuel bytes.now pos marker prefix.now }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if bytes.len() - pos < 2 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    let p1 = skip_fill(bytes.len(), bytes, pos);
+    if p1 >= bytes.len() {
+        return None;
+    }
+    let m = byte_at(bytes, p1);
+    let p2 = p1 + 1;
+    if m == 0xD9 || m == 0xDA {
+        return None;
+    }
+    if m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7) {
+        return scan_prefix_from(fuel - 1, bytes, p2, marker, prefix);
+    }
+    if bytes.len() - p2 < 2 {
+        return None;
+    }
+    let seg = rd16_be(bytes, p2) as usize;
+    if seg < 2 {
+        return None;
+    }
+    if seg > bytes.len() - p2 {
+        return None;
+    }
+    let plen = seg - 2;
+    let poff = p2 + 2;
+    if m == marker && prefix.len() < plen {
+        if prefix_at(bytes, poff, prefix) {
+            return Some((poff, plen));
+        }
+    }
+    scan_prefix_from(fuel - 1, bytes, p2 + seg, marker, prefix)
+}
+
+/// `jpeg_extract_marker_payload`'s prefix match (jpegdecoderhelper.cpp:121-141):
+/// the first `marker` segment after SOI whose payload is strictly longer than
+/// `prefix` and starts with it, returning `(payload_offset, payload_length)`,
+/// or `None`.
+#[total]
+pub fn find_marker_prefix(
+    bytes: &[u8],
+    marker: u8,
+    prefix: &[u8],
+) -> Option<(usize, usize)>
+    ensures { result ≡ findMarkerPrefix bytes.now marker prefix.now }
+{
+    if bytes.len() < 2 {
+        return None;
+    }
+    if byte_at(bytes, 0) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, 1) != 0xD8 {
+        return None;
+    }
+    scan_prefix_from(bytes.len(), bytes, 2, marker, prefix)
+}
+
+
+// ---- ICC profile gamut reader (icc.cpp:601-749, notes/formats-metadata.md §6.5).
+
+/// Compare one s15Fixed16 tag coordinate with an exact rational matrix entry
+/// (num/den) using |fixed/65536 - num/den| <= 1/1000, cross-multiplied in
+/// exact integers.  The returned gamut code matches uhdr_color_gamut_t as a
+/// two's-complement u8: 255 unspecified, 0 BT.709, 1 Display P3, 2 BT.2100.
+#[total]
+fn icc_fixed_match(fixed: i32, num: i32, den: u32) -> bool
+    ensures { result ≡ fixedMatch fixed num den }
+{
+    let f: i128 = fixed as i128;
+    let n: i128 = num as i128;
+    let d: i128 = den as i128;
+    let diff: i128 = f * d - (65536 as i128) * n;
+    let a: i128 = if diff < 0 { -diff } else { diff };
+    a * 1000 <= (65536 as i128) * d
+}
+
+/// Compare one 20-byte colourant tag's X/Y/Z coordinates at tag bytes 8/12/16.
+#[total]
+fn icc_tag_matches(
+    bytes: &[u8],
+    off: usize,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    den: u32,
+) -> bool
+    requires { off + 20 ≤ length bytes.now }
+    ensures { result ≡ tagMatches bytes.now off nx ny nz den }
+{
+    icc_fixed_match(rdS32_be(bytes, off + 8), nx, den)
+        && icc_fixed_match(rdS32_be(bytes, off + 12), ny, den)
+        && icc_fixed_match(rdS32_be(bytes, off + 16), nz, den)
+}
+
+/// kSRGB colourant tag comparison (icc.h:125-133).
+#[total]
+fn icc_tags_match_srgb(bytes: &[u8], ro: usize, go: usize, bo: usize) -> bool
+    requires { ro + 20 ≤ length bytes.now }
+    requires { go + 20 ≤ length bytes.now }
+    requires { bo + 20 ≤ length bytes.now }
+    ensures { result ≡ tagsMatchSrgb bytes.now ro go bo }
+{
+    icc_tag_matches(bytes, ro, 28578, 14581, 912, 65536)
+        && icc_tag_matches(bytes, go, 25241, 46981, 6362, 65536)
+        && icc_tag_matches(bytes, bo, 9376, 3972, 46799, 65536)
+}
+
+/// kDisplayP3 colourant tag comparison (icc.h:135-139).
+#[total]
+fn icc_tags_match_display_p3(bytes: &[u8], ro: usize, go: usize, bo: usize) -> bool
+    requires { ro + 20 ≤ length bytes.now }
+    requires { go + 20 ≤ length bytes.now }
+    requires { bo + 20 ≤ length bytes.now }
+    ensures { result ≡ tagsMatchDisplayP3 bytes.now ro go bo }
+{
+    icc_tag_matches(bytes, ro, 51510200, 24118200, -104941, 100000000)
+        && icc_tag_matches(bytes, go, 29196500, 69223600, 4188180, 100000000)
+        && icc_tag_matches(bytes, bo, 15715300, 6658190, 78437800, 100000000)
+}
+
+/// kRec2020 colourant tag comparison (icc.h:141-145).
+#[total]
+fn icc_tags_match_rec2020(bytes: &[u8], ro: usize, go: usize, bo: usize) -> bool
+    requires { ro + 20 ≤ length bytes.now }
+    requires { go + 20 ≤ length bytes.now }
+    requires { bo + 20 ≤ length bytes.now }
+    ensures { result ≡ tagsMatchRec2020 bytes.now ro go bo }
+{
+    icc_tag_matches(bytes, ro, 67345900, 27903300, -193139, 100000000)
+        && icc_tag_matches(bytes, go, 16566100, 67533800, 2997940, 100000000)
+        && icc_tag_matches(bytes, bo, 12510000, 4562880, 79716200, 100000000)
+}
+
+/// Map CICP colour primaries to a gamut code (icc.cpp:702-718).
+#[total]
+fn icc_cicp_gamut(prim: u8) -> u8
+    ensures { result ≡ cicpGamut prim }
+{
+    if prim == 1 {
+        return 0;
+    }
+    if prim == 12 {
+        return 1;
+    }
+    if prim == 9 {
+        return 2;
+    }
+    255
+}
+
+/// Matrix-tag gamut comparison (icc.cpp:720-748).
+#[total]
+fn icc_matrix_gamut(
+    p: &[u8],
+    ro: u32,
+    rs: u32,
+    go: u32,
+    gs: u32,
+    bo: u32,
+    bsz: u32,
+) -> u8
+    ensures { result ≡ iccMatrixGamut p.now ro rs go gs bo bsz }
+{
+    let plen = p.len();
+    if ro == 0 || rs != 20 || (ro as usize) > plen || (rs as usize) > plen - (ro as usize)
+        || go == 0 || gs != 20 || (go as usize) > plen || (gs as usize) > plen - (go as usize)
+        || bo == 0 || bsz != 20 || (bo as usize) > plen || (bsz as usize) > plen - (bo as usize)
+    {
+        return 255;
+    }
+    let r = ro as usize;
+    let g = go as usize;
+    let b = bo as usize;
+    if icc_tags_match_srgb(p, r, g, b) {
+        return 0;
+    }
+    if icc_tags_match_display_p3(p, r, g, b) {
+        return 1;
+    }
+    if icc_tags_match_rec2020(p, r, g, b) {
+        return 2;
+    }
+    255
+}
+
+/// Decision after tag scan: valid matching CICP wins; otherwise matrix tags.
+#[total]
+fn icc_from_tags(
+    p: &[u8],
+    ro: u32,
+    rs: u32,
+    go: u32,
+    gs: u32,
+    bo: u32,
+    bsz: u32,
+    co: u32,
+    cs: u32,
+) -> u8
+    ensures { result ≡ iccFromTags p.now ro rs go gs bo bsz co cs }
+{
+    let plen = p.len();
+    if co != 0 && cs == 12 && (co as usize) <= plen && (cs as usize) <= plen - (co as usize) {
+        let prim = byte_at(p, (co as usize) + 8);
+        let g = icc_cicp_gamut(prim);
+        if g != 255 {
+            return g;
+        }
+    }
+    icc_matrix_gamut(p, ro, rs, go, gs, bo, bsz)
+}
+
+/// Scan `n` 12-byte tag entries starting at profile offset `tag_pos`
+/// (icc.cpp:682-700).  Keeps the first match for each of rXYZ/gXYZ/bXYZ/cicp.
+#[total]
+fn icc_scan(
+    p: &[u8],
+    tag_pos: usize,
+    n: u32,
+    ro: u32,
+    rs: u32,
+    go: u32,
+    gs: u32,
+    bo: u32,
+    bsz: u32,
+    co: u32,
+    cs: u32,
+) -> u8
+    ensures { result ≡ iccScan p.now tag_pos n ro rs go gs bo bsz co cs }
+{
+    if n == 0 {
+        return icc_from_tags(p, ro, rs, go, gs, bo, bsz, co, cs);
+    }
+    if tag_pos > p.len() || p.len() - tag_pos < 12 {
+        return 255;
+    }
+    let sig = rd32_be(p, tag_pos);
+    let off = rd32_be(p, tag_pos + 4);
+    let sz = rd32_be(p, tag_pos + 8);
+    if ro == 0 && sig == 0x7258595A {
+        return icc_scan(p, tag_pos + 12, n - 1, off, sz, go, gs, bo, bsz, co, cs);
+    }
+    if go == 0 && sig == 0x6758595A {
+        return icc_scan(p, tag_pos + 12, n - 1, ro, rs, off, sz, bo, bsz, co, cs);
+    }
+    if bo == 0 && sig == 0x6258595A {
+        return icc_scan(p, tag_pos + 12, n - 1, ro, rs, go, gs, off, sz, co, cs);
+    }
+    if co == 0 && sig == 0x63696370 {
+        return icc_scan(p, tag_pos + 12, n - 1, ro, rs, go, gs, bo, bsz, off, sz);
+    }
+    icc_scan(p, tag_pos + 12, n - 1, ro, rs, go, gs, bo, bsz, co, cs)
+}
+
+/// Profile-level reader (icc.cpp:652-749).
+#[total]
+fn icc_gamut_profile(p: &[u8]) -> u8
+    ensures { result ≡ iccGamutProfile p.now }
+{
+    if p.len() < 132 {
+        return 255;
+    }
+    let max_tags = (p.len() - 132) / 12;
+    let tag_count = rd32_be(p, 128);
+    if (tag_count as usize) > max_tags {
+        return 255;
+    }
+    icc_scan(p, 132, tag_count, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+/// Check the first 12 payload bytes are `"ICC_PROFILE\0"`.
+#[total]
+fn icc_sig_ok(bytes: &[u8]) -> bool
+    ensures { result ≡ iccSigOk bytes.now }
+{
+    if bytes.len() < 12 {
+        return false;
+    }
+    byte_at(bytes, 0) == 73
+        && byte_at(bytes, 1) == 67
+        && byte_at(bytes, 2) == 67
+        && byte_at(bytes, 3) == 95
+        && byte_at(bytes, 4) == 80
+        && byte_at(bytes, 5) == 82
+        && byte_at(bytes, 6) == 79
+        && byte_at(bytes, 7) == 70
+        && byte_at(bytes, 8) == 73
+        && byte_at(bytes, 9) == 76
+        && byte_at(bytes, 10) == 69
+        && byte_at(bytes, 11) == 0
+}
+
+/// `IccHelper::readIccColorGamut` (icc.cpp:640-749): decode the gamut from an
+/// APP2 ICC payload (14-byte `"ICC_PROFILE\0"` + chunk header + profile).
+/// Total and bounds-safe on any input; returns the u8 gamut code (255
+/// unspecified, 0 BT.709, 1 Display P3, 2 BT.2100).
+#[total]
+pub fn read_icc_color_gamut(icc_data: &[u8]) -> u8
+    ensures { result ≡ iccGamut icc_data.now }
+{
+    if icc_data.len() < 146 {
+        return 255;
+    }
+    if !icc_sig_ok(icc_data) {
+        return 255;
+    }
+    let profile = &icc_data[14..];
+    icc_gamut_profile(profile)
+}
+
+/// Prefix an ICC profile with the APP2 embedding chunk header
+/// (`"ICC_PROFILE\0"` ++ [1, 1], icc.cpp:553-558).
+#[total]
+pub fn icc_chunk(profile: &[u8]) -> Vec<u8>
+    ensures { result ≡ iccChunk profile.now }
+{
+    let mut out = Vec::new();
+    out.push(0x49);
+    out.push(0x43);
+    out.push(0x43);
+    out.push(0x5F);
+    out.push(0x50);
+    out.push(0x52);
+    out.push(0x4F);
+    out.push(0x46);
+    out.push(0x49);
+    out.push(0x4C);
+    out.push(0x45);
+    out.push(0x00);
+    out.push(1);
+    out.push(1);
+    out.extend_from_bytes(profile);
+    out
+}
+
+// ---- JPEG base-image segment reorder scan (jpegr.cpp:1409-1472).
+
+/// Skip repeated 0xFF fill bytes before a marker code.  `pos` is the start
+/// of the current 0xFF run; returns the position `p` of the final 0xFF, so
+/// the marker code sits at `p + 1` (jpegr.cpp:1436-1438).
+#[total]
+fn skip_ff(fuel: usize, base: &[u8], pos: usize) -> usize
+    requires { pos ≤ length base.now }
+    ensures { result ≡ skipFF fuel base.now pos }
+{
+    if fuel == 0 {
+        return pos;
+    }
+    if base.len() - pos > 2 && byte_at(base, pos + 1) == 0xFF {
+        return skip_ff(fuel - 1, base, pos + 1);
+    }
+    pos
+}
+
+/// Skip an APP0(JFIF) segment at offset 2 when present (jpegr.cpp:1422-1426).
+/// The length field is trusted without a bounds check, exactly as in C++.
+#[total]
+fn skip_app0(base: &[u8]) -> usize
+    ensures { result ≡ skipApp0 base.now }
+{
+    if base.len() >= 6 && byte_at(base, 2) == 0xFF && byte_at(base, 3) == 0xE0 {
+        return 4 + rd16_be(base, 4) as usize;
+    }
+    2
+}
+
+/// Walk base-image marker segments from `pos` with `fuel` steps
+/// (jpegr.cpp:1429-1460).  Returns (kept segment bytes in order, SOS offset)
+/// on SOS; any malformed / truncated / EOI path returns None.
+#[total]
+fn reord_from(fuel: usize, base: &[u8], pos: usize) -> Option<(Vec<u8>, usize)>
+    requires { pos ≤ length base.now }
+    ensures { result ≡ copyFrom fuel base.now pos }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if pos >= base.len() {
+        return None;
+    }
+    if byte_at(base, pos) != 0xFF {
+        return None;
+    }
+    if base.len() - pos < 2 {
+        return None;
+    }
+    let p = skip_ff(base.len(), base, pos);
+    if p >= base.len() {
+        return None;
+    }
+    if base.len() - p < 2 {
+        return None;
+    }
+    let marker = byte_at(base, p + 1);
+    if marker == 0xFF {
+        return None;
+    }
+    if marker == 0xDA {
+        return Some((Vec::new(), p));
+    }
+    if marker == 0x00 {
+        return reord_from(fuel - 1, base, p + 2);
+    }
+    if marker >= 0xD0 && marker <= 0xD7 {
+        return reord_from(fuel - 1, base, p + 2);
+    }
+    if marker == 0xD9 {
+        return None;
+    }
+    if base.len() - p < 4 {
+        return None;
+    }
+    let seglen = rd16_be(base, p + 2) as usize;
+    if seglen > base.len() - p - 2 {
+        return None;
+    }
+    let next = p + 2 + seglen;
+    if marker >= 0xE0 && marker <= 0xEF && marker != 0xED {
+        return reord_from(fuel - 1, base, next);
+    }
+    match reord_from(fuel - 1, base, next) {
+        None => None,
+        Some((rest, sos)) => {
+            let mut out = Vec::new();
+            out.extend_from_bytes(&base[p..next]);
+            out.extend_from_bytes(&rest);
+            Some((out, sos))
+        }
+    }
+}
+
+/// `JpegR::appendGainMap` base-segment reorder scan (jpegr.cpp:1409-1472):
+/// skip SOI and optional APP0(JFIF), then copy non-APPn marker segments up to
+/// SOS (dropping APPn except APP13).  Returns (copied bytes, SOS offset), or
+/// None when no SOS is reached.  Total and bounds-safe for any byte slice.
+#[total]
+pub fn base_segments(base: &[u8]) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ baseSegments base.now }
+{
+    let pos = skip_app0(base);
+    if pos >= base.len() {
+        return None;
+    }
+    reord_from(base.len(), base, pos)
+}
+
+// ---- JPEGR container assembler (jpegr.cpp:1219-1538, notes/formats-metadata.md §3.1).
+
+/// Copy the base JPEG's APP0(JFIF) segment (marker + length + payload) when it
+/// is present and fits in the slice (jpegr.cpp:1340-1352).
+#[total]
+fn app0_bytes(base: &[u8]) -> Vec<u8>
+    ensures { result ≡ app0Bytes base.now }
+{
+    if base.len() >= 6 && byte_at(base, 2) == 0xFF && byte_at(base, 3) == 0xE0 {
+        let jfif_len = rd16_be(base, 4) as usize;
+        if 4 + jfif_len <= base.len() {
+            let mut out = Vec::new();
+            out.extend_from_bytes(&base[2..4 + jfif_len]);
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+/// A JPEG marker segment: FF <marker> <BE16 length = 2 + payload.len()> <payload>.
+#[total]
+fn seg_bytes(marker: u8, payload: &[u8]) -> Vec<u8>
+    ensures { result ≡ jpegSeg marker payload.now }
+{
+    let mut out = Vec::new();
+    out.push(0xFF);
+    out.push(marker);
+    let l = payload.len().wrapping_add(2);
+    out.push(((l / 256) & 0xFF) as u8);
+    out.push((l & 0xFF) as u8);
+    out.extend_from_bytes(payload);
+    out
+}
+
+/// APP1 EXIF segment (raw payload; no prefix added).
+#[total]
+fn exif_seg(payload: &[u8]) -> Vec<u8>
+    ensures { result ≡ exifApp1 payload.now }
+{
+    seg_bytes(0xE1, payload)
+}
+
+/// APP2 ICC segment (raw payload; no prefix added).
+#[total]
+fn icc_seg(payload: &[u8]) -> Vec<u8>
+    ensures { result ≡ iccApp2 payload.now }
+{
+    seg_bytes(0xE2, payload)
+}
+
+/// XMP APP1 payload: 29-byte namespace followed by the XML packet.
+#[total]
+fn xmp_payload(xml: &[u8]) -> Vec<u8>
+    ensures { result ≡ kXmpNamespace ++ xml.now }
+{
+    let mut out = Vec::new();
+    out.push(104); out.push(116); out.push(116); out.push(112); out.push(58);
+    out.push(47); out.push(47); out.push(110); out.push(115); out.push(46);
+    out.push(97); out.push(100); out.push(111); out.push(98); out.push(101);
+    out.push(46); out.push(99); out.push(111); out.push(109); out.push(47);
+    out.push(120); out.push(97); out.push(112); out.push(47); out.push(49);
+    out.push(46); out.push(48); out.push(47); out.push(0);
+    out.extend_from_bytes(xml);
+    out
+}
+
+/// APP1 XMP segment: namespace prefix followed by the XML packet.
+#[total]
+fn xmp_seg(xml: &[u8]) -> Vec<u8>
+    ensures { result ≡ xmpApp1 xml.now }
+{
+    let p = xmp_payload(xml);
+    seg_bytes(0xE1, &p)
+}
+
+/// XMP segment when `write_xmp`, else no bytes.
+#[total]
+fn maybe_xmp_seg(write_xmp: bool, xml: &[u8]) -> Vec<u8>
+    ensures { result ≡ cond write_xmp (xmpApp1 xml.now) [] }
+    ensures { length result ≡ cond write_xmp (length (xmpApp1 xml.now)) 0 }
+{
+    if write_xmp {
+        xmp_seg(xml)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Primary ISO APP2 payload: 28-byte namespace followed by 00 00 00 00.
+#[total]
+fn iso_primary_payload() -> Vec<u8>
+    ensures { result ≡ kIsoNamespace ++ [ 0, 0, 0, 0 ] }
+{
+    let mut out = Vec::new();
+    out.push(117); out.push(114); out.push(110); out.push(58); out.push(105);
+    out.push(115); out.push(111); out.push(58); out.push(115); out.push(116);
+    out.push(100); out.push(58); out.push(105); out.push(115); out.push(111);
+    out.push(58); out.push(116); out.push(115); out.push(58); out.push(50);
+    out.push(49); out.push(52); out.push(57); out.push(54); out.push(58);
+    out.push(45); out.push(49); out.push(0);
+    out.push(0); out.push(0); out.push(0); out.push(0);
+    out
+}
+
+/// Primary-image ISO APP2 segment (namespace + 4 zero bytes).
+#[total]
+fn iso_primary_seg() -> Vec<u8>
+    ensures { result ≡ isoPrimaryApp2 }
+{
+    let p = iso_primary_payload();
+    seg_bytes(0xE2, &p)
+}
+
+/// Secondary ISO APP2 payload: 28-byte namespace followed by the fraction stream.
+#[total]
+fn iso_secondary_payload(body: &[u8]) -> Vec<u8>
+    ensures { result ≡ kIsoNamespace ++ body.now }
+{
+    let mut out = Vec::new();
+    out.push(117); out.push(114); out.push(110); out.push(58); out.push(105);
+    out.push(115); out.push(111); out.push(58); out.push(115); out.push(116);
+    out.push(100); out.push(58); out.push(105); out.push(115); out.push(111);
+    out.push(58); out.push(116); out.push(115); out.push(58); out.push(50);
+    out.push(49); out.push(52); out.push(57); out.push(54); out.push(58);
+    out.push(45); out.push(49); out.push(0);
+    out.extend_from_bytes(body);
+    out
+}
+
+/// Secondary-image ISO APP2 segment (namespace + full fraction stream).
+#[total]
+fn iso_gainmap_seg(body: &[u8]) -> Vec<u8>
+    ensures { result ≡ isoGainmapApp2 body.now }
+{
+    let p = iso_secondary_payload(body);
+    seg_bytes(0xE2, &p)
+}
+
+/// ISO gain-map segment when `write_iso`, else no bytes.
+#[total]
+fn maybe_iso_gainmap_seg(write_iso: bool, body: &[u8]) -> Vec<u8>
+    ensures { result ≡ cond write_iso (isoGainmapApp2 body.now) [] }
+    ensures { length result ≡ cond write_iso (length (isoGainmapApp2 body.now)) 0 }
+{
+    if write_iso {
+        iso_gainmap_seg(body)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Primary image bytes before the MPF segment: SOI, APP0 copy, optional
+/// EXIF/XMP/ICC/ISO-primary segments, and the kept base marker segments.
+#[total]
+fn primary_prefix(
+    base: &[u8], kept: &[u8], exif: &[u8], icc: &[u8], xmp_primary: &[u8],
+    write_xmp: bool, write_iso: bool,
+) -> Vec<u8>
+    ensures {
+        result ≡ gainMapPre base.now exif.now icc.now xmp_primary.now
+            write_xmp write_iso kept.now
+    }
+{
+    let mut out = Vec::new();
+    out.push(0xFF);
+    out.push(0xD8);
+    let a0 = app0_bytes(base);
+    out.extend_from_bytes(&a0);
+    if exif.len() > 0 {
+        let seg = exif_seg(exif);
+        out.extend_from_bytes(&seg);
+    }
+    if write_xmp {
+        let seg = xmp_seg(xmp_primary);
+        out.extend_from_bytes(&seg);
+    }
+    if icc.len() > 0 {
+        let seg = icc_seg(icc);
+        out.extend_from_bytes(&seg);
+    }
+    if write_iso {
+        let seg = iso_primary_seg();
+        out.extend_from_bytes(&seg);
+    }
+    out.extend_from_bytes(kept);
+    out
+}
+
+/// Bytes of `base` from `pos` to the end (`drop pos base.now`), [] when `pos`
+/// is past the end.
+#[total]
+fn tail_bytes(base: &[u8], pos: usize) -> Vec<u8>
+    ensures { result ≡ drop pos base.now }
+{
+    let mut out = Vec::new();
+    if pos < base.len() {
+        out.extend_from_bytes(&base[pos..]);
+    }
+    out
+}
+
+/// Assemble the primary+secondary JPEGR container, given the base JPEG's
+/// reorder scan result (`kept` segment bytes and the SOS offset `sos`).
+#[total]
+pub fn append_gain_map_core(
+    base: &[u8], kept: &[u8], sos: usize,
+    gm: &[u8], exif: &[u8], icc: &[u8],
+    xmp_primary: &[u8], xmp_secondary: &[u8], iso_secondary: &[u8],
+    write_xmp: bool, write_iso: bool,
+) -> Vec<u8>
+    requires { 2 ≤ length gm.now }
+    ensures { result ≡ appendGainMapCore base.now gm.now exif.now icc.now xmp_primary.now xmp_secondary.now iso_secondary.now write_xmp write_iso kept.now sos }
+{
+    let mut out = primary_prefix(base, kept, exif, icc, xmp_primary, write_xmp, write_iso);
+    let pos = out.len();
+    let xseg = maybe_xmp_seg(write_xmp, xmp_secondary);
+    let iseg = maybe_iso_gainmap_seg(write_iso, iso_secondary);
+    let tail = tail_bytes(base, sos);
+    let mask: usize = 0xFFFF_FFFF;
+    let tail_len = tail.len();
+    let pos32 = (pos & mask) as u32;
+    let tail32 = (tail_len & mask) as u32;
+    let prim: u32 = pos32.wrapping_add(2).wrapping_add(88).wrapping_add(tail32);
+    let sec: u32 = ((gm.len() & mask) as u32)
+        .wrapping_add((xseg.len() & mask) as u32)
+        .wrapping_add((iseg.len() & mask) as u32);
+    let off: u32 = tail32.wrapping_add(82);
+    let mpf = mpf_block_be(prim, sec, off);
+    let mpf_seg = seg_bytes(0xE2, &mpf);
+    out.extend_from_bytes(&mpf_seg);
+    out.extend_from_bytes(&tail);
+    out.push(0xFF);
+    out.push(0xD8);
+    out.extend_from_bytes(&xseg);
+    out.extend_from_bytes(&iseg);
+    out.extend_from_bytes(&gm[2..]);
+    out
+}
+
+/// `JpegR::appendGainMap` container assembler (jpegr.cpp:1219-1538).
+#[total]
+pub fn append_gain_map(
+    base: &[u8], gm: &[u8], exif: &[u8], icc: &[u8],
+    xmp_primary: &[u8], xmp_secondary: &[u8], iso_secondary: &[u8],
+    write_xmp: bool, write_iso: bool,
+) -> Option<Vec<u8>>
+    ensures { result ≡ appendGainMap base.now gm.now exif.now icc.now xmp_primary.now xmp_secondary.now iso_secondary.now write_xmp write_iso }
+{
+    if gm.len() < 2 {
+        return None;
+    }
+    let Some((kept, sos)) = base_segments(base) else {
+        return None;
+    };
+    let out = append_gain_map_core(
+        base, &kept, sos, gm, exif, icc, xmp_primary, xmp_secondary, iso_secondary,
+        write_xmp, write_iso,
+    );
+    Some(out)
+}
+
+// ---- XMP (GContainer / hdrgm) attribute scanner (jpegrutils.cpp:659-890).
+
+/// XML whitespace byte: space, tab, line feed, carriage return.
+#[total]
+fn is_ws(b: u8) -> bool
+    ensures { result ≡ ws? b }
+{
+    b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+}
+
+/// XML name character for the attribute-name boundary check.
+#[total]
+fn is_name_char(b: u8) -> bool
+    ensures { result ≡ isNameChar b }
+{
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 58 || b == 95 || b == 45 || b == 46
+}
+
+/// The byte preceding `pos` is not a name character (or `pos` is 0).
+#[total]
+fn name_boundary(buf: &[u8], pos: usize) -> bool
+    ensures { result ≡ nameBoundary buf.now pos }
+{
+    if pos == 0 {
+        return true;
+    }
+    if pos > buf.len() {
+        return false;
+    }
+    !is_name_char(byte_at(buf, pos - 1))
+}
+
+/// Skip XML whitespace from `pos`, with `fuel` steps.
+#[total]
+fn skip_ws(fuel: usize, buf: &[u8], pos: usize) -> usize
+    ensures { result ≡ skipWs fuel buf.now pos }
+{
+    if fuel == 0 {
+        return pos;
+    }
+    if pos >= buf.len() {
+        return pos;
+    }
+    if is_ws(byte_at(buf, pos)) {
+        return skip_ws(fuel - 1, buf, pos + 1);
+    }
+    pos
+}
+
+/// First occurrence of byte `q` at or after `pos`, or `None`.
+#[total]
+fn find_quote(fuel: usize, buf: &[u8], pos: usize, q: u8) -> Option<usize>
+    ensures { result ≡ findQuote fuel buf.now pos q }
+    ensures {
+        elim result [
+          | Some c ↦ pos ≤ c × c < length buf.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if pos >= buf.len() {
+        return None;
+    }
+    if byte_at(buf, pos) == q {
+        return Some(pos);
+    }
+    find_quote(fuel - 1, buf, pos + 1, q)
+}
+
+/// Parse `ws* '=' ws* quote ... quote` after the attribute name, returning
+/// the (value offset, value length) range strictly between the quotes.
+#[total]
+fn attr_value_after(fuel: usize, buf: &[u8], after: usize) -> Option<(usize, usize)>
+    ensures { result ≡ attrValueAfter fuel buf.now after }
+    ensures {
+        elim result [
+          | Some r ↦ r.0 + r.1 ≤ length buf.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    let e = skip_ws(fuel, buf, after);
+    if e >= buf.len() {
+        return None;
+    }
+    if byte_at(buf, e) != 0x3D {
+        return None;
+    }
+    let v = skip_ws(fuel, buf, e + 1);
+    if v >= buf.len() {
+        return None;
+    }
+    let q = byte_at(buf, v);
+    if !(q == 0x22 || q == 0x27) {
+        return None;
+    }
+    let Some(c) = find_quote(fuel, buf, v + 1, q) else {
+        return None;
+    };
+    Some((v + 1, c - (v + 1)))
+}
+
+/// Scan for `name` from `pos`, trying at most `fuel` positions.
+#[total]
+fn scan_attr_from(fuel: usize, buf: &[u8], pos: usize, name: &[u8]) -> Option<(usize, usize)>
+    ensures { result ≡ scanAttrFrom fuel buf.now pos name.now }
+    ensures {
+        elim result [
+          | Some r ↦ r.0 + r.1 ≤ length buf.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if pos >= buf.len() {
+        return None;
+    }
+    if name_boundary(buf, pos) && prefix_at(buf, pos, name) {
+        match attr_value_after(fuel, buf, pos + name.len()) {
+            Some(r) => return Some(r),
+            None => return scan_attr_from(fuel - 1, buf, pos + 1, name),
+        }
+    }
+    scan_attr_from(fuel - 1, buf, pos + 1, name)
+}
+
+/// First `name = "value"` (or single-quoted) attribute in `buf`, returning
+/// the value's (offset, length) or `None`.  Total and bounds-safe.
+#[total]
+pub fn find_attr_value(buf: &[u8], name: &[u8]) -> Option<(usize, usize)>
+    ensures { result ≡ findAttrValueRange buf.now name.now }
+    ensures {
+        elim result [
+          | Some r ↦ r.0 + r.1 ≤ length buf.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    scan_attr_from(buf.len(), buf, 0, name)
+}
+
+/// Parse a numeric hdrgm attribute as binary32: `None` when absent, not
+/// valid UTF-8, or not a float; the exact decimal reading is core FloatText's
+/// `float_of binary32` (the `f32::from_str` ParsesFloat contract).
+#[total]
+pub fn parse_attr_f32(buf: &[u8], name: &[u8]) -> Option<f32>
+    ensures { result ≡ attrFloat buf.now name.now }
+{
+    let Some((off, len)) = find_attr_value(buf, name) else {
+        return None;
+    };
+    let value = &buf[off..off + len];
+    match str::from_utf8(value) {
+        Err(_) => None,
+        Ok(text) => match text.parse::<f32>() {
+            Ok(f) => Some(f),
+            Err(_) => None,
+        },
+    }
+}
+
+/// Compare `pat` from index `p` against `buf[off + p ..]` with `fuel` steps.
+#[total]
+fn bytes_match_at(fuel: usize, buf: &[u8], off: usize, pat: &[u8], p: usize) -> bool
+    requires { off + length pat.now ≤ length buf.now }
+    requires { p ≤ length pat.now }
+    ensures { result ≡ bytesMatchAt fuel buf.now off pat.now p }
+{
+    if fuel == 0 {
+        return true;
+    }
+    if p >= pat.len() {
+        return true;
+    }
+    if byte_at(buf, off + p) == byte_at(pat, p) {
+        return bytes_match_at(fuel - 1, buf, off, pat, p + 1);
+    }
+    false
+}
+
+/// Bytes `buf[off .. off + len)` equal `pat` in length and every byte.
+#[total]
+fn bytes_at_is(buf: &[u8], off: usize, len: usize, pat: &[u8]) -> bool
+    requires { off + len ≤ length buf.now }
+    ensures { result ≡ bytesAtIs buf.now off len pat.now }
+{
+    if len == pat.len() {
+        bytes_match_at(pat.len(), buf, off, pat, 0)
+    } else {
+        false
+    }
+}
+
+/// Parse a boolean attribute: exactly "True" or "False", else `None`.
+#[total]
+pub fn parse_attr_bool(buf: &[u8], name: &[u8]) -> Option<bool>
+    ensures { result ≡ attrBool buf.now name.now }
+{
+    let Some((off, len)) = find_attr_value(buf, name) else {
+        return None;
+    };
+    if bytes_at_is(buf, off, len, b"True") {
+        Some(true)
+    } else if bytes_at_is(buf, off, len, b"False") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Raw parsed hdrgm attributes: numeric values as binary32, boolean as bool;
+/// `None` means the attribute was absent or unparseable.
+#[derive(Clone, Copy)]
+pub struct RawXmpAttrs {
+    pub ver: Option<f32>,
+    pub min: Option<f32>,
+    pub max: Option<f32>,
+    pub gamma: Option<f32>,
+    pub off_sdr: Option<f32>,
+    pub off_hdr: Option<f32>,
+    pub capmin: Option<f32>,
+    pub capmax: Option<f32>,
+    pub base_hdr: Option<bool>,
+}
+
+/// Extract the nine hdrgm attributes from an XMP packet buffer.
+#[total]
+pub fn extract_attrs(buf: &[u8]) -> RawXmpAttrs
+    ensures { result ≡ extractRawAttrs buf.now }
+{
+    RawXmpAttrs {
+        ver: parse_attr_f32(buf, b"hdrgm:Version"),
+        min: parse_attr_f32(buf, b"hdrgm:GainMapMin"),
+        max: parse_attr_f32(buf, b"hdrgm:GainMapMax"),
+        gamma: parse_attr_f32(buf, b"hdrgm:Gamma"),
+        off_sdr: parse_attr_f32(buf, b"hdrgm:OffsetSDR"),
+        off_hdr: parse_attr_f32(buf, b"hdrgm:OffsetHDR"),
+        capmin: parse_attr_f32(buf, b"hdrgm:HDRCapacityMin"),
+        capmax: parse_attr_f32(buf, b"hdrgm:HDRCapacityMax"),
+        base_hdr: parse_attr_bool(buf, b"hdrgm:BaseRenditionIsHDR"),
+    }
+}
+
+// ---- Apple EXIF headroom fallback (jpegrutils.cpp:527-657).
+
+/// Stored rational tags 33/48 of the Apple maker notes; `has33`/`has48` record
+/// which tags actually appeared with a nonzero denominator (the C++ single
+/// `hasMaker33Or48` flag is `has33 || has48`).  Defaults are 0/1.
+#[derive(Clone, Copy)]
+pub struct AppleMakers {
+    pub n33: i32,
+    pub d33: u32,
+    pub n48: i32,
+    pub d48: u32,
+    pub has33: bool,
+    pub has48: bool,
+}
+
+/// One IFD field-loop result: the next IFD offset and the updated traversal
+/// state (endianness, maker-notes mode, stored tags).
+#[derive(Clone, Copy)]
+pub struct ExifNext {
+    pub next_off: u32,
+    pub be: bool,
+    pub in_mk: bool,
+    pub has33: bool,
+    pub n33: i32,
+    pub d33: u32,
+    pub has48: bool,
+    pub n48: i32,
+    pub d48: u32,
+}
+
+/// Endian-aware u16 at byte offset p.
+#[total]
+fn rd16_exif(bytes: &[u8], p: usize, be: bool) -> u16
+    requires { p + 2 ≤ length bytes.now }
+    ensures { result ≡ rd16End be bytes.now p }
+{
+    if be { rd16_be(bytes, p) } else { rd16_le(bytes, p) }
+}
+
+/// Endian-aware u32 at byte offset p.
+#[total]
+fn rd32_exif(bytes: &[u8], p: usize, be: bool) -> u32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rd32End be bytes.now p }
+{
+    if be { rd32_be(bytes, p) } else { rd32_le(bytes, p) }
+}
+
+/// Little-endian i32 at byte offset p (two's complement).
+#[total]
+fn rdS32_le(bytes: &[u8], p: usize) -> i32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rdS32Le bytes.now p }
+{
+    i32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
+}
+
+/// Endian-aware i32 at byte offset p.
+#[total]
+fn rdS32_exif(bytes: &[u8], p: usize, be: bool) -> i32
+    requires { p + 4 ≤ length bytes.now }
+    ensures { result ≡ rdS32End be bytes.now p }
+{
+    if be { rdS32_be(bytes, p) } else { rdS32_le(bytes, p) }
+}
+
+/// `"Exif\0\0"` prefix at byte 0 (requires 6 bytes).
+#[total]
+fn exif_prefix_ok(bytes: &[u8]) -> bool
+    ensures { result ≡ exifPrefixOk bytes.now }
+{
+    if bytes.len() < 6 {
+        false
+    } else {
+        bytes_at_is(bytes, 0, 6, b"Exif\x00\x00")
+    }
+}
+
+/// `II*\0` or `MM\0*` at byte `i`.
+#[total]
+fn tiff_marker_at(bytes: &[u8], i: usize) -> bool
+    requires { i + 4 ≤ length bytes.now }
+    ensures { result ≡ tiffMarkerAt bytes.now i }
+{
+    bytes_at_is(bytes, i, 4, b"\x49\x49\x2a\x00")
+        || bytes_at_is(bytes, i, 4, b"\x4d\x4d\x00\x2a")
+}
+
+/// First TIFF marker position at or after `i`, with `fuel` scan steps.
+#[total]
+fn find_tiff_from(fuel: usize, bytes: &[u8], i: usize) -> Option<usize>
+    ensures { result ≡ findTiffFrom fuel bytes.now i }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if i > bytes.len() || bytes.len() - i < 4 {
+        return None;
+    }
+    if tiff_marker_at(bytes, i) {
+        return Some(i);
+    }
+    find_tiff_from(fuel - 1, bytes, i + 1)
+}
+
+/// TIFF header offset: after `"Exif\0\0"`, or the first `II*\0`/`MM\0*` marker.
+#[total]
+fn locate_tiff(bytes: &[u8]) -> Option<usize>
+    ensures { result ≡ locateTiff bytes.now }
+{
+    if exif_prefix_ok(bytes) {
+        Some(6)
+    } else {
+        find_tiff_from(bytes.len(), bytes, 0)
+    }
+}
+
+/// Finished walk state: `Some` iff at least one of tags 33/48 was stored.
+#[total]
+fn exif_finish(
+    has33: bool, n33: i32, d33: u32, has48: bool, n48: i32, d48: u32,
+) -> Option<AppleMakers>
+    ensures { result ≡ exifFinish has33 n33 d33 has48 n48 d48 }
+{
+    if has33 || has48 {
+        Some(AppleMakers { n33, d33, n48, d48, has33, has48 })
+    } else {
+        None
+    }
+}
+
+/// Apple maker-notes tag 0x927c predicate (jpegrutils.cpp:594-606).
+#[total]
+fn apple_hdr_ok(bytes: &[u8], h: usize, tag_data: u32) -> bool
+    ensures { result ≡ appleHdrOk bytes.now h tag_data }
+{
+    tag_data <= 4294967281
+        && h <= bytes.len()
+        && tag_data as usize <= bytes.len() - h
+        && (tag_data as usize) + 14 <= bytes.len() - h
+        && bytes_at_is(bytes, h + tag_data as usize, 14, b"Apple iOS\x00\x00\x01MM")
+}
+
+/// `inAppleMakerNotes && (tag 33 || tag 48) && dataFormat == 10`.
+#[total]
+fn apple_tag_cond(in_mk: bool, tag: u16, fmt: u16) -> bool
+    ensures { result ≡ appleTagCond in_mk tag fmt }
+{
+    in_mk && (tag == 33 || tag == 48) && fmt == 10
+}
+
+/// Bounds for the 8-byte SRATIONAL at `(ifd - 14) + tag_data`.
+#[total]
+fn apple_tag_bounds(bytes: &[u8], ifd: usize, tag_data: u32) -> bool
+    ensures { result ≡ appleTagBounds bytes.now ifd tag_data }
+    ensures bounds {
+        result ≡ true →
+            14 ≤ ifd
+          × (ifd - 14 ≤ length bytes.now)
+          × (tag_data ≤ length bytes.now - (ifd - 14))
+          × (ifd - 14 + tag_data ≤ length bytes.now)
+          × (8 ≤ length bytes.now - (ifd - 14 + tag_data))
+    }
+{
+    if ifd < 14 {
+        return false;
+    }
+    let base = ifd - 14;
+    if base > bytes.len() {
+        return false;
+    }
+    if tag_data as usize > bytes.len() - base {
+        return false;
+    }
+    let tmp = base + tag_data as usize;
+    if tmp > bytes.len() {
+        return false;
+    }
+    bytes.len() - tmp >= 8
+}
+
+/// Scan `n` fields of one IFD from byte `pos` (jpegrutils.cpp:580-633).
+#[total]
+fn walk_fields(
+    bytes: &[u8],
+    h: usize,
+    be: bool,
+    in_mk: bool,
+    has33: bool,
+    n33: i32,
+    d33: u32,
+    has48: bool,
+    n48: i32,
+    d48: u32,
+    ifd: usize,
+    pos: usize,
+    n: usize,
+) -> Option<ExifNext>
+    ensures {
+        result ≡ walkFields bytes.now h be in_mk has33 n33 d33 has48 n48 d48 ifd pos n
+    }
+{
+    if n == 0 {
+        if pos > bytes.len() || bytes.len() - pos < 4 {
+            return None;
+        }
+        let next = rd32_exif(bytes, pos, be);
+        return Some(ExifNext {
+            next_off: next, be, in_mk, has33, n33, d33, has48, n48, d48,
+        });
+    }
+    if pos > bytes.len() || bytes.len() - pos < 12 {
+        return None;
+    }
+    let tag = rd16_exif(bytes, pos, be);
+    let fmt = rd16_exif(bytes, pos + 2, be);
+    let tag_data = rd32_exif(bytes, pos + 8, be);
+    if tag == 0x8769 {
+        return Some(ExifNext {
+            next_off: tag_data, be, in_mk, has33, n33, d33, has48, n48, d48,
+        });
+    }
+    if tag == 0x927c {
+        if apple_hdr_ok(bytes, h, tag_data) {
+            return Some(ExifNext {
+                next_off: tag_data + 14,
+                be: true,
+                in_mk: true,
+                has33, n33, d33, has48, n48, d48,
+            });
+        }
+        return walk_fields(
+            bytes, h, be, in_mk, has33, n33, d33, has48, n48, d48,
+            ifd, pos + 12, n - 1,
+        );
+    }
+    if apple_tag_cond(in_mk, tag, fmt) {
+        if apple_tag_bounds(bytes, ifd, tag_data) {
+            let base = ifd - 14;
+            let tmp = base + tag_data as usize;
+            let num = rdS32_exif(bytes, tmp, be);
+            let den = rd32_exif(bytes, tmp + 4, be);
+            if den != 0 {
+                if tag == 33 {
+                    return walk_fields(
+                        bytes, h, be, in_mk, true, num, den, has48, n48, d48,
+                        ifd, pos + 12, n - 1,
+                    );
+                }
+                return walk_fields(
+                    bytes, h, be, in_mk, has33, n33, d33, true, num, den,
+                    ifd, pos + 12, n - 1,
+                );
+            }
+            return walk_fields(
+                bytes, h, be, in_mk, has33, n33, d33, has48, n48, d48,
+                ifd, pos + 12, n - 1,
+            );
+        }
+        return None;
+    }
+    walk_fields(
+        bytes, h, be, in_mk, has33, n33, d33, has48, n48, d48,
+        ifd, pos + 12, n - 1,
+    )
+}
+
+/// Walk up to `rem` IFDs starting at relative offset `off` (max 3).
+#[total]
+fn walk_ifds(
+    bytes: &[u8],
+    h: usize,
+    be: bool,
+    in_mk: bool,
+    has33: bool,
+    n33: i32,
+    d33: u32,
+    has48: bool,
+    n48: i32,
+    d48: u32,
+    off: usize,
+    rem: usize,
+) -> Option<AppleMakers>
+    ensures {
+        result ≡ walkIfds bytes.now h be in_mk has33 n33 d33 has48 n48 d48 off rem
+    }
+{
+    if off == 0 || rem == 0 {
+        return exif_finish(has33, n33, d33, has48, n48, d48);
+    }
+    if h > bytes.len() || off > bytes.len() - h {
+        return None;
+    }
+    let ifd = h + off;
+    if ifd > bytes.len() || bytes.len() - ifd < 2 {
+        return None;
+    }
+    let field_count = rd16_exif(bytes, ifd, be);
+    let Some(s) = walk_fields(
+        bytes, h, be, in_mk, has33, n33, d33, has48, n48, d48,
+        ifd, ifd + 2, field_count as usize,
+    ) else {
+        return None;
+    };
+    walk_ifds(
+        bytes, h, s.be, s.in_mk, s.has33, s.n33, s.d33, s.has48, s.n48, s.d48,
+        s.next_off as usize, rem - 1,
+    )
+}
+
+/// Parser part of `getExifAppleHeadroom`: the Apple maker-note rationals, or
+/// `None` whenever the C++ would return false.
+#[total]
+pub fn exif_apple_makers(exif: &[u8]) -> Option<AppleMakers>
+    ensures { result ≡ exifAppleMakers exif.now }
+{
+    let Some(h) = locate_tiff(exif) else {
+        return None;
+    };
+    if h > exif.len() || exif.len() - h < 8 {
+        return None;
+    }
+    let be0 = byte_at(exif, h) == 0x4D;
+    let off0 = rd32_exif(exif, h + 4, be0);
+    walk_ifds(
+        exif, h, be0, false, false, 0, 1, false, 0, 1, off0 as usize, 3,
+    )
+}
+
+/// Headroom formula (jpegrutils.cpp:640-656) in binary64 arithmetic:
+/// `stops` from the four affine branches, then `2.0.powf(stops)`.
+#[total]
+pub fn apple_headroom_f64(m: &AppleMakers) -> f64
+    requires d33_pos { 0 < m.now.d33 }
+    requires d48_pos { 0 < m.now.d48 }
+    ensures near { Near64 (applePowOutcomeOf m.now) result }
+    ensures model { forgetNanBits result ≡ applePowModelOf m.now }
+{
+    let m33: f64 = (m.n33 as f64) / (m.d33 as f64);
+    let m48: f64 = (m.n48 as f64) / (m.d48 as f64);
+    let stops: f64 = if m33 < 1.0 {
+        if m48 <= 0.01 {
+            -20.0 * m48 + 1.8
+        } else {
+            -0.101 * m48 + 1.601
+        }
+    } else if m48 <= 0.01 {
+        -70.0 * m48 + 3.0
+    } else {
+        -0.303 * m48 + 2.303
+    };
+    let two: f64 = 2.0;
+    two.powf(stops)
+}
+
+/// `getExifAppleHeadroom` result as an `Option<f64>`: `None` matches the C++
+/// `return false` (the C++ leaves `*altHeadroom = 0.0f`).  When `Some`, the
+/// value is `apple_headroom_f64` on the parsed makers; the final C++
+/// double-to-float assignment is left to the caller (Rattle's `as f32`
+/// requires an exact conversion, and headroom in general is not exact in
+/// binary32).  A parsed maker record always has nonzero denominators; the
+/// zero-denominator guard is unreachable from `exif_apple_makers`.
+#[total]
+pub fn get_exif_apple_headroom(exif: &[u8]) -> Option<f64>
+    ensures no_makers { result ≡ None → exifAppleMakers exif.now ≡ none }
+    ensures has_makers { exifAppleMakers exif.now ≡ none → result ≡ None }
+{
+    let Some(m) = exif_apple_makers(exif) else {
+        return None;
+    };
+    if m.d33 == 0 || m.d48 == 0 {
+        return Some(0.0);
+    }
+    Some(apple_headroom_f64(&m))
+}

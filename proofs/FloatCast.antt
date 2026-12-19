@@ -1,0 +1,241 @@
+from RattleGenerated.Prelude use ThisTarget
+mod FloatCast ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, ℤ, ◌≡◌, ◌⊎◌, true, false, cond, not
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleIntegers.Integer use pos, negsuc, magnitude, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIeee.Float use Float, Format, binary32, fin, inf, nan, neg, canonicalize
+from RattleIeee.Arithmetic use add, mul, div
+from RattleIeee.Convert use of_int, rounded
+from RattleFloats.Ieee use fits, of_bits
+from RattleFloats.Value use val, IsFinite as VIsFinite, fl, largest, step, HasVal
+from RattleFloats.Proofs.FloatOps use InRange, Gives, round_gives, add_val, mul_val, div_val, neg_val, val-zero
+from RattleFloats.Proofs.RoundRat use round_rat-//, round_rat-neg-//, round_rat-neg, same_val, round_rat-fits, val-round_rat, HasVal-round_rat, fl-nat
+from RattleFloats.Proofs.Rounding use fl_of_steps, fl_mono, fl_of_nonneg, fl-neg
+from RattleFloats.Proofs.Fractions use //_same, //_pos
+from RattleFloats.Rounds use round_rat
+from RattleSep.Proofs.Ieee.Fits use of_int-fits, add-fits, mul-fits, div-fits, round-fits
+from RattleSep.Proofs.Ieee.Class use IsFinite, NotNan, NotZero, is_zero, is_finite
+from RattleSep.Proofs.Ieee.Nan use is_nan-of_int, div_finite_nonzero
+from RattleSep.Proofs.Ieee.Numbers use eqb-suc-zero
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌
+from Rattle.core.specs.Numbers.Int use unsigned, signed, Fits
+from native.Nat use div-add-mod, div-add-mod', mod-lt, mul-pos, one-mul, mul-one, div-lt_iff_lt-mul, eq-zero-or-pos
+from RattleFloats.Support.Numbers use pow_pos, pow_mono, pow-add
+from Rattle.uhdr.specs.Meta use k65536f, u32Cast32
+from Rattle.uhdr.crate.needs use u32_to_f32-returns-goal, frac_div_f32-not_nan_div-result-goal, nat_div_f32-not_nan_div-result-goal, i32_to_f32-returns-goal
+from reals.Rational.Rat use nat, neg as qneg, ℚ, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌//◌, ◌<◌, ◌≤◌
+from reals.Rational.RatLaws use //_nonneg, //-mul, nat-mul, nat-add, nat_mono, mul_comm, ℚ_algebra
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, subst, subst₂, ◌∙◌, ◌≡◌
+
+-- The constant in `u32Cast32` is 65536 = 1 * 2^16.
+val_k65536 : val k65536f ≡ nat (2 ^ 16)
+unfolding val
+val_k65536 = rw (one-mul (2 ^ 16)) refl
+
+-- n < 2^32 is inside the range that binary32 rounds without overflowing.
+in_range32 : (n : ℕ) → N.◌<◌ n (2 ^ 32) → InRange binary32 (nat n)
+in_range32 n small =
+    let nonneg : 𝟘 ≤ nat n = //_nonneg n 1 in
+    let big_nonneg : 𝟘 ≤ largest binary32 = //_nonneg (N.◌-◌ (2 ^ 128) (2 ^ 104)) 1 in
+    let high : nat n ≤ largest binary32 = nat_mono n (N.◌-◌ (2 ^ 128) (2 ^ 104)) (omega only small) in
+    let low : qneg (largest binary32) ≤ nat n =
+        lin (big_nonneg & nonneg) (reify atom) unfold follows in tt in
+    (low, high)
+
+-- 0 < n gives fl binary32 n > 0.
+fl_nat_pos : (n : ℕ) → N.◌<◌ 0 n → 𝟘 < fl binary32 (nat n)
+fl_nat_pos n positive =
+    let one : fl binary32 (nat 1) ≡ 𝟙 = fl-nat binary32 1 omega in
+    let mono : fl binary32 (nat 1) ≤ fl binary32 (nat n) = fl_mono binary32 (nat 1) (nat n) (nat_mono 1 n positive) in
+    let bound : 𝟙 ≤ fl binary32 (nat n) = subst (λ z. z ≤ fl binary32 (nat n)) one mono in
+    let small : 𝟘 < 𝟙 = //_pos 1 1 omega omega in
+    lin (small & bound) (reify atom) unfold follows in tt
+
+-- An integer below 2^24 is held exactly by binary32.
+of_int_exact_small : (n : ℕ) → N.◌<◌ n (2 ^ 24) → HasVal (of_int binary32 (pos n)) (nat n)
+of_int_exact_small n small =
+    let range : InRange binary32 (nat n) = in_range32 n (omega only small) in
+    let (finite, value) = round_gives binary32 false n 1 omega (inl range) in
+    (finite, value ∙ fl-nat binary32 n (omega only small))
+
+-- Multiplying an exact 16-bit integer by 2^16 is exact.
+fl_nat_shift : (hi : ℕ) → N.◌<◌ hi (2 ^ 16) → fl binary32 (nat (N.◌*◌ hi (2 ^ 16))) ≡ nat (N.◌*◌ hi (2 ^ 16))
+fl_nat_shift hi small =
+    let few : N.◌<◌ hi (2 ^ 24) = omega only small in
+    let cross : N.◌*◌ (2 ^ 165) 1 ≡ N.◌*◌ (2 ^ 16) (2 ^ 149) =
+        omega only (pow-add 2 16 149) in
+    let st : step binary32 165 ≡ nat (2 ^ 16) =
+        //_same (2 ^ 165) (2 ^ 149) (2 ^ 16) 1 omega omega cross in
+    let e : nat hi * step binary32 165 ≡ nat (N.◌*◌ hi (2 ^ 16)) =
+        rw (st, ← nat-mul hi (2 ^ 16)) refl in
+    rw (← e) (fl_of_steps binary32 hi 165 few)
+
+-- Multiplying an exact 16-bit integer by 2^16 gives hi * 2^16 exactly.
+mul_shift : (hi : ℕ) → N.◌<◌ hi (2 ^ 16)
+    → HasVal (mul binary32 (of_int binary32 (pos hi)) k65536f) (nat (N.◌*◌ hi (2 ^ 16)))
+mul_shift hi small =
+    let A : HasVal (of_int binary32 (pos hi)) (nat hi) = of_int_exact_small hi (omega only small) in
+    let K : HasVal k65536f (nat (2 ^ 16)) = (tt, val_k65536) in
+    let q_eq : val (of_int binary32 (pos hi)) * val k65536f ≡ nat (N.◌*◌ hi (2 ^ 16)) =
+        rw (A.1, K.1, ← nat-mul hi (2 ^ 16)) refl in
+    let range : InRange binary32 (val (of_int binary32 (pos hi)) * val k65536f) =
+        subst (InRange binary32) (sym q_eq)
+          (in_range32 (N.◌*◌ hi (2 ^ 16)) (omega only small)) in
+    let (finite, value) = mul_val binary32 (of_int binary32 (pos hi)) k65536f A.0 K.0 range in
+    (finite, value ∙ ap (fl binary32) q_eq ∙ fl_nat_shift hi small)
+
+-- The hi/lo split of a positive word, with 0 < x, is the nearest binary32.
+cast_hi_lo_pos : (x : ℕ) → N.◌<◌ x (2 ^ 32) → N.◌<◌ 0 x → u32Cast32 x ≡ of_int binary32 (pos x)
+cast_hi_lo_pos x small positive =
+    let hi = N.◌/◌ x (2 ^ 16) in
+    let lo = N.◌%◌ x (2 ^ 16) in
+    let hi_lt : N.◌<◌ hi (2 ^ 16) =
+        (div-lt_iff_lt-mul {k = 2 ^ 16} {x = x} {y = 2 ^ 16} (pow_pos 16)).1
+          (subst (λ z. N.◌<◌ x z) (pow-add 2 16 16) small) in
+    let lo_lt : N.◌<◌ lo (2 ^ 16) = mod-lt x (pow_pos 16) in
+    let Hm : HasVal (mul binary32 (of_int binary32 (pos hi)) k65536f) (nat (N.◌*◌ hi (2 ^ 16))) =
+        mul_shift hi hi_lt in
+    let Hb : HasVal (of_int binary32 (pos lo)) (nat lo) = of_int_exact_small lo (omega only lo_lt) in
+    let q_eq : val (mul binary32 (of_int binary32 (pos hi)) k65536f) + val (of_int binary32 (pos lo)) ≡ nat x =
+        rw (Hm.1, Hb.1, ← nat-add (N.◌*◌ hi (2 ^ 16)) lo, ap nat (div-add-mod' x (2 ^ 16))) refl in
+    let range : InRange binary32
+        (val (mul binary32 (of_int binary32 (pos hi)) k65536f) + val (of_int binary32 (pos lo))) =
+        subst (InRange binary32) (sym q_eq) (in_range32 x small) in
+    let (sum_fin, sum_raw) = add_val binary32
+        (mul binary32 (of_int binary32 (pos hi)) k65536f) (of_int binary32 (pos lo)) Hm.0 Hb.0 range in
+    let sum_val : val (add binary32
+        (mul binary32 (of_int binary32 (pos hi)) k65536f) (of_int binary32 (pos lo))) ≡
+        fl binary32 (nat x) =
+        sum_raw ∙ ap (fl binary32) q_eq in
+    let rr = round_rat binary32 (nat x) in
+    let Hr : HasVal rr (fl binary32 (nat x)) =
+        HasVal-round_rat binary32 (nat x) (//_nonneg x 1) (in_range32 x small).1 in
+    let positive_val : 𝟘 < val rr = rw (Hr.1) (fl_nat_pos x positive) in
+    let eq1 : rr ≡ add binary32
+        (mul binary32 (of_int binary32 (pos hi)) k65536f) (of_int binary32 (pos lo)) =
+        same_val binary32 rr _ (round_rat-fits binary32 (nat x))
+          (add-fits binary32 (mul binary32 (of_int binary32 (pos hi)) k65536f) (of_int binary32 (pos lo)))
+          positive_val (Hr.1 ∙ sym sum_val) in
+    sym eq1 ∙ round_rat-// binary32 x 1 omega
+
+cast_hi_lo_zero : u32Cast32 0 ≡ of_int binary32 (pos 0)
+cast_hi_lo_zero = refl
+
+cast_hi_lo : (x : ℕ) → N.◌<◌ x (2 ^ 32) → u32Cast32 x ≡ of_int binary32 (pos x)
+cast_hi_lo x small = elim (eq-zero-or-pos x) [
+  | inl is_zero ↦ rw (is_zero) cast_hi_lo_zero
+  | inr positive ↦ cast_hi_lo_pos x small positive
+]
+
+-- 1199570944 is the bits of 65536.0.
+bits65536 : of_bits binary32 1199570944 ≡ k65536f
+bits65536 = refl
+
+pub u32_to_f32-returns {𝓁} : u32_to_f32-returns-goal {𝓁}
+u32_to_f32-returns known =
+    rw (known.from.ensures.value, known.from-2.ensures.value, bits65536,
+        known.hi.is, known.lo.is) (cast_hi_lo known.args.x known.ranges.x)
+
+-- ---- Facts about non-NaN division for frac_div_f32.
+
+vseg_finite : (x : Float) → VIsFinite x → IsFinite x
+unfolding is_finite
+vseg_finite (fin _ _ _) _ = tt
+vseg_finite (inf _) never = absurd never
+vseg_finite (nan _ _ _) never = absurd never
+
+not_nan_of_int : (z : ℤ) → NotNan (of_int binary32 z)
+not_nan_of_int z = rw (is_nan-of_int binary32 z) tt
+
+mod _ where
+  unfolding is_zero
+  pub not_zero_of_pos : (x : Float) → VIsFinite x → 𝟘 < val x → NotZero x
+  not_zero_of_pos (fin s zero e) finite positive =
+      absurd (lin (positive & val-zero s e) (reify atom) unfold follows in tt)
+  not_zero_of_pos (fin s (suc k) e) finite positive = rw (eqb-suc-zero k) tt
+  not_zero_of_pos (inf _) never _ = absurd never
+  not_zero_of_pos (nan _ _ _) never _ = absurd never
+
+of_int_finite_pos : (d : ℕ) → N.◌<◌ d (2 ^ 32)
+    → HasVal (of_int binary32 (pos d)) (fl binary32 (nat d))
+of_int_finite_pos d small =
+    round_gives binary32 false d 1 omega (inl (in_range32 d small))
+
+pub frac_div_f32-not_nan_div-result {𝓁} : frac_div_f32-not_nan_div-result-goal {𝓁}
+frac_div_f32-not_nan_div-result known =
+    let x_eq : known.i32_to_f32.result ≡ of_int binary32 known.args.n =
+        known.i32_to_f32.ensures.value in
+    let y_eq : known.u32_to_f32.result ≡ of_int binary32 (pos known.args.d) =
+        known.u32_to_f32.ensures.value in
+    let nn_x : NotNan known.i32_to_f32.result =
+        rw (x_eq, is_nan-of_int binary32 known.args.n) tt in
+    let Hd = of_int_finite_pos known.args.d known.ranges.d in
+    let fin_y : IsFinite known.u32_to_f32.result =
+        subst IsFinite (sym y_eq) (vseg_finite _ Hd.0) in
+    let val_pos : 𝟘 < val (of_int binary32 (pos known.args.d)) =
+        rw (Hd.1) (fl_nat_pos known.args.d known.requires) in
+    let nz_y : NotZero known.u32_to_f32.result =
+        subst NotZero (sym y_eq) (not_zero_of_pos _ Hd.0 val_pos) in
+    div_finite_nonzero binary32 known.i32_to_f32.result known.u32_to_f32.result nn_x fin_y nz_y
+
+pub nat_div_f32-not_nan_div-result {𝓁} : nat_div_f32-not_nan_div-result-goal {𝓁}
+nat_div_f32-not_nan_div-result known =
+    let x_eq : known.u32_to_f32.result ≡ of_int binary32 (pos known.args.n) =
+        known.u32_to_f32.ensures.value in
+    let y_eq : known.u32_to_f32-2.result ≡ of_int binary32 (pos known.args.d) =
+        known.u32_to_f32-2.ensures.value in
+    let nn_x : NotNan known.u32_to_f32.result =
+        rw (x_eq, is_nan-of_int binary32 (pos known.args.n)) tt in
+    let Hd = of_int_finite_pos known.args.d known.ranges.d in
+    let fin_y : IsFinite known.u32_to_f32-2.result =
+        subst IsFinite (sym y_eq) (vseg_finite _ Hd.0) in
+    let val_pos : 𝟘 < val (of_int binary32 (pos known.args.d)) =
+        rw (Hd.1) (fl_nat_pos known.args.d known.requires) in
+    let nz_y : NotZero known.u32_to_f32-2.result =
+        subst NotZero (sym y_eq) (not_zero_of_pos _ Hd.0 val_pos) in
+    div_finite_nonzero binary32 known.u32_to_f32.result known.u32_to_f32-2.result nn_x fin_y nz_y
+
+-- ---- Signed casts: the nearest binary32 to a negative integer is the negation of its magnitude's.
+
+of_int_negsuc : (n : ℕ) → neg (of_int binary32 (pos (suc n))) ≡ of_int binary32 (negsuc n)
+of_int_negsuc n =
+    let A : round_rat binary32 (nat (suc n)) ≡ of_int binary32 (pos (suc n)) =
+        round_rat-// binary32 (suc n) 1 omega in
+    let B : round_rat binary32 (qneg (nat (suc n))) ≡ of_int binary32 (negsuc n) =
+        round_rat-neg-// binary32 (suc n) 1 omega omega in
+    let nonzero : ¬ (nat (suc n) ≡ 𝟘) =
+        λ z. lin (//_pos (suc n) 1 omega omega & z) (reify atom) unfold follows in tt in
+    let C : round_rat binary32 (qneg (nat (suc n))) ≡ neg (round_rat binary32 (nat (suc n))) =
+        round_rat-neg binary32 (nat (suc n)) nonzero in
+    ap neg (sym A) ∙ sym C ∙ B
+
+of_int_nat_mag : (z : ℤ) → pos 0 ≤ℤ z → of_int binary32 (pos (magnitude z)) ≡ of_int binary32 z
+of_int_nat_mag (pos n) order = refl
+of_int_nat_mag (negsuc n) order = absurd let it = order.by_parts in omega
+
+of_int_negsuc_mag : (z : ℤ) → z <ℤ pos 0 → neg (of_int binary32 (pos (magnitude z))) ≡ of_int binary32 z
+of_int_negsuc_mag (negsuc n) order = of_int_negsuc n
+of_int_negsuc_mag (pos n) order = absurd let it = order.by_parts in omega
+
+pub i32_to_f32-returns {𝓁} : i32_to_f32-returns-goal {𝓁}
+i32_to_f32-returns known = elim known.if-x-lt0.branch [
+  | inl way ↦
+      let mag_eq : known.unsigned_abs-m.result ≡ magnitude known.args.x =
+          known.unsigned_abs-m.ensures.value in
+      let value_eq : known.if-x-lt0.value ≡ neg way.u32_to_f32.result = way.value-is in
+      let u_eq : way.u32_to_f32.result ≡ of_int binary32 (pos known.unsigned_abs-m.result) =
+          way.u32_to_f32.ensures.value in
+      value_eq ∙ ap neg (u_eq ∙ ap (λ k. of_int binary32 (pos k)) mag_eq)
+        ∙ of_int_negsuc_mag known.args.x way.if-x-lt0.is
+  | inr way ↦
+      let mag_eq : known.unsigned_abs-m.result ≡ magnitude known.args.x =
+          known.unsigned_abs-m.ensures.value in
+      let value_eq : known.if-x-lt0.value ≡ way.u32_to_f32-else-x-lt0.result = way.value-is in
+      let u_eq : way.u32_to_f32-else-x-lt0.result ≡ of_int binary32 (pos known.unsigned_abs-m.result) =
+          way.u32_to_f32-else-x-lt0.ensures.value in
+      value_eq ∙ u_eq ∙ ap (λ k. of_int binary32 (pos k)) mag_eq
+        ∙ of_int_nat_mag known.args.x way.if-x-lt0.is
+]
