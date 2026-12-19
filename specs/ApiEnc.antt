@@ -1,0 +1,52 @@
+-- Encoder encode preflight aggregation and encode-plan decision.
+-- Aggregates the validation checks that gate `uhdr_encode` in source order:
+--   1. raw input payload/format validation (setter time, 1166-1382) → 3
+--   2. gain-map metadata descriptor validation (setter time, 533-605) → its
+--      error code (0 or 3), consulted only when metadata is present
+--   3. effect gating at encode start (1557-1600) → 5
+--   4. codec dispatch / scenario resolution (1608-1790) → 0 / 5 / 6
+-- Steps 1-2 are stored-state gates; steps 3-4 are the exact checks performed
+-- by `uhdr_encode` after sailing.  `encDispatch` covers input presence
+-- (kApiNone → INVALID_OPERATION) and HEIF/AVIF API-2/3/4 unsupported.
+
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from native.Bool use eqb
+from Rattle.uhdr.types use GainMapMetaReal
+from Rattle.uhdr.specs.Api use
+    EncState, apiModeOfState, encEffectGate, encDispatch,
+    kErrOk, kErrInvalidParam, kErrInvalidOperation, kErrUnsupported,
+    kApiNone
+from Rattle.uhdr.specs.ApiValid use metaDescriptorCode
+
+-- Metadata gate: descriptor check applies iff metadata is stored.
+abbrev pub encMetaCode : EncState → ℕ → ℕ
+encMetaCode s metaCode = cond s.hasMetadata metaCode kErrOk
+
+-- Sequential early-return preflight code.  Raw-format/size mismatch (3) wins
+-- over metadata (3), metadata wins over effect gating (5), effect gating wins
+-- over codec dispatch (6/5), matching source check order.
+abbrev pub encPreflightCode : (s : EncState) → (rawOk : Bool) → (metaCode : ℕ) → ℕ
+encPreflightCode s rawOk metaCode =
+  cond (not rawOk) kErrInvalidParam
+    (cond (s.hasMetadata && not (eqb metaCode kErrOk)) metaCode
+      (let mode = apiModeOfState s in
+       let gate = encEffectGate mode s.effects in
+       cond (not (eqb gate kErrOk)) gate
+         (encDispatch s.outputFmt mode)))
+
+-- Descriptor-taking variant: computes metadata code from the float descriptor
+-- only when metadata is present (`hasMetadata` false ignores the descriptor).
+abbrev pub encPreflightMeta : (s : EncState) → (rawOk : Bool) → GainMapMetaReal → ℕ
+encPreflightMeta s rawOk m =
+  encPreflightCode s rawOk (encMetaCode s (metaDescriptorCode m))
+
+-- Companion predicate: preflight succeeds (code OK).
+abbrev pub encCanEncode : (s : EncState) → (rawOk : Bool) → (metaCode : ℕ) → Bool
+encCanEncode s rawOk metaCode = eqb (encPreflightCode s rawOk metaCode) kErrOk
+
+-- Encode plan: successful preflight selects the scenario label (API-0..4);
+-- otherwise no plan (kApiNone).
+abbrev pub encPlanMode : (s : EncState) → (rawOk : Bool) → (metaCode : ℕ) → ℕ
+encPlanMode s rawOk metaCode =
+  cond (encCanEncode s rawOk metaCode) (apiModeOfState s) kApiNone
