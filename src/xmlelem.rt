@@ -1,0 +1,382 @@
+//! Minimal XML element scanner for Apple HDR gain map XMP parsing
+//! (`lib/src/jpegrutils.cpp:108-243,659-770`; notes/formats-metadata.md
+//! §4.4-4.5).
+//!
+//! The C++ `XMPXmlHandler` is a state machine over parsed XML tokens:
+//! - `StartElement` on the exact `rdf:Description` tag enters `Started`;
+//! - inside `Started`, a start-tag name containing `HDRGainMapVersion` or
+//!   `HDRGainMapHeadroom` (case-sensitive `string::find`, so namespace prefix
+//!   is allowed) is remembered as `lastElementName`;
+//! - `ElementContent` on that element (non-empty text token) sets
+//!   `versionFound = true; isApple = true` for the version element, or stores
+//!   the headroom string; self-closing/empty elements never fire
+//!   `ElementContent`;
+//! - the Apple branch forces version `kJpegrVersion` and reads headroom via
+//!   `stringstream >> float` then `exp2(val)`, falling back to EXIF Apple
+//!   headroom when the headroom string is absent/unparseable.
+//!
+//! Scope: flat packets (no comments, CDATA, entity references, `>` inside
+//! quoted attributes, or repeated matching elements; C++ keeps last value).
+//! `byte_at` reads are guarded and every scan is total with `fuel`.
+
+ghost { from Rattle.uhdr.specs.XmpElem use kCharLt, kCharGt, kCharSlash, kCharBang, kCharQuery, kDescName, tagNameEnd, tagPatAt, tagContains, tagEq, findByteFrom, scanElemFrom, scanStartGtFrom, scanCloseLtFrom, findDescRegion, findElemRangeInDesc, elemFloat };
+ghost { from Rattle.uhdr.specs.XmpParse use ws?, attrValueBytes };
+ghost { from std.Option use none };
+
+use std::str;
+use crate::misc::byte_at;
+
+/// XML whitespace byte: space, tab, line feed, carriage return.
+#[total]
+fn is_ws(b: u8) -> bool
+    ensures { result ≡ ws? b }
+{
+    b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+}
+
+/// End of a tag name in `bs[pos .. end)`: first XML whitespace, `>`, `/`, or
+/// the bound `end`.
+#[total]
+fn tag_name_end(fuel: usize, bs: &[u8], pos: usize, end: usize) -> usize
+    requires { end ≤ length bs.now }
+    ensures { result ≡ tagNameEnd fuel bs.now pos end }
+{
+    if fuel == 0 {
+        return pos;
+    }
+    if pos >= end {
+        return pos;
+    }
+    let b = byte_at(bs, pos);
+    if is_ws(b) || b == 0x3E || b == 0x2F {
+        return pos;
+    }
+    tag_name_end(fuel - 1, bs, pos + 1, end)
+}
+
+/// Whether `pat` occurs at `at` inside `bs[at .. end)` (pattern byte index
+/// `p`); out-of-range `at + p` fails.
+#[total]
+fn tag_pat_at(
+    fuel: usize,
+    bs: &[u8],
+    at: usize,
+    end: usize,
+    pat: &[u8],
+    p: usize,
+) -> bool
+    requires { at + length pat.now ≤ end }
+    requires { end ≤ length bs.now }
+    requires { p ≤ length pat.now }
+    ensures { result ≡ tagPatAt fuel bs.now at end pat.now p }
+{
+    if fuel == 0 {
+        return true;
+    }
+    if p >= pat.len() {
+        return true;
+    }
+    if at + p >= end {
+        return false;
+    }
+    if byte_at(bs, at + p) == byte_at(pat, p) {
+        return tag_pat_at(fuel - 1, bs, at, end, pat, p + 1);
+    }
+    false
+}
+
+/// Case-sensitive substring match of `pat` in `bs[start .. end)`.
+#[total]
+fn tag_contains(
+    fuel: usize,
+    bs: &[u8],
+    start: usize,
+    end: usize,
+    pat: &[u8],
+) -> bool
+    requires { end ≤ length bs.now }
+    ensures { result ≡ tagContains fuel bs.now start end pat.now }
+{
+    if fuel == 0 {
+        return false;
+    }
+    if start >= end {
+        return false;
+    }
+    if end - start < pat.len() {
+        return false;
+    }
+    if tag_pat_at(pat.len(), bs, start, end, pat, 0) {
+        return true;
+    }
+    tag_contains(fuel - 1, bs, start + 1, end, pat)
+}
+
+/// Exact tag-name equality.
+#[total]
+fn tag_eq(bs: &[u8], start: usize, end: usize, pat: &[u8]) -> bool
+    requires { end ≤ length bs.now }
+    ensures { result ≡ tagEq bs.now start end pat.now }
+{
+    if end < start {
+        return false;
+    }
+    if end - start != pat.len() {
+        return false;
+    }
+    tag_pat_at(pat.len(), bs, start, end, pat, 0)
+}
+
+/// First `target` byte in `bs[pos .. end)`, or `None`.
+#[total]
+fn find_byte_from(
+    fuel: usize,
+    bs: &[u8],
+    pos: usize,
+    end: usize,
+    target: u8,
+) -> Option<usize>
+    requires { end ≤ length bs.now }
+    ensures { result ≡ findByteFrom fuel bs.now pos end target }
+    ensures {
+        elim result [
+          | Some i ↦ i < end
+          | None ↦ ⊤
+        ]
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if pos >= end {
+        return None;
+    }
+    if byte_at(bs, pos) == target {
+        return Some(pos);
+    }
+    find_byte_from(fuel - 1, bs, pos + 1, end, target)
+}
+
+/// Scan for a matching start tag inside `bs[pos .. end)`.  Returns the text
+/// content range `(offset, length)` of the first non-empty matched element;
+/// self-closing and empty-content elements continue scanning.
+#[total]
+fn scan_elem_from(
+    fuel: usize,
+    bs: &[u8],
+    pos: usize,
+    end: usize,
+    pat: &[u8],
+    exact: bool,
+) -> Option<(usize, usize)>
+    requires { end ≤ length bs.now }
+    ensures { result ≡ scanElemFrom fuel bs.now pos end pat.now exact }
+    ensures {
+        elim result [
+          | Some r ↦ r.0 + r.1 ≤ end
+          | None ↦ ⊤
+        ]
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if pos >= end {
+        return None;
+    }
+    if pos + 1 >= end {
+        return None;
+    }
+    if byte_at(bs, pos) != 0x3C {
+        return scan_elem_from(fuel - 1, bs, pos + 1, end, pat, exact);
+    }
+    let c = byte_at(bs, pos + 1);
+    if c == 0x2F || c == 0x21 || c == 0x3F {
+        return scan_elem_from(fuel - 1, bs, pos + 2, end, pat, exact);
+    }
+    let name_start = pos + 1;
+    let name_end = tag_name_end(fuel, bs, name_start, end);
+    let Some(gt) = find_byte_from(fuel, bs, name_end, end, 0x3E) else {
+        return None;
+    };
+    let empty = if gt > name_start {
+        byte_at(bs, gt - 1) == 0x2F
+    } else {
+        false
+    };
+    if empty {
+        return scan_elem_from(fuel - 1, bs, gt + 1, end, pat, exact);
+    }
+    let matched = if exact {
+        tag_eq(bs, name_start, name_end, pat)
+    } else {
+        tag_contains(fuel, bs, name_start, name_end, pat)
+    };
+    if matched {
+        let Some(close) = find_byte_from(fuel, bs, gt + 1, end, 0x3C) else {
+            return None;
+        };
+        if close > gt + 1 {
+            return Some((gt + 1, close - (gt + 1)));
+        }
+        return scan_elem_from(fuel - 1, bs, close, end, pat, exact);
+    }
+    scan_elem_from(fuel - 1, bs, gt + 1, end, pat, exact)
+}
+
+/// End (`>`) of the first start tag whose name equals `name`; a self-closing
+/// match is rejected (no descendant region).
+#[total]
+fn scan_start_gt_from(
+    fuel: usize,
+    bs: &[u8],
+    pos: usize,
+    end: usize,
+    name: &[u8],
+) -> Option<usize>
+    requires { end ≤ length bs.now }
+    ensures { result ≡ scanStartGtFrom fuel bs.now pos end name.now }
+    ensures {
+        elim result [
+          | Some gt ↦ gt < end
+          | None ↦ ⊤
+        ]
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if pos >= end {
+        return None;
+    }
+    if pos + 1 >= end {
+        return None;
+    }
+    if byte_at(bs, pos) != 0x3C {
+        return scan_start_gt_from(fuel - 1, bs, pos + 1, end, name);
+    }
+    let c = byte_at(bs, pos + 1);
+    if c == 0x2F || c == 0x21 || c == 0x3F {
+        return scan_start_gt_from(fuel - 1, bs, pos + 2, end, name);
+    }
+    let name_start = pos + 1;
+    let name_end = tag_name_end(fuel, bs, name_start, end);
+    let Some(gt) = find_byte_from(fuel, bs, name_end, end, 0x3E) else {
+        return None;
+    };
+    let empty = if gt > name_start {
+        byte_at(bs, gt - 1) == 0x2F
+    } else {
+        false
+    };
+    if tag_eq(bs, name_start, name_end, name) {
+        if empty {
+            return None;
+        }
+        return Some(gt);
+    }
+    scan_start_gt_from(fuel - 1, bs, gt + 1, end, name)
+}
+
+/// `<` of the first closing tag `</name ...>` in `bs[pos .. end)`.
+#[total]
+fn scan_close_lt_from(
+    fuel: usize,
+    bs: &[u8],
+    pos: usize,
+    end: usize,
+    name: &[u8],
+) -> Option<usize>
+    requires { end ≤ length bs.now }
+    ensures { result ≡ scanCloseLtFrom fuel bs.now pos end name.now }
+    ensures {
+        elim result [
+          | Some lt ↦ pos ≤ lt × lt < end
+          | None ↦ ⊤
+        ]
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if pos >= end {
+        return None;
+    }
+    if pos + 1 >= end {
+        return None;
+    }
+    if byte_at(bs, pos) == 0x3C && byte_at(bs, pos + 1) == 0x2F {
+        let name_start = pos + 2;
+        let name_end = tag_name_end(fuel, bs, name_start, end);
+        let Some(_gt) = find_byte_from(fuel, bs, name_end, end, 0x3E) else {
+            return None;
+        };
+        if tag_eq(bs, name_start, name_end, name) {
+            return Some(pos);
+        }
+        return scan_close_lt_from(fuel - 1, bs, pos + 1, end, name);
+    }
+    scan_close_lt_from(fuel - 1, bs, pos + 1, end, name)
+}
+
+/// Content region `(start, end)` inside the first non-self-closing
+/// `rdf:Description` element, bounded by its closing tag's `<`.
+#[total]
+fn find_desc_region(bs: &[u8]) -> Option<(usize, usize)>
+    ensures { result ≡ findDescRegion bs.now }
+    ensures {
+        elim result [
+          | Some r ↦ r.0 ≤ r.1 × r.1 ≤ length bs.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    let Some(gt) = scan_start_gt_from(bs.len(), bs, 0, bs.len(), b"rdf:Description") else {
+        return None;
+    };
+    let Some(lt) = scan_close_lt_from(bs.len(), bs, gt + 1, bs.len(), b"rdf:Description") else {
+        return None;
+    };
+    if gt < lt {
+        Some((gt + 1, lt))
+    } else {
+        None
+    }
+}
+
+/// Text-content range of the first element whose start-tag name contains
+/// `name` (case-sensitive substring) inside `rdf:Description`.
+#[total]
+pub fn find_elem_range_in_desc(xml: &[u8], name: &[u8]) -> Option<(usize, usize)>
+    ensures { result ≡ findElemRangeInDesc xml.now name.now }
+    ensures {
+        elim result [
+          | Some r ↦ r.0 + r.1 ≤ length xml.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    let Some((s, e)) = find_desc_region(xml) else {
+        return None;
+    };
+    scan_elem_from(xml.len(), xml, s, e, name, false)
+}
+
+/// Parse an element's content text as binary32 (log2 headroom for Apple),
+/// `None` when absent, not valid UTF-8, or not a float.
+#[total]
+pub fn parse_elem_f32(xml: &[u8], name: &[u8]) -> Option<f32>
+    ensures { result ≡ elemFloat xml.now name.now }
+{
+    let Some((off, len)) = find_elem_range_in_desc(xml, name) else {
+        return None;
+    };
+    let value = &xml[off..off + len];
+    match str::from_utf8(value) {
+        Err(_) => None,
+        Ok(text) => match text.parse::<f32>() {
+            Ok(f) => Some(f),
+            Err(_) => None,
+        },
+    }
+}

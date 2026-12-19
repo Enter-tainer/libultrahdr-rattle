@@ -1,0 +1,308 @@
+-- Proofs and concrete vectors for the Apple XMP element scanner
+-- (specs/XmpElem.antt, src/xmlelem.rt).
+
+from RattleGenerated.Prelude use ThisTarget
+mod XmpElem ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, Ok, Err, Result, ⊤
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length, take, drop, drop-take
+from native.Bool use eqb, leb, ltb
+from std.Bool use cond, not, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, ◌∙◌, subst
+from std.List use List, [], ◌∷◌, ◌++◌
+from Rattle.core.specs.Numbers.FloatText use float_of, binary32, ParsesFloat, nearest
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Text.Str use is_utf8
+from RattleIeee.Float use Float
+from Rattle.uhdr.specs.Meta use rd8
+from Rattle.core.specs.Numbers.Bits use to_f32
+from Rattle.uhdr.crate.proofs.XmpParse use
+    sliceBetween_eq, bool_true_false, utf8_false, utf8_true, parses_ok, parses_err_none
+from Rattle.uhdr.specs.XmpParse use attrValueBytes
+from Rattle.uhdr.specs.XmpElem use elemFloat, findElemRangeInDesc, findDescRegion
+from Rattle.uhdr.specs.Xmp use kAppleGainMapVersion, kAppleGainMapHeadroom
+from Rattle.uhdr.crate.needs use xmlelem-parse_elem_f32-returns-goal
+
+-- ---- General proof goals ---------------------------------------------------
+
+pub xmlelem-parse_elem_f32-returns {𝓁} : xmlelem-parse_elem_f32-returns-goal {𝓁}
+xmlelem-parse_elem_f32-returns known =
+  let xml = known.args.xml.now in
+  let nm = known.args.name.now in
+  let r = known.in-Some.field-0 in
+  let fr : findElemRangeInDesc xml nm ≡ some r =
+    sym known.find_elem_range_in_desc-off.ensures.value ∙ known.in-Some.is in
+  let bound : r.0 + r.1 ≤ length xml =
+    subst (λ o. elim o [ | some q ↦ q.0 + q.1 ≤ length xml | none ↦ ⊤ ])
+      known.in-Some.is known.find_elem_range_in_desc-off.ensures.unnamed-2 in
+  let sl : known.index-value.result.now ≡ attrValueBytes r xml =
+    known.index-value.ensures.value ∙ sliceBetween_eq xml r.0 r.1 bound in
+  elim known.match-from_utf8.branch [
+    | inl way ↦
+        let noSlice : ¬ IsUtf8 known.index-value.result.now =
+          rw way.in-Err.is at known.from_utf8.ensures.value in
+        let noBytes : ¬ IsUtf8 (attrValueBytes r xml) =
+          λ iut. noSlice (subst (λ x. IsUtf8 x) (sym sl) iut) in
+        let uf : is_utf8 (attrValueBytes r xml) ≡ false =
+          utf8_false (attrValueBytes r xml) noBytes in
+        rw (elemFloat, fr, way.value-is, uf) refl
+    | inr way ↦
+        let okf = rw way.in-Ok.is at known.from_utf8.ensures.value in
+        let text = way.in-Ok.field-0 in
+        let textEq : text.now ≡ attrValueBytes r xml = okf.1 ∙ sl in
+        let isUtf : IsUtf8 (attrValueBytes r xml) =
+          subst (λ x. IsUtf8 x) sl okf.0 in
+        let uf : is_utf8 (attrValueBytes r xml) ≡ true = utf8_true isUtf in
+        elim way.match-parse.branch [
+          | inl p ↦
+              let fo : float_of binary32 text.now ≡ some p.in-Ok-parse.field-0 =
+                parses_ok p.in-Ok-parse.field-0 way.parse.ensures.value p.in-Ok-parse.is in
+              let fo2 : float_of binary32 (attrValueBytes r xml) ≡ some p.in-Ok-parse.field-0 =
+                subst (λ x. float_of binary32 x ≡ some p.in-Ok-parse.field-0) textEq fo in
+              rw (elemFloat, fr, uf, way.value-is, p.value-is, fo2) refl
+          | inr p ↦
+              let fo : float_of binary32 text.now ≡ none =
+                parses_err_none way.parse.ensures.value p.in-Err-parse.is in
+              let fo2 : float_of binary32 (attrValueBytes r xml) ≡ none =
+                subst (λ x. float_of binary32 x ≡ none) textEq fo in
+              rw (elemFloat, fr, uf, way.value-is, p.value-is, fo2) refl
+        ]
+  ]
+
+-- ---- Concrete vectors: real Apple packet shape -----------------------------
+
+-- <x:xmpmeta...><rdf:RDF...><rdf:Description xmlns:HDRGainMap=...> with HDRGainMap:HDRGainMapVersion=65536 and HDRGainMap:HDRGainMapHeadroom=2.0 (libultrahdr apple packet shape)
+abbrev pub appleXml : List ℕ
+appleXml =
+  [
+    60, 120, 58, 120, 109, 112, 109, 101, 116, 97, 32, 120,
+    109, 108, 110, 115, 58, 120, 61, 34, 97, 100, 111, 98,
+    101, 58, 110, 115, 58, 109, 101, 116, 97, 47, 34, 62,
+    60, 114, 100, 102, 58, 82, 68, 70, 32, 120, 109, 108,
+    110, 115, 58, 114, 100, 102, 61, 34, 104, 116, 116, 112,
+    58, 47, 47, 119, 119, 119, 46, 119, 51, 46, 111, 114,
+    103, 47, 49, 57, 57, 57, 47, 48, 50, 47, 50, 50,
+    45, 114, 100, 102, 45, 115, 121, 110, 116, 97, 120, 45,
+    110, 115, 35, 34, 62, 60, 114, 100, 102, 58, 68, 101,
+    115, 99, 114, 105, 112, 116, 105, 111, 110, 32, 120, 109,
+    108, 110, 115, 58, 72, 68, 82, 71, 97, 105, 110, 77,
+    97, 112, 61, 34, 104, 116, 116, 112, 58, 47, 47, 110,
+    115, 46, 97, 112, 112, 108, 101, 46, 99, 111, 109, 47,
+    72, 68, 82, 71, 97, 105, 110, 77, 97, 112, 47, 49,
+    46, 48, 47, 34, 62, 60, 72, 68, 82, 71, 97, 105,
+    110, 77, 97, 112, 58, 72, 68, 82, 71, 97, 105, 110,
+    77, 97, 112, 86, 101, 114, 115, 105, 111, 110, 62, 54,
+    53, 53, 51, 54, 60, 47, 72, 68, 82, 71, 97, 105,
+    110, 77, 97, 112, 58, 72, 68, 82, 71, 97, 105, 110,
+    77, 97, 112, 86, 101, 114, 115, 105, 111, 110, 62, 60,
+    72, 68, 82, 71, 97, 105, 110, 77, 97, 112, 58, 72,
+    68, 82, 71, 97, 105, 110, 77, 97, 112, 72, 101, 97,
+    100, 114, 111, 111, 109, 62, 50, 46, 48, 60, 47, 72,
+    68, 82, 71, 97, 105, 110, 77, 97, 112, 58, 72, 68,
+    82, 71, 97, 105, 110, 77, 97, 112, 72, 101, 97, 100,
+    114, 111, 111, 109, 62, 60, 47, 114, 100, 102, 58, 68,
+    101, 115, 99, 114, 105, 112, 116, 105, 111, 110, 62, 60,
+    47, 114, 100, 102, 58, 82, 68, 70, 62, 60, 47, 120,
+    58, 120, 109, 112, 109, 101, 116, 97, 62
+  ]
+
+-- the tests/jpegr_test.cpp appleXmpWithoutHeadroom() packet (version element only)
+abbrev pub appleXmlNoHeadroom : List ℕ
+appleXmlNoHeadroom =
+  [
+    60, 120, 58, 120, 109, 112, 109, 101, 116, 97, 32, 120,
+    109, 108, 110, 115, 58, 120, 61, 34, 97, 100, 111, 98,
+    101, 58, 110, 115, 58, 109, 101, 116, 97, 47, 34, 62,
+    60, 114, 100, 102, 58, 82, 68, 70, 32, 120, 109, 108,
+    110, 115, 58, 114, 100, 102, 61, 34, 104, 116, 116, 112,
+    58, 47, 47, 119, 119, 119, 46, 119, 51, 46, 111, 114,
+    103, 47, 49, 57, 57, 57, 47, 48, 50, 47, 50, 50,
+    45, 114, 100, 102, 45, 115, 121, 110, 116, 97, 120, 45,
+    110, 115, 35, 34, 62, 60, 114, 100, 102, 58, 68, 101,
+    115, 99, 114, 105, 112, 116, 105, 111, 110, 32, 120, 109,
+    108, 110, 115, 58, 72, 68, 82, 71, 97, 105, 110, 77,
+    97, 112, 61, 34, 104, 116, 116, 112, 58, 47, 47, 110,
+    115, 46, 97, 112, 112, 108, 101, 46, 99, 111, 109, 47,
+    72, 68, 82, 71, 97, 105, 110, 77, 97, 112, 47, 49,
+    46, 48, 47, 34, 62, 60, 72, 68, 82, 71, 97, 105,
+    110, 77, 97, 112, 58, 72, 68, 82, 71, 97, 105, 110,
+    77, 97, 112, 86, 101, 114, 115, 105, 111, 110, 62, 54,
+    53, 53, 51, 54, 60, 47, 72, 68, 82, 71, 97, 105,
+    110, 77, 97, 112, 58, 72, 68, 82, 71, 97, 105, 110,
+    77, 97, 112, 86, 101, 114, 115, 105, 111, 110, 62, 60,
+    47, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112,
+    116, 105, 111, 110, 62, 60, 47, 114, 100, 102, 58, 82,
+    68, 70, 62, 60, 47, 120, 58, 120, 109, 112, 109, 101,
+    116, 97, 62
+  ]
+-- rdf:Description region is [173, 305); version content [203, 208), headroom
+-- content [270, 273) ("2.0").
+pub elem_desc_region : findDescRegion appleXml ≡ some (173, 305)
+elem_desc_region = refl
+
+pub elem_version_range :
+    findElemRangeInDesc appleXml kAppleGainMapVersion ≡ some (203, 5)
+elem_version_range = refl
+
+pub elem_headroom_range :
+    findElemRangeInDesc appleXml kAppleGainMapHeadroom ≡ some (270, 3)
+elem_headroom_range = refl
+
+pub elem_nohead_version_range :
+    findElemRangeInDesc appleXmlNoHeadroom kAppleGainMapVersion ≡ some (203, 5)
+elem_nohead_version_range = refl
+
+pub elem_nohead_headroom_absent :
+    findElemRangeInDesc appleXmlNoHeadroom kAppleGainMapHeadroom ≡ none
+elem_nohead_headroom_absent = refl
+
+-- Float parse of element content "2.0" is binary32 0x40000000.
+pub elem_headroom_two :
+    elemFloat appleXml kAppleGainMapHeadroom ≡ some (to_f32 1073741824)
+unfolding float_of nearest
+elem_headroom_two = refl
+
+-- ---- Concrete vectors: edge cases ------------------------------------------
+
+-- attribute spelling, ignored by the C++ element handler
+abbrev pub appleAttrXml : List ℕ
+appleAttrXml =
+  [
+    60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112,
+    116, 105, 111, 110, 32, 72, 68, 82, 71, 97, 105, 110,
+    77, 97, 112, 86, 101, 114, 115, 105, 111, 110, 61, 34,
+    49, 46, 48, 34, 32, 72, 68, 82, 71, 97, 105, 110,
+    77, 97, 112, 72, 101, 97, 100, 114, 111, 111, 109, 61,
+    34, 50, 46, 48, 34, 62, 60, 47, 114, 100, 102, 58,
+    68, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110, 62
+  ]
+
+-- self-closing version element has no ElementContent token
+abbrev pub appleSelfCloseXml : List ℕ
+appleSelfCloseXml =
+  [
+    60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112,
+    116, 105, 111, 110, 62, 60, 72, 68, 82, 71, 97, 105,
+    110, 77, 97, 112, 58, 72, 68, 82, 71, 97, 105, 110,
+    77, 97, 112, 86, 101, 114, 115, 105, 111, 110, 47, 62,
+    60, 47, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105,
+    112, 116, 105, 111, 110, 62
+  ]
+
+-- empty version content does not fire ElementContent
+abbrev pub appleEmptyXml : List ℕ
+appleEmptyXml =
+  [
+    60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112,
+    116, 105, 111, 110, 62, 60, 72, 68, 82, 71, 97, 105,
+    110, 77, 97, 112, 58, 72, 68, 82, 71, 97, 105, 110,
+    77, 97, 112, 86, 101, 114, 115, 105, 111, 110, 62, 60,
+    47, 72, 68, 82, 71, 97, 105, 110, 77, 97, 112, 58,
+    72, 68, 82, 71, 97, 105, 110, 77, 97, 112, 86, 101,
+    114, 115, 105, 111, 110, 62, 60, 47, 114, 100, 102, 58,
+    68, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110, 62
+  ]
+
+-- version element outside rdf:Description is not in the Started state
+abbrev pub appleOutsideXml : List ℕ
+appleOutsideXml =
+  [
+    60, 120, 58, 120, 109, 112, 109, 101, 116, 97, 62, 60,
+    72, 68, 82, 71, 97, 105, 110, 77, 97, 112, 58, 72,
+    68, 82, 71, 97, 105, 110, 77, 97, 112, 86, 101, 114,
+    115, 105, 111, 110, 62, 49, 46, 48, 60, 47, 72, 68,
+    82, 71, 97, 105, 110, 77, 97, 112, 58, 72, 68, 82,
+    71, 97, 105, 110, 77, 97, 112, 86, 101, 114, 115, 105,
+    111, 110, 62, 60, 47, 120, 58, 120, 109, 112, 109, 101,
+    116, 97, 62
+  ]
+
+-- case-sensitive tag match (C++ string::find) rejects lowercase
+abbrev pub appleLowerXml : List ℕ
+appleLowerXml =
+  [
+    60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112,
+    116, 105, 111, 110, 62, 60, 72, 68, 82, 71, 97, 105,
+    110, 77, 97, 112, 58, 104, 100, 114, 103, 97, 105, 110,
+    109, 97, 112, 118, 101, 114, 115, 105, 111, 110, 62, 49,
+    46, 48, 60, 47, 104, 100, 114, 103, 97, 105, 110, 109,
+    97, 112, 118, 101, 114, 115, 105, 111, 110, 62, 60, 47,
+    114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112, 116,
+    105, 111, 110, 62
+  ]
+
+-- unprefixed element tag still contains HDRGainMapVersion
+abbrev pub appleNoPrefixXml : List ℕ
+appleNoPrefixXml =
+  [
+    60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112,
+    116, 105, 111, 110, 62, 60, 72, 68, 82, 71, 97, 105,
+    110, 77, 97, 112, 86, 101, 114, 115, 105, 111, 110, 62,
+    49, 46, 48, 60, 47, 72, 68, 82, 71, 97, 105, 110,
+    77, 97, 112, 86, 101, 114, 115, 105, 111, 110, 62, 60,
+    47, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112,
+    116, 105, 111, 110, 62
+  ]
+
+-- version + unparseable headroom content
+abbrev pub appleBadHeadroomXml : List ℕ
+appleBadHeadroomXml =
+  [
+    60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112,
+    116, 105, 111, 110, 62, 60, 72, 68, 82, 71, 97, 105,
+    110, 77, 97, 112, 58, 72, 68, 82, 71, 97, 105, 110,
+    77, 97, 112, 86, 101, 114, 115, 105, 111, 110, 62, 49,
+    46, 48, 60, 47, 72, 68, 82, 71, 97, 105, 110, 77,
+    97, 112, 58, 72, 68, 82, 71, 97, 105, 110, 77, 97,
+    112, 86, 101, 114, 115, 105, 111, 110, 62, 60, 72, 68,
+    82, 71, 97, 105, 110, 77, 97, 112, 58, 72, 68, 82,
+    71, 97, 105, 110, 77, 97, 112, 72, 101, 97, 100, 114,
+    111, 111, 109, 62, 97, 98, 99, 60, 47, 72, 68, 82,
+    71, 97, 105, 110, 77, 97, 112, 58, 72, 68, 82, 71,
+    97, 105, 110, 77, 97, 112, 72, 101, 97, 100, 114, 111,
+    111, 109, 62, 60, 47, 114, 100, 102, 58, 68, 101, 115,
+    99, 114, 105, 112, 116, 105, 111, 110, 62
+  ]
+
+pub elem_attr_not_found :
+    findElemRangeInDesc appleAttrXml kAppleGainMapVersion ≡ none
+elem_attr_not_found = refl
+
+pub elem_attr_headroom_not_found :
+    findElemRangeInDesc appleAttrXml kAppleGainMapHeadroom ≡ none
+elem_attr_headroom_not_found = refl
+
+pub elem_selfclose_not_found :
+    findElemRangeInDesc appleSelfCloseXml kAppleGainMapVersion ≡ none
+elem_selfclose_not_found = refl
+
+pub elem_empty_not_found :
+    findElemRangeInDesc appleEmptyXml kAppleGainMapVersion ≡ none
+elem_empty_not_found = refl
+
+pub elem_outside_not_found :
+    findElemRangeInDesc appleOutsideXml kAppleGainMapVersion ≡ none
+elem_outside_not_found = refl
+
+pub elem_lower_not_found :
+    findElemRangeInDesc appleLowerXml kAppleGainMapVersion ≡ none
+elem_lower_not_found = refl
+
+pub elem_noprefix_found :
+    findElemRangeInDesc appleNoPrefixXml kAppleGainMapVersion ≡ some (36, 3)
+elem_noprefix_found = refl
+
+pub elem_badhead_version_found :
+    findElemRangeInDesc appleBadHeadroomXml kAppleGainMapVersion ≡ some (47, 3)
+elem_badhead_version_found = refl
+
+pub elem_badhead_range :
+    findElemRangeInDesc appleBadHeadroomXml kAppleGainMapHeadroom ≡ some (112, 3)
+elem_badhead_range = refl
+
+pub elem_badhead_float_none :
+    elemFloat appleBadHeadroomXml kAppleGainMapHeadroom ≡ none
+unfolding float_of
+elem_badhead_float_none = refl

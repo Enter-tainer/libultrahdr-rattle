@@ -1,0 +1,216 @@
+-- Bounds-safe minimal XML element scanner for the Apple HDR gain map XMP
+-- branch (`lib/src/jpegrutils.cpp:108-243,659-770`;
+-- notes/formats-metadata.md §4.4-4.5).
+--
+-- The C++ XML handler is a state machine: after an exact `rdf:Description`
+-- start tag, an element whose start-tag name contains `HDRGainMapVersion`
+-- (or `HDRGainMapHeadroom`) is remembered, and a non-empty element-content
+-- token for that element sets `versionFound`/`isApple` (or the headroom
+-- string).  The scanner here models flat XMP packets: `findElemRangeInDesc`
+-- returns the (offset, length) text content of the first matching element
+-- inside the first non-self-closing `rdf:Description` element.  Element tag
+-- matching is case-sensitive substring containment (the C++ string::find),
+-- so a namespace prefix is skipped naturally; self-closing and empty-content
+-- elements do not fire ElementContent.  XML comments, CDATA, entity refs,
+-- nested markup inside the matched leaf, attributes containing `>` and
+-- repeated elements (the C++ handler keeps the last value) are out of scope.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌*◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop
+from std.Option use Option, none, some
+from RattleIeee.Float use Float, binary32
+from Rattle.core.specs.Numbers.FloatText use float_of
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.uhdr.specs.Meta use rd8
+from Rattle.uhdr.specs.XmpParse use ws?, attrValueBytes
+
+-- ASCII punctuation used by the element grammar.
+abbrev pub kCharLt : ℕ
+kCharLt = 60
+
+abbrev pub kCharGt : ℕ
+kCharGt = 62
+
+abbrev pub kCharSlash : ℕ
+kCharSlash = 47
+
+abbrev pub kCharBang : ℕ
+kCharBang = 33
+
+abbrev pub kCharQuery : ℕ
+kCharQuery = 63
+
+-- "rdf:Description" (15 bytes), the C++ container element name.
+abbrev pub kDescName : List ℕ
+kDescName = [
+    114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110
+]
+
+-- End of an XML tag name inside `bs[pos .. end)`: first whitespace, `>`, `/`
+-- or `end`.  Used for both start and end tags; attributes begin after
+-- whitespace.
+abbrev pub tagNameEnd : (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → (end : ℕ) → ℕ
+tagNameEnd zero bs pos end = pos
+tagNameEnd (suc fuel) bs pos end =
+    cond (leb end pos) pos
+      (let b = rd8 bs pos in
+       cond (ws? b || eqb b kCharGt || eqb b kCharSlash) pos
+         (tagNameEnd fuel bs (pos + 1) end))
+
+-- Does `pat` occur at `at` inside `bs[at .. end)`?  `p` counts matched
+-- pattern bytes; `at + p >= end` fails, matching the C++ byte reads guarded
+-- by the element's end.
+abbrev pub tagPatAt :
+    (fuel : ℕ) → (bs : List ℕ) → (at : ℕ) → (end : ℕ) → (pat : List ℕ) → (p : ℕ) → Bool
+tagPatAt zero bs at end pat p = true
+tagPatAt (suc fuel) bs at end pat p =
+    cond (leb (length pat) p) true
+      (cond (leb end (at + p)) false
+        (cond (eqb (rd8 bs (at + p)) (rd8 pat p))
+          (tagPatAt fuel bs at end pat (p + 1)) false))
+
+-- Case-sensitive substring match: `pat` occurs somewhere in
+-- `bs[start .. end)` (the C++ `val.find(kAppleMapVersion) != npos`).
+abbrev pub tagContains :
+    (fuel : ℕ) → (bs : List ℕ) → (start : ℕ) → (end : ℕ) → (pat : List ℕ) → Bool
+tagContains zero bs start end pat = false
+tagContains (suc fuel) bs start end pat =
+    cond (leb end start) false
+      (cond (ltb (end - start) (length pat)) false
+        (cond (tagPatAt (length pat) bs start end pat 0) true
+          (tagContains fuel bs (start + 1) end pat)))
+
+-- Exact tag-name match (the C++ `!val.compare("rdf:Description")`).
+abbrev pub tagEq : (bs : List ℕ) → (start : ℕ) → (end : ℕ) → (pat : List ℕ) → Bool
+tagEq bs start end pat =
+    cond (ltb end start) false
+      (cond (eqb (end - start) (length pat))
+        (tagPatAt (length pat) bs start end pat 0) false)
+
+-- Position of the first `target` byte in `bs[pos .. end)`, or none.
+abbrev pub findByteFrom :
+    (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → (end : ℕ) → (target : ℕ) → Option ℕ
+findByteFrom zero bs pos end target = none
+findByteFrom (suc fuel) bs pos end target =
+    cond (leb end pos) none
+      (cond (eqb (rd8 bs pos) target) (some pos)
+        (findByteFrom fuel bs (pos + 1) end target))
+
+-- Scan from `pos` for a start tag `<name ...>` inside `bs[pos .. end)`.
+-- Matching criteria: exact (`exact = true`) or substring containment.
+-- If the start tag is self-closing (`.../>`) or has empty text content it
+-- does not fire ElementContent, so scanning continues.  For a non-empty
+-- content element, the returned range is `(content_start, content_len)` up
+-- to the next `<` byte (the XML ElementContent token).
+abbrev pub scanElemFrom :
+    (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → (end : ℕ) → (pat : List ℕ) → (exact : Bool)
+  → Option (ℕ × ℕ)
+scanElemFrom zero bs pos end pat exact = none
+scanElemFrom (suc fuel) bs pos end pat exact =
+    cond (leb end pos) none
+      (cond (not (ltb (pos + 1) end)) none
+        (cond (not (eqb (rd8 bs pos) kCharLt))
+          (scanElemFrom fuel bs (pos + 1) end pat exact)
+          (let c = rd8 bs (pos + 1) in
+           cond (eqb c kCharSlash || eqb c kCharBang || eqb c kCharQuery)
+             (scanElemFrom fuel bs (pos + 2) end pat exact)
+             (let nameStart = pos + 1 in
+              let nameEnd = tagNameEnd (suc fuel) bs nameStart end in
+              elim (findByteFrom (suc fuel) bs nameEnd end kCharGt) [
+                | none ↦ none
+                | some gt ↦
+                    let empty = ltb nameStart gt && eqb (rd8 bs (gt - 1)) kCharSlash in
+                    cond empty
+                      (scanElemFrom fuel bs (gt + 1) end pat exact)
+                      (cond (cond exact (tagEq bs nameStart nameEnd pat)
+                                   (tagContains (suc fuel) bs nameStart nameEnd pat))
+                        (elim (findByteFrom (suc fuel) bs (gt + 1) end kCharLt) [
+                          | none ↦ none
+                          | some close ↦
+                              cond (ltb (gt + 1) close)
+                                (some (gt + 1, close - (gt + 1)))
+                                (scanElemFrom fuel bs close end pat exact)
+                        ])
+                        (scanElemFrom fuel bs (gt + 1) end pat exact))
+              ]))))
+
+-- Locate the end (`>`) of the first start tag whose tag name equals `name`.
+-- A self-closing matching description is rejected (no descendant region).
+abbrev pub scanStartGtFrom :
+    (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → (end : ℕ) → (name : List ℕ) → Option ℕ
+scanStartGtFrom zero bs pos end name = none
+scanStartGtFrom (suc fuel) bs pos end name =
+    cond (leb end pos) none
+      (cond (not (ltb (pos + 1) end)) none
+        (cond (not (eqb (rd8 bs pos) kCharLt))
+          (scanStartGtFrom fuel bs (pos + 1) end name)
+          (let c = rd8 bs (pos + 1) in
+           cond (eqb c kCharSlash || eqb c kCharBang || eqb c kCharQuery)
+             (scanStartGtFrom fuel bs (pos + 2) end name)
+             (let nameStart = pos + 1 in
+              let nameEnd = tagNameEnd (suc fuel) bs nameStart end in
+              elim (findByteFrom (suc fuel) bs nameEnd end kCharGt) [
+                | none ↦ none
+                | some gt ↦
+                    let empty = ltb nameStart gt && eqb (rd8 bs (gt - 1)) kCharSlash in
+                    cond (tagEq bs nameStart nameEnd name)
+                      (cond empty none (some gt))
+                      (scanStartGtFrom fuel bs (gt + 1) end name)
+              ]))))
+
+-- Locate the `<` of the first closing tag `</name ...>` in `bs[pos .. end)`.
+abbrev pub scanCloseLtFrom :
+    (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → (end : ℕ) → (name : List ℕ) → Option ℕ
+scanCloseLtFrom zero bs pos end name = none
+scanCloseLtFrom (suc fuel) bs pos end name =
+    cond (leb end pos) none
+      (cond (not (ltb (pos + 1) end)) none
+        (cond (eqb (rd8 bs pos) kCharLt && eqb (rd8 bs (pos + 1)) kCharSlash)
+          (let nameStart = pos + 2 in
+           let nameEnd = tagNameEnd (suc fuel) bs nameStart end in
+           elim (findByteFrom (suc fuel) bs nameEnd end kCharGt) [
+             | none ↦ none
+             | some _ ↦
+                 cond (tagEq bs nameStart nameEnd name)
+                   (some pos)
+                   (scanCloseLtFrom fuel bs (pos + 1) end name)
+           ])
+          (scanCloseLtFrom fuel bs (pos + 1) end name)))
+
+-- Region inside the first non-self-closing `rdf:Description` element:
+-- `(content_start, content_end)` where content_end is the `<` of its closing
+-- tag.  This is the C++ handler's `started` state window.
+abbrev pub findDescRegion : (bs : List ℕ) → Option (ℕ × ℕ)
+findDescRegion bs =
+    elim (scanStartGtFrom (length bs) bs 0 (length bs) kDescName) [
+      | none ↦ none
+      | some gt ↦
+          elim (scanCloseLtFrom (length bs) bs (gt + 1) (length bs) kDescName) [
+            | none ↦ none
+            | some lt ↦ cond (ltb gt lt) (some (gt + 1, lt)) none
+          ]
+    ]
+
+-- First matching element's text-content range inside `rdf:Description`.
+abbrev pub findElemRangeInDesc : (bs : List ℕ) → (name : List ℕ) → Option (ℕ × ℕ)
+findElemRangeInDesc bs name =
+    elim (findDescRegion bs) [
+      | none ↦ none
+      | some r ↦ scanElemFrom (length bs) bs r.0 r.1 name false
+    ]
+
+-- Parsed binary32 float from an element's content text: none when the
+-- element is absent, its content is not valid UTF-8, or not a float; the
+-- decimal reading is FloatText `float_of binary32` (the proved f32 parse).
+abbrev pub elemFloat : (bs : List ℕ) → (name : List ℕ) → Option Float
+elemFloat bs name =
+    elim (findElemRangeInDesc bs name) [
+      | some r ↦
+          cond (is_utf8 (attrValueBytes r bs))
+            (float_of binary32 (attrValueBytes r bs)) none
+      | none ↦ none
+    ]

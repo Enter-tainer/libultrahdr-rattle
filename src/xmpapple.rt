@@ -1,21 +1,29 @@
-//! Apple XMP branch of `getMetadataFromXMP` (lib/src/jpegrutils.cpp:736-770;
-//! notes/formats-metadata.md §4.4-4.5).
+//! Apple XMP branch of `getMetadataFromXMP` (lib/src/jpegrutils.cpp:108-243,
+//! :659-770; notes/formats-metadata.md §4.4-4.5).
 //!
-//! Approximation: the C++ XML handler reads `HDRGainMapVersion` and
-//! `HDRGainMapHeadroom` as element names and element content.  This crate's
-//! XMP scanner is attribute-based, so this module detects them as attributes
-//! (`HDRGainMapVersion="..."`, `HDRGainMapHeadroom="..."`).
+//! `xmp_is_apple_elem` / `xmp_headroom_elem` / `xmp_apple_meta_elem` mirror
+//! the C++ XML handler: the Apple packet carries
+//! `<HDRGainMap:HDRGainMapVersion>...</HDRGainMap:HDRGainMapVersion>` and
+//! `<HDRGainMap:HDRGainMapHeadroom>...</HDRGainMap:HDRGainMapHeadroom>`
+//! child elements inside `rdf:Description`; `isApple` is set when the version
+//! element's non-empty content token fires, and headroom is parsed from the
+//! headroom element's content text (`exp2(headroom)` boost).  Version is
+//! forced to `kJpegrVersion` by the Apple branch; the content only triggers
+//! `isApple`.  The older `xmp_is_apple` / `xmp_headroom_attr` /
+//! `xmp_apple_meta` functions are a retained legacy attribute approximation
+//! (`HDRGainMapVersion="..."` attributes), not the real Apple format.
 //!
-//! The attribute value is log2 headroom, so max boost is `exp2(headroom)`
+//! The headroom value is log2 headroom, so max boost is `exp2(headroom)`
 //! via `exp2_f32`.  The EXIF fallback `get_exif_apple_headroom` already
 //! returns `pow(2.0, stops)` (the boost itself, binary64 in C++), so it is
 //! narrowed to binary32 with the bit-level nearest-even helper `f64_to_f32`
 //! (Rattle's `as f32` requires an exact conversion) and is not exponentiated a
 //! second time.
 
-ghost { from Rattle.uhdr.specs.XmpApple use xmpIsApple, xmpHeadroomAttr, xmpAppleExifBoost, xmpAppleHasMeta, xmpNarrowF, kAppleOneF, kAppleZeroF, xmpAppleResult };
+ghost { from Rattle.uhdr.specs.XmpApple use xmpIsApple, xmpIsAppleElem, xmpHeadroomAttr, xmpHeadroomElem, xmpAppleExifBoost, xmpAppleHasMeta, xmpAppleHasMetaElem, xmpNarrowF, kAppleOneF, kAppleZeroF, xmpAppleResult, xmpAppleResultElem };
 ghost { from Rattle.uhdr.specs.Xmp use kAppleGainMapVersion, kAppleGainMapHeadroom };
 ghost { from Rattle.uhdr.specs.XmpParse use findAttrValueRange, attrFloat };
+ghost { from Rattle.uhdr.specs.XmpElem use findElemRangeInDesc, elemFloat };
 ghost { from Rattle.uhdr.specs.ExifApple use exifAppleMakers, applePowModelOf };
 ghost { from Rattle.core.specs.Numbers.F64 use NotNan as F64NotNan, forget_nan_bits as forgetNanBits, narrowed as narrowed32 };
 ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
@@ -26,8 +34,10 @@ ghost { from std.Option use some, none };
 
 use crate::exp2_f32;
 use crate::find_attr_value;
+use crate::find_elem_range_in_desc;
 use crate::get_exif_apple_headroom;
 use crate::parse_attr_f32;
+use crate::parse_elem_f32;
 use crate::GainMapMetaReal;
 
 /// Round a binary64 value to the nearest binary32 (ties to even), returning
@@ -123,11 +133,127 @@ pub fn xmp_headroom_attr(xml: &[u8]) -> Option<f32>
     parse_attr_f32(xml, b"HDRGainMapHeadroom")
 }
 
+/// Apple marker detection per the C++ XML handler: a non-empty-content
+/// element whose tag name contains `HDRGainMapVersion` inside
+/// `rdf:Description` (namespace prefix allowed, case sensitive).
+#[total]
+pub fn xmp_is_apple_elem(xml: &[u8]) -> bool
+    ensures { result ≡ xmpIsAppleElem xml.now }
+{
+    match find_elem_range_in_desc(xml, b"HDRGainMapVersion") {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Parse the `HDRGainMapHeadroom` element's content text as binary32 log2
+/// headroom inside `rdf:Description`.
+#[total]
+pub fn xmp_headroom_elem(xml: &[u8]) -> Option<f32>
+    ensures { result ≡ xmpHeadroomElem xml.now }
+{
+    parse_elem_f32(xml, b"HDRGainMapHeadroom")
+}
+
+/// Apple-branch metadata using the C++ element semantics: `None` when the
+/// Apple marker is absent, or when headroom is absent/unparseable both as
+/// element content and as an EXIF fallback.  Otherwise boosts and capacity
+/// max are `exp2(headroom)` or the narrowed EXIF fallback boost; min boost /
+/// gamma / capacity min are 1, offsets are 0, and `use_base_cg` is true.
+#[total]
+pub fn xmp_apple_meta_elem(xml: &[u8], exif_payload: &[u8]) -> Option<GainMapMetaReal>
+    ensures {
+        elim result [
+          | Some _ ↦ xmpAppleHasMetaElem xml.now exif_payload.now ≡ true
+          | None ↦ xmpAppleHasMetaElem xml.now exif_payload.now ≡ false
+        ]
+    }
+    ensures {
+        elim result [
+          | Some m ↦
+                cond (xmpIsAppleElem xml.now)
+                  (elim (xmpHeadroomElem xml.now) [
+                    | some h ↦
+                          Near32 (elemExp2 h) m.max_content_boost.0
+                        × Near32 (elemExp2 h) m.max_content_boost.1
+                        × Near32 (elemExp2 h) m.max_content_boost.2
+                        × Near32 (elemExp2 h) m.hdr_capacity_max
+                        × (m.min_content_boost.0 ≡ kAppleOneF)
+                        × (m.min_content_boost.1 ≡ kAppleOneF)
+                        × (m.min_content_boost.2 ≡ kAppleOneF)
+                        × (m.gamma.0 ≡ kAppleOneF)
+                        × (m.gamma.1 ≡ kAppleOneF)
+                        × (m.gamma.2 ≡ kAppleOneF)
+                        × (m.offset_sdr.0 ≡ kAppleZeroF)
+                        × (m.offset_sdr.1 ≡ kAppleZeroF)
+                        × (m.offset_sdr.2 ≡ kAppleZeroF)
+                        × (m.offset_hdr.0 ≡ kAppleZeroF)
+                        × (m.offset_hdr.1 ≡ kAppleZeroF)
+                        × (m.offset_hdr.2 ≡ kAppleZeroF)
+                        × (m.hdr_capacity_min ≡ kAppleOneF)
+                        × (m.use_base_cg ≡ true)
+                    | none ↦
+                        elim (xmpAppleExifBoost exif_payload.now) [
+                          | some _ ↦
+                                (m.max_content_boost.0 ≡ m.max_content_boost.1)
+                              × (m.max_content_boost.0 ≡ m.max_content_boost.2)
+                              × (m.hdr_capacity_max ≡ m.max_content_boost.0)
+                              × (m.min_content_boost.0 ≡ kAppleOneF)
+                              × (m.min_content_boost.1 ≡ kAppleOneF)
+                              × (m.min_content_boost.2 ≡ kAppleOneF)
+                              × (m.gamma.0 ≡ kAppleOneF)
+                              × (m.gamma.1 ≡ kAppleOneF)
+                              × (m.gamma.2 ≡ kAppleOneF)
+                              × (m.offset_sdr.0 ≡ kAppleZeroF)
+                              × (m.offset_sdr.1 ≡ kAppleZeroF)
+                              × (m.offset_sdr.2 ≡ kAppleZeroF)
+                              × (m.offset_hdr.0 ≡ kAppleZeroF)
+                              × (m.offset_hdr.1 ≡ kAppleZeroF)
+                              × (m.offset_hdr.2 ≡ kAppleZeroF)
+                              × (m.hdr_capacity_min ≡ kAppleOneF)
+                              × (m.use_base_cg ≡ true)
+                          | none ↦ ⊤
+                        ]
+                  ])
+                  ⊤
+          | None ↦ ⊤
+        ]
+    }
+{
+    if !xmp_is_apple_elem(xml) {
+        return None;
+    }
+    let boost: f32;
+    match xmp_headroom_elem(xml) {
+        Some(h) => {
+            boost = exp2_f32(h);
+        }
+        None => {
+            let Some(b64) = get_exif_apple_headroom(exif_payload) else {
+                return None;
+            };
+            boost = f64_to_f32(b64);
+        }
+    }
+    Some(GainMapMetaReal {
+        max_content_boost: (boost, boost, boost),
+        min_content_boost: (1.0, 1.0, 1.0),
+        gamma: (1.0, 1.0, 1.0),
+        offset_sdr: (0.0, 0.0, 0.0),
+        offset_hdr: (0.0, 0.0, 0.0),
+        hdr_capacity_max: boost,
+        hdr_capacity_min: 1.0,
+        use_base_cg: true,
+    })
+}
+
 /// Apple-branch metadata: `None` when the Apple marker is absent, or when
 /// headroom is absent both as an attribute and as an EXIF fallback.  Otherwise
 /// boosts and capacity max are the attribute `exp2(headroom)` or the
 /// narrowed EXIF fallback boost; min boost / gamma / capacity min are 1,
-/// offsets are 0, and `use_base_cg` is true.
+/// offsets are 0, and `use_base_cg` is true.  Legacy attribute-based
+/// approximation retained for comparison; see `xmp_apple_meta_elem` for the
+/// C++ element semantics.
 #[total]
 pub fn xmp_apple_meta(xml: &[u8], exif_payload: &[u8]) -> Option<GainMapMetaReal>
     ensures {
