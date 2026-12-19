@@ -23,38 +23,74 @@
 //! `gm_w * gm_h * 3 <= length gm.now` (three interleaved bytes per map pixel).
 //! Output is row-major little-endian words of length `width * height * 4`.
 
-use crate::color::Color;
+use crate::color::{Color, clamp_pixel_float_color};
 use crate::floats::{nat_div_f32, u32_to_f32};
+use crate::gain::{exp2_f32, log2_f32, powf_f32};
 use crate::gainflow::apply_gain_color;
 use crate::gainsample::{
     bilinear_channel, bilinear_color, bilinear_coord, bilinear_frac, bilinear_index,
     bilinear_next_index,
 };
-use crate::gainout::{output_hlg_pre, output_linear_pre, output_pq_pre};
+use crate::gainout::{gamut_convert, output_hlg_pre, output_linear_pre, output_pq_pre};
 use crate::misc::{byte_at, rd32_le};
 use crate::pixel::{norm_y8, rgba8888_color};
 use crate::pixwr::{clamp_f32, pack_rgba1010102, pack_rgba8888};
 use crate::transfer::{
-    hlg_inverse_ootf_approx, hlg_oetf_color, pq_oetf_color, srgb_inv_oetf_color,
-    srgb_oetf_color,
+    hlg_inverse_ootf_approx, hlg_oetf_color, ln_f32, pq_oetf_color, sqrt_f32,
+    srgb_inv_oetf, srgb_inv_oetf_color, srgb_oetf_color,
 };
 use crate::GainMapMetaReal;
 use core::num::MaybeNan;
 use core::num::casts::FloatCast;
 
+const k_srgb_thresh_out: f32 = 0.0031308;
+const k_srgb_low_slope: f32 = 12.92;
+const k_srgb_high_offset: f32 = 0.055;
+const k_srgb_one_plus_055: f32 = 1.055;
+const k_hlg_a: f32 = 0.17883277;
+const k_hlg_b: f32 = 0.28466892;
+const k_hlg_c: f32 = 0.55991073;
+const k_hlg_thresh: f32 = 0.083333336;
+const k_pq_m1: f32 = 0.1593017578125;
+const k_pq_m2: f32 = 78.84375;
+const k_pq_c1: f32 = 0.8359375;
+const k_pq_c2: f32 = 18.8515625;
+const k_pq_c3: f32 = 18.6875;
+
 ghost {
     from Rattle.uhdr.specs.ApplyMulti use
         sampleGainColorF, ApplyMultiPixelWordOut, ApplyMultiRowOut,
-        ApplyMultiMapOut, ApplyMultiRowAppendOut, ApplyMultiMapAppendOut
+        ApplyMultiMapOut, ApplyMultiRowAppendOut, ApplyMultiMapAppendOut,
+        GainPreMeta1Out, GainPreMeta2Out
 };
-ghost { from Rattle.uhdr.specs.ImApply use baseColorAtF, le32BytesF };
+ghost {
+    from Rattle.uhdr.specs.ImApply use
+        baseColorAtF, le32BytesF, SrgbLutOut, SrgbLutAppendOut,
+        NormLutOut, NormLutAppendOut, SrgbWordOut, GainGeomOut,
+        GainRowGeomArgs, GainRowOut, GainPreMetaOut, GainFactorArgs
+};
 ghost { from Rattle.uhdr.specs.PixelF use normY8f };
 ghost { from Rattle.uhdr.specs.Meta use rd8 };
+ghost { from Rattle.uhdr.specs.GainF use GainFactorOut, applyGainWithFactorF, ApplyGainChannelOut };
 ghost { from Rattle.uhdr.specs.PixWrF use quantU8f, quant1023f, pack8888F, pack1010102F };
 ghost { from Rattle.uhdr.specs.GainFlow use ApplyGainColorOut };
-ghost { from Rattle.uhdr.specs.ApplyFull use FullBranchOut };
+ghost {
+    from Rattle.uhdr.specs.ApplyFull use
+        FullBranchOut, TfPreOut, SrgbInvExp24Out, OotfInvGammaOut
+};
+ghost { from Rattle.uhdr.specs.GainSample use bilinearCoordF, bilinearFracF, bilinearChannelF };
+ghost {
+    from Rattle.uhdr.specs.TransferF use
+        SrgbInvOetfOut, SrgbInvOetfColorOut, SrgbOetfOut, SrgbOetfColorOut,
+        HlgInverseOotfApproxOut, HlgOetfOut, HlgOetfColorOut,
+        PqOetfOut, PqOetfColorOut
+};
+ghost {
+    from Rattle.uhdr.specs.GainOut use
+        scaleHlgColorF, scalePqColorF, outputLinearPreF, outputHlgPreF, outputPqPreF
+};
 ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits };
-ghost { from RattleIeee.Arithmetic use add, mul };
+ghost { from RattleIeee.Arithmetic use add, mul, sub, div };
 ghost { from RattleIeee.Float use binary32 };
 ghost { from RattleSep.Proofs.Ieee.Class use IsFinite };
 
@@ -91,6 +127,16 @@ fn add_f32(x: f32, y: f32) -> f32
     let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
     let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
     canon_bits(xm + ym)
+}
+
+/// `div binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn div_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm / ym)
 }
 
 /// Total `quantU8f`: `(x * 255.0f + 0.5f)` clipped to [0,255] then cast to u8.
@@ -379,6 +425,960 @@ fn apply_rows(
     }
 }
 
+// ---- Deferred NaN canonicalisation helpers ---------------------------------
+
+/// Canonicalise a plain f32's NaN bits (0x7fc00000).
+#[total]
+fn canon_f32(x: f32) -> f32
+    ensures { result ≡ forget_nan_bits x }
+{
+    let m: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    canon_bits(m)
+}
+
+/// Unpack a `MaybeNan` without the per-operation NaN branch: the model value
+/// canonicalises NaNs, while the hardware bits are returned unchanged.
+#[total]
+fn raw_of(m: MaybeNan<f32>) -> f32
+    ensures { forget_nan_bits result ≡ m }
+{
+    f32::from_bits(m.to_bits())
+}
+
+/// `add binary32 x y` (raw bits, model value exact).
+#[total]
+fn add_raw(x: f32, y: f32) -> f32
+    ensures { forget_nan_bits result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    raw_of(xm + ym)
+}
+
+/// `sub binary32 x y` (raw bits, model value exact).
+#[total]
+fn sub_raw(x: f32, y: f32) -> f32
+    ensures { forget_nan_bits result ≡ sub binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    raw_of(xm - ym)
+}
+
+/// `mul binary32 x y` (raw bits, model value exact).
+#[total]
+fn mul_raw(x: f32, y: f32) -> f32
+    ensures { forget_nan_bits result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    raw_of(xm * ym)
+}
+
+/// `div binary32 x y` (raw bits, model value exact).
+#[total]
+fn div_raw(x: f32, y: f32) -> f32
+    ensures { forget_nan_bits result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    raw_of(xm / ym)
+}
+
+/// `quantU8f` with raw multiply/add and one final canonicalisation.
+#[total]
+fn quant_u8_pre(x: f32) -> u8
+    ensures { result ≡ quantU8f x }
+{
+    let scaled = mul_raw(x, 255.0);
+    let biased = add_raw(scaled, 0.5);
+    let canon = canon_f32(biased);
+    let clipped = clamp_f32(canon, 0.0, 255.0);
+    let r: u8 = FloatCast::cast(clipped);
+    r
+}
+
+/// `quant1023f` with raw multiply/add and one final canonicalisation.
+#[total]
+fn quant_u16_pre(x: f32) -> u16
+    ensures { result ≡ quant1023f x }
+{
+    let scaled = mul_raw(x, 1023.0);
+    let biased = add_raw(scaled, 0.5);
+    let canon = canon_f32(biased);
+    let clipped = clamp_f32(canon, 0.0, 1023.0);
+    let r: u16 = FloatCast::cast(clipped);
+    r
+}
+
+/// RGBA8888 packing on the raw-quantisation path.
+#[total]
+fn write_rgba8888_pre(r: f32, g: f32, b: f32) -> u32
+    ensures { result ≡ pack8888F (quantU8f r) (quantU8f g) (quantU8f b) }
+{
+    pack_rgba8888(quant_u8_pre(r), quant_u8_pre(g), quant_u8_pre(b))
+}
+
+/// colorToRgba1010102 packing on the raw-quantisation path.
+#[total]
+fn write_rgba1010102_pre(r: f32, g: f32, b: f32) -> u32
+    ensures { result ≡ pack1010102F (quant1023f r) (quant1023f g) (quant1023f b) }
+{
+    pack_rgba1010102(quant_u16_pre(r), quant_u16_pre(g), quant_u16_pre(b))
+}
+
+/// Bilinear coordinate on finite inputs using raw arithmetic and one
+/// canonicalisation of the clamped result.
+#[total]
+fn bilinear_coord_fast(xf: f32, scale: f32, max_f: f32) -> f32
+    ensures { result ≡ bilinearCoordF xf scale max_f }
+{
+    let biased = add_raw(xf, 0.5);
+    let scaled = mul_raw(biased, scale);
+    let shifted = sub_raw(scaled, 0.5);
+    let floored = shifted.max(0.0);
+    let out = floored.min(max_f);
+    canon_f32(out)
+}
+
+/// Bilinear fraction `coord - (float)idx` with one canonicalisation.
+#[total]
+fn bilinear_frac_fast(coord: f32, idx: u32) -> f32
+    ensures { result ≡ bilinearFracF coord idx }
+{
+    let idxf = u32_to_f32(idx);
+    canon_f32(sub_raw(coord, idxf))
+}
+
+/// Bilinear channel combination with raw arithmetic and one final
+/// canonicalisation.
+#[total]
+fn bilinear_channel_fast(
+    s00: f32, s10: f32, s01: f32, s11: f32, fx: f32, fy: f32,
+) -> f32
+    ensures { result ≡ bilinearChannelF s00 s10 s01 s11 fx fy }
+{
+    let one_minus_fx = sub_raw(1.0, fx);
+    let top = add_raw(mul_raw(s00, one_minus_fx), mul_raw(s10, fx));
+    let bottom = add_raw(mul_raw(s01, one_minus_fx), mul_raw(s11, fx));
+    let out = add_raw(mul_raw(top, sub_raw(1.0, fy)), mul_raw(bottom, fy));
+    canon_f32(out)
+}
+
+// ---- Per-channel precomputed metadata and apply path ------------------------
+
+/// Precomputed metadata constants for one channel.
+#[derive(Clone, Copy)]
+struct GainChPre {
+    gamma: f32,
+    min_b: f32,
+    max_b: f32,
+    off_sdr: f32,
+    off_hdr: f32,
+    weight: f32,
+    log_min: f32,
+    log_max: f32,
+    gamma_inv: f32,
+}
+
+/// Precomputed metadata constants for the three colour channels.
+#[derive(Clone, Copy)]
+struct GainPre {
+    r: GainChPre,
+    g: GainChPre,
+    b: GainChPre,
+}
+
+#[total]
+fn make_gain_ch_pre(
+    gamma: f32, min_b: f32, max_b: f32, off_sdr: f32, off_hdr: f32, weight: f32,
+) -> GainChPre
+    ensures {
+        (result.gamma ≡ gamma)
+      × (result.min_b ≡ min_b)
+      × (result.max_b ≡ max_b)
+      × (result.off_sdr ≡ off_sdr)
+      × (result.off_hdr ≡ off_hdr)
+      × (result.weight ≡ weight)
+      × GainFactorArgs result.gamma result.min_b result.max_b
+            result.log_min result.log_max result.gamma_inv
+    }
+{
+    let log_min = log2_f32(min_b);
+    let log_max = log2_f32(max_b);
+    let gamma_inv = div_f32(1.0, gamma);
+    GainChPre {
+        gamma,
+        min_b,
+        max_b,
+        off_sdr,
+        off_hdr,
+        weight,
+        log_min,
+        log_max,
+        gamma_inv,
+    }
+}
+
+#[total]
+fn make_gain_pre(meta: &GainMapMetaReal, weight: f32) -> GainPre
+    ensures {
+        GainPreMetaOut meta.now weight
+            result.r.gamma result.r.min_b result.r.max_b
+            result.r.off_sdr result.r.off_hdr result.r.weight
+            result.r.log_min result.r.log_max result.r.gamma_inv
+      × GainPreMeta1Out meta.now weight
+            result.g.gamma result.g.min_b result.g.max_b
+            result.g.off_sdr result.g.off_hdr result.g.weight
+            result.g.log_min result.g.log_max result.g.gamma_inv
+      × GainPreMeta2Out meta.now weight
+            result.b.gamma result.b.min_b result.b.max_b
+            result.b.off_sdr result.b.off_hdr result.b.weight
+            result.b.log_min result.b.log_max result.b.gamma_inv
+    }
+{
+    let r = make_gain_ch_pre(
+        meta.gamma.0, meta.min_content_boost.0, meta.max_content_boost.0,
+        meta.offset_sdr.0, meta.offset_hdr.0, weight,
+    );
+    let g = make_gain_ch_pre(
+        meta.gamma.1, meta.min_content_boost.1, meta.max_content_boost.1,
+        meta.offset_sdr.1, meta.offset_hdr.1, weight,
+    );
+    let b = make_gain_ch_pre(
+        meta.gamma.2, meta.min_content_boost.2, meta.max_content_boost.2,
+        meta.offset_sdr.2, meta.offset_hdr.2, weight,
+    );
+    GainPre { r, g, b }
+}
+
+#[total]
+fn gain_factor_pre_ch(g: f32, pre: &GainChPre) -> f32
+    requires gf_args {
+        GainFactorArgs pre.now.gamma pre.now.min_b pre.now.max_b
+            pre.now.log_min pre.now.log_max pre.now.gamma_inv
+    }
+    ensures {
+        GainFactorOut g pre.now.gamma pre.now.min_b pre.now.max_b pre.now.weight result
+    }
+{
+    let p: f32 = if pre.gamma != 1.0 {
+        powf_f32(g, pre.gamma_inv)
+    } else {
+        g
+    };
+    let log_boost = canon_f32(add_raw(
+        mul_raw(pre.log_min, sub_raw(1.0, p)),
+        mul_raw(pre.log_max, p),
+    ));
+    let scaled = canon_f32(mul_raw(log_boost, pre.weight));
+    exp2_f32(scaled)
+}
+
+#[total]
+fn apply_factor_pre_ch(ec: f32, f: f32, pre: &GainChPre) -> f32
+    ensures { result ≡ applyGainWithFactorF ec f pre.now.off_sdr pre.now.off_hdr }
+{
+    let shifted = add_raw(ec, pre.off_sdr);
+    let scaled = mul_raw(shifted, f);
+    canon_f32(sub_raw(scaled, pre.off_hdr))
+}
+
+#[total]
+fn apply_gain_channel_pre(ec: f32, gc: f32, pre: &GainChPre) -> f32
+    requires gf_args {
+        GainFactorArgs pre.now.gamma pre.now.min_b pre.now.max_b
+            pre.now.log_min pre.now.log_max pre.now.gamma_inv
+    }
+    ensures {
+        ApplyGainChannelOut ec gc pre.now.gamma pre.now.min_b pre.now.max_b
+            pre.now.off_sdr pre.now.off_hdr pre.now.weight result
+    }
+{
+    let f = gain_factor_pre_ch(gc, pre);
+    apply_factor_pre_ch(ec, f, pre)
+}
+
+#[total]
+fn apply_gain_color_pre(e: Color, g: Color, pre: &GainPre) -> Color
+    requires {
+        GainFactorArgs pre.now.r.gamma pre.now.r.min_b pre.now.r.max_b
+            pre.now.r.log_min pre.now.r.log_max pre.now.r.gamma_inv
+    }
+    requires {
+        GainFactorArgs pre.now.g.gamma pre.now.g.min_b pre.now.g.max_b
+            pre.now.g.log_min pre.now.g.log_max pre.now.g.gamma_inv
+    }
+    requires {
+        GainFactorArgs pre.now.b.gamma pre.now.b.min_b pre.now.b.max_b
+            pre.now.b.log_min pre.now.b.log_max pre.now.b.gamma_inv
+    }
+    ensures {
+        ApplyGainChannelOut e.r g.r pre.now.r.gamma pre.now.r.min_b pre.now.r.max_b
+            pre.now.r.off_sdr pre.now.r.off_hdr pre.now.r.weight result.r
+      × ApplyGainChannelOut e.g g.g pre.now.g.gamma pre.now.g.min_b pre.now.g.max_b
+            pre.now.g.off_sdr pre.now.g.off_hdr pre.now.g.weight result.g
+      × ApplyGainChannelOut e.b g.b pre.now.b.gamma pre.now.b.min_b pre.now.b.max_b
+            pre.now.b.off_sdr pre.now.b.off_hdr pre.now.b.weight result.b
+    }
+{
+    Color {
+        r: apply_gain_channel_pre(e.r, g.r, &pre.r),
+        g: apply_gain_channel_pre(e.g, g.g, &pre.g),
+        b: apply_gain_channel_pre(e.b, g.b, &pre.b),
+    }
+}
+
+/// Pre-image sampler scale/max constants (`sx`, `sy`, `max_x`, `max_y`).
+#[derive(Clone, Copy)]
+struct GainGeom {
+    sx: f32,
+    sy: f32,
+    max_xf: f32,
+    max_yf: f32,
+}
+
+#[total]
+fn make_gain_geom(
+    width: usize, height: usize, gm_w: usize, gm_h: usize,
+) -> GainGeom
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    ensures {
+        GainGeomOut width height gm_w gm_h
+            result.sx result.sy result.max_xf result.max_yf
+    }
+{
+    let sx = nat_div_f32(gm_w as u32, width as u32);
+    let sy = nat_div_f32(gm_h as u32, height as u32);
+    let max_xf = u32_to_f32((gm_w - 1) as u32);
+    let max_yf = u32_to_f32((gm_h - 1) as u32);
+    GainGeom { sx, sy, max_xf, max_yf }
+}
+
+/// Per-row bilinear geometry: `y0`, `y1`, `fy`.
+#[derive(Clone, Copy)]
+struct GainRowGeom {
+    y0: usize,
+    y1: usize,
+    fy: f32,
+}
+
+#[total]
+fn make_row_geom(
+    y: usize, width: usize, height: usize, gm_w: usize, gm_h: usize,
+    geom: &GainGeom,
+) -> GainRowGeom
+    requires { 0 < gm_h }
+    requires { gm_h < 4294967296 }
+    requires { y < 4294967296 }
+    requires geom_ok {
+        GainGeomOut width height gm_w gm_h
+            geom.now.sx geom.now.sy geom.now.max_xf geom.now.max_yf
+    }
+    ensures {
+        GainRowOut y gm_h geom.now.sy geom.now.max_yf
+            result.y0 result.y1 result.fy
+    }
+{
+    let yf = u32_to_f32(y as u32);
+    let map_y = bilinear_coord_fast(yf, geom.sy, geom.max_yf);
+    let y0 = bilinear_index(map_y, gm_h - 1);
+    let y1 = bilinear_next_index(y0, gm_h - 1);
+    let fy = bilinear_frac_fast(map_y, y0 as u32);
+    GainRowGeom { y0, y1, fy }
+}
+
+/// One 3-channel map pixel at map index `p` read through the norm table.
+#[total]
+fn gain_pixel_color_lut(gm: &[u8], p: usize, nlut: &[f32]) -> Color
+    requires { p * 3 + 3 ≤ length gm.now }
+    requires { 256 ≤ length nlut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    ensures {
+        result.r ≡ normY8f (rd8 gm.now (p * 3))
+      × result.g ≡ normY8f (rd8 gm.now (p * 3 + 1))
+      × result.b ≡ normY8f (rd8 gm.now (p * 3 + 2))
+    }
+{
+    Color {
+        r: norm_lut_at(nlut, byte_at(gm, p * 3) as usize),
+        g: norm_lut_at(nlut, byte_at(gm, p * 3 + 1) as usize),
+        b: norm_lut_at(nlut, byte_at(gm, p * 3 + 2) as usize),
+    }
+}
+
+/// Bilinear 3-channel 8-bit gain-map sample with per-row geometry and norm
+/// table precomputed.
+#[total]
+fn sample_gain_color_row(
+    gm: &[u8], width: usize, height: usize, gm_w: usize, gm_h: usize,
+    x: usize, y: usize,
+    geom: &GainGeom, row: &GainRowGeom, nlut: &[f32],
+) -> Color
+    requires { 0 < gm_w }
+    requires { gm_w < 4294967296 }
+    requires { 0 < gm_h }
+    requires { gm_h < 4294967296 }
+    requires { x < 4294967296 }
+    requires { y < 4294967296 }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 ≤ length gm.now }
+    requires { 256 ≤ length nlut.now }
+    requires geom_ok {
+        GainGeomOut width height gm_w gm_h
+            geom.now.sx geom.now.sy geom.now.max_xf geom.now.max_yf
+    }
+    requires row_ok {
+        GainRowOut y gm_h geom.now.sy geom.now.max_yf
+            row.now.y0 row.now.y1 row.now.fy
+    }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    ensures {
+        result.r ≡ (sampleGainColorF gm.now width height gm_w gm_h x y).r
+      × result.g ≡ (sampleGainColorF gm.now width height gm_w gm_h x y).g
+      × result.b ≡ (sampleGainColorF gm.now width height gm_w gm_h x y).b
+    }
+{
+    let xf = u32_to_f32(x as u32);
+    let map_x = bilinear_coord_fast(xf, geom.sx, geom.max_xf);
+    let x0 = bilinear_index(map_x, gm_w - 1);
+    let x1 = bilinear_next_index(x0, gm_w - 1);
+    let fx = bilinear_frac_fast(map_x, x0 as u32);
+    let c00 = gain_pixel_color_lut(gm, x0 + row.y0 * gm_w, nlut);
+    let c10 = gain_pixel_color_lut(gm, x1 + row.y0 * gm_w, nlut);
+    let c01 = gain_pixel_color_lut(gm, x0 + row.y1 * gm_w, nlut);
+    let c11 = gain_pixel_color_lut(gm, x1 + row.y1 * gm_w, nlut);
+    Color {
+        r: bilinear_channel_fast(c00.r, c10.r, c01.r, c11.r, fx, row.fy),
+        g: bilinear_channel_fast(c00.g, c10.g, c01.g, c11.g, fx, row.fy),
+        b: bilinear_channel_fast(c00.b, c10.b, c01.b, c11.b, fx, row.fy),
+    }
+}
+
+// ---- Precomputed 256-entry sRGB inverse-OETF and norm tables ---------------
+
+#[total]
+fn fill_srgb_lut(idx: usize, rem: usize, out: &mut Vec<f32>)
+    requires { idx + rem ≡ 256 }
+    ensures {
+        SrgbLutAppendOut idx rem out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let b: u8 = idx as u8;
+    let v = srgb_inv_oetf(norm_y8(b));
+    out.push(v);
+    fill_srgb_lut(idx + 1, rem - 1, out);
+}
+
+#[total]
+fn build_srgb_lut() -> Vec<f32>
+    ensures { SrgbLutOut 0 256 result }
+    ensures { length result ≡ 256 }
+{
+    let mut out = Vec::new();
+    fill_srgb_lut(0, 256, &mut out);
+    out
+}
+
+#[total]
+fn fill_norm_lut(idx: usize, rem: usize, out: &mut Vec<f32>)
+    requires { idx + rem ≡ 256 }
+    ensures {
+        NormLutAppendOut idx rem out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let b: u8 = idx as u8;
+    out.push(norm_y8(b));
+    fill_norm_lut(idx + 1, rem - 1, out);
+}
+
+#[total]
+fn build_norm_lut() -> Vec<f32>
+    ensures { NormLutOut 0 256 result }
+    ensures { length result ≡ 256 }
+{
+    let mut out = Vec::new();
+    fill_norm_lut(0, 256, &mut out);
+    out
+}
+
+#[total]
+fn srgb_lut_at(lut: &[f32], idx: usize) -> f32
+    requires idx_in { idx < 256 }
+    requires table_covers { 256 ≤ length lut.now }
+    requires srgb_lut { SrgbLutOut 0 256 lut.now }
+    ensures { SrgbInvOetfOut (normY8f idx) result }
+{
+    lut[idx]
+}
+
+#[total]
+fn norm_lut_at(nlut: &[f32], idx: usize) -> f32
+    requires idx_in { idx < 256 }
+    requires table_covers { 256 ≤ length nlut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    ensures { result ≡ normY8f idx }
+{
+    nlut[idx]
+}
+
+#[total]
+fn linear_from_word(w: u32, lut: &[f32]) -> Color
+    requires { 256 ≤ length lut.now }
+    requires srgb_lut { SrgbLutOut 0 256 lut.now }
+    ensures { SrgbWordOut w result.r result.g result.b }
+{
+    let ri = (w & 0xFF) as usize;
+    let gi = ((w >> 8) & 0xFF) as usize;
+    let bi = ((w >> 16) & 0xFF) as usize;
+    let r = srgb_lut_at(lut, ri);
+    let g = srgb_lut_at(lut, gi);
+    let b = srgb_lut_at(lut, bi);
+    Color { r, g, b }
+}
+
+// ---- Output-transfer precomputed constants and fast OETF paths -------------
+
+/// Per-image transfer constants: `1/2.4` (sRGB output exponent) and
+/// `1/1.2` (HLG inverse-OOTF exponent).
+#[derive(Clone, Copy)]
+struct TfPre {
+    inv24: f32,
+    inv_gamma: f32,
+}
+
+#[total]
+fn make_tf_pre() -> TfPre
+    ensures { TfPreOut result.inv24 result.inv_gamma }
+{
+    let inv24 = div_f32(1.0, 2.4);
+    let inv_gamma = div_f32(1.0, 1.2);
+    TfPre { inv24, inv_gamma }
+}
+
+/// `srgbOetf(e)` with the exponent inverse hoisted and raw arithmetic.
+#[total]
+fn srgb_oetf_pre(e: f32, inv24: f32) -> f32
+    requires inv_ok { SrgbInvExp24Out inv24 }
+    ensures { SrgbOetfOut e result }
+{
+    if e <= k_srgb_thresh_out {
+        canon_f32(mul_raw(k_srgb_low_slope, e))
+    } else {
+        let p = powf_f32(e, inv24);
+        let scaled = mul_raw(k_srgb_one_plus_055, p);
+        canon_f32(sub_raw(scaled, k_srgb_high_offset))
+    }
+}
+
+#[total]
+fn srgb_oetf_color_pre(e: Color, inv24: f32) -> Color
+    requires inv_ok { SrgbInvExp24Out inv24 }
+    ensures { SrgbOetfColorOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: srgb_oetf_pre(e.r, inv24),
+        g: srgb_oetf_pre(e.g, inv24),
+        b: srgb_oetf_pre(e.b, inv24),
+    }
+}
+
+/// `hlgInverseOotfApprox(e)` with the 1/1.2 exponent hoisted.
+#[total]
+fn hlg_inverse_ootf_approx_pre(e: Color, inv_gamma: f32) -> Color
+    requires inv_ok { OotfInvGammaOut inv_gamma }
+    ensures { HlgInverseOotfApproxOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: powf_f32(e.r, inv_gamma),
+        g: powf_f32(e.g, inv_gamma),
+        b: powf_f32(e.b, inv_gamma),
+    }
+}
+
+/// `hlgOetf(e)` with raw arithmetic and one canonicalisation at each boundary.
+#[total]
+fn hlg_oetf_pre(e: f32) -> f32
+    ensures { HlgOetfOut e result }
+{
+    if e <= k_hlg_thresh {
+        let arg = canon_f32(mul_raw(3.0, e));
+        sqrt_f32(arg)
+    } else {
+        let arg = canon_f32(sub_raw(mul_raw(12.0, e), k_hlg_b));
+        let p = ln_f32(arg);
+        let scaled = mul_raw(k_hlg_a, p);
+        canon_f32(add_raw(scaled, k_hlg_c))
+    }
+}
+
+#[total]
+fn hlg_oetf_color_pre(e: Color) -> Color
+    ensures { HlgOetfColorOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: hlg_oetf_pre(e.r),
+        g: hlg_oetf_pre(e.g),
+        b: hlg_oetf_pre(e.b),
+    }
+}
+
+/// `pqOetf(e)` computing the repeated `pow(e, kPqM1)` once (the relational spec
+/// accepts the same witness twice) and deferring canonicalisation.
+#[total]
+fn pq_oetf_pre(e: f32) -> f32
+    ensures { PqOetfOut e result }
+{
+    if e <= 0.0 {
+        0.0
+    } else {
+        let p = powf_f32(e, k_pq_m1);
+        let num = add_raw(k_pq_c1, mul_raw(k_pq_c2, p));
+        let den = add_raw(1.0, mul_raw(k_pq_c3, p));
+        let q = canon_f32(div_raw(num, den));
+        powf_f32(q, k_pq_m2)
+    }
+}
+
+#[total]
+fn pq_oetf_color_pre(e: Color) -> Color
+    ensures { PqOetfColorOut e.r e.g e.b result.r result.g result.b }
+{
+    Color {
+        r: pq_oetf_pre(e.r),
+        g: pq_oetf_pre(e.g),
+        b: pq_oetf_pre(e.b),
+    }
+}
+
+/// `(c * 203) / 1000` with raw arithmetic and one final canonicalisation.
+#[total]
+fn scale_hlg_pre(c: Color) -> Color
+    ensures {
+        result.r ≡ (scaleHlgColorF c).r
+      × result.g ≡ (scaleHlgColorF c).g
+      × result.b ≡ (scaleHlgColorF c).b
+    }
+{
+    Color {
+        r: canon_f32(div_raw(mul_raw(c.r, 203.0), 1000.0)),
+        g: canon_f32(div_raw(mul_raw(c.g, 203.0), 1000.0)),
+        b: canon_f32(div_raw(mul_raw(c.b, 203.0), 1000.0)),
+    }
+}
+
+/// `(c * 203) / 10000` with raw arithmetic and one final canonicalisation.
+#[total]
+fn scale_pq_pre(c: Color) -> Color
+    ensures {
+        result.r ≡ (scalePqColorF c).r
+      × result.g ≡ (scalePqColorF c).g
+      × result.b ≡ (scalePqColorF c).b
+    }
+{
+    Color {
+        r: canon_f32(div_raw(mul_raw(c.r, 203.0), 10000.0)),
+        g: canon_f32(div_raw(mul_raw(c.g, 203.0), 10000.0)),
+        b: canon_f32(div_raw(mul_raw(c.b, 203.0), 10000.0)),
+    }
+}
+
+/// HLG pre-transfer branch with the fast scale path.
+#[total]
+fn output_hlg_pre_fast(c: Color, src_cg: u32, dst_cg: u32) -> Color
+    requires src_valid { src_cg < 3 }
+    requires dst_valid { dst_cg < 3 }
+    ensures {
+        result.r ≡ (outputHlgPreF src_cg dst_cg c).r
+      × result.g ≡ (outputHlgPreF src_cg dst_cg c).g
+      × result.b ≡ (outputHlgPreF src_cg dst_cg c).b
+    }
+{
+    let sc = scale_hlg_pre(c);
+    let g = gamut_convert(sc, src_cg, dst_cg);
+    clamp_pixel_float_color(g)
+}
+
+/// PQ pre-transfer branch with the fast scale path.
+#[total]
+fn output_pq_pre_fast(c: Color, src_cg: u32, dst_cg: u32) -> Color
+    requires src_valid { src_cg < 3 }
+    requires dst_valid { dst_cg < 3 }
+    ensures {
+        result.r ≡ (outputPqPreF src_cg dst_cg c).r
+      × result.g ≡ (outputPqPreF src_cg dst_cg c).g
+      × result.b ≡ (outputPqPreF src_cg dst_cg c).b
+    }
+{
+    let sc = scale_pq_pre(c);
+    let g = gamut_convert(sc, src_cg, dst_cg);
+    clamp_pixel_float_color(g)
+}
+
+// ---- Precomputed per-pixel / row / image loops -----------------------------
+
+#[total]
+fn apply_pixel_pre(
+    base: &[u8], gm: &[u8],
+    width: usize, height: usize, gm_w: usize, gm_h: usize,
+    x: usize, y: usize,
+    meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
+    out_tf: u32,
+    pre: &GainPre, geom: &GainGeom, row: &GainRowGeom,
+    lut: &[f32], nlut: &[f32], tfp: &TfPre,
+) -> u32
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { x < width }
+    requires { y < height }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 ≤ length gm.now }
+    requires { (y * width + x) * 4 + 4 ≤ length base.now }
+    requires { src_cg < 3 }
+    requires { dst_cg < 3 }
+    requires tf_valid { out_tf < 4 }
+    requires { 256 ≤ length lut.now }
+    requires { 256 ≤ length nlut.now }
+    requires gain_pre_r {
+        GainPreMetaOut meta.now weight
+            pre.now.r.gamma pre.now.r.min_b pre.now.r.max_b
+            pre.now.r.off_sdr pre.now.r.off_hdr pre.now.r.weight
+            pre.now.r.log_min pre.now.r.log_max pre.now.r.gamma_inv
+    }
+    requires gain_pre_g {
+        GainPreMeta1Out meta.now weight
+            pre.now.g.gamma pre.now.g.min_b pre.now.g.max_b
+            pre.now.g.off_sdr pre.now.g.off_hdr pre.now.g.weight
+            pre.now.g.log_min pre.now.g.log_max pre.now.g.gamma_inv
+    }
+    requires gain_pre_b {
+        GainPreMeta2Out meta.now weight
+            pre.now.b.gamma pre.now.b.min_b pre.now.b.max_b
+            pre.now.b.off_sdr pre.now.b.off_hdr pre.now.b.weight
+            pre.now.b.log_min pre.now.b.log_max pre.now.b.gamma_inv
+    }
+    requires geom_ok {
+        GainGeomOut width height gm_w gm_h
+            geom.now.sx geom.now.sy geom.now.max_xf geom.now.max_yf
+    }
+    requires row_ok {
+        GainRowOut y gm_h geom.now.sy geom.now.max_yf
+            row.now.y0 row.now.y1 row.now.fy
+    }
+    requires srgb_lut { SrgbLutOut 0 256 lut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    requires tf_pre { TfPreOut tfp.now.inv24 tfp.now.inv_gamma }
+    ensures {
+        ApplyMultiPixelWordOut base.now gm.now width height gm_w gm_h x y
+            meta.now src_cg dst_cg weight out_tf result
+    }
+{
+    let off = (y * width + x) * 4;
+    let w = rd32_le(base, off);
+    let lin = linear_from_word(w, lut);
+    let gc = sample_gain_color_row(gm, width, height, gm_w, gm_h, x, y, geom, row, nlut);
+    let res = apply_gain_color_pre(lin, gc, pre);
+    if out_tf == 0 {
+        let q = output_linear_pre(res, src_cg, dst_cg);
+        write_rgba8888_pre(q.r, q.g, q.b)
+    } else if out_tf == 1 {
+        let q = output_linear_pre(res, src_cg, dst_cg);
+        let o = srgb_oetf_color_pre(q, tfp.inv24);
+        write_rgba8888_pre(o.r, o.g, o.b)
+    } else if out_tf == 2 {
+        let q = output_hlg_pre_fast(res, src_cg, dst_cg);
+        let l = hlg_inverse_ootf_approx_pre(q, tfp.inv_gamma);
+        let o = hlg_oetf_color_pre(l);
+        write_rgba1010102_pre(o.r, o.g, o.b)
+    } else {
+        let q = output_pq_pre_fast(res, src_cg, dst_cg);
+        let o = pq_oetf_color_pre(q);
+        write_rgba1010102_pre(o.r, o.g, o.b)
+    }
+}
+
+#[total]
+fn apply_row_pre(
+    rem: usize, x: usize, y: usize,
+    base: &[u8], gm: &[u8],
+    width: usize, height: usize, gm_w: usize, gm_h: usize,
+    meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
+    out_tf: u32,
+    pre: &GainPre, geom: &GainGeom, row: &GainRowGeom,
+    lut: &[f32], nlut: &[f32], tfp: &TfPre,
+    out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { x + rem ≡ width }
+    requires { y < height }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 ≤ length gm.now }
+    requires { (y * width + x) * 4 + rem * 4 ≤ length base.now }
+    requires { src_cg < 3 }
+    requires { dst_cg < 3 }
+    requires { out_tf < 4 }
+    requires { 256 ≤ length lut.now }
+    requires { 256 ≤ length nlut.now }
+    requires gain_pre_r {
+        GainPreMetaOut meta.now weight
+            pre.now.r.gamma pre.now.r.min_b pre.now.r.max_b
+            pre.now.r.off_sdr pre.now.r.off_hdr pre.now.r.weight
+            pre.now.r.log_min pre.now.r.log_max pre.now.r.gamma_inv
+    }
+    requires gain_pre_g {
+        GainPreMeta1Out meta.now weight
+            pre.now.g.gamma pre.now.g.min_b pre.now.g.max_b
+            pre.now.g.off_sdr pre.now.g.off_hdr pre.now.g.weight
+            pre.now.g.log_min pre.now.g.log_max pre.now.g.gamma_inv
+    }
+    requires gain_pre_b {
+        GainPreMeta2Out meta.now weight
+            pre.now.b.gamma pre.now.b.min_b pre.now.b.max_b
+            pre.now.b.off_sdr pre.now.b.off_hdr pre.now.b.weight
+            pre.now.b.log_min pre.now.b.log_max pre.now.b.gamma_inv
+    }
+    requires geom_ok {
+        GainGeomOut width height gm_w gm_h
+            geom.now.sx geom.now.sy geom.now.max_xf geom.now.max_yf
+    }
+    requires row_ok {
+        GainRowOut y gm_h geom.now.sy geom.now.max_yf
+            row.now.y0 row.now.y1 row.now.fy
+    }
+    requires srgb_lut { SrgbLutOut 0 256 lut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    requires tf_pre { TfPreOut tfp.now.inv24 tfp.now.inv_gamma }
+    ensures {
+        ApplyMultiRowAppendOut base.now gm.now width height gm_w gm_h y x rem
+            meta.now src_cg dst_cg weight out_tf out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem * 4 }
+{
+    if rem == 0 {
+        ()
+    } else {
+        let word = apply_pixel_pre(
+            base, gm, width, height, gm_w, gm_h, x, y,
+            meta, src_cg, dst_cg, weight, out_tf,
+            pre, geom, row, lut, nlut, tfp,
+        );
+        push_le32(out, word);
+        apply_row_pre(
+            rem - 1, x + 1, y, base, gm, width, height, gm_w, gm_h,
+            meta, src_cg, dst_cg, weight, out_tf,
+            pre, geom, row, lut, nlut, tfp, out,
+        );
+    }
+}
+
+#[total]
+fn apply_rows_pre(
+    rem: usize, y: usize,
+    base: &[u8], gm: &[u8],
+    width: usize, height: usize, gm_w: usize, gm_h: usize,
+    meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
+    out_tf: u32,
+    pre: &GainPre, geom: &GainGeom,
+    lut: &[f32], nlut: &[f32], tfp: &TfPre,
+    out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { y + rem ≡ height }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 < 18446744073709551616 }
+    requires { gm_w * gm_h * 3 ≤ length gm.now }
+    requires { width * height * 4 ≤ length base.now }
+    requires { src_cg < 3 }
+    requires { dst_cg < 3 }
+    requires { out_tf < 4 }
+    requires { 256 ≤ length lut.now }
+    requires { 256 ≤ length nlut.now }
+    requires gain_pre_r {
+        GainPreMetaOut meta.now weight
+            pre.now.r.gamma pre.now.r.min_b pre.now.r.max_b
+            pre.now.r.off_sdr pre.now.r.off_hdr pre.now.r.weight
+            pre.now.r.log_min pre.now.r.log_max pre.now.r.gamma_inv
+    }
+    requires gain_pre_g {
+        GainPreMeta1Out meta.now weight
+            pre.now.g.gamma pre.now.g.min_b pre.now.g.max_b
+            pre.now.g.off_sdr pre.now.g.off_hdr pre.now.g.weight
+            pre.now.g.log_min pre.now.g.log_max pre.now.g.gamma_inv
+    }
+    requires gain_pre_b {
+        GainPreMeta2Out meta.now weight
+            pre.now.b.gamma pre.now.b.min_b pre.now.b.max_b
+            pre.now.b.off_sdr pre.now.b.off_hdr pre.now.b.weight
+            pre.now.b.log_min pre.now.b.log_max pre.now.b.gamma_inv
+    }
+    requires geom_ok {
+        GainGeomOut width height gm_w gm_h
+            geom.now.sx geom.now.sy geom.now.max_xf geom.now.max_yf
+    }
+    requires srgb_lut { SrgbLutOut 0 256 lut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    requires tf_pre { TfPreOut tfp.now.inv24 tfp.now.inv_gamma }
+    ensures {
+        ApplyMultiMapAppendOut base.now gm.now width height gm_w gm_h y rem
+            meta.now src_cg dst_cg weight out_tf out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem * width * 4 }
+{
+    if rem == 0 {
+        ()
+    } else {
+        let row = make_row_geom(y, width, height, gm_w, gm_h, geom);
+        apply_row_pre(
+            width, 0, y, base, gm, width, height, gm_w, gm_h,
+            meta, src_cg, dst_cg, weight, out_tf,
+            pre, geom, &row, lut, nlut, tfp, out,
+        );
+        apply_rows_pre(
+            rem - 1, y + 1, base, gm, width, height, gm_w, gm_h,
+            meta, src_cg, dst_cg, weight, out_tf,
+            pre, geom, lut, nlut, tfp, out,
+        );
+    }
+}
+
 // ---- Whole image -----------------------------------------------------------
 
 /// Apply a 3-channel (RGB888 interleaved) 8-bit gain map to an RGBA8888 base
@@ -416,9 +1416,15 @@ pub fn apply_gainmap_rgba_multi(
     ensures { length result ≡ width * height * 4 }
 {
     let mut out = Vec::new();
-    apply_rows(
+    let lut = build_srgb_lut();
+    let nlut = build_norm_lut();
+    let pre = make_gain_pre(meta, weight);
+    let geom = make_gain_geom(width, height, gm_w, gm_h);
+    let tfp = make_tf_pre();
+    apply_rows_pre(
         height, 0, base, gainmap, width, height, gm_w, gm_h,
-        meta, src_cg, dst_cg, weight, out_tf, &mut out,
+        meta, src_cg, dst_cg, weight, out_tf,
+        &pre, &geom, &lut, &nlut, &tfp, &mut out,
     );
     out
 }
