@@ -1,0 +1,285 @@
+//! C++ `std::stringstream` defaultfloat precision-6 (`%g`-6) binary32
+//! formatting: libstdc++ formats a `float` stream operand as `%.6g` of the
+//! exact widened value.  Rules implemented here:
+//!   * special values: `inf`/`-inf`, `nan`/`-nan` (sign bit preserved);
+//!   * zero: `0` / `-0`;
+//!   * finite nonzero: round the exact value to 6 significant decimal digits
+//!     (ties to even, via core `Magnitude::rounded_at`), trim trailing zeros of
+//!     the significand, use scientific notation iff the first-digit exponent
+//!     e < -4 or e >= 6, and spell the exponent with a sign and at least two
+//!     digits (`e+06`, `e-05`).
+//!
+//! The rounded six-digit significand is obtained from the proved core float
+//! decimal machinery (`Magnitude::first_place` / `rounded_word`).  For every
+//! binary32 value `first_place + 5` is at least 12 places short of the last
+//! place `rounded_word` can return as a word (the exact margin is 12 for all
+//! binary32 exponent ranges), so the word path is always taken; the match's
+//! `None` arm is a defensive total fallback that binary32 inputs never reach.
+//!
+//! Proof status (honest partial): the formal rules in `specs/XmpFmt.antt` and the
+//! g++ libstdc++ stringstream vectors in `proofs/XmpFmt.antt` are proved; the
+//! formatter itself is total and was vector-tested against the same g++ outputs,
+//! but the universal refinement theorem `fmt_g6 x ≡ fmtG6 x` is still open
+//! (linking the runtime `Magnitude::of (x as f64)` magnitude to `magOfBits`, and
+//! the `render_six` byte construction to `renderSix`).
+
+use core::str::print_float::Magnitude;
+
+// ---- Decimal byte helpers ----
+
+#[total]
+fn u64_text(n: u64) -> Vec<u8>
+{
+    format!("{}", n).into_bytes()
+}
+
+#[total]
+fn usize_text(n: usize) -> Vec<u8>
+{
+    format!("{}", n).into_bytes()
+}
+
+#[total]
+fn push_digit(out: &mut Vec<u8>, d: u8)
+{
+    out.push(d.wrapping_add(48));
+}
+
+// ---- Six-significant-digit rendering ----
+//
+// `r` is the rounded significand at the place of the sixth significant digit
+// (value = r * 10^(309 - (p + 5)) with p the leading-digit place); `r` is in
+// [100000, 999999] or exactly 1000000 on a rounding carry.  `p` is the leading
+// digit place (ones place is 309).
+
+#[total]
+fn render_six(r_in: u64, p_in: usize, neg: bool) -> Vec<u8>
+{
+    let carry: bool = r_in >= 1000000;
+    let r: u64 = if carry { r_in / 10 } else { r_in };
+    let p: usize = if carry { p_in.saturating_sub(1) } else { p_in };
+
+    let d1: u8 = (r / 100000 % 10) as u8;
+    let d2: u8 = (r / 10000 % 10) as u8;
+    let d3: u8 = (r / 1000 % 10) as u8;
+    let d4: u8 = (r / 100 % 10) as u8;
+    let d5: u8 = (r / 10 % 10) as u8;
+    let d6: u8 = (r % 10) as u8;
+
+    let last: usize = if d6 != 0 {
+        6
+    } else if d5 != 0 {
+        5
+    } else if d4 != 0 {
+        4
+    } else if d3 != 0 {
+        3
+    } else if d2 != 0 {
+        2
+    } else {
+        1
+    };
+
+    let mut out = Vec::new();
+    if neg {
+        out.push(45); // '-'
+    }
+
+    // C++ %g: scientific iff exponent < -4 or >= 6.  With p the leading place,
+    // exponent = 309 - p, so scientific iff p <= 303 or p >= 314.
+    if p <= 303 || p >= 314 {
+        push_digit(&mut out, d1);
+        if last >= 2 {
+            out.push(46); // '.'
+            push_digit(&mut out, d2);
+            if last >= 3 {
+                push_digit(&mut out, d3);
+                if last >= 4 {
+                    push_digit(&mut out, d4);
+                    if last >= 5 {
+                        push_digit(&mut out, d5);
+                        if last >= 6 {
+                            push_digit(&mut out, d6);
+                        }
+                    }
+                }
+            }
+        }
+        out.push(101); // 'e'
+        if p <= 303 {
+            out.push(43); // '+'
+            let ex: usize = 309 - p;
+            if ex < 10 {
+                out.push(48);
+            }
+            let eb = usize_text(ex);
+            out.extend_from_bytes(&eb);
+        } else {
+            out.push(45); // '-'
+            let ex: usize = p - 309;
+            if ex < 10 {
+                out.push(48);
+            }
+            let eb = usize_text(ex);
+            out.extend_from_bytes(&eb);
+        }
+        return out;
+    }
+
+    // Fixed notation: p in [304, 313].
+    if p <= 309 {
+        // Integer digits: k = p - 304 fraction digits among the six.
+        if p == 304 {
+            let wb = u64_text(r);
+            out.extend_from_bytes(&wb);
+        } else if p == 305 {
+            let wb = u64_text(r / 10);
+            out.extend_from_bytes(&wb);
+            if last >= 6 {
+                out.push(46);
+                push_digit(&mut out, d6);
+            }
+        } else if p == 306 {
+            let wb = u64_text(r / 100);
+            out.extend_from_bytes(&wb);
+            if last >= 5 {
+                out.push(46);
+                push_digit(&mut out, d5);
+                if last >= 6 {
+                    push_digit(&mut out, d6);
+                }
+            }
+        } else if p == 307 {
+            let wb = u64_text(r / 1000);
+            out.extend_from_bytes(&wb);
+            if last >= 4 {
+                out.push(46);
+                push_digit(&mut out, d4);
+                if last >= 5 {
+                    push_digit(&mut out, d5);
+                    if last >= 6 {
+                        push_digit(&mut out, d6);
+                    }
+                }
+            }
+        } else if p == 308 {
+            let wb = u64_text(r / 10000);
+            out.extend_from_bytes(&wb);
+            if last >= 3 {
+                out.push(46);
+                push_digit(&mut out, d3);
+                if last >= 4 {
+                    push_digit(&mut out, d4);
+                    if last >= 5 {
+                        push_digit(&mut out, d5);
+                        if last >= 6 {
+                            push_digit(&mut out, d6);
+                        }
+                    }
+                }
+            }
+        } else {
+            // p == 309
+            let wb = u64_text(r / 100000);
+            out.extend_from_bytes(&wb);
+            if last >= 2 {
+                out.push(46);
+                push_digit(&mut out, d2);
+                if last >= 3 {
+                    push_digit(&mut out, d3);
+                    if last >= 4 {
+                        push_digit(&mut out, d4);
+                        if last >= 5 {
+                            push_digit(&mut out, d5);
+                            if last >= 6 {
+                                push_digit(&mut out, d6);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // Fixed, less than one: p in [310, 313]; exponent e = 309 - p in [-4, -1].
+    // Leading zero count before the first significant digit is p - 310.
+    out.push(48); // '0'
+    out.push(46); // '.'
+    if p >= 311 {
+        out.push(48);
+    }
+    if p >= 312 {
+        out.push(48);
+    }
+    if p >= 313 {
+        out.push(48);
+    }
+    push_digit(&mut out, d1);
+    if last >= 2 {
+        push_digit(&mut out, d2);
+        if last >= 3 {
+            push_digit(&mut out, d3);
+            if last >= 4 {
+                push_digit(&mut out, d4);
+                if last >= 5 {
+                    push_digit(&mut out, d5);
+                    if last >= 6 {
+                        push_digit(&mut out, d6);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- Public formatter ----
+
+/// C++ `std::stringstream ss; ss << x;` bytes (defaultfloat, precision 6).
+#[total]
+pub fn fmt_g6(x: f32) -> Vec<u8>
+{
+    let bits: u32 = x.to_bits();
+    let neg: bool = bits >= 0x8000_0000;
+    let field: u32 = (bits % 0x8000_0000) / 0x0080_0000;
+    let frac: u32 = bits % 0x0080_0000;
+    let mut out = Vec::new();
+    if x.is_nan() {
+        if neg {
+            out.push(45);
+        }
+        out.extend_from_bytes(b"nan");
+        return out;
+    }
+    if x.is_infinite() {
+        if neg {
+            out.push(45);
+        }
+        out.extend_from_bytes(b"inf");
+        return out;
+    }
+    if field == 0 && frac == 0 {
+        if neg {
+            out.push(45);
+        }
+        out.push(48);
+        return out;
+    }
+    let wide: f64 = x as f64;
+    let mag = Magnitude::of(wide);
+    let p: usize = mag.first_place();
+    let q: usize = p.saturating_add(5);
+    match mag.rounded_word(q) {
+        Some(r) => render_six(r, p, neg),
+        None => {
+            // Unreachable for binary32 (margin is 12), kept for totality.
+            if neg {
+                out.push(45);
+            }
+            out.extend_from_bytes(b"0");
+            out
+        }
+    }
+}
+

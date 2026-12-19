@@ -85,6 +85,11 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   + pack, raw→YCbCr conv); `specs/Mpf.antt` 125 lines + `mpf_block_be` proved (`result ≡ mpfBlockBe …`, `length ≡ 86`)
   with `proofs/Mpf.antt` (length lemmas + 86-byte concrete `refl` vector check).
 
+- `src/xmpfmt.rt`: C++ `std::stringstream` defaultfloat precision-6 (`%g`-6) `fmt_g6` formatter (exact 6-sig-digit
+  rounding via core `Magnitude::rounded_word`, carry/trim/scientific/fixed layout, `inf/nan` + sign); total, g++
+  vector-tested; `specs/XmpFmt.antt` formal rules + `proofs/XmpFmt.antt` `refl` vectors (universal refinement
+  theorem documented open). `xmp_secondary_packet_g6` exposes the g6 packet variant; legacy proved packet kept.
+
 ## In flight / next
 - In flight: Apple EXIF headroom fallback parser (`getExifAppleHeadroom`, jpegrutils.cpp:527-657) on branch exifapple.
 - RawXmpAttrs (f32) → XmpAttrs (ℝ) bridge + `xmp_parse_standard` closure; XMP writer (core `print_float`).
