@@ -1,0 +1,188 @@
+-- XMP raw parsed attribute values (spec/XmpParse.antt) composed into the
+-- semantic XmpAttrs layer (spec/Xmp.antt).
+--
+-- Presence is "the attribute parsed as a finite binary32" (or an exact
+-- True/False for the boolean attribute).  A non-finite decimal reading such as
+-- "nan"/"inf" is treated as absent, so every semantic value is an exact real
+-- `real f` of the parsed binary32.
+
+from Prim.Native.Nat use ℕ
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.core.specs.Numbers.Elementary use Outcome, exp2 as elemExp2
+from RattleFloats.Rounds use real
+from reals.Dedekind use ℝ
+from std.Bool use Bool, true, false, cond
+from std.Path use ◌≡◌
+from std.List use List
+from std.Option use Option, none, some
+from Rattle.uhdr.types use RawXmpAttrs, XmpAttrsC
+from Rattle.uhdr.specs.Xmp use
+    XmpAttrs, kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax,
+    kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin,
+    kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr, kZeroR
+from Rattle.uhdr.specs.XmpParse use attrFloat, attrBool, extractRawAttrs
+
+-- ── One numeric attribute: finite parse decides presence and value ───────────────────────────
+
+-- The parsed binary32 of `name`, or none when absent/unparseable/non-finite.
+abbrev pub attrFiniteF : (xml : List ℕ) → (name : List ℕ) → Option Float
+attrFiniteF xml name =
+    elim (attrFloat xml name) [
+      | some f ↦ cond (is_finite f) (some f) none
+      | none ↦ none
+    ]
+
+abbrev pub attrHasF : (xml : List ℕ) → (name : List ℕ) → Bool
+attrHasF xml name =
+    elim (attrFiniteF xml name) [
+      | some _ ↦ true
+      | none ↦ false
+    ]
+
+abbrev pub attrValF : (xml : List ℕ) → (name : List ℕ) → ℝ
+attrValF xml name =
+    elim (attrFiniteF xml name) [
+      | some f ↦ real f
+      | none ↦ kZeroR
+    ]
+
+-- ── Exact binary32 constants ────────────────────────────────────────────────────────────────
+
+abbrev pub kXmpZeroF : Float
+kXmpZeroF = of_bits binary32 0
+abbrev pub kXmpOneF : Float
+kXmpOneF = of_bits binary32 1065353216
+abbrev pub kXmpOffsetF : Float
+kXmpOffsetF = of_bits binary32 1015021568
+
+abbrev pub optFiniteF : Option Float → Option Float
+optFiniteF o =
+    elim o [
+      | some f ↦ cond (is_finite f) (some f) none
+      | none ↦ none
+    ]
+
+abbrev pub optHasF : Option Float → Bool
+optHasF o =
+    elim o [
+      | some _ ↦ true
+      | none ↦ false
+    ]
+
+abbrev pub optValF : Option Float → ℝ
+optValF o =
+    elim o [
+      | some f ↦ real f
+      | none ↦ kZeroR
+    ]
+
+-- The same choice as a binary32 value (code-side helpers use this shape).
+abbrev pub optValF32 : Option Float → Float
+optValF32 o =
+    elim o [
+      | some f ↦ f
+      | none ↦ kXmpZeroF
+    ]
+
+-- Finite-filtered attribute value with a caller-supplied absent default.
+abbrev pub optAttrC : (o : Option Float) → (def : Float) → Float
+optAttrC o def =
+    elim (optFiniteF o) [
+      | some f ↦ f
+      | none ↦ def
+    ]
+
+-- Standard-branch exp2 outcome of one numeric attribute: parsed finite value,
+-- or exp2 of 0 (= 1) when absent/non-finite.
+abbrev pub xmpExp2Of : Option Float → Outcome
+xmpExp2Of o =
+    elim (optFiniteF o) [
+      | some f ↦ elemExp2 f
+      | none ↦ elemExp2 kXmpZeroF
+    ]
+
+-- ── Boolean attribute ──────────────────────────────────────────────────────────────────────────
+
+abbrev pub optHasB : Option Bool → Bool
+optHasB o =
+    elim o [
+      | some _ ↦ true
+      | none ↦ false
+    ]
+
+abbrev pub optValB : Option Bool → Bool
+optValB o =
+    elim o [
+      | some b ↦ b
+      | none ↦ false
+    ]
+
+-- ── Semantic composition ──────────────────────────────────────────────────────────────────────
+
+-- Raw parsed attributes -> XmpAttrs (finite guard on every numeric field).
+abbrev pub xmpAttrsOfRaw : RawXmpAttrs → XmpAttrs
+xmpAttrsOfRaw r = record {
+  ver_has = optHasF (optFiniteF r.ver);
+  min_has = optHasF (optFiniteF r.min);
+  min_val = optValF (optFiniteF r.min);
+  max_has = optHasF (optFiniteF r.max);
+  max_val = optValF (optFiniteF r.max);
+  gamma_has = optHasF (optFiniteF r.gamma);
+  gamma_val = optValF (optFiniteF r.gamma);
+  off_sdr_has = optHasF (optFiniteF r.off_sdr);
+  off_sdr_val = optValF (optFiniteF r.off_sdr);
+  off_hdr_has = optHasF (optFiniteF r.off_hdr);
+  off_hdr_val = optValF (optFiniteF r.off_hdr);
+  capmin_has = optHasF (optFiniteF r.capmin);
+  capmin_val = optValF (optFiniteF r.capmin);
+  capmax_has = optHasF (optFiniteF r.capmax);
+  capmax_val = optValF (optFiniteF r.capmax);
+  base_hdr_has = optHasB r.base_hdr;
+  base_hdr_val = optValB r.base_hdr
+}
+
+-- The same semantic record directly from an XMP packet buffer.
+abbrev pub xmpAttrsOfXml : List ℕ → XmpAttrs
+xmpAttrsOfXml xml = xmpAttrsOfRaw (extractRawAttrs xml)
+
+-- Code-side struct XmpAttrsC (present flags + binary32 values) -> XmpAttrs.
+-- When a flag is false the padded value is ignored (zero), matching code.
+abbrev pub xmpAttrsOfC : XmpAttrsC → XmpAttrs
+xmpAttrsOfC c = record {
+  ver_has = c.ver_has;
+  min_has = c.min_has;
+  min_val = cond c.min_has (real c.min_val) kZeroR;
+  max_has = c.max_has;
+  max_val = cond c.max_has (real c.max_val) kZeroR;
+  gamma_has = c.gamma_has;
+  gamma_val = cond c.gamma_has (real c.gamma_val) kZeroR;
+  off_sdr_has = c.off_sdr_has;
+  off_sdr_val = cond c.off_sdr_has (real c.off_sdr_val) kZeroR;
+  off_hdr_has = c.off_hdr_has;
+  off_hdr_val = cond c.off_hdr_has (real c.off_hdr_val) kZeroR;
+  capmin_has = c.capmin_has;
+  capmin_val = cond c.capmin_has (real c.capmin_val) kZeroR;
+  capmax_has = c.capmax_has;
+  capmax_val = cond c.capmax_has (real c.capmax_val) kZeroR;
+  base_hdr_has = c.base_hdr_has;
+  base_hdr_val = c.base_hdr_val
+}
+
+-- ── Standard-branch float-level expectations ─────────────────────────────────────────────────
+
+-- Outcome of the boost/capacity exp2 on a numeric attribute: the parsed finite
+-- binary32, or 0 (exp2 0 = 1) when absent/non-finite.
+abbrev pub xmpExp2Attr : (xml : List ℕ) → (name : List ℕ) → Outcome
+xmpExp2Attr xml name = xmpExp2Of (attrFloat xml name)
+
+-- Exact binary32 taken by the directly-copied fields (default = 1.0 / 1/64).
+abbrev pub xmpGammaF : List ℕ → Float
+xmpGammaF xml = optAttrC (attrFloat xml kHdrgmGamma) kXmpOneF
+
+abbrev pub xmpOffsetSdrF : List ℕ → Float
+xmpOffsetSdrF xml = optAttrC (attrFloat xml kHdrgmOffsetSdr) kXmpOffsetF
+
+abbrev pub xmpOffsetHdrF : List ℕ → Float
+xmpOffsetHdrF xml = optAttrC (attrFloat xml kHdrgmOffsetHdr) kXmpOffsetF

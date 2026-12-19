@@ -1,0 +1,184 @@
+//! XMP parsed attributes -> semantic `XmpAttrs` / standard-branch metadata
+//! (libultrahdr `jpegrutils.cpp:659-890`, notes/formats-metadata.md §4).
+//! Raw parsing lives in `extract_attrs` / `parse_attr_f32` / `parse_attr_bool`;
+//! this module applies the finite guard and the standard-branch defaults and
+//! boost/capacity `exp2` mapping.
+
+use crate::exp2_f32;
+use crate::extract_attrs;
+use crate::GainMapMetaReal;
+use crate::XmpAttrsC;
+
+ghost { from Rattle.uhdr.specs.XmpSem use xmpAttrsOfC, xmpAttrsOfXml, xmpExp2Attr, xmpGammaF, xmpOffsetSdrF, xmpOffsetHdrF, optFiniteF, optHasF, optValF32, optHasB, optValB, attrHasF, attrValF };
+ghost { from Rattle.uhdr.specs.XmpParse use attrFloat, attrBool };
+ghost { from Rattle.uhdr.specs.Xmp use xmpStdOk, kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma, kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin, kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, exp2 as elemExp2 };
+
+/// One numeric attribute after the finite guard: presence flag plus binary32
+/// value (0.0 when absent/non-finite).
+#[derive(Clone, Copy)]
+struct NumField {
+    has: bool,
+    val: f32,
+}
+
+/// One boolean attribute: presence flag plus parsed value (false when absent).
+#[derive(Clone, Copy)]
+struct BoolField {
+    has: bool,
+    val: bool,
+}
+
+/// Apply the finite guard to one parsed numeric attribute.
+#[total]
+fn num_field(o: Option<f32>) -> NumField
+    ensures { result.has ≡ optHasF (optFiniteF o) }
+    ensures { result.val ≡ optValF32 (optFiniteF o) }
+{
+    match o {
+        Some(f) => if f.is_finite() { NumField { has: true, val: f } } else { NumField { has: false, val: 0.0 } },
+        None => NumField { has: false, val: 0.0 },
+    }
+}
+
+/// One parsed boolean attribute (None -> absent/false).
+#[total]
+fn bool_field(o: Option<bool>) -> BoolField
+    ensures { result.has ≡ optHasB o }
+    ensures { result.val ≡ optValB o }
+{
+    match o {
+        Some(b) => BoolField { has: true, val: b },
+        None => BoolField { has: false, val: false },
+    }
+}
+
+/// Parsed hdrgm attributes as `XmpAttrsC`: a non-finite numeric parse
+/// (`nan`/`inf`) is treated like an absent attribute (flag false, value 0);
+/// an absent or non-True/False boolean gives flag false / value false.
+#[total]
+pub fn xmp_attrs<level l>(xml: &[u8]) -> XmpAttrsC
+    where l >= 1
+    logic l
+    ensures { xmpAttrsOfC result ≡ xmpAttrsOfXml xml.now }
+    ensures { result.ver_has ≡ optHasF (optFiniteF (attrFloat xml.now kHdrgmVersion)) }
+    ensures { result.min_has ≡ optHasF (optFiniteF (attrFloat xml.now kHdrgmGainMapMin)) }
+    ensures { result.min_val ≡ optValF32 (optFiniteF (attrFloat xml.now kHdrgmGainMapMin)) }
+    ensures { result.max_has ≡ optHasF (optFiniteF (attrFloat xml.now kHdrgmGainMapMax)) }
+    ensures { result.max_val ≡ optValF32 (optFiniteF (attrFloat xml.now kHdrgmGainMapMax)) }
+    ensures { result.gamma_has ≡ optHasF (optFiniteF (attrFloat xml.now kHdrgmGamma)) }
+    ensures { result.gamma_val ≡ optValF32 (optFiniteF (attrFloat xml.now kHdrgmGamma)) }
+    ensures { result.off_sdr_has ≡ optHasF (optFiniteF (attrFloat xml.now kHdrgmOffsetSdr)) }
+    ensures { result.off_sdr_val ≡ optValF32 (optFiniteF (attrFloat xml.now kHdrgmOffsetSdr)) }
+    ensures { result.off_hdr_has ≡ optHasF (optFiniteF (attrFloat xml.now kHdrgmOffsetHdr)) }
+    ensures { result.off_hdr_val ≡ optValF32 (optFiniteF (attrFloat xml.now kHdrgmOffsetHdr)) }
+    ensures { result.capmin_has ≡ optHasF (optFiniteF (attrFloat xml.now kHdrgmHdrCapacityMin)) }
+    ensures { result.capmin_val ≡ optValF32 (optFiniteF (attrFloat xml.now kHdrgmHdrCapacityMin)) }
+    ensures { result.capmax_has ≡ optHasF (optFiniteF (attrFloat xml.now kHdrgmHdrCapacityMax)) }
+    ensures { result.capmax_val ≡ optValF32 (optFiniteF (attrFloat xml.now kHdrgmHdrCapacityMax)) }
+    ensures { result.base_hdr_has ≡ optHasB (attrBool xml.now kHdrgmBaseRenditionIsHdr) }
+    ensures { result.base_hdr_val ≡ optValB (attrBool xml.now kHdrgmBaseRenditionIsHdr) }
+{
+    let raw = extract_attrs(xml);
+    let ver = num_field(raw.ver);
+    let minf = num_field(raw.min);
+    let maxf = num_field(raw.max);
+    let gammaf = num_field(raw.gamma);
+    let sdrs = num_field(raw.off_sdr);
+    let hdrs = num_field(raw.off_hdr);
+    let capminf = num_field(raw.capmin);
+    let capmaxf = num_field(raw.capmax);
+    let basef = bool_field(raw.base_hdr);
+    XmpAttrsC {
+        ver_has: ver.has,
+        min_has: minf.has,
+        min_val: minf.val,
+        max_has: maxf.has,
+        max_val: maxf.val,
+        gamma_has: gammaf.has,
+        gamma_val: gammaf.val,
+        off_sdr_has: sdrs.has,
+        off_sdr_val: sdrs.val,
+        off_hdr_has: hdrs.has,
+        off_hdr_val: hdrs.val,
+        capmin_has: capminf.has,
+        capmin_val: capminf.val,
+        capmax_has: capmaxf.has,
+        capmax_val: capmaxf.val,
+        base_hdr_has: basef.has,
+        base_hdr_val: basef.val,
+    }
+}
+
+/// Standard-branch validity gate: Version, GainMapMax and HDRCapacityMax
+/// present (finite parse), and BaseRenditionIsHDR not True.
+#[total]
+pub fn xmp_std_ok(xml: &[u8]) -> bool
+    ensures { result ≡ xmpStdOk (xmpAttrsOfXml xml.now) }
+{
+    let a = xmp_attrs(xml);
+    a.ver_has && a.max_has && a.capmax_has && !(a.base_hdr_has && a.base_hdr_val)
+}
+
+/// Standard-branch metadata (jpegrutils.cpp:736-881): `None` when `xmp_std_ok`
+/// is false; otherwise the four boost/capacity fields are `exp2` of the parsed
+/// binary32 attribute (or of 0 when the optional min/capmin is absent), gamma
+/// and offsets are copied with defaults 1 and 1/64, and channel 0 is copied to
+/// channels 1 and 2; `use_base_cg` is true.
+#[total]
+pub fn xmp_meta_standard(xml: &[u8]) -> Option<GainMapMetaReal>
+    ensures {
+        elim result [
+          | Some _ ↦ xmpStdOk (xmpAttrsOfXml xml.now) ≡ true
+          | None ↦ xmpStdOk (xmpAttrsOfXml xml.now) ≡ false
+        ]
+    }
+    ensures {
+        elim result [
+          | Some m ↦
+                Near32 (xmpExp2Attr xml.now kHdrgmGainMapMax) m.max_content_boost.0
+              × Near32 (xmpExp2Attr xml.now kHdrgmGainMapMax) m.max_content_boost.1
+              × Near32 (xmpExp2Attr xml.now kHdrgmGainMapMax) m.max_content_boost.2
+              × Near32 (xmpExp2Attr xml.now kHdrgmGainMapMin) m.min_content_boost.0
+              × Near32 (xmpExp2Attr xml.now kHdrgmGainMapMin) m.min_content_boost.1
+              × Near32 (xmpExp2Attr xml.now kHdrgmGainMapMin) m.min_content_boost.2
+              × (m.gamma.0 ≡ xmpGammaF xml.now)
+              × (m.gamma.1 ≡ xmpGammaF xml.now)
+              × (m.gamma.2 ≡ xmpGammaF xml.now)
+              × (m.offset_sdr.0 ≡ xmpOffsetSdrF xml.now)
+              × (m.offset_sdr.1 ≡ xmpOffsetSdrF xml.now)
+              × (m.offset_sdr.2 ≡ xmpOffsetSdrF xml.now)
+              × (m.offset_hdr.0 ≡ xmpOffsetHdrF xml.now)
+              × (m.offset_hdr.1 ≡ xmpOffsetHdrF xml.now)
+              × (m.offset_hdr.2 ≡ xmpOffsetHdrF xml.now)
+              × Near32 (xmpExp2Attr xml.now kHdrgmHdrCapacityMax) m.hdr_capacity_max
+              × Near32 (xmpExp2Attr xml.now kHdrgmHdrCapacityMin) m.hdr_capacity_min
+              × (m.use_base_cg ≡ true)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let a = xmp_attrs(xml);
+    if !(a.ver_has && a.max_has && a.capmax_has) || (a.base_hdr_has && a.base_hdr_val) {
+        return None;
+    }
+    let min_attr = if a.min_has { a.min_val } else { 0.0 };
+    let min_boost = exp2_f32(min_attr);
+    let max_boost = exp2_f32(a.max_val);
+    let gamma = if a.gamma_has { a.gamma_val } else { 1.0 };
+    let sdr = if a.off_sdr_has { a.off_sdr_val } else { 0.015625 };
+    let hdr = if a.off_hdr_has { a.off_hdr_val } else { 0.015625 };
+    let capmin_attr = if a.capmin_has { a.capmin_val } else { 0.0 };
+    let cap_min = exp2_f32(capmin_attr);
+    let cap_max = exp2_f32(a.capmax_val);
+    Some(GainMapMetaReal {
+        max_content_boost: (max_boost, max_boost, max_boost),
+        min_content_boost: (min_boost, min_boost, min_boost),
+        gamma: (gamma, gamma, gamma),
+        offset_sdr: (sdr, sdr, sdr),
+        offset_hdr: (hdr, hdr, hdr),
+        hdr_capacity_max: cap_max,
+        hdr_capacity_min: cap_min,
+        use_base_cg: true,
+    })
+}
