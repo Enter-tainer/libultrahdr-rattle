@@ -1,0 +1,224 @@
+-- GContainer XMP packet writer byte specs (jpegrutils.cpp:892-955, notes §4.2-4.3).
+--
+-- The C++ writers use photos_editing_formats::image_io::XmlWriter (vendored in
+-- third_party/image_io/src/xml/xml_writer.cc).  Its exact byte layout is:
+--   * an element opens as `<name`; every attribute is written as `\n<indent><name>="<value>"`;
+--   * an element with attributes and no content/children closes with `/>` immediately after
+--     the last attribute value quote (no indent), then `\n`;
+--   * elements with children close on their own line `\n<indent></name>\n`;
+--   * indentation grows by 2 spaces per open element and attributes use the child indent.
+-- The block constants below are therefore byte-exact to the vendored XmlWriter output.
+--
+-- Numeric attributes: C++ passes `float` operands (std::log2(float) and metadata floats)
+-- to the ostream writer.  `std::stringstream` uses defaultfloat precision 6, i.e. `%g`-like
+-- with at most 6 significant digits and scientific notation outside a flat range, e.g.
+-- 1.0f -> "1", 0.015625f -> "0.015625", 1e-5f -> "1e-05", 12345678.0f -> "1.23457e+07".
+-- This spec instead models the render as core's proved shortest-round-trip decimal
+-- (`FloatDigits.text binary32 (of_f32 f)`, i.e. std Display `{}`: no exponent form,
+-- fewest digits that parse back to the same binary32, exact sign/Nan/inf spelling).
+-- The two agree for values whose shortest digits fit in 6 digits and lie in the flat
+-- range (including ordinary gain-map values such as 0, 1, -1, 3, 0.015625, 0.321928);
+-- they may differ byte-for-byte for longer shortest expansions or values C++ prints
+-- with `e` notation.  This is an honest caveat; the packet template and constants are
+-- exact, the transcendental f32 log2 results are relational (`Near32 (elemLog2 x) a`)
+-- exactly like specs/GainF.antt, and rendering is exact w.r.t. core FloatDigits.text.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌
+from RattleIntegers.Integer use ℤ
+from reals.Dedekind use ℝ
+from RattleFloats.Rounds use real
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
+from RattleIeee.Float use Float, binary32
+from Rattle.core.specs.Numbers.Bits use of_f32
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Numbers.FloatDigits use text as floatText
+from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2
+from Rattle.uhdr.types use GainMapMetaReal
+from Rattle.uhdr.specs.Meta use MetaReal
+from Rattle.uhdr.specs.Gain use log2
+from Rattle.uhdr.specs.Xmp use
+    kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma,
+    kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin,
+    kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr,
+    kContainerDirectory, kContainerItem, kItemSemantic, kItemMime,
+    kItemLength, kSemanticPrimary, kSemanticGainMap, kMimeJpeg,
+    xmpOutGainMapMin, xmpOutGainMapMax, xmpOutGamma,
+    xmpOutOffsetSdr, xmpOutOffsetHdr, xmpOutCapMin, xmpOutCapMax
+
+-- XML attribute line inside rdf:Description: `\n` + 6 spaces + name + `="` + value + `"`.
+abbrev pub attrLine : (name : List ℕ) → (value : List ℕ) → List ℕ
+attrLine name value = [ 10, 32, 32, 32, 32, 32, 32 ] ++ name ++ [ 61, 34 ] ++ value ++ [ 34 ]
+
+-- Shortest-round-trip decimal bytes for a binary32 value (core FloatDigits.text).
+abbrev pub f32Render : Float → List ℕ
+f32Render f = floatText binary32 (of_f32 f)
+
+-- ── Byte-exact fixed packet pieces from XmlWriter output ────────────────────────────────────
+
+abbrev pub kSecondaryOpen : List ℕ
+kSecondaryOpen = [
+    60, 120, 58, 120, 109, 112, 109, 101, 116, 97, 10, 32, 32, 120, 109, 108,
+    110, 115, 58, 120, 61, 34, 97, 100, 111, 98, 101, 58, 110, 115, 58, 109,
+    101, 116, 97, 47, 34, 10, 32, 32, 120, 58, 120, 109, 112, 116, 107, 61,
+    34, 65, 100, 111, 98, 101, 32, 88, 77, 80, 32, 67, 111, 114, 101, 32,
+    53, 46, 49, 46, 50, 34, 62, 10, 32, 32, 60, 114, 100, 102, 58, 82,
+    68, 70, 10, 32, 32, 32, 32, 120, 109, 108, 110, 115, 58, 114, 100, 102,
+    61, 34, 104, 116, 116, 112, 58, 47, 47, 119, 119, 119, 46, 119, 51, 46,
+    111, 114, 103, 47, 49, 57, 57, 57, 47, 48, 50, 47, 50, 50, 45, 114,
+    100, 102, 45, 115, 121, 110, 116, 97, 120, 45, 110, 115, 35, 34, 62, 10,
+    32, 32, 32, 32, 60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112,
+    116, 105, 111, 110, 10, 32, 32, 32, 32, 32, 32, 114, 100, 102, 58, 97,
+    98, 111, 117, 116, 61, 34, 34, 10, 32, 32, 32, 32, 32, 32, 120, 109,
+    108, 110, 115, 58, 104, 100, 114, 103, 109, 61, 34, 104, 116, 116, 112, 58,
+    47, 47, 110, 115, 46, 97, 100, 111, 98, 101, 46, 99, 111, 109, 47, 104,
+    100, 114, 45, 103, 97, 105, 110, 45, 109, 97, 112, 47, 49, 46, 48, 47,
+    34, 10, 32, 32, 32, 32, 32, 32, 104, 100, 114, 103, 109, 58, 86, 101,
+    114, 115, 105, 111, 110, 61, 34, 49, 46, 48, 34
+]
+
+abbrev pub kSecondaryTail : List ℕ
+kSecondaryTail = [
+    10, 32, 32, 32, 32, 32, 32, 104, 100, 114, 103, 109, 58, 66, 97, 115,
+    101, 82, 101, 110, 100, 105, 116, 105, 111, 110, 73, 115, 72, 68, 82, 61,
+    34, 70, 97, 108, 115, 101, 34, 47, 62, 10, 32, 32, 60, 47, 114, 100,
+    102, 58, 82, 68, 70, 62, 10, 60, 47, 120, 58, 120, 109, 112, 109, 101,
+    116, 97, 62, 10
+]
+
+abbrev pub kPrimaryBeforeLength : List ℕ
+kPrimaryBeforeLength = [
+    60, 120, 58, 120, 109, 112, 109, 101, 116, 97, 10, 32, 32, 120, 109, 108,
+    110, 115, 58, 120, 61, 34, 97, 100, 111, 98, 101, 58, 110, 115, 58, 109,
+    101, 116, 97, 47, 34, 10, 32, 32, 120, 58, 120, 109, 112, 116, 107, 61,
+    34, 65, 100, 111, 98, 101, 32, 88, 77, 80, 32, 67, 111, 114, 101, 32,
+    53, 46, 49, 46, 50, 34, 62, 10, 32, 32, 60, 114, 100, 102, 58, 82,
+    68, 70, 10, 32, 32, 32, 32, 120, 109, 108, 110, 115, 58, 114, 100, 102,
+    61, 34, 104, 116, 116, 112, 58, 47, 47, 119, 119, 119, 46, 119, 51, 46,
+    111, 114, 103, 47, 49, 57, 57, 57, 47, 48, 50, 47, 50, 50, 45, 114,
+    100, 102, 45, 115, 121, 110, 116, 97, 120, 45, 110, 115, 35, 34, 62, 10,
+    32, 32, 32, 32, 60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112,
+    116, 105, 111, 110, 10, 32, 32, 32, 32, 32, 32, 120, 109, 108, 110, 115,
+    58, 67, 111, 110, 116, 97, 105, 110, 101, 114, 61, 34, 104, 116, 116, 112,
+    58, 47, 47, 110, 115, 46, 103, 111, 111, 103, 108, 101, 46, 99, 111, 109,
+    47, 112, 104, 111, 116, 111, 115, 47, 49, 46, 48, 47, 99, 111, 110, 116,
+    97, 105, 110, 101, 114, 47, 34, 10, 32, 32, 32, 32, 32, 32, 120, 109,
+    108, 110, 115, 58, 73, 116, 101, 109, 61, 34, 104, 116, 116, 112, 58, 47,
+    47, 110, 115, 46, 103, 111, 111, 103, 108, 101, 46, 99, 111, 109, 47, 112,
+    104, 111, 116, 111, 115, 47, 49, 46, 48, 47, 99, 111, 110, 116, 97, 105,
+    110, 101, 114, 47, 105, 116, 101, 109, 47, 34, 10, 32, 32, 32, 32, 32,
+    32, 120, 109, 108, 110, 115, 58, 104, 100, 114, 103, 109, 61, 34, 104, 116,
+    116, 112, 58, 47, 47, 110, 115, 46, 97, 100, 111, 98, 101, 46, 99, 111,
+    109, 47, 104, 100, 114, 45, 103, 97, 105, 110, 45, 109, 97, 112, 47, 49,
+    46, 48, 47, 34, 10, 32, 32, 32, 32, 32, 32, 104, 100, 114, 103, 109,
+    58, 86, 101, 114, 115, 105, 111, 110, 61, 34, 49, 46, 48, 34, 62, 10,
+    32, 32, 32, 32, 32, 32, 60, 67, 111, 110, 116, 97, 105, 110, 101, 114,
+    58, 68, 105, 114, 101, 99, 116, 111, 114, 121, 62, 10, 32, 32, 32, 32,
+    32, 32, 32, 32, 60, 114, 100, 102, 58, 83, 101, 113, 62, 10, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 60, 114, 100, 102, 58, 108, 105, 10,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 114, 100, 102, 58,
+    112, 97, 114, 115, 101, 84, 121, 112, 101, 61, 34, 82, 101, 115, 111, 117,
+    114, 99, 101, 34, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 60, 67, 111, 110, 116, 97, 105, 110, 101, 114, 58, 73, 116, 101,
+    109, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    73, 116, 101, 109, 58, 83, 101, 109, 97, 110, 116, 105, 99, 61, 34, 80,
+    114, 105, 109, 97, 114, 121, 34, 10, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 73, 116, 101, 109, 58, 77, 105, 109, 101, 61,
+    34, 105, 109, 97, 103, 101, 47, 106, 112, 101, 103, 34, 47, 62, 10, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 47, 114, 100, 102, 58, 108,
+    105, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 114, 100,
+    102, 58, 108, 105, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 114, 100, 102, 58, 112, 97, 114, 115, 101, 84, 121, 112, 101, 61, 34,
+    82, 101, 115, 111, 117, 114, 99, 101, 34, 62, 10, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 60, 67, 111, 110, 116, 97, 105, 110, 101,
+    114, 58, 73, 116, 101, 109, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 73, 116, 101, 109, 58, 83, 101, 109, 97, 110, 116,
+    105, 99, 61, 34, 71, 97, 105, 110, 77, 97, 112, 34, 10, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 73, 116, 101, 109, 58,
+    77, 105, 109, 101, 61, 34, 105, 109, 97, 103, 101, 47, 106, 112, 101, 103,
+    34, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    73, 116, 101, 109, 58, 76, 101, 110, 103, 116, 104, 61, 34
+]
+
+abbrev pub kPrimaryAfterLength : List ℕ
+kPrimaryAfterLength = [
+    34, 47, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 47,
+    114, 100, 102, 58, 108, 105, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32,
+    60, 47, 114, 100, 102, 58, 83, 101, 113, 62, 10, 32, 32, 32, 32, 32,
+    32, 60, 47, 67, 111, 110, 116, 97, 105, 110, 101, 114, 58, 68, 105, 114,
+    101, 99, 116, 111, 114, 121, 62, 10, 32, 32, 32, 32, 60, 47, 114, 100,
+    102, 58, 68, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110, 62, 10, 32,
+    32, 60, 47, 114, 100, 102, 58, 82, 68, 70, 62, 10, 60, 47, 120, 58,
+    120, 109, 112, 109, 101, 116, 97, 62, 10
+]
+
+-- ── Semantic mapping (specs/Xmp.antt writer value functions on the real metadata view) ──────
+
+-- Real-valued metadata view of the code's binary32 record.
+abbrev pub metaRealOfCode : GainMapMetaReal → MetaReal
+metaRealOfCode m = record {
+    max_boost = (real m.max_content_boost.0, real m.max_content_boost.1, real m.max_content_boost.2);
+    min_boost = (real m.min_content_boost.0, real m.min_content_boost.1, real m.min_content_boost.2);
+    gamma = (real m.gamma.0, real m.gamma.1, real m.gamma.2);
+    offset_sdr = (real m.offset_sdr.0, real m.offset_sdr.1, real m.offset_sdr.2);
+    offset_hdr = (real m.offset_hdr.0, real m.offset_hdr.1, real m.offset_hdr.2);
+    cap_min = real m.hdr_capacity_min;
+    cap_max = real m.hdr_capacity_max;
+    use_base_cg = m.use_base_cg
+}
+
+-- The exact real values the writer semantics (Xmp.antt xmpOut*) assigns to each numeric
+-- attribute.  The implementation computes binary32 log2 (relational Near32) of the f32
+-- fields and renders that binary32; float rounding connects the two layers.
+abbrev pub xmpWriteMin : GainMapMetaReal → ℝ
+xmpWriteMin m = xmpOutGainMapMin (metaRealOfCode m)
+abbrev pub xmpWriteMax : GainMapMetaReal → ℝ
+xmpWriteMax m = xmpOutGainMapMax (metaRealOfCode m)
+abbrev pub xmpWriteGamma : GainMapMetaReal → ℝ
+xmpWriteGamma m = xmpOutGamma (metaRealOfCode m)
+abbrev pub xmpWriteOffsetSdr : GainMapMetaReal → ℝ
+xmpWriteOffsetSdr m = xmpOutOffsetSdr (metaRealOfCode m)
+abbrev pub xmpWriteOffsetHdr : GainMapMetaReal → ℝ
+xmpWriteOffsetHdr m = xmpOutOffsetHdr (metaRealOfCode m)
+abbrev pub xmpWriteCapMin : GainMapMetaReal → ℝ
+xmpWriteCapMin m = xmpOutCapMin (metaRealOfCode m)
+abbrev pub xmpWriteCapMax : GainMapMetaReal → ℝ
+xmpWriteCapMax m = xmpOutCapMax (metaRealOfCode m)
+
+-- ── Primary-image packet (jpegrutils.cpp:892-929) ───────────────────────────────────────────
+
+-- KPrimaryBeforeLength ends at `Item:Length="` (opening quote); KPrimaryAfterLength starts
+-- with `"/>` after the decimal length and closes the description/RDF/xmpmeta.
+abbrev pub xmpPrimaryPacket : ℕ → List ℕ
+xmpPrimaryPacket secondaryLen = kPrimaryBeforeLength ++ of_natural secondaryLen ++ kPrimaryAfterLength
+
+-- ── Secondary gain-map packet (jpegrutils.cpp:931-955) ─────────────────────────────────────
+
+-- The seven numeric text values are rendered from channel 0 (version "1.0" and
+-- BaseRenditionIsHDR="False" are constants), in C++ attribute order.
+abbrev pub xmpSecondaryPacketOf :
+    (m : GainMapMetaReal) → (minA maxA capMinA capMaxA : Float) → List ℕ
+xmpSecondaryPacketOf m minA maxA capMinA capMaxA =
+    kSecondaryOpen
+    ++ attrLine kHdrgmGainMapMin (f32Render minA)
+    ++ attrLine kHdrgmGainMapMax (f32Render maxA)
+    ++ attrLine kHdrgmGamma (f32Render m.gamma.0)
+    ++ attrLine kHdrgmOffsetSdr (f32Render m.offset_sdr.0)
+    ++ attrLine kHdrgmOffsetHdr (f32Render m.offset_hdr.0)
+    ++ attrLine kHdrgmHdrCapacityMin (f32Render capMinA)
+    ++ attrLine kHdrgmHdrCapacityMax (f32Render capMaxA)
+    ++ kSecondaryTail
+
+-- Secondary-packet postcondition: the four transcendental log2 results are binary32 values
+-- near core's elemLog2 of the f32 metadata fields, and the packet is the byte template
+-- with each value rendered as its shortest binary32 decimal (f32Render).
+abbrev pub XmpSecondaryPacketOut :
+    (m : GainMapMetaReal) → (result : List ℕ) → Type 0
+XmpSecondaryPacketOut m result =
+    (minA maxA capMinA capMaxA : Float)
+  × Near32 (elemLog2 m.min_content_boost.0) minA
+  × Near32 (elemLog2 m.max_content_boost.0) maxA
+  × Near32 (elemLog2 m.hdr_capacity_min) capMinA
+  × Near32 (elemLog2 m.hdr_capacity_max) capMaxA
+  × (result ≡ xmpSecondaryPacketOf m minA maxA capMinA capMaxA)
