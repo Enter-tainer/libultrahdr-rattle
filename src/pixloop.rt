@@ -9,12 +9,20 @@
 //! channel accumulation order is the C++ row-major left fold.  Float-level
 //! specs live in `specs/PixLoop.antt`.
 
-use crate::color::Color;
-use crate::misc::{byte_at, rd32_le};
-use crate::pixel::{rgba1010102_color, rgba8888_color, yuv8_color};
+use crate::color::{Color, sanitize_pixel};
+use crate::half::half_to_float;
+use crate::misc::{byte_at, rd16_le, rd32_le};
+use crate::pixel::{
+    p010_avail, p010_chroma_x, p010_max_chroma_x, p010_raw, p010_u_idx, p010_v_idx,
+    rgba1010102_color, rgba8888_color, yuv10_color, yuv8_color,
+};
 use core::num::MaybeNan;
 
-ghost { from Rattle.uhdr.specs.PixLoop use kZeroF, addColorF, kScaleSqF, boxAvgTripleF, rgba8888PixAt, rgba1010102PixAt, yuv8PixAt, rgba8888RowF, rgba8888RowsF, sampleRgba8888F, rgba1010102RowF, rgba1010102RowsF, sampleRgba1010102F, yuv444RowF, yuv444RowsF, sampleYuv444F };
+ghost { from Rattle.uhdr.specs.PixLoop use kZeroF, addColorF, kScaleSqF, boxAvgTripleF, rgba8888PixAt, rgba1010102PixAt, yuv8PixAt, yuv10PixAt, rgba8888RowF, rgba8888RowsF, sampleRgba8888F, rgba1010102RowF, rgba1010102RowsF, sampleRgba1010102F, yuv444RowF, yuv444RowsF, sampleYuv444F, yuv422RowF, yuv422RowsF, sampleYuv422F, yuv420RowF, yuv420RowsF, sampleYuv420F, yuv444Row10F, yuv444Rows10F, sampleYuv44410F, p010PixAt, p010RowF, p010RowsF, sampleP010F, rgbaF16PixAt, rgbaF16RowF, rgbaF16RowsF, sampleRgbaF16F };
+ghost { from Rattle.uhdr.specs.Pixel use p010Raw, p010Avail, p010MaxChromaX, p010ChromaX, p010UIdx, p010VIdx };
+ghost { from Rattle.uhdr.specs.PixelF use yuv8f, yuv10f };
+ghost { from Rattle.uhdr.specs.Half use halfToFloatF };
+ghost { from Rattle.uhdr.specs.ColorF use sanitizeChannelF };
 ghost { from RattleIeee.Arithmetic use add, div };
 ghost { from RattleIeee.Float use binary32 };
 ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits as forgetNanBits };
@@ -391,5 +399,608 @@ pub fn sample_yuv444_8(
     let k: f32 = (s * s) as f32;
     let zero = Color { r: 0.0, g: 0.0, b: 0.0 };
     let sum = yuv444_rows(s, ys, us, vs, s, ls, cs, rs, ry, ru, rv, cy, cu, cv, zero);
+    Color { r: div_f32(sum.r, k), g: div_f32(sum.g, k), b: div_f32(sum.b, k) }
+}
+
+// ---- YUV 4:2:2 8-bit box sampling (hf=2, vf=1) ---------------------------
+
+/// Accumulate `rem` columns of a 4:2:2 row at global luma column X and row Y.
+#[total]
+fn yuv422_row(
+    rem: usize,
+    ys: &[u8],
+    us: &[u8],
+    vs: &[u8],
+    ls: usize,
+    cs: usize,
+    rs: usize,
+    x: usize,
+    y: usize,
+    acc: Color,
+) -> Color
+    requires { x + rem + y * ls ≤ length ys.now }
+    requires { (x + rem + 1) / 2 + y * cs ≤ length us.now }
+    requires { (x + rem + 1) / 2 + y * rs ≤ length vs.now }
+    ensures {
+        result.r ≡ (yuv422RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).0
+      × result.g ≡ (yuv422RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).1
+      × result.b ≡ (yuv422RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).2
+    }
+{
+    if rem == 0 {
+        return acc;
+    }
+    let ey = x + y * ls;
+    let eu = x / 2 + y * cs;
+    let ev = x / 2 + y * rs;
+    let px = yuv444_at(ys, us, vs, ey, eu, ev);
+    yuv422_row(rem - 1, ys, us, vs, ls, cs, rs, x + 1, y, add_color(acc, px))
+}
+
+/// Accumulate `rem` block rows of 4:2:2 pixels starting at (x0, y0).
+#[total]
+fn yuv422_rows(
+    rem: usize,
+    ys: &[u8],
+    us: &[u8],
+    vs: &[u8],
+    s: usize,
+    ls: usize,
+    cs: usize,
+    rs: usize,
+    x0: usize,
+    y0: usize,
+    acc: Color,
+) -> Color
+    requires { x0 + s ≤ ls }
+    requires { (y0 + rem) * ls ≤ length ys.now }
+    requires { (x0 + s + 1) / 2 + (y0 + rem) * cs ≤ length us.now }
+    requires { (x0 + s + 1) / 2 + (y0 + rem) * rs ≤ length vs.now }
+    requires { 0 < ls }
+    requires { 0 < rem }
+    ensures {
+        result.r ≡ (yuv422RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).0
+      × result.g ≡ (yuv422RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).1
+      × result.b ≡ (yuv422RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).2
+    }
+{
+    let row = yuv422_row(s, ys, us, vs, ls, cs, rs, x0, y0, acc);
+    if rem == 1 {
+        return row;
+    }
+    yuv422_rows(rem - 1, ys, us, vs, s, ls, cs, rs, x0, y0 + 1, row)
+}
+
+/// `sampleYuv422`: s×s box average of 8-bit 4:2:2 planes, mirroring
+/// getYuv4abPixel(h_factor=2, v_factor=1) and samplePixels.
+#[total]
+pub fn sample_yuv422_8(
+    ys: &[u8],
+    us: &[u8],
+    vs: &[u8],
+    width: usize,
+    height: usize,
+    ls: usize,
+    cs: usize,
+    rs: usize,
+    s: usize,
+    x: usize,
+    y: usize,
+) -> Color
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { (x + 1) * s ≤ width }
+    requires { (y + 1) * s ≤ height }
+    requires { width ≤ ls }
+    requires { (width + 1) / 2 ≤ cs }
+    requires { (width + 1) / 2 ≤ rs }
+    requires { x * s + s ≤ ls }
+    requires { (y * s) * ls + s * ls ≤ length ys.now }
+    requires { (x * s + s + 1) / 2 + (y * s + s) * cs ≤ length us.now }
+    requires { (x * s + s + 1) / 2 + (y * s + s) * rs ≤ length vs.now }
+    ensures {
+        result.r ≡ (sampleYuv422F ys.now us.now vs.now s ls cs rs x y).0
+      × result.g ≡ (sampleYuv422F ys.now us.now vs.now s ls cs rs x y).1
+      × result.b ≡ (sampleYuv422F ys.now us.now vs.now s ls cs rs x y).2
+    }
+{
+    let x0 = x * s;
+    let y0 = y * s;
+    let k: f32 = (s * s) as f32;
+    let zero = Color { r: 0.0, g: 0.0, b: 0.0 };
+    let sum = yuv422_rows(s, ys, us, vs, s, ls, cs, rs, x0, y0, zero);
+    Color { r: div_f32(sum.r, k), g: div_f32(sum.g, k), b: div_f32(sum.b, k) }
+}
+
+// ---- YUV 4:2:0 8-bit box sampling (hf=2, vf=2) ---------------------------
+
+/// Accumulate `rem` columns of a 4:2:0 row at global luma column X and row Y.
+#[total]
+fn yuv420_row(
+    rem: usize,
+    ys: &[u8],
+    us: &[u8],
+    vs: &[u8],
+    ls: usize,
+    cs: usize,
+    rs: usize,
+    x: usize,
+    y: usize,
+    acc: Color,
+) -> Color
+    requires { x + rem + y * ls ≤ length ys.now }
+    requires { (x + rem + 1) / 2 + (y / 2) * cs ≤ length us.now }
+    requires { (x + rem + 1) / 2 + (y / 2) * rs ≤ length vs.now }
+    ensures {
+        result.r ≡ (yuv420RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).0
+      × result.g ≡ (yuv420RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).1
+      × result.b ≡ (yuv420RowF ys.now us.now vs.now ls cs rs x y rem acc.r acc.g acc.b).2
+    }
+{
+    if rem == 0 {
+        return acc;
+    }
+    let ey = x + y * ls;
+    let eu = x / 2 + (y / 2) * cs;
+    let ev = x / 2 + (y / 2) * rs;
+    let px = yuv444_at(ys, us, vs, ey, eu, ev);
+    yuv420_row(rem - 1, ys, us, vs, ls, cs, rs, x + 1, y, add_color(acc, px))
+}
+
+/// Accumulate `rem` block rows of 4:2:0 pixels starting at (x0, y0).
+#[total]
+fn yuv420_rows(
+    rem: usize,
+    ys: &[u8],
+    us: &[u8],
+    vs: &[u8],
+    s: usize,
+    ls: usize,
+    cs: usize,
+    rs: usize,
+    x0: usize,
+    y0: usize,
+    acc: Color,
+) -> Color
+    requires { x0 + s ≤ ls }
+    requires { (y0 + rem) * ls ≤ length ys.now }
+    requires { (x0 + s + 1) / 2 + ((y0 + rem) / 2) * cs ≤ length us.now }
+    requires { (x0 + s + 1) / 2 + ((y0 + rem) / 2) * rs ≤ length vs.now }
+    requires { 0 < ls }
+    requires { 0 < rem }
+    ensures {
+        result.r ≡ (yuv420RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).0
+      × result.g ≡ (yuv420RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).1
+      × result.b ≡ (yuv420RowsF ys.now us.now vs.now s ls cs rs x0 y0 rem acc.r acc.g acc.b).2
+    }
+{
+    let row = yuv420_row(s, ys, us, vs, ls, cs, rs, x0, y0, acc);
+    if rem == 1 {
+        return row;
+    }
+    yuv420_rows(rem - 1, ys, us, vs, s, ls, cs, rs, x0, y0 + 1, row)
+}
+
+/// `sampleYuv420`: s×s box average of 8-bit 4:2:0 planes, mirroring
+/// getYuv4abPixel(h_factor=2, v_factor=2) and samplePixels.
+#[total]
+pub fn sample_yuv420_8(
+    ys: &[u8],
+    us: &[u8],
+    vs: &[u8],
+    width: usize,
+    height: usize,
+    ls: usize,
+    cs: usize,
+    rs: usize,
+    s: usize,
+    x: usize,
+    y: usize,
+) -> Color
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { (x + 1) * s ≤ width }
+    requires { (y + 1) * s ≤ height }
+    requires { width ≤ ls }
+    requires { (width + 1) / 2 ≤ cs }
+    requires { (width + 1) / 2 ≤ rs }
+    requires { x * s + s ≤ ls }
+    requires { (y * s) * ls + s * ls ≤ length ys.now }
+    requires { (x * s + s + 1) / 2 + ((y * s + s) / 2) * cs ≤ length us.now }
+    requires { (x * s + s + 1) / 2 + ((y * s + s) / 2) * rs ≤ length vs.now }
+    ensures {
+        result.r ≡ (sampleYuv420F ys.now us.now vs.now s ls cs rs x y).0
+      × result.g ≡ (sampleYuv420F ys.now us.now vs.now s ls cs rs x y).1
+      × result.b ≡ (sampleYuv420F ys.now us.now vs.now s ls cs rs x y).2
+    }
+{
+    let x0 = x * s;
+    let y0 = y * s;
+    let k: f32 = (s * s) as f32;
+    let zero = Color { r: 0.0, g: 0.0, b: 0.0 };
+    let sum = yuv420_rows(s, ys, us, vs, s, ls, cs, rs, x0, y0, zero);
+    Color { r: div_f32(sum.r, k), g: div_f32(sum.g, k), b: div_f32(sum.b, k) }
+}
+
+// ---- YUV 4:4:4 10-bit box sampling ---------------------------------------
+
+/// Read three little-endian uint16 plane samples at element offsets (ey,eu,ev).
+#[total]
+fn yuv444_10_at(
+    full: bool,
+    ys: &[u8],
+    us: &[u8],
+    vs: &[u8],
+    ey: usize,
+    eu: usize,
+    ev: usize,
+) -> Color
+    requires { ey * 2 + 2 ≤ length ys.now }
+    requires { eu * 2 + 2 ≤ length us.now }
+    requires { ev * 2 + 2 ≤ length vs.now }
+    ensures {
+        result.r ≡ (yuv10PixAt full ys.now us.now vs.now ey eu ev).0
+      × result.g ≡ (yuv10PixAt full ys.now us.now vs.now ey eu ev).1
+      × result.b ≡ (yuv10PixAt full ys.now us.now vs.now ey eu ev).2
+    }
+{
+    yuv10_color(full, rd16_le(ys, ey * 2), rd16_le(us, eu * 2), rd16_le(vs, ev * 2))
+}
+
+/// Accumulate `rem` columns of a 10-bit 4:4:4 row at element offsets.
+#[total]
+fn yuv444_10_row(
+    rem: usize,
+    full: bool,
+    ys: &[u8],
+    us: &[u8],
+    vs: &[u8],
+    ey: usize,
+    eu: usize,
+    ev: usize,
+    acc: Color,
+) -> Color
+    requires { ey * 2 + rem * 2 ≤ length ys.now }
+    requires { eu * 2 + rem * 2 ≤ length us.now }
+    requires { ev * 2 + rem * 2 ≤ length vs.now }
+    ensures {
+        result.r ≡ (yuv444Row10F full ys.now us.now vs.now ey eu ev rem acc.r acc.g acc.b).0
+      × result.g ≡ (yuv444Row10F full ys.now us.now vs.now ey eu ev rem acc.r acc.g acc.b).1
+      × result.b ≡ (yuv444Row10F full ys.now us.now vs.now ey eu ev rem acc.r acc.g acc.b).2
+    }
+{
+    if rem == 0 {
+        return acc;
+    }
+    let px = yuv444_10_at(full, ys, us, vs, ey, eu, ev);
+    yuv444_10_row(rem - 1, full, ys, us, vs, ey + 1, eu + 1, ev + 1, add_color(acc, px))
+}
+
+/// Accumulate `rem` block rows across the three 10-bit 4:4:4 planes; strides
+/// and offsets are in uint16 samples.
+#[total]
+fn yuv444_10_rows(
+    rem: usize,
+    full: bool,
+    ys: &[u8],
+    us: &[u8],
+    vs: &[u8],
+    s: usize,
+    ls: usize,
+    cs: usize,
+    rs: usize,
+    ry: usize,
+    ru: usize,
+    rv: usize,
+    cy: usize,
+    cu: usize,
+    cv: usize,
+    acc: Color,
+) -> Color
+    requires { cy + s ≤ ls }
+    requires { cu + s ≤ cs }
+    requires { cv + s ≤ rs }
+    requires { ry * 2 + rem * ls * 2 ≤ length ys.now }
+    requires { ru * 2 + rem * cs * 2 ≤ length us.now }
+    requires { rv * 2 + rem * rs * 2 ≤ length vs.now }
+    requires { 0 < rem }
+    ensures {
+        result.r ≡ (yuv444Rows10F full ys.now us.now vs.now s ls cs rs (ry + cy) (ru + cu) (rv + cv) rem acc.r acc.g acc.b).0
+      × result.g ≡ (yuv444Rows10F full ys.now us.now vs.now s ls cs rs (ry + cy) (ru + cu) (rv + cv) rem acc.r acc.g acc.b).1
+      × result.b ≡ (yuv444Rows10F full ys.now us.now vs.now s ls cs rs (ry + cy) (ru + cu) (rv + cv) rem acc.r acc.g acc.b).2
+    }
+{
+    let row = yuv444_10_row(s, full, ys, us, vs, ry + cy, ru + cu, rv + cv, acc);
+    if rem == 1 {
+        return row;
+    }
+    yuv444_10_rows(
+        rem - 1, full, ys, us, vs, s, ls, cs, rs,
+        ry + ls, ru + cs, rv + rs, cy, cu, cv, row,
+    )
+}
+
+/// `sampleYuv44410bit`: s×s box average of 10-bit 4:4:4 planes stored as
+/// little-endian uint16 samples in byte slices; row strides ls/cs/rs are in
+/// samples (mirroring uint16_t* planes and getYuv444Pixel10bit).
+#[total]
+pub fn sample_yuv444_10(
+    full: bool,
+    ys: &[u8],
+    us: &[u8],
+    vs: &[u8],
+    width: usize,
+    height: usize,
+    ls: usize,
+    cs: usize,
+    rs: usize,
+    s: usize,
+    x: usize,
+    y: usize,
+) -> Color
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { (x + 1) * s ≤ width }
+    requires { (y + 1) * s ≤ height }
+    requires { width ≤ ls }
+    requires { width ≤ cs }
+    requires { width ≤ rs }
+    requires { x * s + s ≤ ls }
+    requires { x * s + s ≤ cs }
+    requires { x * s + s ≤ rs }
+    requires { (y * s) * ls * 2 + s * ls * 2 ≤ length ys.now }
+    requires { (y * s) * cs * 2 + s * cs * 2 ≤ length us.now }
+    requires { (y * s) * rs * 2 + s * rs * 2 ≤ length vs.now }
+    ensures {
+        result.r ≡ (sampleYuv44410F full ys.now us.now vs.now s ls cs rs x y).0
+      × result.g ≡ (sampleYuv44410F full ys.now us.now vs.now s ls cs rs x y).1
+      × result.b ≡ (sampleYuv44410F full ys.now us.now vs.now s ls cs rs x y).2
+    }
+{
+    let ry = (y * s) * ls;
+    let ru = (y * s) * cs;
+    let rv = (y * s) * rs;
+    let cy = x * s;
+    let cu = x * s;
+    let cv = x * s;
+    let k: f32 = (s * s) as f32;
+    let zero = Color { r: 0.0, g: 0.0, b: 0.0 };
+    let sum = yuv444_10_rows(
+        s, full, ys, us, vs, s, ls, cs, rs, ry, ru, rv, cy, cu, cv, zero,
+    );
+    Color { r: div_f32(sum.r, k), g: div_f32(sum.g, k), b: div_f32(sum.b, k) }
+}
+
+// ---- P010 10-bit 4:2:0 box sampling --------------------------------------
+
+/// Read one P010 pixel at global (x,y): luma[ y*ls + x ] >> 6 and interleaved
+/// chroma pair when available >= 2, else neutral 512 (gainmapmath.cpp:438-472).
+#[total]
+fn p010_at(
+    full: bool,
+    ys: &[u8],
+    ch: &[u8],
+    x: usize,
+    y: usize,
+    ls: usize,
+    cs: usize,
+    avail: usize,
+) -> Color
+    requires { (x + y * ls) * 2 + 2 ≤ length ys.now }
+    requires { (y / 2) * cs + avail + 1 ≤ length ch.now / 2 }
+    ensures {
+        result.r ≡ (p010PixAt full avail ys.now ch.now x y ls cs).0
+      × result.g ≡ (p010PixAt full avail ys.now ch.now x y ls cs).1
+      × result.b ≡ (p010PixAt full avail ys.now ch.now x y ls cs).2
+    }
+{
+    let y_raw = p010_raw(rd16_le(ys, (x + y * ls) * 2));
+    let u_raw: u16 = if avail >= 2 {
+        let u_idx = p010_u_idx(x, y, cs, avail);
+        p010_raw(rd16_le(ch, u_idx * 2))
+    } else {
+        512
+    };
+    let v_raw: u16 = if avail >= 2 {
+        let v_idx = p010_v_idx(x, y, cs, avail);
+        p010_raw(rd16_le(ch, v_idx * 2))
+    } else {
+        512
+    };
+    yuv10_color(full, y_raw, u_raw, v_raw)
+}
+
+/// Accumulate `rem` columns of a P010 row at global (x,y).
+#[total]
+fn p010_row(
+    rem: usize,
+    full: bool,
+    ys: &[u8],
+    ch: &[u8],
+    ls: usize,
+    cs: usize,
+    avail: usize,
+    x: usize,
+    y: usize,
+    acc: Color,
+) -> Color
+    requires { x + rem + y * ls ≤ length ys.now / 2 }
+    requires { (y / 2) * cs + avail + 1 ≤ length ch.now / 2 }
+    ensures {
+        result.r ≡ (p010RowF full avail ys.now ch.now ls cs x y rem acc.r acc.g acc.b).0
+      × result.g ≡ (p010RowF full avail ys.now ch.now ls cs x y rem acc.r acc.g acc.b).1
+      × result.b ≡ (p010RowF full avail ys.now ch.now ls cs x y rem acc.r acc.g acc.b).2
+    }
+{
+    if rem == 0 {
+        return acc;
+    }
+    let px = p010_at(full, ys, ch, x, y, ls, cs, avail);
+    p010_row(rem - 1, full, ys, ch, ls, cs, avail, x + 1, y, add_color(acc, px))
+}
+
+/// Accumulate `rem` P010 block rows starting at (x0, y0).
+#[total]
+fn p010_rows(
+    rem: usize,
+    full: bool,
+    ys: &[u8],
+    ch: &[u8],
+    s: usize,
+    ls: usize,
+    cs: usize,
+    avail: usize,
+    x0: usize,
+    y0: usize,
+    acc: Color,
+) -> Color
+    requires { x0 + s ≤ ls }
+    requires { (y0 + rem) * ls ≤ length ys.now / 2 }
+    requires { (x0 + s + 1) / 2 + ((y0 + rem) / 2) * cs + avail + 1 ≤ length ch.now / 2 }
+    requires { 0 < ls }
+    requires { 0 < rem }
+    ensures {
+        result.r ≡ (p010RowsF full avail ys.now ch.now s ls cs x0 y0 rem acc.r acc.g acc.b).0
+      × result.g ≡ (p010RowsF full avail ys.now ch.now s ls cs x0 y0 rem acc.r acc.g acc.b).1
+      × result.b ≡ (p010RowsF full avail ys.now ch.now s ls cs x0 y0 rem acc.r acc.g acc.b).2
+    }
+{
+    let row = p010_row(s, full, ys, ch, ls, cs, avail, x0, y0, acc);
+    if rem == 1 {
+        return row;
+    }
+    p010_rows(rem - 1, full, ys, ch, s, ls, cs, avail, x0, y0 + 1, row)
+}
+
+/// `sampleP010`: s×s box average of P010 planes stored as little-endian
+/// uint16 samples; luma stride ls and interleaved-UV stride cs are in samples.
+#[total]
+pub fn sample_p010(
+    full: bool,
+    ys: &[u8],
+    ch: &[u8],
+    width: usize,
+    height: usize,
+    ls: usize,
+    cs: usize,
+    s: usize,
+    x: usize,
+    y: usize,
+) -> Color
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { (x + 1) * s ≤ width }
+    requires { (y + 1) * s ≤ height }
+    requires { width ≤ ls }
+    requires { x * s + s ≤ ls }
+    requires { (y * s) * ls + s * ls ≤ length ys.now / 2 }
+    requires { (x * s + s + 1) / 2 + ((y * s + s) / 2) * cs + p010Avail width cs + 1 ≤ length ch.now / 2 }
+    ensures {
+        result.r ≡ (sampleP010F full ys.now ch.now width ls cs s x y).0
+      × result.g ≡ (sampleP010F full ys.now ch.now width ls cs s x y).1
+      × result.b ≡ (sampleP010F full ys.now ch.now width ls cs s x y).2
+    }
+{
+    let avail = p010_avail(width, cs);
+    let x0 = x * s;
+    let y0 = y * s;
+    let k: f32 = (s * s) as f32;
+    let zero = Color { r: 0.0, g: 0.0, b: 0.0 };
+    let sum = p010_rows(s, full, ys, ch, s, ls, cs, avail, x0, y0, zero);
+    Color { r: div_f32(sum.r, k), g: div_f32(sum.g, k), b: div_f32(sum.b, k) }
+}
+
+// ---- RGBAF16 box sampling ------------------------------------------------
+
+/// Read an RGBAF16 pixel at byte offset e: three little-endian binary16 lanes
+/// R=[15:0], G=[31:16], B=[47:32] -> halfToFloat -> sanitizePixel.
+#[total]
+fn rgba_f16_at(bytes: &[u8], e: usize) -> Color
+    requires { e + 8 ≤ length bytes.now }
+    ensures {
+        result.r ≡ (rgbaF16PixAt bytes.now e).0
+      × result.g ≡ (rgbaF16PixAt bytes.now e).1
+      × result.b ≡ (rgbaF16PixAt bytes.now e).2
+    }
+{
+    let r = half_to_float(rd16_le(bytes, e));
+    let g = half_to_float(rd16_le(bytes, e + 2));
+    let b = half_to_float(rd16_le(bytes, e + 4));
+    sanitize_pixel(Color { r: r, g: g, b: b })
+}
+
+/// Accumulate `rem` columns of an 8-byte RGBAF16 row starting at e.
+#[total]
+fn rgba_f16_row(rem: usize, bytes: &[u8], e: usize, acc: Color) -> Color
+    requires { e + rem * 8 ≤ length bytes.now }
+    ensures {
+        result.r ≡ (rgbaF16RowF bytes.now e rem acc.r acc.g acc.b).0
+      × result.g ≡ (rgbaF16RowF bytes.now e rem acc.r acc.g acc.b).1
+      × result.b ≡ (rgbaF16RowF bytes.now e rem acc.r acc.g acc.b).2
+    }
+{
+    if rem == 0 {
+        return acc;
+    }
+    let px = rgba_f16_at(bytes, e);
+    rgba_f16_row(rem - 1, bytes, e + 8, add_color(acc, px))
+}
+
+/// Accumulate `rem` block rows of RGBAF16 pixels.
+#[total]
+fn rgba_f16_rows(
+    rem: usize,
+    bytes: &[u8],
+    s: usize,
+    row_bytes: usize,
+    r_row: usize,
+    col_off: usize,
+    acc: Color,
+) -> Color
+    requires { s * 8 ≤ row_bytes }
+    requires { col_off + s * 8 ≤ row_bytes }
+    requires { r_row + rem * row_bytes ≤ length bytes.now }
+    requires { 0 < rem }
+    ensures {
+        result.r ≡ (rgbaF16RowsF bytes.now s row_bytes (r_row + col_off) rem acc.r acc.g acc.b).0
+      × result.g ≡ (rgbaF16RowsF bytes.now s row_bytes (r_row + col_off) rem acc.r acc.g acc.b).1
+      × result.b ≡ (rgbaF16RowsF bytes.now s row_bytes (r_row + col_off) rem acc.r acc.g acc.b).2
+    }
+{
+    let row = rgba_f16_row(s, bytes, r_row + col_off, acc);
+    if rem == 1 {
+        return row;
+    }
+    rgba_f16_rows(rem - 1, bytes, s, row_bytes, r_row + row_bytes, col_off, row)
+}
+
+/// `sampleRgbaF16`: s×s box average of packed 8-byte RGBAF16 pixels.
+#[total]
+pub fn sample_rgba_f16(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    s: usize,
+    x: usize,
+    y: usize,
+) -> Color
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { (x + 1) * s ≤ width }
+    requires { (y + 1) * s ≤ height }
+    requires { (x * s) * 8 + s * 8 ≤ width * 8 }
+    requires { (y * s) * (width * 8) + s * (width * 8) ≤ length bytes.now }
+    ensures {
+        result.r ≡ (sampleRgbaF16F bytes.now width s x y).0
+      × result.g ≡ (sampleRgbaF16F bytes.now width s x y).1
+      × result.b ≡ (sampleRgbaF16F bytes.now width s x y).2
+    }
+{
+    let row_bytes = width * 8;
+    let r_row = (y * s) * row_bytes;
+    let col_off = (x * s) * 8;
+    let k: f32 = (s * s) as f32;
+    let zero = Color { r: 0.0, g: 0.0, b: 0.0 };
+    let sum = rgba_f16_rows(s, bytes, s, row_bytes, r_row, col_off, zero);
     Color { r: div_f32(sum.r, k), g: div_f32(sum.g, k), b: div_f32(sum.b, k) }
 }
