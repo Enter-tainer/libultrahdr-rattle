@@ -1,0 +1,339 @@
+//! Gain-map sampling: bilinear sampler (libultrahdr jpegr.cpp:72-154) and
+//! Shepard inverse-distance weighting (gainmapmath.cpp:40-87, 913-968, 970-1019;
+//! notes/gainmap-math.md §4.2.1-4.2.2).
+//!
+//! The code mirrors the C++ f32 expressions through the exact binary32
+//! arithmetic helpers; `specs/GainSample.antt` holds the Float-operation-level
+//! sequences.  The stateful neighbor-table fill loop is represented by the
+//! scalar per-cell weight helper and the weighted combine; the loop/allocation
+//! itself is not modelled here.
+
+use crate::color::Color;
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+ghost { from Rattle.uhdr.specs.GainSample use kZeroF, kHalfF, kOneF, bilinearTopF, bilinearBottomF, bilinearChannelF, bilinearCoordF, bilinearIndexF, bilinearNextIndexF, bilinearFracF, pythDistanceF, euclideanDistanceF, shepardPosF, shepardD1F, shepardD2F, shepardD3F, shepardD4F, shepardWF, shepardTotalF, shepardWeights4F, shepardCombine4F, shepardWeightedF, shepardSample4F };
+ghost { from RattleIeee.Arithmetic use add, sub, mul, div, sqrt };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits as forgetNanBits };
+
+// ---- Canonical binary32 arithmetic helpers ---------------------------------
+//
+// The C++ uses plain binary32 operations.  Rattle's plain f32 operators are only
+// usable with non-NaN proof obligations, so the same IEEE operations are run
+// through `MaybeNan<f32>` (which has no such precondition) and unpacked with the
+// NaN payload normalised to the canonical NaN, matching the RattleIeee
+// canonical-NaN convention of specs/GainSample.antt.  Every helper is exact.
+
+/// Unpack a `MaybeNan<f32>` as an `f32` with canonical NaN (0x7fc00000).
+#[total]
+fn canon_bits(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forgetNanBits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// `add binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn add_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm + ym)
+}
+
+/// `sub binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn sub_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ sub binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm - ym)
+}
+
+/// `mul binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn mul_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm * ym)
+}
+
+/// `div binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn div_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm / ym)
+}
+
+/// `sqrt binary32 x` with canonical NaN.
+#[total]
+fn sqrt_f32(x: f32) -> f32
+    ensures { result ≡ sqrt binary32 x }
+{
+    let r = x.sqrt();
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+// ---- 1. Bilinear sampler (jpegr.cpp:72-154) --------------------------------
+
+/// One channel of `GainMapBilinearSampler::Row::sample` (jpegr.cpp:99-110):
+/// top = s00*(1-fx) + s10*fx; bottom = s01*(1-fx) + s11*fx;
+/// out = top*(1-fy) + bottom*fy.
+#[total]
+pub fn bilinear_channel(
+    s00: f32, s10: f32, s01: f32, s11: f32, fx: f32, fy: f32,
+) -> f32
+    ensures { result ≡ bilinearChannelF s00 s10 s01 s11 fx fy }
+{
+    let one_minus_fx = sub_f32(1.0, fx);
+    let top = add_f32(mul_f32(s00, one_minus_fx), mul_f32(s10, fx));
+    let bottom = add_f32(mul_f32(s01, one_minus_fx), mul_f32(s11, fx));
+    add_f32(mul_f32(top, sub_f32(1.0, fy)), mul_f32(bottom, fy))
+}
+
+/// Bilinear combination for three-channel rows (channels == 3 or 4), per-channel
+/// `sample_channel(0..2)` (jpegr.cpp:112-114).
+#[total]
+pub fn bilinear_color(
+    c00: Color, c10: Color, c01: Color, c11: Color, fx: f32, fy: f32,
+) -> Color
+    ensures {
+        result.r ≡ bilinearChannelF c00.r c10.r c01.r c11.r fx fy
+      × result.g ≡ bilinearChannelF c00.g c10.g c01.g c11.g fx fy
+      × result.b ≡ bilinearChannelF c00.b c10.b c01.b c11.b fx fy
+    }
+{
+    Color {
+        r: bilinear_channel(c00.r, c10.r, c01.r, c11.r, fx, fy),
+        g: bilinear_channel(c00.g, c10.g, c01.g, c11.g, fx, fy),
+        b: bilinear_channel(c00.b, c10.b, c01.b, c11.b, fx, fy),
+    }
+}
+
+/// Single-channel gain map (channels == 1): the interpolated value is replicated
+/// into r, g and b (jpegr.cpp:112-113).
+#[total]
+pub fn bilinear_gray(
+    s00: f32, s10: f32, s01: f32, s11: f32, fx: f32, fy: f32,
+) -> Color
+    ensures {
+        result.r ≡ bilinearChannelF s00 s10 s01 s11 fx fy
+      × result.g ≡ bilinearChannelF s00 s10 s01 s11 fx fy
+      × result.b ≡ bilinearChannelF s00 s10 s01 s11 fx fy
+    }
+{
+    let v = bilinear_channel(s00, s10, s01, s11, fx, fy);
+    Color { r: v, g: v, b: v }
+}
+
+/// Clamped map coordinate:
+/// fminf(fmaxf((xf + 0.5f) * scale - 0.5f, 0.0f), maxf)
+/// (jpegr.cpp:91-94, 126-129).  `xf` is the already converted output coordinate.
+#[total]
+pub fn bilinear_coord(xf: f32, scale: f32, max_f: f32) -> f32
+    ensures { result ≡ bilinearCoordF xf scale max_f }
+{
+    let biased = add_f32(xf, 0.5);
+    let scaled = mul_f32(biased, scale);
+    let shifted = sub_f32(scaled, 0.5);
+    let floored = shifted.max(0.0);
+    floored.min(max_f)
+}
+
+/// Lower sample index: min((size_t)map_x, max_x) (jpegr.cpp:95-96).  The cast is
+/// Rattle's saturating truncating FloatCast; on the clamped nonnegative coord it
+/// is floor.
+#[total]
+pub fn bilinear_index(coord: f32, max_index: usize) -> usize
+    ensures { result ≡ bilinearIndexF coord max_index }
+{
+    let idx: usize = FloatCast::cast(coord);
+    if idx < max_index {
+        idx
+    } else {
+        max_index
+    }
+}
+
+/// Upper sample index: min(x0 + 1, max_x) (jpegr.cpp:97).
+#[total]
+pub fn bilinear_next_index(idx: usize, max_index: usize) -> usize
+    requires { idx < 18446744073709551615 }
+    ensures { result ≡ bilinearNextIndexF idx max_index }
+{
+    let next = idx + 1;
+    if next < max_index {
+        next
+    } else {
+        max_index
+    }
+}
+
+/// Fractional weight fx = map_x - (float)x0 (jpegr.cpp:98).  `idx` is the
+/// chosen lower sample index; its exact int->f32 conversion matches C++.
+#[total]
+pub fn bilinear_frac(coord: f32, idx: u32) -> f32
+    ensures { result ≡ bilinearFracF coord idx }
+{
+    let idxf = crate::floats::u32_to_f32(idx);
+    sub_f32(coord, idxf)
+}
+
+// ---- 2. Shepard inverse-distance weighting (gainmapmath.cpp:40-87, 913-968) -
+
+/// pythDistance(dx, dy) = sqrt(dx*dx + dy*dy) (gainmapmath.cpp:913-915).
+#[total]
+pub fn pyth_distance(dx: f32, dy: f32) -> f32
+    ensures { result ≡ pythDistanceF dx dy }
+{
+    let radicand = add_f32(mul_f32(dx, dx), mul_f32(dy, dy));
+    sqrt_f32(radicand)
+}
+
+/// ShepardsIDW::euclideanDistance(x1, x2, y1, y2)
+/// = sqrt((y2-y1)^2 + (x2-x1)^2) (gainmapmath.cpp:40-42).
+#[total]
+pub fn euclidean_distance(x1: f32, x2: f32, y1: f32, y2: f32) -> f32
+    ensures { result ≡ euclideanDistanceF x1 x2 y1 y2 }
+{
+    let dy = sub_f32(y2, y1);
+    let dy2 = mul_f32(dy, dy);
+    let dx = sub_f32(x2, x1);
+    let dx2 = mul_f32(dx, dx);
+    sqrt_f32(add_f32(dy2, dx2))
+}
+
+/// Weight-table cell position: pos = (float)x / (float)scale
+/// (gainmapmath.cpp:49-50; scale > 0).
+#[total]
+pub fn shepard_pos(x: u32, scale: u32) -> f32
+    requires { 0 < scale }
+    ensures { result ≡ shepardPosF x scale }
+{
+    let xf = crate::floats::u32_to_f32(x);
+    let sf = crate::floats::u32_to_f32(scale);
+    div_f32(xf, sf)
+}
+
+/// Per-cell Shepard IDW weights used by `fillShepardsIDW`: given the position
+/// and the four corner coordinates `(curr_x, curr_y)`, `(curr_x, next_y)`,
+/// `(next_x, curr_y)`, `(next_x, next_y)`.  Returns `(e1w, e2w, e3w, e4w)`, with
+/// `d1 == 0 -> (1,0,0,0)`, otherwise `w_i = (1/d_i)/total`
+/// (gainmapmath.cpp:44-87).  The stateful table fill/allocation loop is not
+/// modelled; this is the scalar cell computation it writes.
+#[total]
+pub fn shepard_weights4(
+    pos_x: f32, pos_y: f32,
+    curr_x: f32, curr_y: f32, next_x: f32, next_y: f32,
+) -> (f32, f32, f32, f32)
+    ensures {
+        (result.0 ≡ (shepardWeights4F pos_x pos_y curr_x curr_y next_x next_y).0)
+      × (result.1 ≡ (shepardWeights4F pos_x pos_y curr_x curr_y next_x next_y).1)
+      × (result.2 ≡ (shepardWeights4F pos_x pos_y curr_x curr_y next_x next_y).2)
+      × (result.3 ≡ (shepardWeights4F pos_x pos_y curr_x curr_y next_x next_y).3)
+    }
+{
+    let d1 = euclidean_distance(pos_x, curr_x, pos_y, curr_y);
+    if d1 == 0.0 {
+        (1.0, 0.0, 0.0, 0.0)
+    } else {
+        let d2 = euclidean_distance(pos_x, curr_x, pos_y, next_y);
+        let d3 = euclidean_distance(pos_x, next_x, pos_y, curr_y);
+        let d4 = euclidean_distance(pos_x, next_x, pos_y, next_y);
+        let w1 = div_f32(1.0, d1);
+        let w2 = div_f32(1.0, d2);
+        let w3 = div_f32(1.0, d3);
+        let w4 = div_f32(1.0, d4);
+        let total = add_f32(add_f32(add_f32(w1, w2), w3), w4);
+        (
+            div_f32(w1, total),
+            div_f32(w2, total),
+            div_f32(w3, total),
+            div_f32(w4, total),
+        )
+    }
+}
+
+/// Table-path sampling weighted sum (gainmapmath.cpp:1018, 1161):
+/// e1*w0 + e2*w1 + e3*w2 + e4*w3 with left-to-right additions.
+#[total]
+pub fn shepard_combine4(
+    e1: f32, e2: f32, e3: f32, e4: f32,
+    w0: f32, w1: f32, w2: f32, w3: f32,
+) -> f32
+    ensures { result ≡ shepardCombine4F e1 e2 e3 e4 w0 w1 w2 w3 }
+{
+    let t1 = mul_f32(e1, w0);
+    let t2 = mul_f32(e2, w1);
+    let t3 = mul_f32(e3, w2);
+    let t4 = mul_f32(e4, w3);
+    add_f32(add_f32(add_f32(t1, t2), t3), t4)
+}
+
+/// Float-scale IDW sample (`sampleMap(map, float scale, x, y)` combination,
+/// gainmapmath.cpp:939-967), given the four corner sample values and position.
+/// Any zero corner distance returns that corner value; a non-finite or
+/// non-positive total weight returns e1; otherwise the normalised weighted sum.
+#[total]
+pub fn shepard_sample4(
+    e1: f32, e2: f32, e3: f32, e4: f32,
+    pos_x: f32, pos_y: f32,
+    curr_x: f32, curr_y: f32, next_x: f32, next_y: f32,
+) -> f32
+    ensures {
+        result ≡ shepardSample4F e1 e2 e3 e4 pos_x pos_y curr_x curr_y next_x next_y
+    }
+{
+    let d1 = euclidean_distance(pos_x, curr_x, pos_y, curr_y);
+    if d1 == 0.0 {
+        return e1;
+    }
+    let d2 = euclidean_distance(pos_x, curr_x, pos_y, next_y);
+    if d2 == 0.0 {
+        return e2;
+    }
+    let d3 = euclidean_distance(pos_x, next_x, pos_y, curr_y);
+    if d3 == 0.0 {
+        return e3;
+    }
+    let d4 = euclidean_distance(pos_x, next_x, pos_y, next_y);
+    if d4 == 0.0 {
+        return e4;
+    }
+    let w1 = div_f32(1.0, d1);
+    let w2 = div_f32(1.0, d2);
+    let w3 = div_f32(1.0, d3);
+    let w4 = div_f32(1.0, d4);
+    let total = add_f32(add_f32(add_f32(w1, w2), w3), w4);
+    if !total.is_finite() || total <= 0.0 {
+        return e1;
+    }
+    let n1 = div_f32(w1, total);
+    let n2 = div_f32(w2, total);
+    let n3 = div_f32(w3, total);
+    let n4 = div_f32(w4, total);
+    add_f32(
+        add_f32(
+            add_f32(mul_f32(e1, n1), mul_f32(e2, n2)),
+            mul_f32(e3, n3),
+        ),
+        mul_f32(e4, n4),
+    )
+}
