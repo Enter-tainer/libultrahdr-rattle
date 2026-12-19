@@ -1,0 +1,220 @@
+-- Float-level (deterministic IEEE binary32) view of libultrahdr's scalar gain-map
+-- pipeline (lib/src/gainmapmath.cpp:777-877 and lib/src/jpegr.cpp:1873-1884;
+-- exact-real formulas in specs/Gain.antt, notes/gainmap-math.md §5.1-5.3).
+--
+-- Every non-transcendental op chain is written out as RattleIeee.Arithmetic
+-- operations and exact binary32 bit-pattern constants.  The three elementary
+-- calls used by the C++ (log2, exp2, powf) are relational in the core spec
+-- (`Near32 (elementary.f x) result`), so the composite predicates below carry
+-- existential witnesses about those call results, exactly as the wrappers in
+-- src/gain.rt expose them.
+
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use add, sub, mul, div
+from RattleIeee.Compare use lt, le, ne
+from Rattle.core.specs.Numbers.Elementary use
+    log2 as elemLog2, exp2 as elemExp2, powf as elemPowf, Near32
+from std.Bool use Bool, cond, not, false, true, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+
+-- ---- Exact binary32 constants (literals used by the C++ expressions) ------
+
+-- 0.0f (0x00000000)
+abbrev pub kZeroF : Float
+kZeroF = of_bits binary32 0
+
+-- 0.5f (0x3f000000, bits 1056964608)
+abbrev pub kHalfF : Float
+kHalfF = of_bits binary32 1056964608
+
+-- 1.0f (0x3f800000, bits 1065353216)
+abbrev pub kOneF : Float
+kOneF = of_bits binary32 1065353216
+
+-- 2.0f (0x40000000, bits 1073741824)
+abbrev pub kTwoF : Float
+kTwoF = of_bits binary32 1073741824
+
+-- 2.3f (0x40133333, bits 1075000115)
+abbrev pub kTwoPoint3F : Float
+kTwoPoint3F = of_bits binary32 1075000115
+
+-- 255.0f (0x437f0000, bits 1132396544)
+abbrev pub k255F : Float
+k255F = of_bits binary32 1132396544
+
+-- C++ `2.f / 255.0f` as an IEEE division.
+abbrev pub kThreshF : Float
+kThreshF = div binary32 kTwoF k255F
+
+-- ---- binary32 comparison predicates (matching `<`, `<=`, `!=` on f32) -----
+
+abbrev pub flt32 : Float → Float → Bool
+flt32 x y = lt x y
+
+abbrev pub fle32 : Float → Float → Bool
+fle32 x y = le x y
+
+abbrev pub fne32 : Float → Float → Bool
+fne32 x y = ne x y
+
+-- ---- CLIP3 in binary32: `(x < lo) ? lo : ((x > hi) ? hi : x)` -------------
+
+abbrev pub clip01F : Float → Float
+clip01F x = cond (flt32 x kZeroF) kZeroF (cond (flt32 kOneF x) kOneF x)
+
+abbrev pub clip255F : Float → Float
+clip255F x = cond (flt32 x kZeroF) kZeroF (cond (flt32 k255F x) k255F x)
+
+-- ---- encodeGain / encodeGainScaled (gainmapmath.cpp:777-795) --------------
+
+-- Pre-transcendental part: positive-sdr ratio (else 1), clamped to [min, max].
+abbrev pub encodeGainPre : (y_sdr : Float) → (y_hdr : Float) → (minB : Float) → (maxB : Float) → Float
+encodeGainPre y_sdr y_hdr minB maxB =
+    let raw = cond (flt32 kZeroF y_sdr) (div binary32 y_hdr y_sdr) kOneF in
+    let c1 = cond (flt32 raw minB) minB raw in
+    cond (flt32 maxB c1) maxB c1
+
+-- (log2 gain - log2Min) / (log2Max - log2Min), then powf(., gamma).
+abbrev pub EncodeGainOut :
+    (y_sdr : Float) → (y_hdr : Float) → (minB : Float) → (maxB : Float) → (gamma : Float)
+    → (result : Float) → Type 0
+EncodeGainOut y_sdr y_hdr minB maxB gamma result =
+    (a : Float) × (b : Float) × (c : Float)
+  × Near32 (elemLog2 (encodeGainPre y_sdr y_hdr minB maxB)) a
+  × Near32 (elemLog2 minB) b
+  × Near32 (elemLog2 maxB) c
+  × Near32
+      (elemPowf (div binary32 (sub binary32 a b) (sub binary32 c b)) gamma)
+      result
+
+-- The C++ writes `gain_normalized_gamma * 255.0f` (the u8 truncation is separate).
+abbrev pub EncodeGainScaledOut :
+    (y_sdr : Float) → (y_hdr : Float) → (minB : Float) → (maxB : Float) → (gamma : Float)
+    → (result : Float) → Type 0
+EncodeGainScaledOut y_sdr y_hdr minB maxB gamma result =
+    (a : Float) × (b : Float) × (c : Float) × (p : Float)
+  × Near32 (elemLog2 (encodeGainPre y_sdr y_hdr minB maxB)) a
+  × Near32 (elemLog2 minB) b
+  × Near32 (elemLog2 maxB) c
+  × Near32
+      (elemPowf (div binary32 (sub binary32 a b) (sub binary32 c b)) gamma)
+      p
+  × (result ≡ mul binary32 p k255F)
+
+-- ---- computeGainLog2 (gainmapmath.cpp:801-810) ---------------------------
+
+abbrev pub computeGainRatioF : (sdr : Float) → (hdr : Float) → (sdr_off_nits : Float) → (hdr_off_nits : Float) → Float
+computeGainRatioF sdr hdr sdr_off_nits hdr_off_nits =
+    div binary32 (add binary32 hdr hdr_off_nits) (add binary32 sdr sdr_off_nits)
+
+-- log2(ratio), then for sdr < 2/255: std::min(gain, 2.3f) = (2.3f < gain ? 2.3f : gain).
+abbrev pub ComputeGainOut :
+    (sdr : Float) → (hdr : Float) → (sdr_off_nits : Float) → (hdr_off_nits : Float)
+    → (result : Float) → Type 0
+ComputeGainOut sdr hdr sdr_off_nits hdr_off_nits result =
+    (r : Float) × (gain : Float) × (g : Float)
+  × (r ≡ computeGainRatioF sdr hdr sdr_off_nits hdr_off_nits)
+  × Near32 (elemLog2 r) gain
+  × cond (flt32 sdr kThreshF)
+      (g ≡ cond (flt32 kTwoPoint3F gain) kTwoPoint3F gain)
+      (g ≡ gain)
+  × (result ≡ g)
+
+-- ---- affineMapGain (gainmapmath.cpp:812-820) ------------------------------
+
+-- mappedVal = clamp((gainlog2 - mingainlog2) / (maxgainlog2 - mingainlog2), 0, 1)
+abbrev pub affineMapPre : (gainlog2 : Float) → (mingainlog2 : Float) → (maxgainlog2 : Float) → Float
+affineMapPre gainlog2 mingainlog2 maxgainlog2 =
+    clip01F (div binary32 (sub binary32 gainlog2 mingainlog2) (sub binary32 maxgainlog2 mingainlog2))
+
+-- The four nested branches Val/Mid/Live/Real; after the affine map, powf when
+-- gamma != 1, then *255, +0.5, CLIP3 to [0, 255] (the f32 value before the
+-- C++ (uint8_t) truncation).
+abbrev pub AffineMapOut :
+    (gainlog2 : Float) → (mingainlog2 : Float) → (maxgainlog2 : Float) → (gamma : Float)
+    → (result : Float) → Type 0
+AffineMapOut gainlog2 mingainlog2 maxgainlog2 gamma result =
+    cond (not (flt32 mingainlog2 maxgainlog2) || not (flt32 mingainlog2 gainlog2))
+      (result ≡ kZeroF)
+      (cond (fle32 maxgainlog2 gainlog2)
+        (result ≡ k255F)
+        (let mapped = affineMapPre gainlog2 mingainlog2 maxgainlog2 in
+         cond (fne32 gamma kOneF)
+           ((p : Float)
+             × Near32 (elemPowf mapped gamma) p
+             × (result ≡ clip255F (add binary32 (mul binary32 p k255F) kHalfF)))
+           (result ≡ clip255F (add binary32 (mul binary32 mapped k255F) kHalfF))))
+
+-- ---- gainFactor (applyGain scalar factor; gainmapmath.cpp:822-836) --------
+
+-- gamma != 1: gain = pow(gain, 1/gamma); logBoost = log2(min)*(1-gain) +
+-- log2(max)*gain; exp2(logBoost * weight).
+abbrev pub GainFactorOut :
+    (g : Float) → (gamma : Float) → (minB : Float) → (maxB : Float) → (weight : Float)
+    → (result : Float) → Type 0
+GainFactorOut g gamma minB maxB weight result =
+    (p : Float) × (a : Float) × (b : Float)
+  × cond (fne32 gamma kOneF)
+      ((q : Float)
+        × Near32 (elemPowf g (div binary32 kOneF gamma)) q
+        × (p ≡ q))
+      (p ≡ g)
+  × Near32 (elemLog2 minB) a
+  × Near32 (elemLog2 maxB) b
+  × Near32
+      (elemExp2
+        (mul binary32
+          (add binary32
+            (mul binary32 a (sub binary32 kOneF p))
+            (mul binary32 b p))
+          weight))
+      result
+
+-- ---- applyGain (gainmapmath.cpp:822-877) ----------------------------------
+
+-- ((e_c + offset_sdr) * gainFactor) - offset_hdr.
+abbrev pub applyGainWithFactorF : (ec : Float) → (f : Float) → (offSdr : Float) → (offHdr : Float) → Float
+applyGainWithFactorF ec f offSdr offHdr =
+    sub binary32 (mul binary32 (add binary32 ec offSdr) f) offHdr
+
+abbrev pub ApplyGainChannelOut :
+    (ec : Float) → (gc : Float) → (gamma : Float) → (minB : Float) → (maxB : Float)
+    → (offSdr : Float) → (offHdr : Float) → (weight : Float) → (result : Float) → Type 0
+ApplyGainChannelOut ec gc gamma minB maxB offSdr offHdr weight result =
+    (f : Float)
+  × GainFactorOut gc gamma minB maxB weight f
+  × (result ≡ applyGainWithFactorF ec f offSdr offHdr)
+
+abbrev pub ApplyGainScalarOut :
+    (er : Float) → (eg : Float) → (eb : Float) → (g : Float) → (gamma : Float)
+    → (minB : Float) → (maxB : Float) → (offSdr : Float) → (offHdr : Float) → (weight : Float)
+    → (rr : Float) → (rg : Float) → (rb : Float) → Type 0
+ApplyGainScalarOut er eg eb g gamma minB maxB offSdr offHdr weight rr rg rb =
+    (f : Float)
+  × GainFactorOut g gamma minB maxB weight f
+  × (rr ≡ applyGainWithFactorF er f offSdr offHdr)
+  × (rg ≡ applyGainWithFactorF eg f offSdr offHdr)
+  × (rb ≡ applyGainWithFactorF eb f offSdr offHdr)
+
+-- ---- displayWeight (jpegr.cpp:1873-1884) ----------------------------------
+
+-- display_boost = min(max_display_boost, hdr_capacity_max);
+-- if display_boost != max: clamp((log2(db)-log2(min))/(log2(max)-log2(min)),0,1)
+-- else 1.
+abbrev pub displayBoostF : (displayMax : Float) → (capMax : Float) → Float
+displayBoostF displayMax capMax = cond (flt32 capMax displayMax) capMax displayMax
+
+abbrev pub DisplayWeightOut :
+    (displayMax : Float) → (capMin : Float) → (capMax : Float) → (result : Float) → Type 0
+DisplayWeightOut displayMax capMin capMax result =
+    let db = displayBoostF displayMax capMax in
+    cond (fne32 db capMax)
+      ((a : Float) × (b : Float) × (c : Float) × (w : Float)
+        × Near32 (elemLog2 db) a
+        × Near32 (elemLog2 capMin) b
+        × Near32 (elemLog2 capMax) c
+        × (w ≡ div binary32 (sub binary32 a b) (sub binary32 c b))
+        × (result ≡ clip01F w))
+      (result ≡ kOneF)
