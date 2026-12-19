@@ -1,0 +1,231 @@
+-- Float-level (deterministic IEEE binary32) view of the libultrahdr tone-mapping
+-- scalar pipeline (gainmapmath.h/.cpp, jpegr.cpp:2282-2320, 2508-2517;
+-- notes/gainmap-math.md §6; exact-real view in specs/ToneMap.antt).
+--
+-- Each view is the sequence of RattleIeee.Arithmetic operations the C++ float
+-- code performs; every constant is the exact binary32 bit pattern of the
+-- corresponding C++ float literal.
+
+use Prim.Native.Nat as N
+from RattleIeee.Float use Float, binary32, neg
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use add, sub, mul, div
+from RattleIeee.Compare use lt, le
+from Rattle.core.specs.Numbers.F64.Plain use greatest, is_finite
+from RattleIeee.Compare use eq
+from std.Bool use Bool, cond, not, true
+from std.Path use ◌≡◌
+
+-- ---- Exact binary32 constants (bit patterns computed with IEEE binary32) ----
+
+-- 0.0f (0x00000000)
+abbrev pub kZeroF : Float
+kZeroF = of_bits binary32 0
+
+-- 1.0f (0x3f800000, bits 1065353216)
+abbrev pub kOneF : Float
+kOneF = of_bits binary32 1065353216
+
+-- Finiteness and zero predicates in the Float-level spec (matching the core
+-- plain_float classification; a zero is either signed zero).
+abbrev pub is_finite32 : Float → Bool
+is_finite32 x = is_finite x
+
+abbrev pub is_zeroF : Float → Bool
+is_zeroF x = eq x kZeroF
+
+-- ---- Global tone mapping (jpegr.cpp:2282-2314) ------------------------------
+
+-- max of r,g,b via the core f32::max semantics (`greatest` ignores a NaN
+-- operand and yields the non-NaN one).  C++ std::max_element compares with
+-- `<`; the two agree on all non-NaN inputs (ties compare equal), and differ
+-- only in which operand a NaN selects.  The code mirrors the core f32::max.
+abbrev pub rgbMaxF : Float → Float → Float → Float
+rgbMaxF r g b = greatest (greatest r g) b
+
+-- Scale a color linearly by k (globalTonemap's is_normalized branch).
+abbrev pub scaleColorF : Float → Float → Float → Float → Float × Float × Float
+scaleColorF k r g b = (mul binary32 k r, mul binary32 k g, mul binary32 k b)
+
+-- The stages of ReinhardMap(y, headroom) (jpegr.cpp:2282-2287):
+--   out = 1.0f + y / (headroom * headroom);
+--   out /= 1.0f + y;
+--   return out * y;
+abbrev pub reinhardHhF : Float → Float
+reinhardHhF headroom = mul binary32 headroom headroom
+
+abbrev pub reinhardFirstF : Float → Float → Float
+reinhardFirstF y headroom =
+    add binary32 kOneF (div binary32 y (reinhardHhF headroom))
+
+abbrev pub reinhardDenF : Float → Float
+reinhardDenF y = add binary32 kOneF y
+
+abbrev pub reinhardOut2F : Float → Float → Float
+reinhardOut2F y headroom =
+    div binary32 (reinhardFirstF y headroom) (reinhardDenF y)
+
+abbrev pub reinhardMapF : Float → Float → Float
+reinhardMapF y headroom = mul binary32 (reinhardOut2F y headroom) y
+
+-- The numerator of tonemapChan for x > 0.
+abbrev pub chanProdF : Float → Float → Float
+chanProdF x maxSdr = mul binary32 x maxSdr
+
+-- Per-channel compression (jpegr.cpp:2302-2307): if x > 0.0f then x*max_sdr/max_hdr else 0.
+abbrev pub tonemapChanF : Float → Float → Float → Float
+tonemapChanF x maxHdr maxSdr =
+    cond (lt kZeroF x)
+      (div binary32 (chanProdF x maxSdr) maxHdr)
+      kZeroF
+
+-- globalTonemap of an already-scaled linear HDR color (jpegr.cpp:2289-2314).
+abbrev pub globalTonemapF : Float → Float → Float → Float → Float × Float × Float
+globalTonemapF r g b headroom =
+    let maxHdr = rgbMaxF r g b in
+    let maxSdr = reinhardMapF maxHdr headroom in
+    (tonemapChanF r maxHdr maxSdr,
+     tonemapChanF g maxHdr maxSdr,
+     tonemapChanF b maxHdr maxSdr)
+
+-- ---- Colour gamut conversion to Display P3 and clamp -------------------------
+
+-- BT.709 -> Display P3 matrix (gainmapmath.cpp:630-637, 646-650):
+--   {0.822462f, 0.177537f, 0.000001f, 0.033194f, 0.966807f,
+--    -0.000001f, 0.017083f, 0.072398f, 0.91052f}
+abbrev pub kBt709P3_0F : Float
+kBt709P3_0F = of_bits binary32 1062374623
+abbrev pub kBt709P3_1F : Float
+kBt709P3_1F = of_bits binary32 1043713090
+abbrev pub kBt709P3_2F : Float
+kBt709P3_2F = of_bits binary32 897988541
+abbrev pub kBt709P3_3F : Float
+kBt709P3_3F = of_bits binary32 1023932015
+abbrev pub kBt709P3_4F : Float
+kBt709P3_4F = of_bits binary32 1064796330
+abbrev pub kBt709P3_5F : Float
+kBt709P3_5F = neg (of_bits binary32 897988541)
+abbrev pub kBt709P3_6F : Float
+kBt709P3_6F = of_bits binary32 1015804326
+abbrev pub kBt709P3_7F : Float
+kBt709P3_7F = of_bits binary32 1033127271
+abbrev pub kBt709P3_8F : Float
+kBt709P3_8F = of_bits binary32 1063851991
+
+-- Products of the BT.709 -> Display P3 matrix with a channel.
+abbrev pub bt709P3TermF : Float → Float → Float
+bt709P3TermF coeff x = mul binary32 coeff x
+
+-- ConvertGamut/bt709ToP3 (gainmapmath.cpp:645-650): left-to-right sums.
+abbrev pub bt709ToP3F : Float → Float → Float → Float × Float × Float
+bt709ToP3F r g b =
+    (add binary32 (add binary32 (bt709P3TermF kBt709P3_0F r) (bt709P3TermF kBt709P3_1F g))
+        (bt709P3TermF kBt709P3_2F b),
+     add binary32 (add binary32 (bt709P3TermF kBt709P3_3F r) (bt709P3TermF kBt709P3_4F g))
+        (bt709P3TermF kBt709P3_5F b),
+     add binary32 (add binary32 (bt709P3TermF kBt709P3_6F r) (bt709P3TermF kBt709P3_7F g))
+        (bt709P3TermF kBt709P3_8F b))
+
+-- clampPixelFloat (gainmapmath.h:575-577):
+--   (value < 0.0f) ? 0.0f : (value > 1.0f) ? 1.0f : value
+abbrev pub clampPixelFloatF : Float → Float
+clampPixelFloatF x = cond (lt x kZeroF) kZeroF (cond (lt kOneF x) kOneF x)
+
+abbrev pub clampPixelFloatColorF : Float → Float → Float → Float × Float × Float
+clampPixelFloatColorF r g b =
+    (clampPixelFloatF r, clampPixelFloatF g, clampPixelFloatF b)
+
+-- One pixel of toneMap from the linearized HDR color to clamped linear Display P3
+-- (jpegr.cpp:2508-2512): globalTonemap, BT.709->P3, clamp to [0,1].
+abbrev pub toneMapLinearClampedF : Float → Float → Float → Float → Float × Float × Float
+toneMapLinearClampedF r g b headroom =
+    let tm = globalTonemapF r g b headroom in
+    let p3 = bt709ToP3F tm.0 tm.1 tm.2 in
+    clampPixelFloatColorF p3.0 p3.1 p3.2
+
+-- toneMap from the linearized HDR color to clamped linear Display P3
+-- (jpegr.cpp:2508-2512): globalTonemap -> BT.709->Display P3 -> clampPixelFloat.
+-- (The sRGB OETF of gainmapmath.cpp:158-163 is not included here: the base
+-- commit has no colour/gamut Float spec, and core f32::powf offers only the
+-- relational Near32 contract, not an exact Float-level one.)
+abbrev pub toneMapFromLinearF : Float → Float → Float → Float → Float × Float × Float
+toneMapFromLinearF r g b headroom = toneMapLinearClampedF r g b headroom
+
+-- toneMap from a normalized (headroom-scaled) HDR color: multiply by headroom first.
+abbrev pub toneMapFromLinearNormalizedF :
+    Float → Float → Float → Float → Float × Float × Float
+toneMapFromLinearNormalizedF r g b headroom =
+    let sc = scaleColorF headroom r g b in
+    toneMapLinearClampedF sc.0 sc.1 sc.2 headroom
+
+
+-- ---- Finiteness preconditions for the plain-f32 (no-NaN-goal) pipeline ------
+-- Rattle asks an arithmetic goal that every plain f32 operation gives a
+-- non-NaN result; these predicates package the honest hypotheses under which
+-- the C++ float sequence stays non-NaN and its divisions have nonzero finite
+-- divisors.  They are sufficient, not necessary: a caller may have other
+-- reasons for the same goals.
+
+abbrev pub IsFinite32 : Float → Type 0
+IsFinite32 x = is_finite32 x ≡ true
+
+abbrev pub ScaleColorOk : Float → Float → Float → Float → Type 0
+ScaleColorOk k r g b =
+    is_finite32 k ≡ true
+    × is_finite32 r ≡ true
+    × is_finite32 g ≡ true
+    × is_finite32 b ≡ true
+
+abbrev pub ReinhardOk : Float → Float → Type 0
+ReinhardOk y headroom =
+    is_finite32 y ≡ true
+    × is_finite32 headroom ≡ true
+    × is_finite32 (reinhardHhF headroom) ≡ true
+    × (not (is_zeroF (reinhardHhF headroom)) ≡ true)
+    × is_finite32 (reinhardFirstF y headroom) ≡ true
+    × is_finite32 (reinhardDenF y) ≡ true
+    × (not (is_zeroF (reinhardDenF y)) ≡ true)
+    × is_finite32 (reinhardOut2F y headroom) ≡ true
+
+abbrev pub TChanOk : Float → Float → Float → Type 0
+TChanOk x maxHdr maxSdr =
+    is_finite32 x ≡ true
+    × is_finite32 maxSdr ≡ true
+    × is_finite32 maxHdr ≡ true
+    × is_finite32 (chanProdF x maxSdr) ≡ true
+    × ((lt kZeroF x ≡ true) → not (is_zeroF maxHdr) ≡ true)
+
+abbrev pub P3Ok : Float → Float → Float → Type 0
+P3Ok r g b =
+    is_finite32 (bt709P3TermF kBt709P3_0F r) ≡ true
+    × is_finite32 (bt709P3TermF kBt709P3_1F g) ≡ true
+    × is_finite32 (bt709P3TermF kBt709P3_2F b) ≡ true
+    × is_finite32 (bt709P3TermF kBt709P3_3F r) ≡ true
+    × is_finite32 (bt709P3TermF kBt709P3_4F g) ≡ true
+    × is_finite32 (bt709P3TermF kBt709P3_5F b) ≡ true
+    × is_finite32 (bt709P3TermF kBt709P3_6F r) ≡ true
+    × is_finite32 (bt709P3TermF kBt709P3_7F g) ≡ true
+    × is_finite32 (bt709P3TermF kBt709P3_8F b) ≡ true
+
+abbrev pub GlobalOk : Float → Float → Float → Float → Type 0
+GlobalOk r g b headroom =
+    ReinhardOk (rgbMaxF r g b) headroom
+    × is_finite32 (reinhardMapF (rgbMaxF r g b) headroom) ≡ true
+    × TChanOk r (rgbMaxF r g b) (reinhardMapF (rgbMaxF r g b) headroom)
+    × TChanOk g (rgbMaxF r g b) (reinhardMapF (rgbMaxF r g b) headroom)
+    × TChanOk b (rgbMaxF r g b) (reinhardMapF (rgbMaxF r g b) headroom)
+
+abbrev pub ToneLinearOk : Float → Float → Float → Float → Type 0
+ToneLinearOk r g b headroom =
+    GlobalOk r g b headroom
+    × P3Ok (globalTonemapF r g b headroom).0
+        (globalTonemapF r g b headroom).1
+        (globalTonemapF r g b headroom).2
+
+abbrev pub NormalizedOk : Float → Float → Float → Float → Type 0
+NormalizedOk r g b headroom =
+    ScaleColorOk headroom r g b
+    × ToneLinearOk (scaleColorF headroom r g b).0
+        (scaleColorF headroom r g b).1
+        (scaleColorF headroom r g b).2
+        headroom

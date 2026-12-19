@@ -1,0 +1,169 @@
+//! f32 tone-mapping scalar pipeline (libultrahdr gainmapmath.h/.cpp,
+//! jpegr.cpp:2282-2320 and 2508-2517, notes/gainmap-math.md §6).
+//! Each operation is the binary32 IEEE sequence of the C++ float code; the
+//! Float-level specs live in `specs/ToneF.antt`.
+//!
+//! Rattle requires a no-NaN proof for every plain f32 operation.  The `*Ok`
+//! preconditions package the finiteness/nonzero hypotheses under which the
+//! C++ float sequence has no NaN intermediate; see specs/ToneF.antt.
+
+use crate::color::Color;
+
+ghost { from Rattle.uhdr.specs.ToneF use rgbMaxF, scaleColorF, reinhardHhF, reinhardFirstF, reinhardDenF, reinhardOut2F, reinhardMapF, chanProdF, tonemapChanF, globalTonemapF, bt709P3TermF, kBt709P3_0F, kBt709P3_1F, kBt709P3_2F, kBt709P3_3F, kBt709P3_4F, kBt709P3_5F, kBt709P3_6F, kBt709P3_7F, kBt709P3_8F, bt709ToP3F, clampPixelFloatF, clampPixelFloatColorF, toneMapLinearClampedF, toneMapFromLinearF, toneMapFromLinearNormalizedF, ScaleColorOk, ReinhardOk, TChanOk, P3Ok, GlobalOk, ToneLinearOk, NormalizedOk };
+ghost { from RattleSep.Proofs.Ieee.Class use IsFinite, NotNan, NotZero };
+ghost { from RattleIeee.Compare use lt };
+
+/// max of r,g,b with the core f32::max semantics (`greatest`).
+#[total]
+pub fn rgb_max(c: Color) -> f32
+    ensures { result ≡ rgbMaxF c.r c.g c.b }
+{
+    c.r.max(c.g).max(c.b)
+}
+
+/// Scale each channel by k.
+#[total]
+pub fn scale_color(k: f32, c: Color) -> Color
+    requires { ScaleColorOk k c.r c.g c.b }
+    ensures {
+        (result.r ≡ (scaleColorF k c.r c.g c.b).0)
+        × (result.g ≡ (scaleColorF k c.r c.g c.b).1)
+        × (result.b ≡ (scaleColorF k c.r c.g c.b).2)
+    }
+{
+    Color { r: k * c.r, g: k * c.g, b: k * c.b }
+}
+
+/// Reinhard tone curve (jpegr.cpp:2282-2287).
+#[total]
+pub fn reinhard_map(y: f32, headroom: f32) -> f32
+    requires { ReinhardOk y headroom }
+    ensures { result ≡ reinhardMapF y headroom }
+{
+    let out = 1.0 + y / (headroom * headroom);
+    let out = out / (1.0 + y);
+    out * y
+}
+
+/// Per-channel compression (jpegr.cpp:2302-2307).
+#[total]
+pub fn tonemap_chan(x: f32, max_hdr: f32, max_sdr: f32) -> f32
+    requires { TChanOk x max_hdr max_sdr }
+    ensures { result ≡ tonemapChanF x max_hdr max_sdr }
+{
+    if x > 0.0 {
+        x * max_sdr / max_hdr
+    } else {
+        0.0
+    }
+}
+
+/// globalTonemap on an already-scaled linear HDR color (jpegr.cpp:2289-2314).
+#[total]
+pub fn global_tonemap(c: Color, headroom: f32) -> Color
+    requires { GlobalOk c.r c.g c.b headroom }
+    ensures {
+        (result.r ≡ (globalTonemapF c.r c.g c.b headroom).0)
+        × (result.g ≡ (globalTonemapF c.r c.g c.b headroom).1)
+        × (result.b ≡ (globalTonemapF c.r c.g c.b headroom).2)
+    }
+{
+    let max_hdr = rgb_max(c);
+    let max_sdr = reinhard_map(max_hdr, headroom);
+    Color {
+        r: tonemap_chan(c.r, max_hdr, max_sdr),
+        g: tonemap_chan(c.g, max_hdr, max_sdr),
+        b: tonemap_chan(c.b, max_hdr, max_sdr),
+    }
+}
+
+/// BT.709 -> Display P3 RGB gamut conversion (`bt709ToP3`, gainmapmath.cpp:630-650).
+/// The local matrix mirrors the C++ coefficients; `src/color.rt` at this base
+/// commit holds only the `Color` type.
+#[total]
+pub fn bt709_to_p3(c: Color) -> Color
+    requires { P3Ok c.r c.g c.b }
+    ensures {
+        (result.r ≡ (bt709ToP3F c.r c.g c.b).0)
+        × (result.g ≡ (bt709ToP3F c.r c.g c.b).1)
+        × (result.b ≡ (bt709ToP3F c.r c.g c.b).2)
+    }
+{
+    let m0: f32 = 0.822462;
+    let m1: f32 = 0.177537;
+    let m2: f32 = 0.000001;
+    let m3: f32 = 0.033194;
+    let m4: f32 = 0.966807;
+    let m5: f32 = -0.000001;
+    let m6: f32 = 0.017083;
+    let m7: f32 = 0.072398;
+    let m8: f32 = 0.91052;
+    Color {
+        r: m0 * c.r + m1 * c.g + m2 * c.b,
+        g: m3 * c.r + m4 * c.g + m5 * c.b,
+        b: m6 * c.r + m7 * c.g + m8 * c.b,
+    }
+}
+
+/// Hard-clip one channel into [0,1] (clampPixelFloat, gainmapmath.h:575-577).
+#[total]
+pub fn clamp_pixel_float(x: f32) -> f32
+    ensures { result ≡ clampPixelFloatF x }
+{
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+/// Hard-clip a color into [0,1].
+#[total]
+pub fn clamp_pixel_color(c: Color) -> Color
+    ensures {
+        (result.r ≡ (clampPixelFloatColorF c.r c.g c.b).0)
+        × (result.g ≡ (clampPixelFloatColorF c.r c.g c.b).1)
+        × (result.b ≡ (clampPixelFloatColorF c.r c.g c.b).2)
+    }
+{
+    Color {
+        r: clamp_pixel_float(c.r),
+        g: clamp_pixel_float(c.g),
+        b: clamp_pixel_float(c.b),
+    }
+}
+
+/// One pixel of toneMap from a linearized HDR color to clamped linear Display P3
+/// (jpegr.cpp:2508-2512): globalTonemap, BT.709->Display P3 gamut conversion,
+/// clamp to [0,1].  The final sRGB OETF is not included: this base commit has
+/// no colour/gamut Float spec, and core f32::powf exposes only a relational
+/// `Near32` contract rather than an exact Float-level one.
+#[total]
+pub fn tone_map_from_linear(c: Color, headroom: f32) -> Color
+    requires { ToneLinearOk c.r c.g c.b headroom }
+    ensures {
+        (result.r ≡ (toneMapFromLinearF c.r c.g c.b headroom).0)
+        × (result.g ≡ (toneMapFromLinearF c.r c.g c.b headroom).1)
+        × (result.b ≡ (toneMapFromLinearF c.r c.g c.b headroom).2)
+    }
+{
+    let tm = global_tonemap(c, headroom);
+    let p3 = bt709_to_p3(tm);
+    clamp_pixel_color(p3)
+}
+
+/// toneMap from a normalized HDR color: multiply by headroom first.
+#[total]
+pub fn tone_map_from_linear_normalized(c: Color, headroom: f32) -> Color
+    requires { NormalizedOk c.r c.g c.b headroom }
+    ensures {
+        (result.r ≡ (toneMapFromLinearNormalizedF c.r c.g c.b headroom).0)
+        × (result.g ≡ (toneMapFromLinearNormalizedF c.r c.g c.b headroom).1)
+        × (result.b ≡ (toneMapFromLinearNormalizedF c.r c.g c.b headroom).2)
+    }
+{
+    let sc = scale_color(headroom, c);
+    tone_map_from_linear(sc, headroom)
+}
