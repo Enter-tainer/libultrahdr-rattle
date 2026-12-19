@@ -1,0 +1,304 @@
+//! Pixel sample reading and normalisation (libultrahdr gainmapmath.cpp:367-516,
+//! notes/gainmap-math.md §3.1).  Each normaliser is the binary32 sequence of the
+//! C++ float code; `Color` holds the three channels (y,u,v in r,g,b for YUV
+//! views, as the C++ union does).
+
+use crate::color::Color;
+
+ghost { from Rattle.uhdr.specs.PixelF use normY8f, normC8f, normY10Full, normY10Limit, normC10Full, normC10Limit, normY10f, normC10f, yuv8f, yuv400f, yuv10f, rgb888f, rgba8888f, ten01f, rgba1010102f };
+ghost { from Rattle.uhdr.specs.Pixel use p010Raw, p010Avail, p010MaxChromaX, p010ChromaX, p010UIdx, p010VIdx, chromaX, chromaY, yuv8YIdx, yuv8CIdx };
+
+// ---- 8-bit sample normalisation -------------------------------------------
+
+/// Y = b/255 (gainmapmath.cpp:383, 407, 476-482).
+#[total]
+pub fn norm_y8(b: u8) -> f32
+    ensures { result ≡ normY8f b }
+{
+    (b as f32) / 255.0
+}
+
+/// C = (b - 128)/255 (gainmapmath.cpp:384-385, 489-492).
+#[total]
+pub fn norm_c8(b: u8) -> f32
+    ensures { result ≡ normC8f b }
+{
+    ((b as f32) - 128.0) / 255.0
+}
+
+// ---- 10-bit / P010 sample normalisation -----------------------------------
+
+/// FULL: Y = raw/1023 (gainmapmath.cpp:425, 445, 498).
+#[total]
+pub fn norm_y10_full(raw: u16) -> f32
+    ensures { result ≡ normY10Full raw }
+{
+    (raw as f32) / 1023.0
+}
+
+/// LIMITED: Y = (raw - 64)/876 (gainmapmath.cpp:430-431, 450-451, 503-504).
+#[total]
+pub fn norm_y10_limited(raw: u16) -> f32
+    ensures { result ≡ normY10Limit raw }
+{
+    ((raw as f32) - 64.0) / 876.0
+}
+
+/// FULL: C = raw/1023 - 0.5 (gainmapmath.cpp:425-427, 446-447, 498-500).
+#[total]
+pub fn norm_c10_full(raw: u16) -> f32
+    ensures { result ≡ normC10Full raw }
+{
+    (raw as f32) / 1023.0 - 0.5
+}
+
+/// LIMITED: C = (raw - 64)/896 - 0.5 (gainmapmath.cpp:431-433, 451-452, 503-505).
+#[total]
+pub fn norm_c10_limited(raw: u16) -> f32
+    ensures { result ≡ normC10Limit raw }
+{
+    ((raw as f32) - 64.0) / 896.0 - 0.5
+}
+
+/// Range-flagged 10-bit luma: full = true is UHDR_CR_FULL_RANGE.
+#[total]
+pub fn norm_y10(full: bool, raw: u16) -> f32
+    ensures { result ≡ normY10f full raw }
+{
+    if full {
+        norm_y10_full(raw)
+    } else {
+        norm_y10_limited(raw)
+    }
+}
+
+/// Range-flagged 10-bit chroma: full = true is UHDR_CR_FULL_RANGE.
+#[total]
+pub fn norm_c10(full: bool, raw: u16) -> f32
+    ensures { result ≡ normC10f full raw }
+{
+    if full {
+        norm_c10_full(raw)
+    } else {
+        norm_c10_limited(raw)
+    }
+}
+
+// ---- Combined Color readers ------------------------------------------------
+
+/// 8-bit YUV 4:4:4 / 4:2:2 / 4:2:0 view (gainmapmath.cpp:383-386).
+#[total]
+pub fn yuv8_color(y: u8, u: u8, v: u8) -> Color
+    ensures {
+        (result.r ≡ (yuv8f y u v).0)
+        × (result.g ≡ (yuv8f y u v).1)
+        × (result.b ≡ (yuv8f y u v).2)
+    }
+{
+    Color { r: norm_y8(y), g: norm_c8(u), b: norm_c8(v) }
+}
+
+/// 8bppYCbCr400 view: U = V = 0.0 (gainmapmath.cpp:402-409).
+#[total]
+pub fn yuv400_color(y: u8) -> Color
+    ensures {
+        (result.r ≡ (yuv400f y).0)
+        × (result.g ≡ (yuv400f y).1)
+        × (result.b ≡ (yuv400f y).2)
+    }
+{
+    Color { r: norm_y8(y), g: 0.0, b: 0.0 }
+}
+
+/// 10-bit 4:4:4 and P010 view (gainmapmath.cpp:411-436, 438-472).
+#[total]
+pub fn yuv10_color(full: bool, y: u16, u: u16, v: u16) -> Color
+    ensures {
+        (result.r ≡ (yuv10f full y u v).0)
+        × (result.g ≡ (yuv10f full y u v).1)
+        × (result.b ≡ (yuv10f full y u v).2)
+    }
+{
+    Color { r: norm_y10(full, y), g: norm_c10(full, u), b: norm_c10(full, v) }
+}
+
+/// RGB888 view: r/255, g/255, b/255 (gainmapmath.cpp:474-483).
+#[total]
+pub fn rgb888_color(r: u8, g: u8, b: u8) -> Color
+    ensures {
+        (result.r ≡ (rgb888f r g b).0)
+        × (result.g ≡ (rgb888f r g b).1)
+        × (result.b ≡ (rgb888f r g b).2)
+    }
+{
+    Color { r: norm_y8(r), g: norm_y8(g), b: norm_y8(b) }
+}
+
+/// Byte lane normaliser on a masked u32 lane /255.  The bound `x < 2^24`
+/// makes the exact int->f32 cast valid (masked byte lanes are ≤ 255).
+#[total]
+fn norm_y_u32(x: u32) -> f32
+    requires { x < 16777216 }
+    ensures { result ≡ normY8f x }
+{
+    (x as f32) / 255.0
+}
+
+/// 10-bit full-range lane normaliser raw/1023.  The bound `x < 2^24` makes the
+/// exact int->f32 cast valid (masked 10-bit lanes are ≤ 1023).
+#[total]
+fn norm_10_u32(x: u32) -> f32
+    requires { x < 16777216 }
+    ensures { result ≡ ten01f x }
+{
+    (x as f32) / 1023.0
+}
+
+/// RGBA8888 packed little-endian word: R=[7:0], G=[15:8], B=[23:16], /255
+/// (gainmapmath.cpp:485-494).
+#[total]
+pub fn rgba8888_color(w: u32) -> Color
+    ensures {
+        (result.r ≡ (rgba8888f w).0)
+        × (result.g ≡ (rgba8888f w).1)
+        × (result.b ≡ (rgba8888f w).2)
+    }
+{
+    Color {
+        r: norm_y_u32(w & 0xFF),
+        g: norm_y_u32((w >> 8) & 0xFF),
+        b: norm_y_u32((w >> 16) & 0xFF),
+    }
+}
+
+/// RGBA1010102 word: R=[9:0], G=[19:10], B=[29:20], /1023
+/// (gainmapmath.cpp:496-505).
+#[total]
+pub fn rgba1010102_color(w: u32) -> Color
+    ensures {
+        (result.r ≡ (rgba1010102f w).0)
+        × (result.g ≡ (rgba1010102f w).1)
+        × (result.b ≡ (rgba1010102f w).2)
+    }
+{
+    Color {
+        r: norm_10_u32(w & 0x3FF),
+        g: norm_10_u32((w >> 10) & 0x3FF),
+        b: norm_10_u32((w >> 20) & 0x3FF),
+    }
+}
+
+// ---- P010 / 8-bit subsampled addressing (usize arithmetic over ℕ) ---------
+
+/// P010 raw sample: data word shifted right 6 bits (= / 64) for 10-bit values.
+#[total]
+pub fn p010_raw(s: u16) -> u16
+    ensures { result ≡ p010Raw s }
+{
+    s / 64
+}
+
+/// available = min(2 * (w/2 + w%2), chroma_stride) (gainmapmath.cpp:449-451).
+#[total]
+pub fn p010_avail(w: usize, chroma_stride: usize) -> usize
+    requires { 2 * (w / 2 + w % 2) < 18446744073709551616 }
+    ensures { result ≡ p010Avail w chroma_stride }
+{
+    let logical = 2 * (w / 2 + w % 2);
+    if logical < chroma_stride {
+        logical
+    } else {
+        chroma_stride
+    }
+}
+
+/// max_chroma_x = available >= 2 ? ((available - 2) & ~1) : 0
+/// (gainmapmath.cpp:451-452); `n & ~1` is `2 * (n / 2)`.
+#[total]
+pub fn p010_max_chroma_x(avail: usize) -> usize
+    ensures { result ≡ p010MaxChromaX avail }
+{
+    if avail >= 2 {
+        ((avail - 2) / 2) * 2
+    } else {
+        0
+    }
+}
+
+/// chroma_x = min(x & ~1, max_chroma_x) (gainmapmath.cpp:453-454).
+#[total]
+pub fn p010_chroma_x(x: usize, avail: usize) -> usize
+    ensures { result ≡ p010ChromaX x avail }
+{
+    let max_x = p010_max_chroma_x(avail);
+    let even = (x / 2) * 2;
+    if even < max_x {
+        even
+    } else {
+        max_x
+    }
+}
+
+/// pixel_u_idx = (y >> 1) * chroma_stride + chroma_x (gainmapmath.cpp:455-456).
+#[total]
+pub fn p010_u_idx(x: usize, y: usize, chroma_stride: usize, avail: usize) -> usize
+    requires { p010UIdx x y chroma_stride avail < 18446744073709551616 }
+    ensures { result ≡ p010UIdx x y chroma_stride avail }
+{
+    let cx = p010_chroma_x(x, avail);
+    (y / 2) * chroma_stride + cx
+}
+
+/// pixel_v_idx = pixel_u_idx + 1 (gainmapmath.cpp:456-457).
+#[total]
+pub fn p010_v_idx(x: usize, y: usize, chroma_stride: usize, avail: usize) -> usize
+    requires { p010VIdx x y chroma_stride avail < 18446744073709551616 }
+    ensures { result ≡ p010VIdx x y chroma_stride avail }
+{
+    p010_u_idx(x, y, chroma_stride, avail) + 1
+}
+
+/// 8-bit chroma x address: x / h_factor (gainmapmath.cpp:381-382).
+#[total]
+pub fn chroma_x(x: usize, hf: usize) -> usize
+    requires { 0 < hf }
+    ensures { result ≡ chromaX x hf }
+{
+    x / hf
+}
+
+/// 8-bit chroma y address: y / v_factor (gainmapmath.cpp:381-382).
+#[total]
+pub fn chroma_y(y: usize, vf: usize) -> usize
+    requires { 0 < vf }
+    ensures { result ≡ chromaY y vf }
+{
+    y / vf
+}
+
+/// 8-bit luma address: x + y * luma_stride (gainmapmath.cpp:379).
+#[total]
+pub fn yuv8_y_idx(x: usize, y: usize, luma_stride: usize) -> usize
+    requires { yuv8YIdx x y luma_stride < 18446744073709551616 }
+    ensures { result ≡ yuv8YIdx x y luma_stride }
+{
+    x + y * luma_stride
+}
+
+/// 8-bit chroma address: chromaX + chromaY * cb_stride
+/// (gainmapmath.cpp:381-382).
+#[total]
+pub fn yuv8_c_idx(
+    x: usize,
+    y: usize,
+    hf: usize,
+    vf: usize,
+    chroma_stride: usize,
+) -> usize
+    requires { 0 < hf }
+    requires { 0 < vf }
+    requires { yuv8CIdx x y hf vf chroma_stride < 18446744073709551616 }
+    ensures { result ≡ yuv8CIdx x y hf vf chroma_stride }
+{
+    chroma_x(x, hf) + chroma_y(y, vf) * chroma_stride
+}
