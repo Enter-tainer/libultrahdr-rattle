@@ -1,0 +1,44 @@
+-- Fraction validity checker for ISO/IEC 21496-1 gain map metadata.
+-- Mirrors the pre-checks of libultrahdr `gainmapMetadataFractionToFloat`
+-- (gainmapmetadata.cpp:342-371) and includes the fraction-level consequences
+-- of the float metadata validator `uhdr_validate_gainmap_metadata_descriptor`
+-- (ultrahdr_api.cpp:533-600), so that accepted fractions imply `MetaValid`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌^◌, ◌<◌
+from RattleIntegers.Integer use ℤ, pos, negsuc, ltb_ℤ, leb_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from native.Bool use ltb, leb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.Path use ◌≡◌
+from Rattle.uhdr.types use ChanFrac, HeadFrac, MetaFrac
+from Rattle.uhdr.specs.Meta use ChanValid, HeadValid, MetaValid, FracLe, FracLt, denNonzero
+
+-- int64(max_n) * min_d >= int64(min_n) * max_d; both products fit in signed 64 bits.
+abbrev pub fracCrossOk : ChanFrac → Bool
+fracCrossOk c =
+    not (ltb_ℤ (c.max_n *ℤ pos c.min_d) (c.min_n *ℤ pos c.max_d))
+
+-- Per-channel fraction pre-checks plus float-validator consequences
+-- (gamma > 0, offsets >= 0).
+abbrev pub chanFracOk : ChanFrac → Bool
+chanFracOk c =
+    denNonzero c.min_d && denNonzero c.max_d && denNonzero c.gamma_d
+  && denNonzero c.base_off_d && denNonzero c.alt_off_d
+  && fracCrossOk c
+  && ltb 0 c.gamma_n
+  && leb_ℤ (pos 0) c.base_off_n
+  && leb_ℤ (pos 0) c.alt_off_n
+
+-- Headroom denominators nonzero and max capacity strictly above min
+-- (cross-multiplied in unsigned 64 bits, which is exact for two u32 words).
+-- base capacity >= 1 is automatic since base headroom is a natural number.
+abbrev pub headFracOk : HeadFrac → Bool
+headFracOk h =
+    denNonzero h.base_d && denNonzero h.alt_d
+  && ltb (h.base_n * h.alt_d) (h.alt_n * h.base_d)
+
+-- Whole metadata fraction validity, with backwardDirection rejected.
+abbrev pub fracChecked : MetaFrac → Bool
+fracChecked m =
+    chanFracOk m.c0 && chanFracOk m.c1 && chanFracOk m.c2
+  && headFracOk m.hr
+  && not m.backward

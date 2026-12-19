@@ -1,0 +1,67 @@
+-- Proofs for the bounds-safe JPEG marker payload prefix scanner
+-- (specs/Markerext.antt, src/lib.rt).  The concrete vectors check the spec
+-- against the libultrahdr prefix match (jpegdecoderhelper.cpp:121-141) byte
+-- for byte, for the EXIF, XMP, ICC and ISO APPn prefixes.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Markerext ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from std.Option use Option, none, some
+from std.Path use refl
+from Rattle.uhdr.specs.Markerext use findMarkerPrefix
+from Rattle.uhdr.specs.Container use kExifIdCode, kXmpNamespace, kIccSignature, kIsoNamespace, kMarkerApp1, kMarkerApp2, jpegSeg
+
+-- SOI + APP1 EXIF segment: payload is "Exif\0\0" followed by 1 body byte.
+abbrev pub exifBytes : List ℕ
+exifBytes = [ 0xFF, 0xD8 ] ++ jpegSeg kMarkerApp1 (kExifIdCode ++ [ 1 ])
+
+pub findMarkerPrefix_exif : findMarkerPrefix exifBytes kMarkerApp1 kExifIdCode ≡ some (6, 7)
+findMarkerPrefix_exif = refl
+
+-- SOI + APP1 XMP segment: payload is the 29-byte XMP namespace + 1 byte.
+abbrev pub xmpBytes : List ℕ
+xmpBytes = [ 0xFF, 0xD8 ] ++ jpegSeg kMarkerApp1 (kXmpNamespace ++ [ 60 ])
+
+pub findMarkerPrefix_xmp : findMarkerPrefix xmpBytes kMarkerApp1 kXmpNamespace ≡ some (6, 30)
+findMarkerPrefix_xmp = refl
+
+-- SOI + APP2 ICC segment: payload is the 12-byte ICC signature + 4 bytes.
+abbrev pub iccBytes : List ℕ
+iccBytes = [ 0xFF, 0xD8 ] ++ jpegSeg kMarkerApp2 (kIccSignature ++ [ 0, 0, 1, 0 ])
+
+pub findMarkerPrefix_icc : findMarkerPrefix iccBytes kMarkerApp2 kIccSignature ≡ some (6, 16)
+findMarkerPrefix_icc = refl
+
+-- SOI + APP2 ISO segment: payload is the 28-byte ISO namespace + 4 bytes.
+abbrev pub isoBytes : List ℕ
+isoBytes = [ 0xFF, 0xD8 ] ++ jpegSeg kMarkerApp2 (kIsoNamespace ++ [ 0, 0, 0, 0 ])
+
+pub findMarkerPrefix_iso : findMarkerPrefix isoBytes kMarkerApp2 kIsoNamespace ≡ some (6, 32)
+findMarkerPrefix_iso = refl
+
+-- The EXIF segment is not found under the APP2 marker code.
+pub findMarkerPrefix_marker_mismatch :
+    findMarkerPrefix exifBytes kMarkerApp2 kExifIdCode ≡ none
+findMarkerPrefix_marker_mismatch = refl
+
+-- A payload equal to the prefix is not strictly longer, so it is rejected.
+abbrev pub exactExifBytes : List ℕ
+exactExifBytes = [ 0xFF, 0xD8 ] ++ jpegSeg kMarkerApp1 kExifIdCode
+
+pub findMarkerPrefix_not_strictly_longer :
+    findMarkerPrefix exactExifBytes kMarkerApp1 kExifIdCode ≡ none
+findMarkerPrefix_not_strictly_longer = refl
+
+-- A payload with the right length but a differing prefix byte is rejected.
+abbrev pub badExifBytes : List ℕ
+badExifBytes = [ 0xFF, 0xD8 ] ++ jpegSeg kMarkerApp1 ([ 69, 120, 105, 102, 0, 1 ] ++ [ 1 ])
+
+pub findMarkerPrefix_prefix_mismatch :
+    findMarkerPrefix badExifBytes kMarkerApp1 kExifIdCode ≡ none
+findMarkerPrefix_prefix_mismatch = refl
+
+-- A truncated length field is rejected.
+pub findMarkerPrefix_truncated :
+    findMarkerPrefix [ 0xFF, 0xD8, 0xFF, 0xE1 ] kMarkerApp1 kExifIdCode ≡ none
+findMarkerPrefix_truncated = refl

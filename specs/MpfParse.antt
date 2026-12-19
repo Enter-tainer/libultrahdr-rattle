@@ -1,0 +1,172 @@
+-- Multi-Picture Format (MPF) association validation: the maths of
+-- lib/src/jpegr.cpp:2032-2153 `hasValidMpfAssociation`
+-- (notes/formats-metadata.md §5.3).
+--
+-- The predicate is total over the image byte list `bs`: every read is a
+-- guarded read whose bound is checked before it is used, and out-of-range
+-- reads cannot satisfy the predicate.  Byte order is selected by the 4-byte
+-- TIFF marker at `tiff`: big-endian `4D 4D 00 2A` or little-endian
+-- `49 49 2A 00`.
+
+from Prim.Native.Nat use ℕ, zero, suc, bit_and, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from native.Bool use eqb, leb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop
+from Rattle.uhdr.specs.Meta use rd8, rd16, rd32
+from Rattle.uhdr.specs.Mpf use
+    kVersionTag, kVersionType, kVersionCount,
+    kNumberOfImagesTag, kNumberOfImagesType, kNumberOfImagesCount,
+    kMPEntryTag, kMPEntryType, kNumPictures, kMpEntrySize,
+    kMPEntryAttributeFormatJpeg, kMPEntryAttributeTypePrimary
+
+-- Attribute format+type mask used by the parser (jpegr.cpp:2138).
+abbrev pub kMpfFormatAndTypeMask : ℕ
+kMpfFormatAndTypeMask = 0x0fffffff
+
+-- Number of MP entries required for a two-image association (2 * 16 = 32).
+abbrev pub kMpfEntriesSize : ℕ
+kMpfEntriesSize = kNumPictures * kMpEntrySize
+
+-- ---- Endian-aware reads (jpegr.cpp:2032-2051).
+
+abbrev pub rd16Le : (bs : List ℕ) → (p : ℕ) → ℕ
+rd16Le bs p = of_little_endian (take 2 (drop p bs))
+
+abbrev pub rd32Le : (bs : List ℕ) → (p : ℕ) → ℕ
+rd32Le bs p = of_little_endian (take 4 (drop p bs))
+
+abbrev pub rd16End : (be : Bool) → (bs : List ℕ) → (p : ℕ) → ℕ
+rd16End be bs p = cond be (rd16 bs p) (rd16Le bs p)
+
+abbrev pub rd32End : (be : Bool) → (bs : List ℕ) → (p : ℕ) → ℕ
+rd32End be bs p = cond be (rd32 bs p) (rd32Le bs p)
+
+-- ---- Small byte checks.
+
+abbrev pub byteEq : (bs : List ℕ) → (p b : ℕ) → Bool
+byteEq bs p b = eqb (rd8 bs p) b
+
+-- `"MPF\0"` at the byte after the 4-byte segment header (jpegr.cpp:2069-2070).
+abbrev pub mpfSigOk : (bs : List ℕ) → (sig : ℕ) → Bool
+mpfSigOk bs sig =
+    byteEq bs sig 0x4D && byteEq bs (sig + 1) 0x50
+  && byteEq bs (sig + 2) 0x46 && byteEq bs (sig + 3) 0x00
+
+-- TIFF big-endian marker `MM\0*` (jpegr.cpp:2076).
+abbrev pub beMarker : (bs : List ℕ) → (t : ℕ) → Bool
+beMarker bs t =
+    byteEq bs t 0x4D && byteEq bs (t + 1) 0x4D
+  && byteEq bs (t + 2) 0x00 && byteEq bs (t + 3) 0x2A
+
+-- TIFF little-endian marker `II*\0` (jpegr.cpp:2077).
+abbrev pub leMarker : (bs : List ℕ) → (t : ℕ) → Bool
+leMarker bs t =
+    byteEq bs t 0x49 && byteEq bs (t + 1) 0x49
+  && byteEq bs (t + 2) 0x2A && byteEq bs (t + 3) 0x00
+
+-- Value bytes of tag 0xB000 must be exactly `"0100"` (jpegr.cpp:2110).
+abbrev pub versionValueOk : (bs : List ℕ) → (tag : ℕ) → Bool
+versionValueOk bs tag =
+    byteEq bs (tag + 8) 0x30 && byteEq bs (tag + 9) 0x31
+  && byteEq bs (tag + 10) 0x30 && byteEq bs (tag + 11) 0x30
+
+-- Per-tag validation conditions (jpegr.cpp:2108-2123), including uniqueness.
+abbrev pub versionTagOk :
+    (seen : Bool) (ty cnt : ℕ) (bs : List ℕ) (tag : ℕ) → Bool
+versionTagOk seen ty cnt bs tag =
+    not seen && eqb ty kVersionType && eqb cnt kVersionCount
+  && versionValueOk bs tag
+
+abbrev pub imageTagOk : (seen : Bool) (ty cnt : ℕ) → Bool
+imageTagOk seen ty cnt =
+    not seen && eqb ty kNumberOfImagesType && eqb cnt kNumberOfImagesCount
+
+abbrev pub entryTagOk : (seen : Bool) (ty cnt : ℕ) → Bool
+entryTagOk seen ty cnt =
+    not seen && eqb ty kMPEntryType && leb kMpfEntriesSize cnt
+
+-- ---- The two MP entries (jpegr.cpp:2139-2152).
+abbrev pub entriesFieldsOk :
+    (dataSz tiff secBegin secSize : ℕ)
+  → (primaryAttrs primaryOff secondaryAttrs secondarySize secondaryOff : ℕ)
+  → Bool
+entriesFieldsOk dataSz tiff secBegin secSize pa po sa ss so =
+    eqb (bit_and pa kMpfFormatAndTypeMask) kMPEntryAttributeTypePrimary
+  && eqb (bit_and sa kMpfFormatAndTypeMask) kMPEntryAttributeFormatJpeg
+  && eqb po 0
+  && leb (tiff + so) dataSz
+  && eqb (tiff + so) secBegin
+  && eqb ss secSize
+
+-- Final checks once the tag table is exhausted (jpegr.cpp:2125-2152).
+abbrev pub finalOk :
+    (bs : List ℕ) → (dataSz mpfEnd tiff secBegin secSize : ℕ) → (be : Bool)
+  → (seenV seenI seenE : Bool)
+  → (imageCount entriesOff entriesSize : ℕ) → Bool
+finalOk bs dataSz mpfEnd tiff secBegin secSize be seenV seenI seenE imageCount entriesOff entriesSize =
+    seenV && seenI && seenE
+  && eqb imageCount kNumPictures
+  && eqb entriesSize kMpfEntriesSize
+  && leb (tiff + entriesOff) mpfEnd
+  && leb (tiff + entriesOff + entriesSize) mpfEnd
+  && entriesFieldsOk dataSz tiff secBegin secSize
+       (rd32End be bs (tiff + entriesOff))
+       (rd32End be bs (tiff + entriesOff + 8))
+       (rd32End be bs (tiff + entriesOff + 16))
+       (rd32End be bs (tiff + entriesOff + 20))
+       (rd32End be bs (tiff + entriesOff + 24))
+
+-- The tag-table scan (jpegr.cpp:2090-2124): `n` tag entries remain, starting
+-- at byte `tag`; each entry must lie inside `mpfEnd` (12 bytes) and must not
+-- repeat a tag seen before.  On n = 0 the remaining final checks run.
+abbrev pub scanTags :
+    (bs : List ℕ) → (dataSz mpfEnd tiff secBegin secSize : ℕ) → (be : Bool)
+  → (tag : ℕ) → (n : ℕ) → (seenV seenI seenE : Bool)
+  → (imageCount entriesOff entriesSize : ℕ) → Bool
+scanTags bs dataSz mpfEnd tiff secBegin secSize be tag zero seenV seenI seenE imageCount entriesOff entriesSize =
+    finalOk bs dataSz mpfEnd tiff secBegin secSize be seenV seenI seenE imageCount entriesOff entriesSize
+scanTags bs dataSz mpfEnd tiff secBegin secSize be tag (suc rest) seenV seenI seenE imageCount entriesOff entriesSize =
+    cond (not (leb (tag + 12) mpfEnd)) false
+    (cond (eqb (rd16End be bs tag) kVersionTag)
+      (cond (versionTagOk seenV (rd16End be bs (tag + 2)) (rd32End be bs (tag + 4)) bs tag)
+        (scanTags bs dataSz mpfEnd tiff secBegin secSize be (tag + 12) rest
+          true seenI seenE imageCount entriesOff entriesSize)
+        false)
+      (cond (eqb (rd16End be bs tag) kNumberOfImagesTag)
+        (cond (imageTagOk seenI (rd16End be bs (tag + 2)) (rd32End be bs (tag + 4)))
+          (scanTags bs dataSz mpfEnd tiff secBegin secSize be (tag + 12) rest
+            seenV true seenE (rd32End be bs (tag + 8)) entriesOff entriesSize)
+          false)
+        (cond (eqb (rd16End be bs tag) kMPEntryTag)
+          (cond (entryTagOk seenE (rd16End be bs (tag + 2)) (rd32End be bs (tag + 4)))
+            (scanTags bs dataSz mpfEnd tiff secBegin secSize be (tag + 12) rest
+              seenV seenI true imageCount (rd32End be bs (tag + 8)) (rd32End be bs (tag + 4)))
+            false)
+          (scanTags bs dataSz mpfEnd tiff secBegin secSize be (tag + 12) rest
+            seenV seenI seenE imageCount entriesOff entriesSize))))
+
+-- `hasValidMpfAssociation` (jpegr.cpp:2053-2153) over the byte list:
+--   dataSz   = image->data_sz (the slice must hold at least dataSz bytes)
+--   mpfBegin, mpfEnd = the MPF segment's data range (mpf_range)
+--   secBegin, secSize = image_ranges[1] begin and length
+-- Every step is a guard in the same order as the C++ early returns.
+abbrev pub hasValidMpfAssoc :
+    (bs : List ℕ) → (dataSz mpfBegin mpfEnd secBegin secSize : ℕ) → Bool
+hasValidMpfAssoc bs dataSz mpfBegin mpfEnd secBegin secSize =
+    cond (not (leb dataSz (length bs))) false
+    (cond (not (leb mpfEnd dataSz) || not (leb mpfBegin mpfEnd)) false
+    (cond (not (leb (mpfBegin + 8) mpfEnd)) false
+    (cond (not (mpfSigOk bs (mpfBegin + 4))) false
+    (cond (not (leb (mpfBegin + 16) mpfEnd)) false
+    (cond (not (beMarker bs (mpfBegin + 8) || leMarker bs (mpfBegin + 8))) false
+    (cond (not (leb (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12)) mpfEnd)) false
+    (cond (not (leb (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12) + 2) mpfEnd)) false
+    (cond (not (leb (rd16End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12))) 64)) false
+      (scanTags bs dataSz mpfEnd (mpfBegin + 8) secBegin secSize
+        (beMarker bs (mpfBegin + 8))
+        (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12) + 2)
+        (rd16End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 8 + rd32End (beMarker bs (mpfBegin + 8)) bs (mpfBegin + 12)))
+        false false false 0 0 0)))))))))

@@ -1,0 +1,317 @@
+-- Proofs and concrete vectors for the JPEGR container assembler
+-- (specs/JpegR.antt, src/lib.rt).
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegR ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌%◌, ◌/◌
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌, bit_and, ◌*◌, ◌^◌
+from std.Bool use Bool, cond, true, false
+from std.Path use refl, ap, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use length, drop, length-drop
+from native.Bits use bit_and-two-pow-sub-one
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.uhdr.specs.Mpf use put_be16, put_be32, tagEntryBe, mpfEntryBe, mpfBlockBe
+from Rattle.uhdr.specs.Meta use u32Bytes
+from Rattle.uhdr.specs.Container use xmpApp1, isoGainmapApp2, primaryImageSize, secondaryImageSize, secondaryImageOffset, jpegSeg, be16, kMarkerPrefix, kMarkerSoi, kMarkerApp2, exifApp1, iccApp2, isoPrimaryApp2
+from RattleGenerated.Prelude use ltb
+from Rattle.uhdr.specs.JpegR use appendGainMap, appendGainMapCore, gainMapPre, app0Bytes
+from Rattle.uhdr.specs.JpegReord use baseSegments
+from std.Option use Option, none, some
+from Rattle.uhdr.crate.needs use append_gain_map_core-returns-goal
+from Rattle.uhdr.crate.proofs.Mpf use mpfBlockBe_len
+
+pub byte32_a : (x : ℕ) → (x % 4294967296) / 16777216 % 256 ≡ x / 16777216 % 256
+byte32_a x = omega
+
+pub byte32_b : (x : ℕ) → (x % 4294967296) / 65536 % 256 ≡ x / 65536 % 256
+byte32_b x = omega
+
+pub byte32_c : (x : ℕ) → (x % 4294967296) / 256 % 256 ≡ x / 256 % 256
+byte32_c x = omega
+
+pub byte32_d : (x : ℕ) → (x % 4294967296) % 256 ≡ x % 256
+byte32_d x = omega
+
+pub byte32_e : (x : ℕ) → (x % 4294967296) / 1 % 256 ≡ x / 1 % 256
+byte32_e x = omega
+
+-- big_endian 4 computes to its four low bytes (last shift is 8 * 0 = 0).
+pub be4_expand : (y : ℕ) →
+    big_endian 4 y ≡
+      [ y / 16777216 % 256, y / 65536 % 256, y / 256 % 256, y / 1 % 256 ]
+be4_expand y = refl
+
+pub big32_mod : (x : ℕ) → big_endian 4 (x % 4294967296) ≡ big_endian 4 x
+big32_mod x =
+  rw (be4_expand (x % 4294967296), be4_expand x,
+      byte32_a x, byte32_b x, byte32_c x, byte32_e x) refl
+
+pub bitmask32 : (x : ℕ) → bit_and x 4294967295 ≡ x % 4294967296
+bitmask32 x = bit_and-two-pow-sub-one 32 x ∙ omega
+
+pub cond_length : (b : Bool) (a c : List ℕ) →
+    length (cond b a c) ≡ cond b (length a) (length c)
+cond_length true a c = refl
+cond_length false a c = refl
+
+pub mpfBlockBe_mod : (a b c : ℕ) →
+    mpfBlockBe (a % 4294967296) (b % 4294967296) (c % 4294967296) ≡ mpfBlockBe a b c
+mpfBlockBe_mod a b c =
+  grind only (mpfBlockBe, tagEntryBe, mpfEntryBe, put_be16, put_be32, u32Bytes,
+    big32_mod, append_assoc, append-nil)
+
+pub jpegSeg_eq : (marker : ℕ) (payload : List ℕ) →
+    jpegSeg marker payload ≡
+      [ kMarkerPrefix , marker ] ++ be16 (2 + length payload) ++ payload
+jpegSeg_eq marker payload = refl
+
+pub be16_eq : (x : ℕ) → be16 x ≡ [ bit_and (x / 256) 255 , bit_and x 255 ]
+be16_eq x = refl
+
+pub gainMapPre_eq :
+    (base exif icc xp : List ℕ) (wx wi : Bool) (kept : List ℕ) →
+    gainMapPre base exif icc xp wx wi kept ≡
+      [ kMarkerPrefix , kMarkerSoi ]
+      ++ app0Bytes base
+      ++ cond (ltb 0 (length exif)) (exifApp1 exif) []
+      ++ cond wx (xmpApp1 xp) []
+      ++ cond (ltb 0 (length icc)) (iccApp2 icc) []
+      ++ cond wi isoPrimaryApp2 []
+      ++ kept
+gainMapPre_eq base exif icc xp wx wi kept = refl
+
+pub soi_tail_eq : [ 255 ] ++ [ 216 ] ≡ [ kMarkerPrefix , kMarkerSoi ]
+soi_tail_eq = refl
+
+pub push_pair : (xs : List ℕ) →
+    (xs ++ [ 255 ]) ++ [ 216 ] ≡ xs ++ [ kMarkerPrefix , kMarkerSoi ]
+push_pair xs = append_assoc xs [ 255 ] [ 216 ] ∙ ap (λ l. xs ++ l) soi_tail_eq
+
+pub appendGainMapCore_eq :
+    (base gm exif icc xp xs iso : List ℕ) (wx wi : Bool)
+    (kept : List ℕ) (sos : ℕ) →
+    appendGainMapCore base gm exif icc xp xs iso wx wi kept sos ≡
+      (let pre = gainMapPre base exif icc xp wx wi kept in
+       let pos = length pre in
+       let primarySize = primaryImageSize pos (length base) sos in
+       let secondarySize = secondaryImageSize (length gm) xs iso wx wi in
+       let secondaryOff = secondaryImageOffset pos (length base) sos in
+       pre
+       ++ jpegSeg kMarkerApp2 (mpfBlockBe primarySize secondarySize secondaryOff)
+       ++ drop sos base
+       ++ [ kMarkerPrefix , kMarkerSoi ]
+       ++ cond wx (xmpApp1 xs) []
+       ++ cond wi (isoGainmapApp2 iso) []
+       ++ drop 2 gm)
+appendGainMapCore_eq base gm exif icc xp xs iso wx wi kept sos = refl
+
+pub append_gain_map_core-returns {𝓁} : append_gain_map_core-returns-goal {𝓁}
+append_gain_map_core-returns known =
+  let d0 : known.deref.result.now ≡ known.mpf_block_be-mpf.result =
+    known.deref.ensures.value in
+  let d2 : known.deref-2.result.now ≡ known.seg_bytes-mpf_seg.result =
+    known.deref-2.ensures.value in
+  let d3 : known.deref-3.result.now ≡ known.tail_bytes-tail.result =
+    known.deref-3.ensures.value in
+  let d4 : known.deref-4.result.now ≡ known.maybe_xmp_seg-xseg.result =
+    known.deref-4.ensures.value in
+  let d5 : known.deref-5.result.now ≡ known.maybe_iso_gainmap_seg-iseg.result =
+    known.deref-5.ensures.value in
+  let gm_rest : known.index.result.now ≡ drop 2 known.args.gm.now =
+    known.index.ensures.value in
+  let e1 : known.borrow-extend_from_bytes.new ≡
+      known.primary_prefix-out.result ++ known.seg_bytes-mpf_seg.result =
+    known.extend_from_bytes.ensures.value
+      ∙ ap (λ l. known.primary_prefix-out.result ++ l) d2 in
+  let e2 : known.borrow-extend_from_bytes-2.new ≡
+      known.borrow-extend_from_bytes.new ++ known.tail_bytes-tail.result =
+    known.extend_from_bytes-2.ensures.value
+      ∙ ap (λ l. known.borrow-extend_from_bytes.new ++ l) d3 in
+  let e34 : known.borrow-push-2.new ≡
+      known.borrow-extend_from_bytes-2.new ++ [ kMarkerPrefix , kMarkerSoi ] =
+    known.push-2.ensures.value
+      ∙ ap (λ l. l ++ [ 216 ]) known.push.ensures.value
+      ∙ push_pair known.borrow-extend_from_bytes-2.new in
+  let e5 : known.borrow-extend_from_bytes-3.new ≡
+      known.borrow-push-2.new ++ known.maybe_xmp_seg-xseg.result =
+    known.extend_from_bytes-3.ensures.value
+      ∙ ap (λ l. known.borrow-push-2.new ++ l) d4 in
+  let e6 : known.borrow-extend_from_bytes-4.new ≡
+      known.borrow-extend_from_bytes-3.new ++ known.maybe_iso_gainmap_seg-iseg.result =
+    known.extend_from_bytes-4.ensures.value
+      ∙ ap (λ l. known.borrow-extend_from_bytes-3.new ++ l) d5 in
+  let e7 : known.borrow-extend_from_bytes-5.new ≡
+      known.borrow-extend_from_bytes-4.new ++ drop 2 known.args.gm.now =
+    known.extend_from_bytes-5.ensures.value
+      ∙ ap (λ l. known.borrow-extend_from_bytes-4.new ++ l) gm_rest in
+  let c1 = e1 in
+  let c2 = e2 ∙ ap (λ l. l ++ known.tail_bytes-tail.result) c1 in
+  let c4 = e34 ∙ ap (λ l. l ++ [ kMarkerPrefix , kMarkerSoi ]) c2 in
+  let c5 = e5 ∙ ap (λ l. l ++ known.maybe_xmp_seg-xseg.result) c4 in
+  let c6 = e6 ∙ ap (λ l. l ++ known.maybe_iso_gainmap_seg-iseg.result) c5 in
+  let c7 = e7 ∙ ap (λ l. l ++ drop 2 known.args.gm.now) c6 in
+  let hpre : known.primary_prefix-out.result ≡
+      gainMapPre known.args.base.now known.args.exif.now known.args.icc.now
+        known.args.xmp_primary.now known.args.write_xmp known.args.write_iso known.args.kept.now =
+    known.primary_prefix-out.ensures.value in
+  let hmpf : known.mpf_block_be-mpf.result ≡
+      mpfBlockBe (known.wrapping_add-prim.result) (known.wrapping_add-sec.result) (known.wrapping_add-off.result) =
+    known.mpf_block_be-mpf.ensures.value in
+  let htail : known.tail_bytes-tail.result ≡ drop known.args.sos known.args.base.now =
+    known.tail_bytes-tail.ensures.value in
+  let hx : known.maybe_xmp_seg-xseg.result ≡
+      cond known.args.write_xmp (xmpApp1 known.args.xmp_secondary.now) [] =
+    known.maybe_xmp_seg-xseg.ensures.value in
+  let hi : known.maybe_iso_gainmap_seg-iseg.result ≡
+      cond known.args.write_iso (isoGainmapApp2 known.args.iso_secondary.now) [] =
+    known.maybe_iso_gainmap_seg-iseg.ensures.value in
+  let pre = gainMapPre known.args.base.now known.args.exif.now known.args.icc.now
+      known.args.xmp_primary.now known.args.write_xmp known.args.write_iso known.args.kept.now in
+  let pSize = primaryImageSize (length pre) (length known.args.base.now) known.args.sos in
+  let sSize = secondaryImageSize (length known.args.gm.now) known.args.xmp_secondary.now
+      known.args.iso_secondary.now known.args.write_xmp known.args.write_iso in
+  let oOff = secondaryImageOffset (length pre) (length known.args.base.now) known.args.sos in
+  let pos_eq : known.len-pos.result ≡ length pre =
+    known.len-pos.ensures.value ∙ ap length hpre in
+  let tail_eq : known.len-tail_len.result ≡ length known.args.base.now - known.args.sos =
+    known.len-tail_len.ensures.value
+      ∙ ap length htail
+      ∙ length-drop known.args.sos known.args.base.now in
+  let xlen : known.len-2.result ≡
+      cond known.args.write_xmp (length (xmpApp1 known.args.xmp_secondary.now)) 0 =
+    known.len-2.ensures.value
+      ∙ ap length hx
+      ∙ cond_length known.args.write_xmp (xmpApp1 known.args.xmp_secondary.now) [] in
+  let ilen : known.len-3.result ≡
+      cond known.args.write_iso (length (isoGainmapApp2 known.args.iso_secondary.now)) 0 =
+    known.len-3.ensures.value
+      ∙ ap length hi
+      ∙ cond_length known.args.write_iso (isoGainmapApp2 known.args.iso_secondary.now) [] in
+  let prim_eq : known.wrapping_add-prim.result ≡ pSize % 4294967296 =
+    grind only (bitmask32, pos_eq, tail_eq,
+      known.pos32.is, known.tail32.is, known.pos32.range, known.tail32.range,
+      known.wrapping_add.ensures.low_bits, known.wrapping_add.range,
+      known.wrapping_add-2.ensures.low_bits, known.wrapping_add-2.range,
+      known.wrapping_add-prim.ensures.low_bits, known.wrapping_add-prim.range,
+      primaryImageSize, secondaryImageSize, secondaryImageOffset) in
+  let sec_eq : known.wrapping_add-sec.result ≡ sSize % 4294967296 =
+    grind only (bitmask32, xlen, ilen, known.len.ensures.value,
+      known.wrapping_add-3.ensures.low_bits, known.wrapping_add-3.range,
+      known.wrapping_add-sec.ensures.low_bits, known.wrapping_add-sec.range,
+      primaryImageSize, secondaryImageSize, secondaryImageOffset) in
+  let off_eq : known.wrapping_add-off.result ≡ oOff % 4294967296 =
+    grind only (bitmask32, tail_eq,
+      known.tail32.is, known.tail32.range,
+      known.wrapping_add-off.ensures.low_bits, known.wrapping_add-off.range,
+      primaryImageSize, secondaryImageSize, secondaryImageOffset) in
+  let mpf_eq : mpfBlockBe known.wrapping_add-prim.result known.wrapping_add-sec.result
+        known.wrapping_add-off.result ≡ mpfBlockBe pSize sSize oOff =
+    rw (prim_eq, sec_eq, off_eq, mpfBlockBe_mod pSize sSize oOff) refl in
+  rw (c7, hpre, known.seg_bytes-mpf_seg.ensures.value, d0, hmpf, htail, hx, hi, mpf_eq,
+      appendGainMapCore_eq known.args.base.now known.args.gm.now known.args.exif.now known.args.icc.now known.args.xmp_primary.now known.args.xmp_secondary.now known.args.iso_secondary.now known.args.write_xmp known.args.write_iso known.args.kept.now known.args.sos,
+      jpegSeg_eq kMarkerApp2 (mpfBlockBe pSize sSize oOff)) refl
+
+
+-- ── Concrete vectors ─────────────────────────────────────────────────────────
+
+-- Minimal base: SOI, DQT(5 bytes), SOS..EOI tail (7 bytes).  baseSegments keeps
+-- the DQT and finds SOS at offset 9.
+abbrev pub minBase : List ℕ
+minBase = [
+      0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x05, 0x11, 0x22, 0x33, 0xFF, 0xDA, 0x00, 0x02, 0xAA, 0xFF, 0xD9
+]
+
+abbrev pub minGm : List ℕ
+minGm = [ 0xFF, 0xD8, 0x99, 0xFF, 0xD9 ]
+
+pub minBase_segments :
+    baseSegments minBase ≡ some ([ 0xFF, 0xDB, 0x00, 0x05, 0x11, 0x22, 0x33 ], 9)
+minBase_segments = refl
+
+-- Expected bytes: SOI | kept DQT | MPF APP2 (primary=106, secondary=5,
+-- secondary offset=89) | SOS..EOI | secondary SOI | gain-map body.
+abbrev pub minAssembled : List ℕ
+minAssembled = [
+      0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x05, 0x11, 0x22, 0x33, 0xFF, 0xE2, 0x00, 0x58, 0x4D, 0x50, 0x46,
+      0x00, 0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, 0x00, 0x03, 0xB0, 0x00, 0x00, 0x07, 0x00,
+      0x00, 0x00, 0x04, 0x30, 0x31, 0x30, 0x30, 0xB0, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00,
+      0x00, 0x00, 0x02, 0xB0, 0x02, 0x00, 0x07, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x32, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6A, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x59, 0x00,
+      0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x02, 0xAA, 0xFF, 0xD9, 0xFF, 0xD8, 0x99, 0xFF, 0xD9
+]
+
+pub appendGainMap_minimal :
+    appendGainMap minBase minGm [] [] [] [] [] false false ≡ some minAssembled
+appendGainMap_minimal = refl
+
+-- A gain-map JPEG shorter than its SOI is rejected.
+pub appendGainMap_short_gm :
+    appendGainMap minBase [ 0xFF ] [] [] [] [] [] false false ≡ none
+appendGainMap_short_gm = refl
+
+-- A base with no SOS is rejected by baseSegments -> appendGainMap returns none.
+pub appendGainMap_no_sos :
+    appendGainMap [ 0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x02 ] minGm [] [] [] [] [] false false ≡ none
+appendGainMap_no_sos = refl
+
+-- APP0(JFIF) extraction: valid segment copied verbatim, absent/overshooting
+-- or too-short input yields [].
+pub app0Bytes_valid :
+    app0Bytes [ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46, 0xFF, 0xDA ]
+      ≡ [ 0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46 ]
+app0Bytes_valid = refl
+
+pub app0Bytes_overshoot :
+    app0Bytes [ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46 ] ≡ []
+app0Bytes_overshoot = refl
+
+pub app0Bytes_no_app0 :
+    app0Bytes [ 0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x02 ] ≡ []
+app0Bytes_no_app0 = refl
+
+pub app0Bytes_short : app0Bytes [ 0xFF, 0xD8, 0xFF, 0xE0, 0x00 ] ≡ []
+app0Bytes_short = refl
+
+-- Full-feature vector: base with APP0 + DQT, EXIF + ICC + primary XMP + primary
+-- ISO placeholder, and secondary XMP + ISO + XMP/ISO metadata segments.
+abbrev pub fullBase : List ℕ
+fullBase = [
+      0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46, 0xFF, 0xDB, 0x00, 0x04, 0x11, 0x22, 0xFF, 0xDA,
+      0x01, 0x02, 0x33, 0xFF, 0xD9
+]
+
+abbrev pub fullGm : List ℕ
+fullGm = [ 0xFF, 0xD8, 0x77, 0xFF, 0xD9 ]
+
+pub fullBase_segments :
+    baseSegments fullBase ≡ some ([ 0xFF, 0xDB, 0x00, 0x04, 0x11, 0x22 ], 14)
+fullBase_segments = refl
+
+abbrev pub fullAssembled : List ℕ
+fullAssembled = [
+      0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46, 0xFF, 0xE1, 0x00, 0x04, 0xE1, 0xE2, 0xFF, 0xE1,
+      0x00, 0x21, 0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F, 0x6E, 0x73, 0x2E, 0x61, 0x64, 0x6F, 0x62,
+      0x65, 0x2E, 0x63, 0x6F, 0x6D, 0x2F, 0x78, 0x61, 0x70, 0x2F, 0x31, 0x2E, 0x30, 0x2F, 0x00, 0x3C,
+      0x61, 0xFF, 0xE2, 0x00, 0x04, 0x50, 0x51, 0xFF, 0xE2, 0x00, 0x22, 0x75, 0x72, 0x6E, 0x3A, 0x69,
+      0x73, 0x6F, 0x3A, 0x73, 0x74, 0x64, 0x3A, 0x69, 0x73, 0x6F, 0x3A, 0x74, 0x73, 0x3A, 0x32, 0x31,
+      0x34, 0x39, 0x36, 0x3A, 0x2D, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x04, 0x11,
+      0x22, 0xFF, 0xE2, 0x00, 0x58, 0x4D, 0x50, 0x46, 0x00, 0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00,
+      0x08, 0x00, 0x03, 0xB0, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x04, 0x30, 0x31, 0x30, 0x30, 0xB0,
+      0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0xB0, 0x02, 0x00, 0x07, 0x00,
+      0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0xC2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x4B, 0x00, 0x00, 0x00, 0x59, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x01, 0x02, 0x33,
+      0xFF, 0xD9, 0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x21, 0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F, 0x6E,
+      0x73, 0x2E, 0x61, 0x64, 0x6F, 0x62, 0x65, 0x2E, 0x63, 0x6F, 0x6D, 0x2F, 0x78, 0x61, 0x70, 0x2F,
+      0x31, 0x2E, 0x30, 0x2F, 0x00, 0x3C, 0x62, 0xFF, 0xE2, 0x00, 0x21, 0x75, 0x72, 0x6E, 0x3A, 0x69,
+      0x73, 0x6F, 0x3A, 0x73, 0x74, 0x64, 0x3A, 0x69, 0x73, 0x6F, 0x3A, 0x74, 0x73, 0x3A, 0x32, 0x31,
+      0x34, 0x39, 0x36, 0x3A, 0x2D, 0x31, 0x00, 0x01, 0x02, 0x03, 0x77, 0xFF, 0xD9
+]
+
+pub appendGainMap_full :
+    appendGainMap fullBase fullGm [ 0xE1, 0xE2 ] [ 0x50, 0x51 ]
+      [ 0x3C, 0x61 ] [ 0x3C, 0x62 ] [ 1, 2, 3 ] true true
+      ≡ some fullAssembled
+appendGainMap_full = refl

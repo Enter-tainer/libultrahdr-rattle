@@ -1,0 +1,126 @@
+-- JPEGR container byte layout rules (notes/formats-metadata.md §3): marker/namespace constants,
+-- APP1/APP2 segment construction, primary/secondary size arithmetic.
+-- All markers/namespaces match libultrahdr jpegr.cpp:63, jpegdecoderhelper.cpp:25-46.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, bit_and, ◌^◌
+from Prim.Native.Nat use ◌%◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length
+from std.Bool use Bool, cond
+
+-- JPEG marker codes (jpegdecoderhelper.cpp:25-28, CIPA DC-007).
+abbrev pub kMarkerApp0 : ℕ
+kMarkerApp0 = 224
+abbrev pub kMarkerApp1 : ℕ
+kMarkerApp1 = 225
+abbrev pub kMarkerApp2 : ℕ
+kMarkerApp2 = 226
+abbrev pub kMarkerApp13 : ℕ
+kMarkerApp13 = 237
+abbrev pub kMarkerSos : ℕ
+kMarkerSos = 218
+abbrev pub kMarkerEoi : ℕ
+kMarkerEoi = 217
+abbrev pub kMarkerSoi : ℕ
+kMarkerSoi = 216
+abbrev pub kMarkerPrefix : ℕ
+kMarkerPrefix = 255
+
+-- Payload signature byte strings (incl. NUL where the C++ string has one).
+-- "http://ns.adobe.com/xap/1.0/\0" (jpegr.cpp:63, 29 bytes)
+abbrev pub kXmpNamespace : List ℕ
+kXmpNamespace =
+    [ 104 , 116 , 116 , 112 , 58 , 47 , 47 , 110 , 115 , 46 , 97 , 100 , 111 , 98
+    , 101 , 46 , 99 , 111 , 109 , 47 , 120 , 97 , 112 , 47 , 49 , 46 , 48 , 47 , 0 ]
+-- "urn:iso:std:iso:ts:21496:-1\0" (28 bytes)
+abbrev pub kIsoNamespace : List ℕ
+kIsoNamespace =
+    [ 117 , 114 , 110 , 58 , 105 , 115 , 111 , 58 , 115 , 116 , 100 , 58 , 105 , 115
+    , 111 , 58 , 116 , 115 , 58 , 50 , 49 , 52 , 57 , 54 , 58 , 45 , 49 , 0 ]
+-- "ICC_PROFILE\0" (12 bytes)
+abbrev pub kIccSignature : List ℕ
+kIccSignature = [ 73 , 67 , 67 , 95 , 80 , 82 , 79 , 70 , 73 , 76 , 69 , 0 ]
+-- "Exif\0\0" (6 bytes)
+abbrev pub kExifIdCode : List ℕ
+kExifIdCode = [ 69 , 120 , 105 , 102 , 0 , 0 ]
+-- "MPF\0" (4 bytes, §5)
+abbrev pub kMpfSignature : List ℕ
+kMpfSignature = [ 77 , 80 , 70 , 0 ]
+
+-- Segment sizes fixed by the writer (jpegr.cpp:1243-1277, 1392-1407, 1474-1477).
+abbrev pub kXmpNameSpaceLen : ℕ
+kXmpNameSpaceLen = 29
+abbrev pub kIsoNameSpaceLen : ℕ
+kIsoNameSpaceLen = 28
+
+-- A JPEG segment: FF <marker> <u16 big-endian length = 2 + payload len> <payload>.
+abbrev pub be16 : ℕ → List ℕ
+be16 x = [ bit_and (x / 2 ^ 8) 255 , bit_and x 255 ]
+
+abbrev pub jpegSeg : (marker : ℕ) → (payload : List ℕ) → List ℕ
+jpegSeg marker payload =
+    [ kMarkerPrefix , marker ] ++ be16 (2 + length payload) ++ payload
+
+-- APP1 XMP: payload = namespace ++ xml (jpegr.cpp:1366-1378).
+abbrev pub xmpApp1 : List ℕ → List ℕ
+xmpApp1 xml = jpegSeg kMarkerApp1 (kXmpNamespace ++ xml)
+
+-- APP1 EXIF: raw payload incl. "Exif\0\0" if present (jpegr.cpp:1354-1364).
+abbrev pub exifApp1 : List ℕ → List ℕ
+exifApp1 payload = jpegSeg kMarkerApp1 payload
+
+-- APP2 ICC: raw ICC bytes incl. "ICC_PROFILE\0" + chunk header (jpegr.cpp:1380-1390).
+abbrev pub iccApp2 : List ℕ → List ℕ
+iccApp2 payload = jpegSeg kMarkerApp2 payload
+
+-- Primary-image ISO APP2: namespace ++ 00 00 00 00 placeholder (jpegr.cpp:1392-1407).
+abbrev pub isoPrimaryApp2 : List ℕ
+isoPrimaryApp2 = jpegSeg kMarkerApp2 (kIsoNamespace ++ [ 0 , 0 , 0 , 0 ])
+
+-- Gain-map-image ISO APP2: namespace ++ full ISO 21496-1 fraction stream (jpegr.cpp:1517-1528).
+abbrev pub isoGainmapApp2 : List ℕ → List ℕ
+isoGainmapApp2 body = jpegSeg kMarkerApp2 (kIsoNamespace ++ body)
+
+-- Offset of the fraction stream inside the ISO APP2 payload (after the 28-byte namespace).
+abbrev pub kIsoBodyOffset : ℕ
+kIsoBodyOffset = kIsoNameSpaceLen
+
+-- ── appendGainMap size arithmetic (jpegr.cpp:1243-1284, 1473-1497) ─────────────────────────────
+
+-- Fixed MPF block size (86 bytes, specs/Mpf.antt).
+abbrev pub kMpfSize : ℕ
+kMpfSize = 86
+
+-- APP2 length field for the MPF segment: 2 (length bytes) + 86.
+abbrev pub kMpfLengthField : ℕ
+kMpfLengthField = 2 + kMpfSize
+
+-- Primary image size after appending the MPF segment (jpegr.cpp:1478-1480):
+-- pos + 2 (marker) + length field (2 + 86) + (base_size - sos_offset) bytes from SOS to EOI.
+abbrev pub primaryImageSize : (pos : ℕ) → (baseSize : ℕ) → (sosOffset : ℕ) → ℕ
+primaryImageSize pos baseSize sosOffset = pos + 2 + kMpfLengthField + (baseSize - sosOffset)
+
+-- MPF "secondary image offset" relative to the TIFF header (block byte 4) (jpegr.cpp:1481-1485):
+-- primary_image_size - pos - 8 (2 marker + 2 length + 4 signature bytes).
+abbrev pub secondaryImageOffset : (pos : ℕ) → (baseSize : ℕ) → (sosOffset : ℕ) → ℕ
+secondaryImageOffset pos baseSize sosOffset = primaryImageSize pos baseSize sosOffset - pos - 8
+
+-- Secondary (gain-map) image total size written into the primary XMP Item:Length (jpegr.cpp:1278-1284):
+-- gain-map JPEG data_sz + (if XMP) whole APP1 XMP segment + (if ISO) whole APP2 ISO segment.
+abbrev pub secondaryImageSize :
+    (gmJpegSize : ℕ) → (xmpSecondaryXml : List ℕ) → (isoSecondaryBody : List ℕ) →
+    (writeXmp : Bool) → (writeIso : Bool) → ℕ
+secondaryImageSize gmJpegSize xmpSecondaryXml isoSecondaryBody writeXmp writeIso =
+    gmJpegSize
+    + cond writeXmp (length (xmpApp1 xmpSecondaryXml)) 0
+    + cond writeIso (length (isoGainmapApp2 isoSecondaryBody)) 0
+
+-- Length-field values the writer emits (jpegr.cpp:1253-1254, 1270-1271, 1392-1407):
+abbrev pub xmpLengthField : List ℕ → ℕ
+xmpLengthField xml = 2 + kXmpNameSpaceLen + length xml
+
+abbrev pub isoPrimaryLengthField : ℕ
+isoPrimaryLengthField = 2 + kIsoNameSpaceLen + 4
+
+abbrev pub isoSecondaryLengthField : List ℕ → ℕ
+isoSecondaryLengthField body = 2 + kIsoNameSpaceLen + length body

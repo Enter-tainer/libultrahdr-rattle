@@ -1,0 +1,188 @@
+-- Bounds-safe XMP attribute scanner: extracts the raw text of an XML
+-- attribute (`name="value"` / `name='value'`, with optional XML whitespace
+-- before and after `=`) and parses hdrgm:* floats / True|False booleans.
+--
+-- Scope: we do not build a full XML parser.  Like the canonical packets
+-- emitted by generateXmpForPrimaryImage / generateXmpForSecondaryImage
+-- (jpegrutils.cpp:892-955), the scanner walks the byte buffer left to right
+-- looking for the exact attribute name at a name boundary, followed by
+-- optional XML whitespace, `=`, optional whitespace and a matching quote.
+-- The name-boundary rule (the preceding byte, if any, is not an XML name
+-- character) rejects partial matches such as `xKdrgm:Gamma`; a quoted value
+-- that happens to contain the attribute name text is not distinguished from
+-- an attribute (well-formed XMP never needs this).
+--
+-- Attribute lookup returns the (offset, length) byte range of the value
+-- strictly between the quotes, or none when the name is absent, malformed or
+-- its quote is unterminated.  The number parser spec is core's FloatText
+-- `float_of binary32` (the exact decimal parser related to the proved
+-- `f32::from_str`); the boolean parser accepts exactly ASCII "True"/"False".
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop
+from std.Option use Option, none, some
+from RattleIeee.Float use Float, binary32
+from Rattle.core.specs.Numbers.FloatText use float_of
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.uhdr.types use RawXmpAttrs
+from Rattle.uhdr.specs.Meta use rd8
+from Rattle.uhdr.specs.Markerext use prefixAt
+from Rattle.uhdr.specs.Xmp use
+    kHdrgmVersion, kHdrgmGainMapMin, kHdrgmGainMapMax, kHdrgmGamma,
+    kHdrgmOffsetSdr, kHdrgmOffsetHdr, kHdrgmHdrCapacityMin,
+    kHdrgmHdrCapacityMax, kHdrgmBaseRenditionIsHdr
+
+-- ASCII punctuation used by the attribute grammar.
+abbrev pub kCharEquals : ℕ
+kCharEquals = 61
+
+abbrev pub kCharDoubleQuote : ℕ
+kCharDoubleQuote = 34
+
+abbrev pub kCharSingleQuote : ℕ
+kCharSingleQuote = 39
+
+-- XML whitespace: space (0x20), tab (0x09), line feed (0x0A), carriage
+-- return (0x0D).
+abbrev pub ws? : ℕ → Bool
+ws? b = eqb b 32 || eqb b 9 || eqb b 10 || eqb b 13
+
+-- XML name character for the boundary check: A-Z, a-z, 0-9, ':', '_', '-',
+-- '.'.
+abbrev pub isNameChar : ℕ → Bool
+isNameChar b =
+    (leb 65 b && leb b 90)
+ || (leb 97 b && leb b 122)
+ || (leb 48 b && leb b 57)
+ || eqb b 58 || eqb b 95 || eqb b 45 || eqb b 46
+
+-- The byte before `pos` must not be a name character (or `pos` is the start
+-- of the buffer).
+abbrev pub nameBoundary : (bs : List ℕ) → (pos : ℕ) → Bool
+nameBoundary bs pos =
+    cond (eqb pos 0) true
+      (cond (ltb (length bs) pos) false
+        (not (isNameChar (rd8 bs (pos - 1)))))
+
+-- Skip XML whitespace from `pos`, stopping at the first non-whitespace byte
+-- or at the end of the buffer.
+abbrev pub skipWs : (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → ℕ
+skipWs zero bs pos = pos
+skipWs (suc fuel) bs pos =
+    cond (leb (length bs) pos) pos
+      (cond (ws? (rd8 bs pos)) (skipWs fuel bs (pos + 1)) pos)
+
+-- Position of the first `q` byte at or after `pos`, or none.
+abbrev pub findQuote : (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → (q : ℕ) → Option ℕ
+findQuote zero bs pos q = none
+findQuote (suc fuel) bs pos q =
+    cond (leb (length bs) pos) none
+      (cond (eqb (rd8 bs pos) q) (some pos)
+        (findQuote fuel bs (pos + 1) q))
+
+-- Parse the attribute value part starting at `after` (the byte right after
+-- the name): optional whitespace, `=`, optional whitespace, matching quote.
+-- Returns the (value offset, value length) between the quotes.
+abbrev pub attrValueAfter :
+    (fuel : ℕ) → (bs : List ℕ) → (after : ℕ) → Option (ℕ × ℕ)
+attrValueAfter fuel bs after =
+    let e = skipWs fuel bs after in
+    cond (not (ltb e (length bs))) none
+      (cond (not (eqb (rd8 bs e) kCharEquals)) none
+        (let v = skipWs fuel bs (e + 1) in
+         cond (not (ltb v (length bs))) none
+           (let q = rd8 bs v in
+            cond (eqb q kCharDoubleQuote || eqb q kCharSingleQuote)
+              (elim (findQuote fuel bs (v + 1) q) [
+                | some c ↦ some (v + 1, c - (v + 1))
+                | none ↦ none
+              ])
+              none)))
+
+-- Scan from `pos` with `fuel` positions to try, returning the value range of
+-- the first well-formed occurrence of `name`.
+abbrev pub scanAttrFrom :
+    (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → (name : List ℕ) → Option (ℕ × ℕ)
+scanAttrFrom zero bs pos name = none
+scanAttrFrom (suc fuel) bs pos name =
+    cond (leb (length bs) pos) none
+      (cond (nameBoundary bs pos && prefixAt bs pos name)
+        (elim (attrValueAfter (suc fuel) bs (pos + length name)) [
+          | some r ↦ some r
+          | none ↦ scanAttrFrom fuel bs (pos + 1) name
+        ])
+        (scanAttrFrom fuel bs (pos + 1) name))
+
+-- The first attribute value range for `name` in `bs`, or none.
+abbrev pub findAttrValueRange :
+    (bs : List ℕ) → (name : List ℕ) → Option (ℕ × ℕ)
+findAttrValueRange bs name = scanAttrFrom (length bs) bs 0 name
+
+-- Bytes of the value range `(offset, length)`.
+abbrev pub attrValueBytes : (r : ℕ × ℕ) → (bs : List ℕ) → List ℕ
+attrValueBytes r bs = take r.1 (drop r.0 bs)
+
+-- Parsed float attribute text: none when the attribute is missing or its
+-- value is not valid UTF-8; otherwise the exact decimal reading by core's
+-- FloatText spec (`float_of binary32`, the relation behind `f32::from_str`).
+abbrev pub attrFloat : (bs : List ℕ) → (name : List ℕ) → Option Float
+attrFloat bs name =
+    elim (findAttrValueRange bs name) [
+      | some r ↦
+          cond (is_utf8 (attrValueBytes r bs))
+            (float_of binary32 (attrValueBytes r bs)) none
+      | none ↦ none
+    ]
+
+-- Exact ASCII texts accepted for a boolean attribute.
+abbrev pub kTrueBytes : List ℕ
+kTrueBytes = [ 84, 114, 117, 101 ]
+
+abbrev pub kFalseBytes : List ℕ
+kFalseBytes = [ 70, 97, 108, 115, 101 ]
+
+-- Compare `pat` from index `p` against `bs` at `off + p` by `rd8` reads
+-- (the match stops when the pattern length is reached).
+abbrev pub bytesMatchAt :
+    (fuel : ℕ) → (bs : List ℕ) → (off : ℕ) → (pat : List ℕ) → (p : ℕ) → Bool
+bytesMatchAt zero bs off pat p = true
+bytesMatchAt (suc fuel) bs off pat p =
+    cond (leb (length pat) p) true
+      (cond (eqb (rd8 bs (off + p)) (rd8 pat p))
+        (bytesMatchAt fuel bs off pat (p + 1)) false)
+
+-- Bytes `bs[off .. off + len)` equal `pat` in length and every byte.
+abbrev pub bytesAtIs :
+    (bs : List ℕ) → (off : ℕ) → (len : ℕ) → (pat : List ℕ) → Bool
+bytesAtIs bs off len pat =
+    cond (eqb len (length pat))
+      (bytesMatchAt (length pat) bs off pat 0) false
+
+-- Boolean attribute: exactly "True" or "False" (other text -> none).
+abbrev pub attrBool : (bs : List ℕ) → (name : List ℕ) → Option Bool
+attrBool bs name =
+    elim (findAttrValueRange bs name) [
+      | some r ↦
+          cond (bytesAtIs bs r.0 r.1 kTrueBytes) (some true)
+            (cond (bytesAtIs bs r.0 r.1 kFalseBytes) (some false) none)
+      | none ↦ none
+    ]
+
+-- Raw parsed attributes: Option Float for the eight numeric hdrgm attributes
+-- and Option Bool for BaseRenditionIsHDR (none = attribute absent).
+abbrev pub extractRawAttrs : (bs : List ℕ) → RawXmpAttrs
+extractRawAttrs bs = record {
+  ver = attrFloat bs kHdrgmVersion;
+  min = attrFloat bs kHdrgmGainMapMin;
+  max = attrFloat bs kHdrgmGainMapMax;
+  gamma = attrFloat bs kHdrgmGamma;
+  off_sdr = attrFloat bs kHdrgmOffsetSdr;
+  off_hdr = attrFloat bs kHdrgmOffsetHdr;
+  capmin = attrFloat bs kHdrgmHdrCapacityMin;
+  capmax = attrFloat bs kHdrgmHdrCapacityMax;
+  base_hdr = attrBool bs kHdrgmBaseRenditionIsHdr
+}

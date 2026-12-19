@@ -1,0 +1,384 @@
+-- Pixel reading, box downsampling, writing quantisation and raw->YCbCr of libultrahdr
+-- (SPEC §3; notes/gainmap-math.md §3).
+-- Source: lib/src/gainmapmath.cpp:367-620, 1329-1336, 1368-1378, 1380-1586;
+--         lib/include/ultrahdr/gainmapmath.h:160-216, 594-607.
+-- A Color value in a YUV context stores (y,u,v) in its (r,g,b) fields (the C++ Color is a union).
+-- All real formulas are exact over ℝ; quantisation to bytes/words is stated as relations.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, suc, zero, min, bit_and
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use max, min as rmin, neg, rat, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from reals.Rational.Rat use ◌//◌
+from std.Bool use Bool, true, false, cond
+from native.Bool use leb, ltb, eqb
+from std.Path use ◌≡◌
+from Rattle.uhdr.specs.Color use Color, color, clampPixelFloatLinear, rdiv
+
+-- ---- 0. Constants and ℕ→ℝ cast
+
+abbrev pub natR : ℕ → ℝ
+natR n = rat (n // 1)
+
+abbrev pub kByteR : ℝ
+kByteR = rat (255 // 1)
+
+abbrev pub kTenR : ℝ
+kTenR = rat (1023 // 1)
+
+abbrev pub kHalf : ℝ
+kHalf = rat (1 // 2)
+
+abbrev pub k128 : ℝ
+k128 = rat (128 // 1)
+
+abbrev pub k64 : ℝ
+k64 = rat (64 // 1)
+
+abbrev pub k512 : ℝ
+k512 = rat (512 // 1)
+
+abbrev pub k876 : ℝ
+k876 = rat (876 // 1)
+
+abbrev pub k896 : ℝ
+k896 = rat (896 // 1)
+
+abbrev pub kInv255 : ℝ
+kInv255 = rat (1 // 255)
+
+abbrev pub kInv1023 : ℝ
+kInv1023 = rat (1 // 1023)
+
+abbrev pub kInv876 : ℝ
+kInv876 = rat (1 // 876)
+
+abbrev pub kInv896 : ℝ
+kInv896 = rat (1 // 896)
+
+-- ---- 1. Read views: raw samples -> normalized Color (gainmapmath.cpp:367-516)
+
+-- 8-bit sample normalisation (gainmapmath.cpp:383-386, 407-408, 476-482, 488-493).
+abbrev pub byte01 : ℕ → ℝ
+byte01 s = natR s * kInv255
+
+-- 10-bit sample normalisation (gainmapmath.cpp:425-433, 445-452, 498-504).
+abbrev pub ten01 : ℕ → ℝ
+ten01 s = natR s * kInv1023
+
+-- 8-bit YUV 4:4:4 / 4:2:2 / 4:2:0 chroma nearest-neighbour address rule:
+--   pixel_cb_idx = x / h_factor + (y / v_factor) * cb_stride   (gainmapmath.cpp:381-382),
+-- with (hf, vf) = (1,1) for 444, (2,1) for 422, (2,2) for 420 (gainmapmath.cpp:390-400).
+abbrev pub chromaX : (x hf : ℕ) → ℕ
+chromaX x hf = N.◌/◌ x hf
+
+abbrev pub chromaY : (y vf : ℕ) → ℕ
+chromaY y vf = N.◌/◌ y vf
+
+-- Indices read by one 8-bit pixel at (x,y): luma at luma_stride ls, chroma at cb_stride cs.
+abbrev pub yuv8YIdx : (x y ls : ℕ) → ℕ
+yuv8YIdx x y ls = N.◌+◌ x (N.◌*◌ y ls)
+
+abbrev pub yuv8CIdx : (x y hf vf cs : ℕ) → ℕ
+yuv8CIdx x y hf vf cs = N.◌+◌ (chromaX x hf) (N.◌*◌ (chromaY y vf) cs)
+
+-- Y = y/255, U = (u-128)/255, V = (v-128)/255 (gainmapmath.cpp:383-386).
+abbrev pub normC8 : ℕ → ℝ
+normC8 u = (natR u - k128) * kInv255
+
+abbrev pub yuv8 : (y u v : ℕ) → Color
+yuv8 y u v = color (byte01 y) (normC8 u) (normC8 v)
+
+-- 8bppYCbCr400 (gainmapmath.cpp:402-409): Y = y/255, U = V = 0.
+abbrev pub yuv400 : ℕ → Color
+yuv400 y = color (byte01 y) 𝟘 𝟘
+
+-- 10-bit 444 (gainmapmath.cpp:411-436) and P010 (gainmapmath.cpp:438-472):
+-- full = true is UHDR_CR_FULL_RANGE, false is the LIMITED range reading.
+--   FULL:    Y = y/1023,        U = u/1023 - 0.5,        V = v/1023 - 0.5
+--   LIMITED: Y = (y-64)/876,    U = (u-64)/896 - 0.5,    V = (v-64)/896 - 0.5
+abbrev pub normY10 : (full : Bool) → ℕ → ℝ
+normY10 full y = cond full (ten01 y) ((natR y - k64) * kInv876)
+
+abbrev pub normUV10 : (full : Bool) → ℕ → ℝ
+normUV10 full u = cond full (ten01 u - kHalf) ((natR u - k64) * kInv896 - kHalf)
+
+abbrev pub yuv10 : (full : Bool) → (y u v : ℕ) → Color
+yuv10 full y u v = color (normY10 full y) (normUV10 full u) (normUV10 full v)
+
+-- P010 index arithmetic (gainmapmath.cpp:438-463). Data is uint16; luma and chroma samples are
+-- shifted right by 6 bits (>> 6 = / 64), chroma is stored as interleaved UV pairs.
+abbrev pub p010Raw : ℕ → ℕ
+p010Raw s = N.◌/◌ s 64
+
+-- logical_chroma_samples = 2 * (w/2 + w%2), available = min(logical, chroma_stride).
+abbrev pub p010Avail : (w cs : ℕ) → ℕ
+p010Avail w cs = min (N.◌*◌ 2 (N.◌+◌ (N.◌/◌ w 2) (N.◌%◌ w 2))) cs
+
+-- max_chroma_x = available >= 2 ? ((available - 2) & ~1) : 0; in ℕ, (n & ~1) = 2 * (n/2).
+abbrev pub p010MaxChromaX : ℕ → ℕ
+p010MaxChromaX avail =
+    cond (leb 2 avail) (N.◌*◌ 2 (N.◌/◌ (N.◌-◌ avail 2) 2)) 0
+
+-- chroma_x = min(x & ~1, max_chroma_x).
+abbrev pub p010ChromaX : (x avail : ℕ) → ℕ
+p010ChromaX x avail = min (N.◌*◌ 2 (N.◌/◌ x 2)) (p010MaxChromaX avail)
+
+-- U index: pixel_u_idx = (y >> 1) * chroma_stride + chroma_x; V index is pixel_u_idx + 1.
+abbrev pub p010UIdx : (x y cs avail : ℕ) → ℕ
+p010UIdx x y cs avail = N.◌+◌ (N.◌*◌ (N.◌/◌ y 2) cs) (p010ChromaX x avail)
+
+abbrev pub p010VIdx : (x y cs avail : ℕ) → ℕ
+p010VIdx x y cs avail = N.◌+◌ (p010UIdx x y cs avail) 1
+
+-- U/V raw values: read the pair when available >= 2, otherwise the neutral 512 (gainmapmath.cpp:456-463).
+abbrev pub p010UV : (avail uS vS : ℕ) → ℕ × ℕ
+p010UV avail uS vS = cond (leb 2 avail) (p010Raw uS, p010Raw vS) (512, 512)
+
+-- Normalized P010 pixel from the raw uint16 samples luma[y*ls+x], chroma[u_idx], chroma[u_idx+1].
+abbrev pub p010Pixel : (full : Bool) → (avail : ℕ) → (yS uS vS : ℕ) → Color
+p010Pixel full avail yS uS vS =
+    let uv = p010UV avail uS vS in
+    yuv10 full (p010Raw yS) uv.0 uv.1
+
+-- RGB888 (gainmapmath.cpp:474-483): r/255, g/255, b/255.
+abbrev pub rgb888 : (r g b : ℕ) → Color
+rgb888 r g b = color (byte01 r) (byte01 g) (byte01 b)
+
+-- RGBA8888 (gainmapmath.cpp:485-494): little-endian uint32, R=[7:0], G=[15:8], B=[23:16], /255.
+abbrev pub rgba8888 : ℕ → Color
+rgba8888 bits =
+    color (byte01 (bit_and bits 255))
+          (byte01 (bit_and (N.◌/◌ bits (N.◌^◌ 2 8)) 255))
+          (byte01 (bit_and (N.◌/◌ bits (N.◌^◌ 2 16)) 255))
+
+-- RGBA1010102 (gainmapmath.cpp:496-505): uint32, R=[9:0], G=[19:10], B=[29:20], /1023.
+abbrev pub rgba1010102 : ℕ → Color
+rgba1010102 bits =
+    color (ten01 (bit_and bits 1023))
+          (ten01 (bit_and (N.◌/◌ bits (N.◌^◌ 2 10)) 1023))
+          (ten01 (bit_and (N.◌/◌ bits (N.◌^◌ 2 20)) 1023))
+
+-- binary16 -> real (Skia halfToFloat, gainmapmath.h:193-216): exponent e=[14:10], mantissa m=[9:0].
+--   e = 0:        m * 2^-24
+--   1 <= e <= 30: (1024 + m) * 2^(e-25)
+-- e = 31 is Inf/NaN and has no real value; this model maps it to 0, and sanitizePixel's
+-- non-finite branch (gainmapmath.h:594-601) sends +inf -> kMaxPixelFloatHdrLinear and -inf/NaN -> 0.
+abbrev pub halfAbs : (e m : ℕ) → ℝ
+halfAbs e m =
+    cond (eqb e 0)
+      (rat (m // N.◌^◌ 2 24))
+      (cond (leb e 25)
+        (rat (N.◌+◌ 1024 m // N.◌^◌ 2 (N.◌-◌ 25 e)))
+        (rat (N.◌*◌ (N.◌+◌ 1024 m) (N.◌^◌ 2 (N.◌-◌ e 25)) // 1)))
+
+abbrev pub halfReal : ℕ → ℝ
+halfReal h =
+    let e = bit_and (N.◌/◌ h (N.◌^◌ 2 10)) 31 in
+    let m = bit_and h 1023 in
+    let v = halfAbs e m in
+    cond (eqb (N.◌/◌ h (N.◌^◌ 2 15)) 1) (neg v) v
+
+-- sanitizePixel (gainmapmath.h:602-607) on finite samples: clampPixelFloatLinear per channel.
+abbrev pub sanitizePixel : Color → Color
+sanitizePixel c = color (clampPixelFloatLinear c.r) (clampPixelFloatLinear c.g) (clampPixelFloatLinear c.b)
+
+-- RGBAHalfFloat (gainmapmath.cpp:507-516): uint64, R=[15:0], G=[31:16], B=[47:32], then sanitizePixel.
+abbrev pub rgbaF16 : ℕ → Color
+rgbaF16 bits =
+    sanitizePixel
+      (color
+        (halfReal (bit_and bits 65535))
+        (halfReal (bit_and (N.◌/◌ bits (N.◌^◌ 2 16)) 65535))
+        (halfReal (bit_and (N.◌/◌ bits (N.◌^◌ 2 32)) 65535)))
+
+-- ---- 2. Box downsampling samplePixels (gainmapmath.cpp:518-560)
+
+-- rsum f n = Σ_{i<n} f(i) over the reals.
+abbrev pub rsum : (ℕ → ℝ) → ℕ → ℝ
+rsum f zero = 𝟘
+rsum f (suc n) = f n + rsum f n
+
+-- Sum over the s×s block anchored at (x*s, y*s): Σ_{dy<s} Σ_{dx<s} f (x*s+dx) (y*s+dy).
+abbrev pub boxSum : (ℕ → ℕ → ℝ) → (s x y : ℕ) → ℝ
+boxSum f s x y =
+    rsum (λ dy. rsum (λ dx. f (N.◌+◌ (N.◌*◌ x s) dx) (N.◌+◌ (N.◌*◌ y s) dy)) s) s
+
+-- Per-channel average = boxSum / s^2 (rdiv is the total real division; s >= 1 in the source).
+abbrev pub boxAvg : (ℕ → ℕ → ℝ) → (s x y : ℕ) → ℝ
+boxAvg f s x y = rdiv (boxSum f s x y) (natR (N.◌*◌ s s))
+
+-- samplePixels on a Color-valued pixel reader P = get_pixel_fn(image, ·, ·), per channel.
+abbrev pub samplePixels : (ℕ → ℕ → Color) → (s x y : ℕ) → Color
+samplePixels P s x y =
+    color
+      (boxAvg (λ i j. (P i j).r) s x y)
+      (boxAvg (λ i j. (P i j).g) s x y)
+      (boxAvg (λ i j. (P i j).b) s x y)
+
+-- Gain map dimensions: map_width = w / s, map_height = h / s (ℕ division; jpegr.cpp:794-795).
+abbrev pub mapWidth : (w s : ℕ) → ℕ
+mapWidth w s = N.◌/◌ w s
+
+abbrev pub mapHeight : (h s : ℕ) → ℕ
+mapHeight h s = N.◌/◌ h s
+
+-- Auto-shrink (jpegr.cpp:796-808): if map_width == 0 || map_height == 0 then
+-- s := (min(w,h) >= DCTSIZE ? min(w,h) / DCTSIZE : 1), DCTSIZE = 8, and the dims are recomputed.
+abbrev pub shrinkScale : (w h : ℕ) → ℕ
+shrinkScale w h = cond (leb 8 (min w h)) (N.◌/◌ (min w h) 8) 1
+
+abbrev pub mapScaleFactor : (w h s : ℕ) → ℕ
+mapScaleFactor w h s =
+    cond (eqb (mapWidth w s) 0) (shrinkScale w h)
+      (cond (eqb (mapHeight h s) 0) (shrinkScale w h) s)
+
+-- ---- 3. Write quantisation (gainmapmath.cpp:562-620, 1368-1378)
+
+-- QFloor x n: n = floor(x) in the reals (same relation as Gain.antt's FloorNat).
+abbrev pub QFloor : (x : ℝ) → (n : ℕ) → Type 0
+QFloor x n = (rat (n // 1) ≤ x) × (x < rat (suc n // 1))
+
+-- CLIP3(x*scale + 0.5, 0, scale): the value put* / colorToRgba1010102 truncate to an integer.
+abbrev pub quantScaled : (scale : ℝ) → ℝ → ℝ
+quantScaled scale x = max 𝟘 (rmin scale (scale * x + kHalf))
+
+abbrev pub Quant255 : ℝ → ℕ → Type 0
+Quant255 x n = QFloor (quantScaled kByteR x) n
+
+abbrev pub Quant1023 : ℝ → ℕ → Type 0
+Quant1023 x n = QFloor (quantScaled kTenR x) n
+
+-- putRgba8888Pixel (gainmapmath.cpp:562-576): per channel *255, +0.5, CLIP3 [0,255], int32_t(...),
+-- stored as r | (g << 8) | (b << 16) | (255 << 24) (alpha = 1.0).
+abbrev pub packRgba8888 : (r g b : ℕ) → ℕ
+packRgba8888 r g b =
+    N.◌+◌ (bit_and r 255)
+  (N.◌+◌ (N.◌*◌ (bit_and g 255) (N.◌^◌ 2 8))
+  (N.◌+◌ (N.◌*◌ (bit_and b 255) (N.◌^◌ 2 16))
+          (N.◌*◌ 255 (N.◌^◌ 2 24))))
+
+abbrev pub PutRgba8888 : (c : Color) → (bits : ℕ) → Type 0
+PutRgba8888 c bits =
+    (r : ℕ) × (g : ℕ) × (b : ℕ)
+  × Quant255 c.r r × Quant255 c.g g × Quant255 c.b b
+  × (bits ≡ packRgba8888 r g b)
+
+-- putRgb888Pixel (gainmapmath.cpp:578-590): the three bytes Quant255 of (r,g,b) at offset
+-- x*3 + y*stride*3.
+abbrev pub PutRgb888 : (c : Color) → (r g b : ℕ) → Type 0
+PutRgb888 c r g b = Quant255 c.r r × Quant255 c.g g × Quant255 c.b b
+
+-- putYuv400Pixel (gainmapmath.cpp:592-601): only the y channel (Color.r = y) is written.
+abbrev pub PutYuv400 : (c : Color) → (y : ℕ) → Type 0
+PutYuv400 c y = Quant255 c.r y
+
+-- putYuv444Pixel (gainmapmath.cpp:603-620): all three channels *255, +0.5, CLIP3 [0,255].
+-- On YUV Colors (r,g,b) = (y,u,v); toneMap adds the 0.5 chroma bias before the call (jpegr.cpp:2518-2519).
+abbrev pub PutYuv444 : (c : Color) → (y u v : ℕ) → Type 0
+PutYuv444 c y u v = Quant255 c.r y × Quant255 c.g u × Quant255 c.b v
+
+-- colorToRgba1010102 (gainmapmath.cpp:1368-1373): each CLIP3(c*1023 + 0.5, 0, 1023),
+-- stored as r | (g << 10) | (b << 20) | (0x3 << 30) (alpha = 3).
+abbrev pub packRgba1010102 : (r g b : ℕ) → ℕ
+packRgba1010102 r g b =
+    N.◌+◌ (bit_and r 1023)
+  (N.◌+◌ (N.◌*◌ (bit_and g 1023) (N.◌^◌ 2 10))
+  (N.◌+◌ (N.◌*◌ (bit_and b 1023) (N.◌^◌ 2 20))
+          (N.◌*◌ 3 (N.◌^◌ 2 30))))
+
+abbrev pub PutRgba1010102 : (c : Color) → (bits : ℕ) → Type 0
+PutRgba1010102 c bits =
+    (r : ℕ) × (g : ℕ) × (b : ℕ)
+  × Quant1023 c.r r × Quant1023 c.g g × Quant1023 c.b b
+  × (bits ≡ packRgba1010102 r g b)
+
+-- colorToRgbaF16 (gainmapmath.cpp:1375-1378): R in bits [15:0], G [31:16], B [47:32],
+-- alpha = floatToHalf(1.0) = 0x3C00 in bits [63:48].
+-- halfBits : ℝ → ℕ is floatToHalf (gainmapmath.h:160-173), kept abstract here: it is a binary32
+-- rounding rule (notes/gainmap-math.md §2.1.1); only the packing is stated.
+abbrev pub kHalfOneBits : ℕ
+kHalfOneBits = 15360
+
+abbrev pub packRgbaF16 : (hr hg hb : ℕ) → ℕ
+packRgbaF16 hr hg hb =
+    N.◌+◌ (bit_and hr 65535)
+  (N.◌+◌ (N.◌*◌ (bit_and hg 65535) (N.◌^◌ 2 16))
+  (N.◌+◌ (N.◌*◌ (bit_and hb 65535) (N.◌^◌ 2 32))
+          (N.◌*◌ kHalfOneBits (N.◌^◌ 2 48))))
+
+abbrev pub PutRgbaF16 : (halfBits : ℝ → ℕ) → (c : Color) → (bits : ℕ) → Type 0
+PutRgbaF16 halfBits c bits =
+    bits ≡ packRgbaF16 (halfBits c.r) (halfBits c.g) (halfBits c.b)
+
+-- ---- 4. convert_raw_input_to_ycbcr (gainmapmath.cpp:1380-1586)
+
+-- rgbToyuv dispatch by src->cg (gainmapmath.cpp:1384-1396): the relations below are parameterised
+-- by T = srgbRgbToYuv (BT709), bt2100RgbToYuv (BT2100) or p3RgbToYuv (P3); other gamuts fail.
+-- Inputs are read as full range and T is applied directly (gainmapmath.cpp:1431-1433 etc.).
+
+-- Edge addressing of 2x2 blocks (partial blocks replicate the edge pixel):
+--   * 1010102 P010 path: next_i = i + 1 < h ? i + 1 : i (gainmapmath.cpp:1411-1412);
+--   * 8-bit 420 path: getPixelClamped clamps x to w-1, y to h-1 (gainmapmath.cpp:1329-1336).
+-- On loop indices v < m both equal nextIdx; the un-incremented index is edgeClamp.
+abbrev pub edgeClamp : (v m : ℕ) → ℕ
+edgeClamp v m = min v (N.◌-◌ m 1)
+
+abbrev pub nextIdx : (v m : ℕ) → ℕ
+nextIdx v m = min (N.◌+◌ v 1) (N.◌-◌ m 1)
+
+-- Chroma quantisation: Q(Uavg*1023 + 512 + 0.5) clipped to [0,1023]
+-- resp. Q(Uavg*255 + 128 + 0.5) clipped to [0,255] (gainmapmath.cpp:1454-1458, 1489-1496,
+-- 1540-1545, 1570-1576).
+abbrev pub quantChroma10 : (u : ℝ) → (n : ℕ) → Type 0
+quantChroma10 u n = QFloor (max 𝟘 (rmin kTenR (u * kTenR + k512 + kHalf))) n
+
+abbrev pub quantChroma8 : (u : ℝ) → (n : ℕ) → Type 0
+quantChroma8 u n = QFloor (max 𝟘 (rmin kByteR (u * kByteR + k128 + kHalf))) n
+
+-- 2x2 block chroma average of the T-transformed pixels (gainmapmath.cpp:1451-1452, 1537-1538).
+abbrev pub blockAvg : (f : Color → ℝ) → (c0 c1 c2 c3 : Color) → ℝ
+blockAvg f c0 c1 c2 c3 = rat (1 // 4) * (f c0 + f c1 + f c2 + f c3)
+
+-- Per-pixel luma of T(c): 10-bit Q(T(c).y*1023 + 0.5), 8-bit Q(T(c).y*255 + 0.5).
+abbrev pub ConvLuma10 : (T : Color → Color) → (c : Color) → (yq : ℕ) → Type 0
+ConvLuma10 T c yq = Quant1023 (T c).r yq
+
+abbrev pub ConvLuma8 : (T : Color → Color) → (c : Color) → (yq : ℕ) → Type 0
+ConvLuma8 T c yq = Quant255 (T c).r yq
+
+-- 4:4:4 single pixel: Yq, Uq, Vq directly from T(c) (gainmapmath.cpp:1479-1497, 1566-1576).
+abbrev pub Conv444_10 : (T : Color → Color) → (c : Color) → (yq uq vq : ℕ) → Type 0
+Conv444_10 T c yq uq vq =
+    Quant1023 (T c).r yq
+  × quantChroma10 (T c).g uq
+  × quantChroma10 (T c).b vq
+
+abbrev pub Conv444_8 : (T : Color → Color) → (c : Color) → (yq uq vq : ℕ) → Type 0
+Conv444_8 T c yq uq vq =
+    Quant255 (T c).r yq
+  × quantChroma8 (T c).g uq
+  × quantChroma8 (T c).b vq
+
+-- 4:2:0 2x2 block: each pixel has its own Yq; Uq/Vq are the quantised block averages of T's u/v.
+abbrev pub Conv420_10 : (T : Color → Color) → (c0 c1 c2 c3 : Color) → (y0 y1 y2 y3 uq vq : ℕ) → Type 0
+Conv420_10 T c0 c1 c2 c3 y0 y1 y2 y3 uq vq =
+    Quant1023 (T c0).r y0 × Quant1023 (T c1).r y1
+  × Quant1023 (T c2).r y2 × Quant1023 (T c3).r y3
+  × quantChroma10 (blockAvg (λ c. (T c).g) c0 c1 c2 c3) uq
+  × quantChroma10 (blockAvg (λ c. (T c).b) c0 c1 c2 c3) vq
+
+abbrev pub Conv420_8 : (T : Color → Color) → (c0 c1 c2 c3 : Color) → (y0 y1 y2 y3 uq vq : ℕ) → Type 0
+Conv420_8 T c0 c1 c2 c3 y0 y1 y2 y3 uq vq =
+    Quant255 (T c0).r y0 × Quant255 (T c1).r y1
+  × Quant255 (T c2).r y2 × Quant255 (T c3).r y3
+  × quantChroma8 (blockAvg (λ c. (T c).g) c0 c1 c2 c3) uq
+  × quantChroma8 (blockAvg (λ c. (T c).b) c0 c1 c2 c3) vq
+
+-- P010 output stores 10-bit words in the upper bits: uint16_t(v) << 6 (gainmapmath.cpp:1440, 1459-1460).
+-- The 30bpp 4:4:4 and 8-bit outputs store the quantised values directly (no shift).
+abbrev pub p010Store : ℕ → ℕ
+p010Store n = N.◌*◌ n (N.◌^◌ 2 6)
+
+-- Inputs already 12bppYCbCr420 or 24bppYCbCrP010 are copied unchanged (gainmapmath.cpp:1578-1585).

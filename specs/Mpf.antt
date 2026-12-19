@@ -1,0 +1,125 @@
+-- Multi-Picture Format (MPF) APP2 block: the 86-byte big-endian block that
+-- lib/src/multipictureformat.cpp generateMpf emits on the default
+-- USE_BIG_ENDIAN_IN_MPF = true path (lib/include/ultrahdr/multipictureformat.h;
+-- notes/formats-metadata.md §5.1-5.2). All offsets are relative to the TIFF
+-- header at block byte 4 (the first endianness byte), so the block starts with
+-- the 4-byte "MPF\0" signature and the TIFF header begins at byte 4.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.uhdr.specs.Meta use u32Bytes
+
+-- Constants (lib/include/ultrahdr/multipictureformat.h:37-64).
+abbrev pub kMpfSig : List ℕ
+kMpfSig = [ 0x4D, 0x50, 0x46, 0x00 ]
+
+abbrev pub kMpEndianBe : List ℕ
+kMpEndianBe = [ 0x4D, 0x4D, 0x00, 0x2A ]
+
+abbrev pub kMpEndianLe : List ℕ
+kMpEndianLe = [ 0x49, 0x49, 0x2A, 0x00 ]
+
+abbrev pub kNumPictures : ℕ
+kNumPictures = 2
+
+abbrev pub kMpEntrySize : ℕ
+kMpEntrySize = 16
+
+abbrev pub kTagSerializedCount : ℕ
+kTagSerializedCount = 3
+
+abbrev pub kVersionTag : ℕ
+kVersionTag = 0xB000
+
+abbrev pub kVersionType : ℕ
+kVersionType = 0x0007
+
+abbrev pub kVersionCount : ℕ
+kVersionCount = 4
+
+-- "0100" interpreted as the 4-byte big-endian value in the tag entry.
+abbrev pub kVersionExpected : ℕ
+kVersionExpected = 0x30313030
+
+abbrev pub kNumberOfImagesTag : ℕ
+kNumberOfImagesTag = 0xB001
+
+abbrev pub kNumberOfImagesType : ℕ
+kNumberOfImagesType = 0x0004
+
+abbrev pub kNumberOfImagesCount : ℕ
+kNumberOfImagesCount = 1
+
+abbrev pub kMPEntryTag : ℕ
+kMPEntryTag = 0xB002
+
+abbrev pub kMPEntryType : ℕ
+kMPEntryType = 0x0007
+
+abbrev pub kMPEntryAttributeFormatJpeg : ℕ
+kMPEntryAttributeFormatJpeg = 0x000000
+
+abbrev pub kMPEntryAttributeTypePrimary : ℕ
+kMPEntryAttributeTypePrimary = 0x030000
+
+-- Fixed field values written by generateMpf (multipictureformat.cpp:37-68).
+abbrev pub kIndexIfdOffset : ℕ
+kIndexIfdOffset = 8
+
+abbrev pub kMpEntryOffset : ℕ
+kMpEntryOffset = 50
+
+abbrev pub kAttrIfdOffset : ℕ
+kAttrIfdOffset = 0
+
+-- Total block size: 4 sig + 4 endian + 4 index IFD offset + 2 tag count
+-- + 3*12 tags + 4 attribute IFD offset + 2*16 MP entries
+-- (multipictureformat.cpp:14-22).
+abbrev pub kMpBlockSize : ℕ
+kMpBlockSize = 86
+
+-- Segment header length field: 2 + 86 = 88 = 0x58 (jpegr.cpp:1473-1492).
+abbrev pub kMpApp2Length : ℕ
+kMpApp2Length = 0x0058
+
+-- Big-endian primitive encodings local to this spec (put_be32 aliases the
+-- shared u32Bytes from Meta; put_be16 uses the library's big_endian 2 form).
+abbrev pub put_be16 : ℕ → List ℕ
+put_be16 x = big_endian 2 x
+
+abbrev pub put_be32 : ℕ → List ℕ
+put_be32 x = u32Bytes x
+
+-- A 12-byte TIFF/IFD tag entry: id u16, type u16, count u32, value u32.
+abbrev pub tagEntryBe : (id : ℕ) → (ty : ℕ) → (count : ℕ) → (value : ℕ) → List ℕ
+tagEntryBe id ty count value =
+    put_be16 id ++ put_be16 ty ++ put_be32 count ++ put_be32 value
+
+-- A 16-byte MP entry: attrs u32, image size u32, image offset u32, then two
+-- u16 dependent-image indices (both 0) (multipictureformat.cpp:70-82).
+abbrev pub mpfEntryBe : (attrs : ℕ) → (size : ℕ) → (off : ℕ) → List ℕ
+mpfEntryBe attrs size off =
+    put_be32 attrs ++ put_be32 size ++ put_be32 off ++ put_be16 0 ++ put_be16 0
+
+-- The 86-byte big-endian MPF block as generateMpf writes it for the default
+-- USE_BIG_ENDIAN_IN_MPF=true build, with the primary image offset fixed to 0
+-- (the value appendGainMap passes; jpegr.cpp:1486-1487). Primary attributes
+-- are JPEG format | primary type (0x00030000), secondary attributes JPEG (0).
+abbrev pub mpfBlockBe : (primarySize : ℕ) → (secondarySize : ℕ) → (secondaryOff : ℕ) → List ℕ
+mpfBlockBe primarySize secondarySize secondaryOff =
+    kMpfSig
+  ++ kMpEndianBe
+  ++ put_be32 kIndexIfdOffset
+  ++ put_be16 kTagSerializedCount
+  ++ tagEntryBe kVersionTag kVersionType kVersionCount kVersionExpected
+  ++ tagEntryBe kNumberOfImagesTag kNumberOfImagesType kNumberOfImagesCount kNumPictures
+  ++ tagEntryBe kMPEntryTag kMPEntryType (kMpEntrySize * kNumPictures) kMpEntryOffset
+  ++ put_be32 kAttrIfdOffset
+  ++ mpfEntryBe (kMPEntryAttributeFormatJpeg + kMPEntryAttributeTypePrimary) primarySize 0
+  ++ mpfEntryBe kMPEntryAttributeFormatJpeg secondarySize secondaryOff
+
+-- APP2 marker (0xFF 0xE2), 2-byte big-endian length 0x0058, then the block.
+abbrev pub mpfApp2Be : (primarySize : ℕ) → (secondarySize : ℕ) → (secondaryOff : ℕ) → List ℕ
+mpfApp2Be primarySize secondarySize secondaryOff =
+    [ 0xFF, 0xE2 ] ++ put_be16 kMpApp2Length ++ mpfBlockBe primarySize secondarySize secondaryOff

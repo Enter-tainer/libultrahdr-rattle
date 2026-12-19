@@ -1,0 +1,46 @@
+-- Tone mapping (HDR -> SDR, encoder API-0) over the exact reals (notes/gainmap-math.md §6).
+
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use max, min, rat, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from reals.Rational.Rat use ◌//◌
+from Rattle.uhdr.specs.Transfer use srgbOetfColor
+from reals_classical.Theorems use trichotomy
+from std.Logic use inl, inr
+from Rattle.uhdr.specs.Color use
+    Color, color, clipNeg, clampPixelFloat, clampPixelFloatColor, rpow, rlog, rinv, rdiv, matApply, kSdrWhiteNits
+abbrev pub kOneHalfR : ℝ
+kOneHalfR = rat (1 // 2)
+
+-- ReinhardMap (jpegr.cpp:2282-2314)
+abbrev pub reinhardMap : (y : ℝ) → (headroom : ℝ) → ℝ
+reinhardMap y headroom = rdiv (𝟙 + rdiv y (headroom * headroom)) (𝟙 + y) * y
+
+abbrev pub rgbMax : Color → ℝ
+rgbMax c = max c.r (max c.g c.b)
+
+abbrev pub scaleColor : (k : ℝ) → Color → Color
+scaleColor k c = color (k * c.r) (k * c.g) (k * c.b)
+
+abbrev pub tonemapChan : (x : ℝ) → (maxHdr : ℝ) → (maxSdr : ℝ) → ℝ
+tonemapChan x maxHdr maxSdr =
+    elim (trichotomy x 𝟘) [ inl _ ↦ 𝟘 | inr (inl _) ↦ 𝟘 | inr (inr _) ↦ rdiv (x * maxSdr) maxHdr ]
+
+-- globalTonemap on an already-scaled HDR linear color (jpegr.cpp:2289-2314).
+abbrev pub globalTonemap : (c : Color) → (headroom : ℝ) → Color
+globalTonemap c headroom =
+    let maxHdr = rgbMax c in
+    let maxSdr = reinhardMap maxHdr headroom in
+    color (tonemapChan c.r maxHdr maxSdr) (tonemapChan c.g maxHdr maxSdr) (tonemapChan c.b maxHdr maxSdr)
+
+-- One pixel of toneMap, from the linearized HDR color to gamma SDR (jpegr.cpp:2508-2517):
+--   normalized: multiply by headroom first (non-LINEAR transfers);
+--   then globalTonemap, gamut conversion to Display P3, clamp to [0,1], sRGB OETF.
+abbrev pub toneMapFromLinear : (hdrLinear : Color) → (headroom : ℝ) → (toP3 : Color → Color) → Color
+toneMapFromLinear hdrLinear headroom toP3 =
+    let tm = globalTonemap hdrLinear headroom in
+    srgbOetfColor (clampPixelFloatColor (toP3 tm))
+
+abbrev pub toneMapFromLinearNormalized : (hdrLinear : Color) → (headroom : ℝ) → (toP3 : Color → Color) → Color
+toneMapFromLinearNormalized hdrLinear headroom toP3 =
+    toneMapFromLinear (scaleColor headroom hdrLinear) headroom toP3

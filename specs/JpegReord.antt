@@ -1,0 +1,85 @@
+-- Bounds-safe JPEG base-image segment copy/scan: the maths of
+-- lib/src/jpegr.cpp:1409-1472 (the "Parse and reorder primary JPEG data"
+-- loop in `JpegR::appendGainMap`).
+--
+-- The base JPEG starts with SOI (the writer assumes it; we begin at offset 2
+-- unconditionally, exactly like the C++), optionally followed by APP0(JFIF)
+-- which is skipped without a bounds check on its length field.  The loop then
+-- walks marker segments up to SOS (0xDA): repeated 0xFF fill bytes before a
+-- marker are consumed, 0x00 and RST0..RST7 stand alone and advance by 2, EOI
+-- stops with failure, every segment length is bounds-checked, APPn segments
+-- (0xE0..0xEF) are dropped except APP13 (0xED), and all other marker segments
+-- are copied byte-for-byte in order.  The result is (copied bytes, SOS offset)
+-- or none when no SOS is reached.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop
+from std.Option use Option, none, some
+from Rattle.uhdr.specs.Meta use rd8, rd16
+from Rattle.uhdr.specs.Container use kMarkerApp0, kMarkerApp13, kMarkerEoi, kMarkerSos, kMarkerPrefix
+
+-- Skip repeated 0xFF fill bytes before a marker code, mirroring the C++
+-- `while (base_pos + 2 < base_size && base_data[base_pos+1] == 0xFF)`
+-- (jpegr.cpp:1436-1438).  The result is the final 0xFF position `p`, so the
+-- marker code sits at `p + 1`.
+abbrev pub skipFF : (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → ℕ
+skipFF zero bs pos = pos
+skipFF (suc fuel) bs pos =
+    cond (ltb (pos + 2) (length bs) && eqb (rd8 bs (pos + 1)) kMarkerPrefix)
+      (skipFF fuel bs (pos + 1))
+      pos
+
+-- The byte range [p, p + n) of bs.
+abbrev pub segBytes : (bs : List ℕ) → (p : ℕ) → (n : ℕ) → List ℕ
+segBytes bs p n = drop p (take (p + n) bs)
+
+-- Prepend a copied segment to a recursive scan result.
+abbrev pub prependSeg : (seg : List ℕ) → (r : Option (List ℕ × ℕ)) → Option (List ℕ × ℕ)
+prependSeg seg none = none
+prependSeg seg (some (rest, sos)) = some (seg ++ rest, sos)
+
+-- Walk base-image marker segments from `pos` with `fuel` steps
+-- (jpegr.cpp:1429-1460).  On SOS returns (kept segment bytes in order, SOS
+-- offset); any malformed / truncated / EOI path returns none.
+abbrev pub copyFrom :
+    (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → Option (List ℕ × ℕ)
+copyFrom zero bs pos = none
+copyFrom (suc fuel) bs pos =
+    cond (not (ltb pos (length bs))) none
+    (cond (not (eqb (rd8 bs pos) kMarkerPrefix)) none
+      (cond (not (ltb (pos + 1) (length bs))) none
+        (let p = skipFF (length bs) bs pos in
+         cond (not (ltb (p + 1) (length bs)) || eqb (rd8 bs (p + 1)) kMarkerPrefix) none
+           (let marker = rd8 bs (p + 1) in
+            cond (eqb marker kMarkerSos) (some ([], p))
+             (cond (eqb marker 0x00) (copyFrom fuel bs (p + 2))
+              (cond (leb 0xD0 marker && leb marker 0xD7) (copyFrom fuel bs (p + 2))
+               (cond (eqb marker kMarkerEoi) none
+                (cond (not (leb (p + 4) (length bs))) none
+                 (let seg = rd16 bs (p + 2) in
+                  cond (not (leb (p + 2 + seg) (length bs))) none
+                   (cond (leb kMarkerApp0 marker && leb marker 0xEF
+                          && not (eqb marker kMarkerApp13))
+                     (copyFrom fuel bs (p + 2 + seg))
+                     (prependSeg (segBytes bs p (2 + seg))
+                       (copyFrom fuel bs (p + 2 + seg)))))))))))))
+
+-- Skip an APP0(JFIF) segment at offset 2 when present (jpegr.cpp:1422-1426):
+-- guard `pos + 4 <= base_size`, then `pos += 2 + jfif_len` with no further
+-- bounds check.
+abbrev pub skipApp0 : List ℕ → ℕ
+skipApp0 bs =
+    cond (leb 6 (length bs) && eqb (rd8 bs 2) kMarkerPrefix
+          && eqb (rd8 bs 3) kMarkerApp0)
+      (4 + rd16 bs 4)
+      2
+
+-- `JpegR::appendGainMap` base-segment reorder scan: skip SOI, skip optional
+-- APP0, then walk to SOS.  Returns (copied segment bytes, SOS offset), or none
+-- when the scan fails.  Total for any byte list.
+abbrev pub baseSegments : List ℕ → Option (List ℕ × ℕ)
+baseSegments bs = copyFrom (length bs) bs (skipApp0 bs)

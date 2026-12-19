@@ -1,0 +1,169 @@
+-- Transfer functions of libultrahdr over the exact reals (SPEC §3.1, notes/gainmap-math.md §2.1.3).
+-- Total functions: thresholds compared with classical trichotomy, pow/log through rpow/rlog.
+
+from Prim.Native.Nat use ℕ
+from reals.Dedekind use ℝ
+from reals.Analysis.Sqrt use sqrt
+from reals.Analysis.Exp use exp
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use max, min, rat, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from reals.Rational.Rat use ◌//◌
+from reals_classical.Theorems use trichotomy
+from std.Logic use inl, inr
+from std.Path use ◌≡◌
+from Rattle.uhdr.specs.Color use
+    Color, color, clipNeg, clampPixelFloat, clampPixelFloatLinear, rpow, rlog, rinv, rdiv,
+    kOotfGamma, kMaxPixelFloat, kMaxPixelFloatHdrLinear
+abbrev pub kSrgbThreshIn : ℝ
+kSrgbThreshIn = rat (809 // 20000)
+
+abbrev pub kSrgbThreshOut : ℝ
+kSrgbThreshOut = rat (7827 // 2500000)
+
+abbrev pub kSrgbInv1292 : ℝ
+kSrgbInv1292 = rat (25 // 323)
+
+abbrev pub kSrgb1292 : ℝ
+kSrgb1292 = rat (323 // 25)
+
+abbrev pub kSrgb055 : ℝ
+kSrgb055 = rat (11 // 200)
+
+abbrev pub kSrgb1055 : ℝ
+kSrgb1055 = rat (211 // 200)
+
+abbrev pub kSrgbInv1055 : ℝ
+kSrgbInv1055 = rat (200 // 211)
+
+abbrev pub kExp24 : ℝ
+kExp24 = rat (12 // 5)
+
+abbrev pub kExpInv24 : ℝ
+kExpInv24 = rat (5 // 12)
+
+abbrev pub kHlgA : ℝ
+kHlgA = rat (17883277 // 100000000)
+
+abbrev pub kHlgB : ℝ
+kHlgB = rat (7116723 // 25000000)
+
+abbrev pub kHlgC : ℝ
+kHlgC = rat (55991073 // 100000000)
+
+abbrev pub kHlgInvA : ℝ
+kHlgInvA = rat (100000000 // 17883277)
+
+abbrev pub k3 : ℝ
+k3 = rat (3 // 1)
+
+abbrev pub k12 : ℝ
+k12 = rat (12 // 1)
+
+abbrev pub kInv12 : ℝ
+kInv12 = rat (1 // 12)
+
+abbrev pub kInv3 : ℝ
+kInv3 = rat (1 // 3)
+
+abbrev pub kHalf : ℝ
+kHalf = rat (1 // 2)
+
+abbrev pub kPqM1 : ℝ
+kPqM1 = rat (1305 // 8192)
+
+abbrev pub kPqM2 : ℝ
+kPqM2 = rat (2523 // 32)
+
+abbrev pub kPqInvM1 : ℝ
+kPqInvM1 = rat (8192 // 1305)
+
+abbrev pub kPqInvM2 : ℝ
+kPqInvM2 = rat (32 // 2523)
+
+abbrev pub kPqC1 : ℝ
+kPqC1 = rat (107 // 128)
+
+abbrev pub kPqC2 : ℝ
+kPqC2 = rat (2413 // 128)
+
+abbrev pub kPqC3 : ℝ
+kPqC3 = rat (299 // 16)
+
+abbrev pub kOotfInvGamma : ℝ
+kOotfInvGamma = rat (5 // 6)
+
+
+-- sRGB (gainmapmath.cpp:120-163)
+abbrev pub srgbInvOetf : ℝ → ℝ
+srgbInvOetf e =
+    elim (trichotomy e kSrgbThreshIn) [
+      inl _ ↦ e * kSrgbInv1292
+    | inr (inl _) ↦ e * kSrgbInv1292
+    | inr (inr _) ↦ rpow ((e + kSrgb055) * kSrgbInv1055) kExp24
+    ]
+
+abbrev pub srgbOetf : ℝ → ℝ
+srgbOetf e =
+    elim (trichotomy e kSrgbThreshOut) [
+      inl _ ↦ kSrgb1292 * e
+    | inr (inl _) ↦ kSrgb1292 * e
+    | inr (inr _) ↦ kSrgb1055 * rpow e kExpInv24 - kSrgb055
+    ]
+
+-- HLG (gainmapmath.cpp:248-319)
+abbrev pub hlgOetf : ℝ → ℝ
+hlgOetf e =
+    elim (trichotomy e kInv12) [
+      inl _ ↦ sqrt (k3 * e)
+    | inr (inl _) ↦ sqrt (k3 * e)
+    | inr (inr _) ↦ kHlgA * rlog (k12 * e - kHlgB) + kHlgC
+    ]
+
+abbrev pub hlgInvOetf : ℝ → ℝ
+hlgInvOetf e =
+    elim (trichotomy e kHalf) [
+      inl _ ↦ e * e * kInv3
+    | inr (inl _) ↦ e * e * kInv3
+    | inr (inr _) ↦ (exp ((e - kHlgC) * kHlgInvA) + kHlgB) * kInv12
+    ]
+
+-- OOTF approximations used by the main paths (gainmapmath.cpp:296-319, 1269-1283)
+abbrev pub hlgOotfApprox : Color → Color
+hlgOotfApprox c = color (rpow c.r kOotfGamma) (rpow c.g kOotfGamma) (rpow c.b kOotfGamma)
+
+abbrev pub hlgInverseOotfApprox : Color → Color
+hlgInverseOotfApprox c = color (rpow c.r kOotfInvGamma) (rpow c.g kOotfInvGamma) (rpow c.b kOotfInvGamma)
+
+-- PQ (gainmapmath.cpp:321-362)
+abbrev pub pqOetf : ℝ → ℝ
+pqOetf e =
+    elim (trichotomy e 𝟘) [
+      inl _ ↦ 𝟘
+    | inr (inl _) ↦ 𝟘
+    | inr (inr _) ↦ rpow (rdiv (kPqC1 + kPqC2 * rpow e kPqM1) (𝟙 + kPqC3 * rpow e kPqM1)) kPqM2
+    ]
+
+abbrev pub pqInvOetf : ℝ → ℝ
+pqInvOetf e =
+    let val = rpow e kPqInvM2 in
+    rpow (rdiv (max (val - kPqC1) 𝟘) (kPqC2 - kPqC3 * val)) kPqInvM1
+
+-- Colour-wide versions: per channel.
+abbrev pub srgbInvOetfColor : Color → Color
+srgbInvOetfColor c = color (srgbInvOetf c.r) (srgbInvOetf c.g) (srgbInvOetf c.b)
+
+abbrev pub srgbOetfColor : Color → Color
+srgbOetfColor c = color (srgbOetf c.r) (srgbOetf c.g) (srgbOetf c.b)
+
+abbrev pub hlgOetfColor : Color → Color
+hlgOetfColor c = color (hlgOetf c.r) (hlgOetf c.g) (hlgOetf c.b)
+
+abbrev pub hlgInvOetfColor : Color → Color
+hlgInvOetfColor c = color (hlgInvOetf c.r) (hlgInvOetf c.g) (hlgInvOetf c.b)
+
+abbrev pub pqOetfColor : Color → Color
+pqOetfColor c = color (pqOetf c.r) (pqOetf c.g) (pqOetf c.b)
+
+abbrev pub pqInvOetfColor : Color → Color
+pqInvOetfColor c = color (pqInvOetf c.r) (pqInvOetf c.g) (pqInvOetf c.b)
+

@@ -1,0 +1,319 @@
+-- ISO/IEC 21496-1 gain map metadata: the fraction form and its wire layout A.
+-- (lib/include/ultrahdr/gainmapmetadata.h, lib/src/gainmapmetadata.cpp; notes/formats-metadata.md §1-2.)
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌, ◌<◌
+from RattleIntegers.Integer use ℤ, pos, negsuc, eqb_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleFloats.Proofs.Whole use int
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Numbers.Int use unsigned, signed, Fits
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Arithmetic use add as ieee-add, div as ieee-div, mul as ieee-mul, sub as ieee-sub
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use fin
+from native.Bool use eqb, leb
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use rat, 𝟘, 𝟙
+from reals.Rational.Rat use ◌//◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop
+from std.Option use Option, none, some
+from Rattle.uhdr.types use ChanFrac, HeadFrac, MetaFrac
+from Rattle.uhdr.specs.Color use rdiv
+from Rattle.uhdr.specs.Gain use exp2
+
+-- Rational comparison an/ad <= bn/bd by cross-multiplication in ℤ.
+abbrev pub FracLe : (an : ℤ) → (ad : ℕ) → (bn : ℤ) → (bd : ℕ) → Type 0
+FracLe an ad bn bd = (an *ℤ pos bd) ≤ℤ (bn *ℤ pos ad)
+
+abbrev pub FracLt : (an : ℤ) → (ad : ℕ) → (bn : ℤ) → (bd : ℕ) → Type 0
+FracLt an ad bn bd = (an *ℤ pos bd) <ℤ (bn *ℤ pos ad)
+
+-- Validity of one channel's fraction metadata: denominators nonzero, gamma > 0,
+-- offsets >= 0, max boost >= min boost.
+abbrev pub ChanValid : ChanFrac → Type 0
+ChanValid c =
+    (c.min_d ≢ 0) × (c.max_d ≢ 0) × (c.gamma_d ≢ 0) × (c.base_off_d ≢ 0) × (c.alt_off_d ≢ 0)
+  × (pos 0 <ℤ pos c.gamma_n)
+  × (pos 0 ≤ℤ c.base_off_n)
+  × (pos 0 ≤ℤ c.alt_off_n)
+  × FracLe c.min_n c.min_d c.max_n c.max_d
+
+-- hdr_capacity_min >= 1 (base headroom >= 0, i.e. base_n >= 0) and max > min.
+abbrev pub HeadValid : HeadFrac → Type 0
+HeadValid h =
+    (h.base_d ≢ 0) × (h.alt_d ≢ 0)
+  × FracLe (pos 0) 1 (pos h.base_n) h.base_d
+  × FracLt (pos h.base_n) h.base_d (pos h.alt_n) h.alt_d
+
+abbrev pub FitsChan : ChanFrac → Type 0
+FitsChan c =
+    Fits 32 c.min_n × (c.min_d < 2 ^ 32)
+  × Fits 32 c.max_n × (c.max_d < 2 ^ 32)
+  × (c.gamma_n < 2 ^ 32) × (c.gamma_d < 2 ^ 32)
+  × Fits 32 c.base_off_n × (c.base_off_d < 2 ^ 32)
+  × Fits 32 c.alt_off_n × (c.alt_off_d < 2 ^ 32)
+
+abbrev pub FitsHead : HeadFrac → Type 0
+FitsHead h = (h.base_n < 2 ^ 32) × (h.base_d < 2 ^ 32) × (h.alt_n < 2 ^ 32) × (h.alt_d < 2 ^ 32)
+
+abbrev pub FitsMeta : MetaFrac → Type 0
+FitsMeta m = FitsChan m.c0 × FitsChan m.c1 × FitsChan m.c2 × FitsHead m.hr
+
+abbrev pub MetaValid : MetaFrac → Type 0
+MetaValid m = ChanValid m.c0 × ChanValid m.c1 × ChanValid m.c2 × HeadValid m.hr
+
+-- Fraction -> real conversions (lib/src/gainmapmetadata.cpp:376-389).
+abbrev pub IntR : ℤ → ℝ
+IntR z = rat (int z)
+
+abbrev pub NatR : ℕ → ℝ
+NatR n = rat (n // 1)
+
+abbrev pub FracR : (num : ℤ) → (den : ℕ) → ℝ
+FracR num den = rdiv (IntR num) (NatR den)
+
+abbrev pub NatFracR : (num : ℕ) → (den : ℕ) → ℝ
+NatFracR num den = rdiv (NatR num) (NatR den)
+
+abbrev pub maxBoostOf : ChanFrac → ℝ
+maxBoostOf c = exp2 (FracR c.max_n c.max_d)
+
+abbrev pub minBoostOf : ChanFrac → ℝ
+minBoostOf c = exp2 (FracR c.min_n c.min_d)
+
+abbrev pub gammaOf : ChanFrac → ℝ
+gammaOf c = NatFracR c.gamma_n c.gamma_d
+
+abbrev pub offsetSdrOf : ChanFrac → ℝ
+offsetSdrOf c = FracR c.base_off_n c.base_off_d
+
+abbrev pub offsetHdrOf : ChanFrac → ℝ
+offsetHdrOf c = FracR c.alt_off_n c.alt_off_d
+
+abbrev pub capMinOf : HeadFrac → ℝ
+capMinOf h = exp2 (NatFracR h.base_n h.base_d)
+
+abbrev pub capMaxOf : HeadFrac → ℝ
+capMaxOf h = exp2 (NatFracR h.alt_n h.alt_d)
+
+-- ---- Wire layout A (gainmapmetadata.cpp:168-191): big-endian, independent fraction pairs.
+
+abbrev pub u32Bytes : ℕ → List ℕ
+u32Bytes x = big_endian 4 x
+
+-- A signed int32 as its four big-endian two's-complement bytes.
+abbrev pub s32Bytes : ℤ → List ℕ
+s32Bytes z = big_endian 4 (unsigned 32 z)
+
+-- allChannelsIdentical (gainmapmetadata.cpp:340-...): channel 0 equals 1 and 2 in every field.
+abbrev pub chanSame : ChanFrac → ChanFrac → Bool
+chanSame a b =
+    eqb_ℤ a.min_n b.min_n && eqb_ℤ a.max_n b.max_n &&
+    eqb a.min_d b.min_d && eqb a.max_d b.max_d &&
+    eqb a.gamma_n b.gamma_n && eqb a.gamma_d b.gamma_d &&
+    eqb_ℤ a.base_off_n b.base_off_n && eqb a.base_off_d b.base_off_d &&
+    eqb_ℤ a.alt_off_n b.alt_off_n && eqb a.alt_off_d b.alt_off_d
+
+abbrev pub allSame : MetaFrac → Bool
+allSame m = chanSame m.c0 m.c1 && chanSame m.c0 m.c2
+
+-- The flags byte: bit 7 multi-channel, bit 6 use base colour space, bit 2 backward direction.
+abbrev pub flagsByte : MetaFrac → ℕ
+flagsByte m =
+    cond (not (allSame m)) 128 0
+  + cond m.use_base_cg 64 0
+  + cond m.backward 4 0
+
+abbrev pub chanBytes : ChanFrac → List ℕ
+chanBytes c =
+    s32Bytes c.min_n ++ u32Bytes c.min_d
+  ++ s32Bytes c.max_n ++ u32Bytes c.max_d
+  ++ u32Bytes c.gamma_n ++ u32Bytes c.gamma_d
+  ++ s32Bytes c.base_off_n ++ u32Bytes c.base_off_d
+  ++ s32Bytes c.alt_off_n ++ u32Bytes c.alt_off_d
+
+abbrev pub headBytes : HeadFrac → List ℕ
+headBytes h = u32Bytes h.base_n ++ u32Bytes h.base_d ++ u32Bytes h.alt_n ++ u32Bytes h.alt_d
+
+-- Whole layout-A stream: 2+2+1 header bytes, 16 headroom bytes, 40 per channel.
+abbrev pub encodeBytes : MetaFrac → List ℕ
+encodeBytes m =
+    [ 0, 0, 0, 0 ] ++ [ flagsByte m ]
+  ++ headBytes m.hr
+  ++ cond (allSame m) (chanBytes m.c0) (chanBytes m.c0 ++ chanBytes m.c1 ++ chanBytes m.c2)
+
+-- ---- Layout A decoder, written as the maths of gainmapmetadata.cpp:218-320.
+
+abbrev pub rd8 : (bs : List ℕ) → (p : ℕ) → ℕ
+rd8 bs p = of_big_endian (take 1 (drop p bs))
+
+abbrev pub rd16 : (bs : List ℕ) → (p : ℕ) → ℕ
+rd16 bs p = of_big_endian (take 2 (drop p bs))
+
+abbrev pub rd32 : (bs : List ℕ) → (p : ℕ) → ℕ
+rd32 bs p = of_big_endian (take 4 (drop p bs))
+
+abbrev pub rdS32 : (bs : List ℕ) → (p : ℕ) → ℤ
+rdS32 bs p = signed 32 (rd32 bs p)
+
+abbrev pub chanAt : (bs : List ℕ) → (p : ℕ) → ChanFrac
+chanAt bs p = record {
+  min_n = rdS32 bs p;
+  min_d = rd32 bs (p + 4);
+  max_n = rdS32 bs (p + 8);
+  max_d = rd32 bs (p + 12);
+  gamma_n = rd32 bs (p + 16);
+  gamma_d = rd32 bs (p + 20);
+  base_off_n = rdS32 bs (p + 24);
+  base_off_d = rd32 bs (p + 28);
+  alt_off_n = rdS32 bs (p + 32);
+  alt_off_d = rd32 bs (p + 36)
+}
+
+abbrev pub flagsMulti : ℕ → Bool
+flagsMulti fl = eqb (fl / 128 % 2) 1
+
+abbrev pub flagsUseBase : ℕ → Bool
+flagsUseBase fl = eqb (fl / 64 % 2) 1
+
+abbrev pub flagsBackward : ℕ → Bool
+flagsBackward fl = eqb (fl / 4 % 2) 1
+
+abbrev pub flagsLegacy : ℕ → Bool
+flagsLegacy fl = eqb (fl / 8 % 2) 1
+
+abbrev pub chansOf : (bs : List ℕ) → ℕ
+chansOf bs = cond (flagsMulti (rd8 bs 4)) 3 1
+
+abbrev pub needLen : (bs : List ℕ) → ℕ
+needLen bs = 21 + 40 * chansOf bs
+
+abbrev pub denNonzero : ℕ → Bool
+denNonzero d = not (eqb d 0)
+
+abbrev pub chanDenOk : ChanFrac → Bool
+chanDenOk c =
+    denNonzero c.min_d && denNonzero c.max_d && denNonzero c.gamma_d
+  && denNonzero c.base_off_d && denNonzero c.alt_off_d
+
+abbrev pub headOf : (bs : List ℕ) → HeadFrac
+headOf bs = record { base_n = rd32 bs 5; base_d = rd32 bs 9; alt_n = rd32 bs 13; alt_d = rd32 bs 17 }
+
+abbrev pub metaOf : (bs : List ℕ) → MetaFrac
+metaOf bs =
+    record {
+      c0 = chanAt bs 21;
+      c1 = cond (flagsMulti (rd8 bs 4)) (chanAt bs 61) (chanAt bs 21);
+      c2 = cond (flagsMulti (rd8 bs 4)) (chanAt bs 101) (chanAt bs 21);
+      hr = headOf bs;
+      backward = flagsBackward (rd8 bs 4);
+      use_base_cg = flagsUseBase (rd8 bs 4)
+    }
+
+abbrev pub decodeOk : List ℕ → Bool
+decodeOk bs =
+    leb (needLen bs) (length bs)
+  && eqb (rd16 bs 0) 0
+  && not (flagsLegacy (rd8 bs 4))
+  && (chanDenOk (chanAt bs 21)
+      && cond (flagsMulti (rd8 bs 4)) (chanDenOk (chanAt bs 61) && chanDenOk (chanAt bs 101)) true)
+  && denNonzero (rd32 bs 9)
+  && denNonzero (rd32 bs 17)
+
+abbrev pub decodeBytesA : List ℕ → Option MetaFrac
+decodeBytesA bs = cond (decodeOk bs) (some (metaOf bs)) none
+
+-- ---- Wire layout B (gainmapmetadata.cpp:236-264): legacy common-denominator stream.
+
+abbrev pub chanAtB : (bs : List ℕ) → (p : ℕ) → ChanFrac
+chanAtB bs p = record {
+  min_n = rdS32 bs p;
+  min_d = rd32 bs 5;
+  max_n = rdS32 bs (p + 4);
+  max_d = rd32 bs 5;
+  gamma_n = rd32 bs (p + 8);
+  gamma_d = rd32 bs 5;
+  base_off_n = rdS32 bs (p + 12);
+  base_off_d = rd32 bs 5;
+  alt_off_n = rdS32 bs (p + 16);
+  alt_off_d = rd32 bs 5
+}
+
+abbrev pub headOfB : (bs : List ℕ) → HeadFrac
+headOfB bs = record { base_n = rd32 bs 9; base_d = rd32 bs 5; alt_n = rd32 bs 13; alt_d = rd32 bs 5 }
+
+abbrev pub metaOfB : (bs : List ℕ) → MetaFrac
+metaOfB bs =
+    record {
+      c0 = chanAtB bs 17;
+      c1 = cond (flagsMulti (rd8 bs 4)) (chanAtB bs 37) (chanAtB bs 17);
+      c2 = cond (flagsMulti (rd8 bs 4)) (chanAtB bs 57) (chanAtB bs 17);
+      hr = headOfB bs;
+      backward = flagsBackward (rd8 bs 4);
+      use_base_cg = flagsUseBase (rd8 bs 4)
+    }
+
+abbrev pub needLenB : (bs : List ℕ) → ℕ
+needLenB bs = 17 + 20 * chansOf bs
+
+abbrev pub decodeOkB : List ℕ → Bool
+decodeOkB bs =
+    leb (needLenB bs) (length bs)
+  && eqb (rd16 bs 0) 0
+  && denNonzero (rd32 bs 5)
+
+abbrev pub decodeBytesB : List ℕ → Option MetaFrac
+decodeBytesB bs = cond (decodeOkB bs) (some (metaOfB bs)) none
+
+abbrev pub decodeBytes : List ℕ → Option MetaFrac
+decodeBytes bs = cond (flagsLegacy (rd8 bs 4)) (decodeBytesB bs) (decodeBytesA bs)
+
+
+-- The real-valued metadata view that the pipelines use (uhdr_gainmap_metadata,
+-- after gainmapMetadataFractionToFloat; fields are reals here, not the f32 storage).
+pub record MetaReal : Type 1 where
+  pub max_boost : ℝ × ℝ × ℝ
+  pub min_boost : ℝ × ℝ × ℝ
+  pub gamma : ℝ × ℝ × ℝ
+  pub offset_sdr : ℝ × ℝ × ℝ
+  pub offset_hdr : ℝ × ℝ × ℝ
+  pub cap_min : ℝ
+  pub cap_max : ℝ
+  pub use_base_cg : Bool
+
+abbrev pub metaRealOf : MetaFrac → MetaReal
+metaRealOf m = record {
+  max_boost = (maxBoostOf m.c0, maxBoostOf m.c1, maxBoostOf m.c2);
+  min_boost = (minBoostOf m.c0, minBoostOf m.c1, minBoostOf m.c2);
+  gamma = (gammaOf m.c0, gammaOf m.c1, gammaOf m.c2);
+  offset_sdr = (offsetSdrOf m.c0, offsetSdrOf m.c1, offsetSdrOf m.c2);
+  offset_hdr = (offsetHdrOf m.c0, offsetHdrOf m.c1, offsetHdrOf m.c2);
+  cap_min = capMinOf m.hr;
+  cap_max = capMaxOf m.hr;
+  use_base_cg = m.use_base_cg
+}
+
+-- ---- Float-level view of a fraction numerator/denominator (as f32 arithmetic does it).
+
+-- The f32 value C++ computes for (float)n / (float)d: ints cast (rounded) to binary32, then divided.
+abbrev pub fracDiv32 : (n : ℤ) → (d : ℕ) → Float
+fracDiv32 n d = ieee-div binary32 (of_int binary32 n) (of_int binary32 (pos d))
+
+-- (float)gammaN / (float)gammaD for a nonexceeding unsigned pair.
+abbrev pub natDiv32 : (n : ℕ) → (d : ℕ) → Float
+natDiv32 n d = ieee-div binary32 (of_int binary32 (pos n)) (of_int binary32 (pos d))
+
+-- The f32 cast of an unsigned word as C++ `(float)x` does it: split into two 16-bit halves
+-- (both exact in binary32), shift the high one by 2^16 (exact), then one rounded add.
+abbrev pub k65536f : Float
+k65536f = fin false 1 (pos 16)
+
+abbrev pub u32Cast32 : ℕ → Float
+u32Cast32 x =
+    ieee-add binary32
+      (ieee-mul binary32 (of_int binary32 (pos (x / 2 ^ 16))) k65536f)
+      (of_int binary32 (pos (x % 2 ^ 16)))

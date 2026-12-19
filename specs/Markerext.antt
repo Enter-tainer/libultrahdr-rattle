@@ -1,0 +1,67 @@
+-- Bounds-safe JPEG marker payload prefix scanner: the maths of
+-- lib/src/jpegdecoderhelper.cpp:121-141 `jpeg_extract_marker_payload`.
+--
+-- The scan walks the same segments as `findMarkerPayload` (8.3-178 of the C++
+-- helper) but considers every segment of the target marker whose payload is
+-- strictly longer than the prefix and starts with the prefix, returning the
+-- pair (payload offset, payload length) of the first such segment.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from native.List use length
+from Rattle.uhdr.specs.Meta use rd8, rd16
+from Rattle.uhdr.specs.JpegScan use skipFill, payloadEqFrom
+
+-- Does `prefix` start at byte `off` of `bs`?  The memcmp at
+-- jpegdecoderhelper.cpp:133 with payload length `length prefix`, guarded so
+-- that out-of-range reads cannot satisfy it.
+abbrev pub prefixAt : (bs : List ℕ) → (off : ℕ) → (prefix : List ℕ) → Bool
+prefixAt bs off prefix =
+    cond (ltb (length bs) (off + length prefix)) false
+      (payloadEqFrom (length prefix) bs off prefix 0)
+
+-- Walk JPEG markers from `pos` with `fuel` steps, looking for the first
+-- segment of `marker` whose payload is strictly longer than `prefix` and
+-- starts with `prefix` (jpegdecoderhelper.cpp:121-141).
+--   Returns (payload offset, payload length).
+abbrev pub scanPrefixFrom :
+    (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → (marker : ℕ) → (prefix : List ℕ)
+    → Option (ℕ × ℕ)
+scanPrefixFrom zero bs pos marker prefix = none
+scanPrefixFrom (suc fuel) bs pos marker prefix =
+    cond (not (ltb (pos + 1) (length bs))) none
+    (cond (not (eqb (rd8 bs pos) 0xFF)) none
+      (let p1 = skipFill (length bs) bs pos in
+       cond (leb (length bs) p1) none
+         (let m = rd8 bs p1 in
+          let p2 = p1 + 1 in
+          cond (eqb m 0xD9 || eqb m 0xDA) none
+            (cond (eqb m 0xD8 || eqb m 0x01 || (leb 0xD0 m && leb m 0xD7))
+              (scanPrefixFrom fuel bs p2 marker prefix)
+              (cond (not (leb (p2 + 2) (length bs))) none
+                (let seg = rd16 bs p2 in
+                 cond (ltb seg 2) none
+                   (cond (not (leb seg (length bs - p2))) none
+                     (let plen = seg - 2 in
+                      let poff = p2 + 2 in
+                      cond (eqb m marker && ltb (length prefix) plen
+                            && prefixAt bs poff prefix)
+                        (some (poff, plen))
+                        (scanPrefixFrom fuel bs (p2 + seg) marker prefix)))))))))
+
+-- `jpeg_extract_marker_payload`'s prefix match (jpegdecoderhelper.cpp:121-141):
+-- the first `marker` segment after SOI whose payload is strictly longer than
+-- `prefix` and starts with it.  Returns (payload offset, payload length), or
+-- none when the header is not SOI, a segment is malformed, an EOI or SOS
+-- marker is reached first, or the scan ends.
+abbrev pub findMarkerPrefix :
+    (bs : List ℕ) → (marker : ℕ) → (prefix : List ℕ) → Option (ℕ × ℕ)
+findMarkerPrefix bs marker prefix =
+    cond (ltb (length bs) 2) none
+    (cond (not (eqb (rd8 bs 0) 0xFF)) none
+    (cond (not (eqb (rd8 bs 1) 0xD8)) none
+      (scanPrefixFrom (length bs) bs 2 marker prefix)))

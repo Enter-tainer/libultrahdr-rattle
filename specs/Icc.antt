@@ -1,0 +1,229 @@
+-- ICC profile parse: read the colour gamut of an APP2 ICC payload
+-- (lib/src/icc.cpp:640-749 `IccHelper::readIccColorGamut`,
+--  notes/formats-metadata.md §6.1, §6.2, §6.4, §6.5).
+--
+-- The payload starts with the 12-byte embedding identifier "ICC_PROFILE\0",
+-- followed by the 2-byte chunk header [chunk_count, chunk_id] (both 1 in the
+-- writer), then the ICC profile bytes.  The profile has a 132-byte header
+-- (128-byte ICC header + big-endian u32 tag count at offset 128), a tag table
+-- of 12-byte entries (signature, offset, size; offsets are relative to the
+-- profile start), and tag payloads.
+--
+-- The gamut result is a u8 code matching `uhdr_color_gamut_t` in
+-- ultrahdr_api.h:136-141 (UNSPECIFIED = -1, BT_709 = 0, DISPLAY_P3 = 1,
+-- BT_2100 = 2), encoded in two's complement as 255, 0, 1, 2.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌
+from RattleIntegers.Integer use ℤ, pos, negsuc, ltb_ℤ, leb_ℤ, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, drop
+from Rattle.uhdr.specs.Meta use rd8, rd32, rdS32
+from Rattle.uhdr.specs.Container use kIccSignature
+
+-- ── Layout constants (lib/include/ultrahdr/icc.h:80-110, 192-233) ────────────
+
+-- 12-byte identifier plus chunk count and chunk id.
+abbrev pub kIccIdentifierSize : ℕ
+kIccIdentifierSize = 14
+
+-- 128-byte ICC header plus the 4-byte tag count.
+abbrev pub kIccHeaderSize : ℕ
+kIccHeaderSize = 132
+
+-- Tag table entry: signature (4) + offset (4) + size (4).
+abbrev pub kTagTableEntrySize : ℕ
+kTagTableEntrySize = 12
+
+-- Colorant tag payload: type (4) + reserved (4) + XYZ s15Fixed16 (12).
+abbrev pub kColorantTagSize : ℕ
+kColorantTagSize = 20
+
+-- CICP tag payload: type (4) + reserved (4) + primaries/transfer/matrix/range (4).
+abbrev pub kCicpTagSize : ℕ
+kCicpTagSize = 12
+
+-- Header offset of the tag count (after the 128-byte ICC header).
+abbrev pub kIccTagCountOffset : ℕ
+kIccTagCountOffset = 128
+
+-- Byte offset of the primaries field inside a CICP tag payload.
+abbrev pub kCicpPrimariesOffset : ℕ
+kCicpPrimariesOffset = 8
+
+-- ── Tag signatures (SetFourByteTag, big-endian ASCII, icc.h:117-133) ─────────
+
+-- 'rXYZ' = 0x7258595A
+abbrev pub kTagRxyz : ℕ
+kTagRxyz = 1918392666
+-- 'gXYZ' = 0x6758595A
+abbrev pub kTagGxyz : ℕ
+kTagGxyz = 1733843290
+-- 'bXYZ' = 0x6258595A
+abbrev pub kTagBxyz : ℕ
+kTagBxyz = 1649957210
+-- 'cicp' = 0x63696370
+abbrev pub kTagCicp : ℕ
+kTagCicp = 1667851120
+
+-- ── CICP primaries values (icc.h:147-150) ────────────────────────────────────
+
+abbrev pub kCicpPrimariesSrgb : ℕ
+kCicpPrimariesSrgb = 1
+abbrev pub kCicpPrimariesP3 : ℕ
+kCicpPrimariesP3 = 12
+abbrev pub kCicpPrimariesRec2020 : ℕ
+kCicpPrimariesRec2020 = 9
+
+-- ── Gamut result codes (uhdr_color_gamut_t, ultrahdr_api.h:136-141) ──────────
+
+-- UHDR_CG_UNSPECIFIED = -1, as u8 two's complement.
+abbrev pub kCgUnspecified : ℕ
+kCgUnspecified = 255
+-- UHDR_CG_BT_709 = 0
+abbrev pub kCgBt709 : ℕ
+kCgBt709 = 0
+-- UHDR_CG_DISPLAY_P3 = 1
+abbrev pub kCgDisplayP3 : ℕ
+kCgDisplayP3 = 1
+-- UHDR_CG_BT_2100 = 2
+abbrev pub kCgBt2100 : ℕ
+kCgBt2100 = 2
+
+-- ── ICC embedding chunk (icc.cpp:553-558) ────────────────────────────────────
+
+abbrev pub iccChunk : List ℕ → List ℕ
+iccChunk profile = kIccSignature ++ [ 1 , 1 ] ++ profile
+
+-- ── Identifier check (memcmp of the first 12 bytes) ──────────────────────────
+
+abbrev pub iccSigOk : List ℕ → Bool
+iccSigOk bs =
+    cond (ltb (length bs) 12) false
+    (eqb (rd8 bs 0) 73 && eqb (rd8 bs 1) 67 && eqb (rd8 bs 2) 67
+     && eqb (rd8 bs 3) 95 && eqb (rd8 bs 4) 80 && eqb (rd8 bs 5) 82
+     && eqb (rd8 bs 6) 79 && eqb (rd8 bs 7) 70 && eqb (rd8 bs 8) 73
+     && eqb (rd8 bs 9) 76 && eqb (rd8 bs 10) 69 && eqb (rd8 bs 11) 0)
+
+-- ── s15Fixed16 payload comparison (icc.cpp:601-638) ──────────────────────────
+
+-- Absolute value of a signed integer.
+abbrev pub absZ : ℤ → ℤ
+absZ z = cond (ltb_ℤ z (pos 0)) (pos 0 -ℤ z) z
+
+-- |fixed/65536 - num/den| <= 1/1000, cross-multiplied in exact integers.
+-- The C++ compares f32 values with a 0.001f tolerance; this is the exact
+-- mathematical form of that check with the matrix literal read as a rational
+-- (see proof notes: f32 rounding of the constant differs by ~1e-9).
+abbrev pub fixedMatch : (fixed num : ℤ) → (den : ℕ) → Bool
+fixedMatch fixed num den =
+    leb_ℤ (absZ (fixed *ℤ pos den -ℤ pos 65536 *ℤ num) *ℤ pos 1000)
+          (pos (65536 * den))
+
+-- One colourant tag's X/Y/Z fixed coordinates at tag bytes 8/12/16.
+abbrev pub tagMatches :
+    (bs : List ℕ) → (off : ℕ) → (nx ny nz : ℤ) → (den : ℕ) → Bool
+tagMatches bs off nx ny nz den =
+    fixedMatch (rdS32 bs (off + 8)) nx den
+  && fixedMatch (rdS32 bs (off + 12)) ny den
+  && fixedMatch (rdS32 bs (off + 16)) nz den
+
+-- kSRGB: exact 16.16 fixed-point columns (icc.h:125-133).
+abbrev pub tagsMatchSrgb : (bs : List ℕ) → (ro go bo : ℕ) → Bool
+tagsMatchSrgb bs ro go bo =
+    tagMatches bs ro (pos 28578) (pos 14581) (pos 912) 65536
+  && tagMatches bs go (pos 25241) (pos 46981) (pos 6362) 65536
+  && tagMatches bs bo (pos 9376) (pos 3972) (pos 46799) 65536
+
+-- kDisplayP3 columns, decimal literals scaled by 10^8 (icc.h:135-139).
+abbrev pub tagsMatchDisplayP3 : (bs : List ℕ) → (ro go bo : ℕ) → Bool
+tagsMatchDisplayP3 bs ro go bo =
+    tagMatches bs ro (pos 51510200) (pos 24118200) (negsuc 104940) 100000000
+  && tagMatches bs go (pos 29196500) (pos 69223600) (pos 4188180) 100000000
+  && tagMatches bs bo (pos 15715300) (pos 6658190) (pos 78437800) 100000000
+
+-- kRec2020 columns, decimal literals scaled by 10^8 (icc.h:141-145).
+abbrev pub tagsMatchRec2020 : (bs : List ℕ) → (ro go bo : ℕ) → Bool
+tagsMatchRec2020 bs ro go bo =
+    tagMatches bs ro (pos 67345900) (pos 27903300) (negsuc 193138) 100000000
+  && tagMatches bs go (pos 16566100) (pos 67533800) (pos 2997940) 100000000
+  && tagMatches bs bo (pos 12510000) (pos 4562880) (pos 79716200) 100000000
+
+-- ── CICP primaries mapping (icc.cpp:702-718) ─────────────────────────────────
+
+abbrev pub cicpGamut : ℕ → ℕ
+cicpGamut prim =
+    cond (eqb prim kCicpPrimariesSrgb) kCgBt709
+    (cond (eqb prim kCicpPrimariesP3) kCgDisplayP3
+      (cond (eqb prim kCicpPrimariesRec2020) kCgBt2100 kCgUnspecified))
+
+-- ── Matrix tag fallback (icc.cpp:720-748) ────────────────────────────────────
+
+abbrev pub iccMatrixGamut :
+    (p : List ℕ) → (ro rs go gs bo bsz : ℕ) → ℕ
+iccMatrixGamut p ro rs go gs bo bsz =
+    cond (eqb ro 0 || not (eqb rs kColorantTagSize)
+          || ltb (length p) ro || ltb (length p - ro) rs
+          || eqb go 0 || not (eqb gs kColorantTagSize)
+          || ltb (length p) go || ltb (length p - go) gs
+          || eqb bo 0 || not (eqb bsz kColorantTagSize)
+          || ltb (length p) bo || ltb (length p - bo) bsz)
+      kCgUnspecified
+      (cond (tagsMatchSrgb p ro go bo) kCgBt709
+        (cond (tagsMatchDisplayP3 p ro go bo) kCgDisplayP3
+          (cond (tagsMatchRec2020 p ro go bo) kCgBt2100 kCgUnspecified)))
+
+-- Final gamut decision after the tag table has been scanned (icc.cpp:702-748).
+abbrev pub iccFromTags :
+    (p : List ℕ) → (ro rs go gs bo bsz co cs : ℕ) → ℕ
+iccFromTags p ro rs go gs bo bsz co cs =
+    let cicpOk : Bool =
+        not (eqb co 0) && eqb cs kCicpTagSize
+        && leb co (length p) && leb cs (length p - co) in
+    let prim : ℕ = rd8 p (co + kCicpPrimariesOffset) in
+    let g : ℕ = cicpGamut prim in
+    cond (cicpOk && not (eqb g kCgUnspecified)) g
+      (iccMatrixGamut p ro rs go gs bo bsz)
+
+-- Tag table scan (icc.cpp:682-700): walk `n` entries starting at `tagPos`
+-- (profile offset 132), capturing the first rXYZ/gXYZ/bXYZ/cicp entry (offset
+-- 0 is the not-found sentinel).  Out-of-range entry -> unspecified.
+abbrev pub iccScan :
+    (p : List ℕ) → (tagPos n ro rs go gs bo bsz co cs : ℕ) → ℕ
+iccScan p tagPos zero ro rs go gs bo bsz co cs =
+    iccFromTags p ro rs go gs bo bsz co cs
+iccScan p tagPos (suc n) ro rs go gs bo bsz co cs =
+    cond (ltb (length p) tagPos || ltb (length p - tagPos) kTagTableEntrySize)
+      kCgUnspecified
+      (let sig : ℕ = rd32 p tagPos in
+       let off : ℕ = rd32 p (tagPos + 4) in
+       let sz : ℕ = rd32 p (tagPos + 8) in
+       cond (eqb ro 0 && eqb sig kTagRxyz)
+         (iccScan p (tagPos + kTagTableEntrySize) n off sz go gs bo bsz co cs)
+         (cond (eqb go 0 && eqb sig kTagGxyz)
+           (iccScan p (tagPos + kTagTableEntrySize) n ro rs off sz bo bsz co cs)
+           (cond (eqb bo 0 && eqb sig kTagBxyz)
+             (iccScan p (tagPos + kTagTableEntrySize) n ro rs go gs off sz co cs)
+             (cond (eqb co 0 && eqb sig kTagCicp)
+               (iccScan p (tagPos + kTagTableEntrySize) n ro rs go gs bo bsz off sz)
+               (iccScan p (tagPos + kTagTableEntrySize) n ro rs go gs bo bsz co cs)))))
+
+-- Profile-level reader (icc.cpp:652-749): tag_count bounds then tag scan.
+abbrev pub iccGamutProfile : List ℕ → ℕ
+iccGamutProfile p =
+    cond (ltb (length p) kIccHeaderSize) kCgUnspecified
+    (cond (ltb ((length p - kIccHeaderSize) / kTagTableEntrySize)
+               (rd32 p kIccTagCountOffset))
+      kCgUnspecified
+      (iccScan p kIccHeaderSize (rd32 p kIccTagCountOffset)
+        0 0 0 0 0 0 0 0))
+
+-- Full APP2 ICC payload reader (icc.cpp:640-749): 14-byte chunk header
+-- ("ICC_PROFILE\0" + [chunk_count, chunk_id]) then the profile.
+abbrev pub iccGamut : List ℕ → ℕ
+iccGamut bs =
+    cond (ltb (length bs) (kIccHeaderSize + kIccIdentifierSize)) kCgUnspecified
+    (cond (not (iccSigOk bs)) kCgUnspecified
+      (iccGamutProfile (drop kIccIdentifierSize bs)))

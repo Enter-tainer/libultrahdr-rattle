@@ -1,0 +1,304 @@
+-- Apple EXIF headroom fallback: the TIFF/IFD walk of
+-- lib/src/jpegrutils.cpp:527-657 `getExifAppleHeadroom`
+-- (notes/formats-metadata.md §4.5).
+--
+-- The byte-list functions mirror the C++ guards in order.  Offsets are
+-- natural numbers; a failed bounds check returns `none` at exactly the points
+-- where the C++ returns false.  The final headroom formula is stated over
+-- binary64 IEEE values (RattleIeee), matching the C++ double arithmetic:
+-- maker33/maker48 are `(double)int32 / double(uint32)`, the three affine
+-- branches use binary64 mul/add, and `pow(2.0, stops)` is `elementary.powf`
+-- with Rattle's powf model.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop
+from std.Option use Option, none, some
+from RattleIntegers.Integer use ℤ, pos, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIeee.Float use Float, binary32, binary64, fin, neg
+from RattleIeee.Bits use of_bits
+from RattleIeee.Convert use of_int
+from RattleIeee.Arithmetic use add as ieee-add, mul as ieee-mul, div as ieee-div, sub as ieee-sub
+from Rattle.core.specs.Traits.Cmp use float_cmp, is_lt, is_le
+from Rattle.core.specs.Numbers.Elementary use powf as elemPowf, Near64, Outcome
+from Rattle.core.specs.Numbers.Elementary.Models.Power use powf as powModel
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.uhdr.types use AppleMakers, ExifNext
+from Rattle.uhdr.specs.Meta use rd8, rd16, rd32, rdS32
+from Rattle.uhdr.specs.MpfParse use rd16End, rd32End, rd16Le, rd32Le
+from Rattle.uhdr.specs.XmpParse use bytesAtIs
+
+-- ---- Constants and byte searches.
+
+-- APP1 EXIF prefix `"Exif\0\0"`.
+abbrev pub kExifPrefix : List ℕ
+kExifPrefix = [ 69, 120, 105, 102, 0, 0 ]
+
+-- TIFF little-endian marker `II*\0`.
+abbrev pub kTiffLe : List ℕ
+kTiffLe = [ 0x49, 0x49, 0x2A, 0x00 ]
+
+-- TIFF big-endian marker `MM\0*`.
+abbrev pub kTiffBe : List ℕ
+kTiffBe = [ 0x4D, 0x4D, 0x00, 0x2A ]
+
+-- Apple maker-notes header, 14 bytes.
+abbrev pub kAppleHdr : List ℕ
+kAppleHdr = [ 65, 112, 112, 108, 101, 32, 105, 79, 83, 0, 0, 1, 77, 77 ]
+
+abbrev pub kAppleHdrSize : ℕ
+kAppleHdrSize = 14
+
+abbrev pub kU32Max : ℕ
+kU32Max = 4294967295
+
+-- Endian-aware signed 32-bit reads (two's complement).
+abbrev pub rdS32Le : (bs : List ℕ) → (p : ℕ) → ℤ
+rdS32Le bs p = signed 32 (rd32Le bs p)
+
+abbrev pub rdS32End : (be : Bool) → (bs : List ℕ) → (p : ℕ) → ℤ
+rdS32End be bs p = cond be (rdS32 bs p) (rdS32Le bs p)
+
+-- `size >= 6 && exif[0..6) == "Exif\0\0"`.
+abbrev pub exifPrefixOk : (bs : List ℕ) → Bool
+exifPrefixOk bs =
+    cond (leb 6 (length bs)) (bytesAtIs bs 0 6 kExifPrefix) false
+
+-- `i + 4 <= size` and `II*\0` or `MM\0*` at `i`.
+abbrev pub tiffMarkerAt : (bs : List ℕ) → (i : ℕ) → Bool
+tiffMarkerAt bs i =
+    cond (leb (i + 4) (length bs))
+      (bytesAtIs bs i 4 kTiffLe || bytesAtIs bs i 4 kTiffBe)
+      false
+
+-- First position of a TIFF marker, scanning forward with `fuel` steps
+-- (jpegrutils.cpp:535-544).
+abbrev pub findTiffFrom : (fuel : ℕ) → (bs : List ℕ) → (i : ℕ) → Option ℕ
+findTiffFrom zero bs i = none
+findTiffFrom (suc fuel) bs i =
+    cond (not (leb (i + 4) (length bs))) none
+      (cond (tiffMarkerAt bs i) (some i) (findTiffFrom fuel bs (i + 1)))
+
+-- Position of the TIFF header: 6 after `"Exif\0\0"`, else the first marker.
+abbrev pub locateTiff : (bs : List ℕ) → Option ℕ
+locateTiff bs =
+    cond (not (exifPrefixOk bs))
+      (findTiffFrom (length bs) bs 0)
+      (some 6)
+
+-- ---- IFD walk.
+
+abbrev pub exifFinish :
+    (has33 : Bool) → (n33 : ℤ) → (d33 : ℕ)
+  → (has48 : Bool) → (n48 : ℤ) → (d48 : ℕ)
+  → Option AppleMakers
+exifFinish has33 n33 d33 has48 n48 d48 =
+    cond (has33 || has48)
+      (some (record {
+        n33 = n33;
+        d33 = d33;
+        n48 = n48;
+        d48 = d48;
+        has33 = has33;
+        has48 = has48
+      }))
+      none
+
+-- The Apple maker-notes tag test (jpegrutils.cpp:594-606): tag 0x927c, the
+-- 32-bit room check and the 14-byte Apple header at `h + tagData`.
+abbrev pub appleHdrOk : (bs : List ℕ) → (h : ℕ) → (tagData : ℕ) → Bool
+appleHdrOk bs h tagData =
+    leb tagData (kU32Max - kAppleHdrSize) && leb h (length bs)
+  && leb tagData (length bs - h)
+  && leb (tagData + kAppleHdrSize) (length bs - h)
+  && bytesAtIs bs (h + tagData) kAppleHdrSize kAppleHdr
+
+-- `inAppleMakerNotes && (tag 33 || tag 48) && dataFormat == 10` (SRATIONAL).
+abbrev pub appleTagCond : (inMk : Bool) → (tag : ℕ) → (fmt : ℕ) → Bool
+appleTagCond inMk tag fmt =
+    inMk && (eqb tag 33 || eqb tag 48) && eqb fmt 10
+
+-- Bounds for reading the 8-byte rational at `(ifdOffset - 14) + tagData`
+-- (jpegrutils.cpp:607-618); every read is strictly inside the buffer.
+abbrev pub appleTagBounds : (bs : List ℕ) → (ifd : ℕ) → (tagData : ℕ) → Bool
+appleTagBounds bs ifd tagData =
+    leb kAppleHdrSize ifd && leb (ifd - kAppleHdrSize) (length bs)
+  && leb tagData (length bs - (ifd - kAppleHdrSize))
+  && leb (ifd - kAppleHdrSize + tagData) (length bs)
+  && leb 8 (length bs - (ifd - kAppleHdrSize + tagData))
+
+-- Scan `n` remaining fields of one IFD, starting at byte `at`.  Returns the
+-- next IFD offset and the updated state in an `ExifNext` record; `none` is
+-- the C++ early `return false`.
+abbrev pub walkFields :
+    (bs : List ℕ) → (h : ℕ) → (be : Bool) → (inMk : Bool)
+  → (has33 : Bool) → (n33 : ℤ) → (d33 : ℕ)
+  → (has48 : Bool) → (n48 : ℤ) → (d48 : ℕ)
+  → (ifd : ℕ) → (at : ℕ) → (n : ℕ)
+  → Option ExifNext
+walkFields bs h be inMk has33 n33 d33 has48 n48 d48 ifd at zero =
+    cond (leb at (length bs) && leb 4 (length bs - at))
+      (some (record {
+        next_off = rd32End be bs at;
+        be = be;
+        in_mk = inMk;
+        has33 = has33;
+        n33 = n33;
+        d33 = d33;
+        has48 = has48;
+        n48 = n48;
+        d48 = d48
+      }))
+      none
+walkFields bs h be inMk has33 n33 d33 has48 n48 d48 ifd at (suc rest) =
+    cond (leb at (length bs) && leb 12 (length bs - at))
+      (let tag = rd16End be bs at in
+       let fmt = rd16End be bs (at + 2) in
+       let tagData = rd32End be bs (at + 8) in
+       cond (eqb tag 0x8769)
+         (some (record {
+           next_off = tagData;
+           be = be;
+           in_mk = inMk;
+           has33 = has33;
+           n33 = n33;
+           d33 = d33;
+           has48 = has48;
+           n48 = n48;
+           d48 = d48
+         }))
+         (cond (eqb tag 0x927c)
+           (cond (appleHdrOk bs h tagData)
+             (some (record {
+               next_off = tagData + kAppleHdrSize;
+               be = true;
+               in_mk = true;
+               has33 = has33;
+               n33 = n33;
+               d33 = d33;
+               has48 = has48;
+               n48 = n48;
+               d48 = d48
+             }))
+             (walkFields bs h be inMk has33 n33 d33 has48 n48 d48 ifd (at + 12) rest))
+           (cond (appleTagCond inMk tag fmt)
+             (cond (appleTagBounds bs ifd tagData)
+               (let tmp = ifd - kAppleHdrSize + tagData in
+                let num = rdS32End be bs tmp in
+                let den = rd32End be bs (tmp + 4) in
+                cond (not (eqb den 0))
+                  (cond (eqb tag 33)
+                    (walkFields bs h be inMk true num den has48 n48 d48 ifd (at + 12) rest)
+                    (walkFields bs h be inMk has33 n33 d33 true num den ifd (at + 12) rest))
+                  (walkFields bs h be inMk has33 n33 d33 has48 n48 d48 ifd (at + 12) rest))
+               none)
+             (walkFields bs h be inMk has33 n33 d33 has48 n48 d48 ifd (at + 12) rest))))
+      none
+
+-- Walk at most `rem` IFDs (the C++ allows 3), starting at relative offset
+-- `off` from TIFF header start `h`.  `off == 0` stops (while condition).
+abbrev pub walkIfds :
+    (bs : List ℕ) → (h : ℕ) → (be : Bool) → (inMk : Bool)
+  → (has33 : Bool) → (n33 : ℤ) → (d33 : ℕ)
+  → (has48 : Bool) → (n48 : ℤ) → (d48 : ℕ)
+  → (off : ℕ) → (rem : ℕ)
+  → Option AppleMakers
+walkIfds bs h be inMk has33 n33 d33 has48 n48 d48 off zero =
+    exifFinish has33 n33 d33 has48 n48 d48
+walkIfds bs h be inMk has33 n33 d33 has48 n48 d48 off (suc rem) =
+    cond (eqb off 0)
+      (exifFinish has33 n33 d33 has48 n48 d48)
+      (cond (leb h (length bs) && leb off (length bs - h))
+        (let ifd = h + off in
+         cond (leb (ifd + 2) (length bs))
+           (elim (walkFields bs h be inMk has33 n33 d33 has48 n48 d48
+                    ifd (ifd + 2) (rd16End be bs ifd)) [
+             | none ↦ none
+             | some s ↦ walkIfds bs h s.be s.in_mk s.has33 s.n33 s.d33 s.has48 s.n48 s.d48 s.next_off rem
+           ])
+           none)
+        none)
+
+-- `getExifAppleHeadroom` parser part: the rational makers read from `bs`.
+abbrev pub exifAppleMakers : (bs : List ℕ) → Option AppleMakers
+exifAppleMakers bs =
+    elim (locateTiff bs) [
+      | none ↦ none
+      | some h ↦
+          cond (leb h (length bs) && leb 8 (length bs - h))
+            (let be0 = eqb (rd8 bs h) 0x4D in
+             let off0 = rd32End be0 bs (h + 4) in
+             walkIfds bs h be0 false false (pos 0) 1 false (pos 0) 1 off0 3)
+            none
+    ]
+
+-- ---- Headroom formula (jpegrutils.cpp:640-656) over binary64 values.
+
+abbrev pub kOne64 : Float
+kOne64 = of_bits binary64 4607182418800017408
+
+abbrev pub kTwo64 : Float
+kTwo64 = of_bits binary64 4611686018427387904
+
+abbrev pub kPoint01_64 : Float
+kPoint01_64 = of_bits binary64 4576918229304087675
+
+abbrev pub kNeg20_64 : Float
+kNeg20_64 = neg (of_bits binary64 4626322717216342016)
+
+abbrev pub k1_8_64 : Float
+k1_8_64 = of_bits binary64 4610785298501913805
+
+abbrev pub kNeg0_101_64 : Float
+kNeg0_101_64 = neg (of_bits binary64 4591942237660995650)
+
+abbrev pub k1_601_64 : Float
+k1_601_64 = of_bits binary64 4609889082176067076
+
+abbrev pub kNeg70_64 : Float
+kNeg70_64 = neg (of_bits binary64 4634626229029306368)
+
+abbrev pub k3_0_64 : Float
+k3_0_64 = of_bits binary64 4613937818241073152
+
+abbrev pub kNeg0_303_64 : Float
+kNeg0_303_64 = neg (of_bits binary64 4599129982666278961)
+
+abbrev pub k2_303_64 : Float
+k2_303_64 = of_bits binary64 4612368313770934534
+
+-- `(double)maker33` and `(double)maker48` from the stored rationals.
+abbrev pub appleM33F : AppleMakers → Float
+appleM33F m = ieee-div binary64 (of_int binary64 m.n33) (of_int binary64 (pos m.d33))
+
+abbrev pub appleM48F : AppleMakers → Float
+appleM48F m = ieee-div binary64 (of_int binary64 m.n48) (of_int binary64 (pos m.d48))
+
+-- `<` / `<=` on binary64 floats, as `specs.cmp.float_cmp` (the f64 partial order).
+abbrev pub flt64 : Float → Float → Bool
+flt64 x y = is_lt (float_cmp x y)
+
+abbrev pub fle64 : Float → Float → Bool
+fle64 x y = is_le (float_cmp x y)
+
+-- `stops` computed with binary64 operations, mirroring the four branches.
+abbrev pub appleStopsOf : AppleMakers → Float
+appleStopsOf m =
+    cond (flt64 (appleM33F m) kOne64)
+      (cond (fle64 (appleM48F m) kPoint01_64)
+        (ieee-add binary64 (ieee-mul binary64 kNeg20_64 (appleM48F m)) k1_8_64)
+        (ieee-add binary64 (ieee-mul binary64 kNeg0_101_64 (appleM48F m)) k1_601_64))
+      (cond (fle64 (appleM48F m) kPoint01_64)
+        (ieee-add binary64 (ieee-mul binary64 kNeg70_64 (appleM48F m)) k3_0_64)
+        (ieee-add binary64 (ieee-mul binary64 kNeg0_303_64 (appleM48F m)) k2_303_64))
+
+-- `pow(2.0, stops)` outcome and model (core f64::powf's contract).
+abbrev pub applePowOutcomeOf : AppleMakers → Outcome
+applePowOutcomeOf m = elemPowf kTwo64 (appleStopsOf m)
+
+abbrev pub applePowModelOf : AppleMakers → Float
+applePowModelOf m = powModel kTwo64 (appleStopsOf m)

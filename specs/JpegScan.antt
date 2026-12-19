@@ -1,0 +1,74 @@
+-- Bounds-safe JPEG marker payload scanner: the maths of
+-- lib/src/jpegdecoderhelper.cpp:143-178 `findMarkerPayloadOffset`.
+--
+-- The scan is total over the image byte list `bs`: every byte read is a
+-- guarded read whose bound is checked before it is used, and out-of-range
+-- reads cannot satisfy the scanner.  `skipFill` skips a run of 0xFF fill
+-- bytes; `scanFrom` walks segments from `pos` with finite fuel (called with
+-- the list length, which is more than enough for one byte of progress per
+-- step); `payloadEqFrom` compares the candidate payload byte by byte.
+
+from Prim.Native.Nat use ℕ, zero, suc, bit_and, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop
+from std.Option use Option, none, some
+from Rattle.uhdr.specs.Meta use rd8, rd16
+
+-- Skip 0xFF fill bytes starting at `pos`; stops at `pos >= length bs` or the
+-- first non-0xFF byte (jpegdecoderhelper.cpp:152-154).
+abbrev pub skipFill : (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → ℕ
+skipFill zero bs pos = pos
+skipFill (suc fuel) bs pos =
+    cond (leb (length bs) pos) pos
+      (cond (eqb (rd8 bs pos) 0xFF) (skipFill fuel bs (pos + 1)) pos)
+
+-- Payload comparison from index `i` (the memcmp at jpegdecoderhelper.cpp:169).
+abbrev pub payloadEqFrom :
+    (fuel : ℕ) → (bs : List ℕ) → (off : ℕ) → (payload : List ℕ) → (i : ℕ) → Bool
+payloadEqFrom zero bs off payload i = true
+payloadEqFrom (suc fuel) bs off payload i =
+    cond (leb (length payload) i) true
+      (cond (eqb (rd8 bs (off + i)) (rd8 payload i))
+        (payloadEqFrom fuel bs off payload (i + 1))
+        false)
+
+-- Walk JPEG markers from `pos` with `fuel` steps (jpegdecoderhelper.cpp:150-177).
+--   `marker` is the target marker code, `payload` the target payload bytes.
+abbrev pub scanFrom :
+    (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → (marker : ℕ) → (payload : List ℕ) → Option ℕ
+scanFrom zero bs pos marker payload = none
+scanFrom (suc fuel) bs pos marker payload =
+    cond (not (ltb (pos + 1) (length bs))) none
+    (cond (not (eqb (rd8 bs pos) 0xFF)) none
+      (let p1 = skipFill (length bs) bs pos in
+       cond (leb (length bs) p1) none
+         (let m = rd8 bs p1 in
+          let p2 = p1 + 1 in
+          cond (eqb m 0xD9 || eqb m 0xDA) none
+            (cond (eqb m 0xD8 || eqb m 0x01 || (leb 0xD0 m && leb m 0xD7))
+              (scanFrom fuel bs p2 marker payload)
+              (cond (not (leb (p2 + 2) (length bs))) none
+                (let seg = rd16 bs p2 in
+                 cond (ltb seg 2) none
+                   (cond (not (leb seg (length bs - p2))) none
+                     (let plen = seg - 2 in
+                      let poff = p2 + 2 in
+                      cond (eqb m marker && eqb plen (length payload)
+                            && payloadEqFrom (length payload) bs poff payload 0)
+                        (some poff)
+                        (scanFrom fuel bs (p2 + seg) marker payload)))))))))
+
+-- `findMarkerPayloadOffset` (jpegdecoderhelper.cpp:143-178): locate `payload`
+-- as the body of the first `marker` segment after SOI.  Returns its byte
+-- offset, or none when the header is not SOI, a segment is malformed, an EOI
+-- or SOS marker is reached first, or the scan ends.
+abbrev pub findMarkerPayload :
+    (bs : List ℕ) → (marker : ℕ) → (payload : List ℕ) → Option ℕ
+findMarkerPayload bs marker payload =
+    cond (ltb (length bs) 2) none
+    (cond (not (eqb (rd8 bs 0) 0xFF)) none
+    (cond (not (eqb (rd8 bs 1) 0xD8)) none
+      (scanFrom (length bs) bs 2 marker payload)))
