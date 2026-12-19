@@ -1,0 +1,182 @@
+-- Float-level (deterministic IEEE binary32) view of libultrahdr gain-map sampling:
+-- the apply-path bilinear sampler (GainMapBilinearSampler, jpegr.cpp:72-154) and
+-- the Shepard inverse-distance-weighting sampler (gainmapmath.cpp:40-87,
+-- 913-968, 970-1019; notes/gainmap-math.md §4.2.1-4.2.2).
+--
+-- Each function is the sequence of RattleIeee.Arithmetic operations of the C++
+-- float expression, with every constant written as its exact binary32 bit pattern.
+-- The Shepard neighbor-table loop itself is stateful and is represented by the
+-- scalar per-cell weight helper shepardWeights4F plus the weighted combine.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, min
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use add, sub, mul, div, sqrt
+from RattleIeee.Compare use eq, le
+from RattleIeee.Convert use of_int
+from RattleIntegers.Integer use pos
+from Rattle.core.specs.Numbers.F64.Plain use is_finite, greatest, least
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from std.Bool use Bool, cond, not, ◌||◌
+from std.Path use ◌≡◌
+
+-- ---- Exact binary32 constants (bit patterns computed with IEEE binary32) ----
+
+-- 0.0f (0x00000000)
+abbrev pub kZeroF : Float
+kZeroF = of_bits binary32 0
+
+-- 0.5f (0x3f000000, bits 1056964608)
+abbrev pub kHalfF : Float
+kHalfF = of_bits binary32 1056964608
+
+-- 1.0f (0x3f800000, bits 1065353216)
+abbrev pub kOneF : Float
+kOneF = of_bits binary32 1065353216
+
+-- ---- 1. Bilinear sampler (jpegr.cpp:72-154) --------------------------------
+
+-- top = s00 * (1 - fx) + s10 * fx
+abbrev pub bilinearTopF : (s00 s10 fx : Float) → Float
+bilinearTopF s00 s10 fx =
+    add binary32 (mul binary32 s00 (sub binary32 kOneF fx)) (mul binary32 s10 fx)
+
+-- bottom = s01 * (1 - fx) + s11 * fx
+abbrev pub bilinearBottomF : (s01 s11 fx : Float) → Float
+bilinearBottomF s01 s11 fx =
+    add binary32 (mul binary32 s01 (sub binary32 kOneF fx)) (mul binary32 s11 fx)
+
+-- out = top * (1 - fy) + bottom * fy
+abbrev pub bilinearChannelF : (s00 s10 s01 s11 fx fy : Float) → Float
+bilinearChannelF s00 s10 s01 s11 fx fy =
+    add binary32
+      (mul binary32 (bilinearTopF s00 s10 fx) (sub binary32 kOneF fy))
+      (mul binary32 (bilinearBottomF s01 s11 fx) fy)
+
+-- map_x = fminf(fmaxf((x + 0.5) * scale - 0.5, 0), max_x) (jpegr.cpp:91-94).
+abbrev pub bilinearCoordF : (xf scale maxf : Float) → Float
+bilinearCoordF xf scale maxf =
+    let biased = add binary32 xf kHalfF in
+    let scaled = mul binary32 biased scale in
+    let shifted = sub binary32 scaled kHalfF in
+    let floored = greatest shifted kZeroF in
+    least floored maxf
+
+-- x0 = min((size_t)map_x, max_x) (jpegr.cpp:95-96): truncating cast, saturated
+-- at the type bounds; on the nonnegative clamped coordinate this is floor.
+abbrev pub bilinearIndexF : (coord : Float) → (maxIndex : ℕ) → ℕ
+bilinearIndexF coord maxIndex =
+    min (float_as_unsigned 64 coord) maxIndex
+
+-- x1 = min(x0 + 1, max_x) (jpegr.cpp:97).
+abbrev pub bilinearNextIndexF : (idx maxIndex : ℕ) → ℕ
+bilinearNextIndexF idx maxIndex = min (N.◌+◌ idx 1) maxIndex
+
+-- fx = map_x - (float)x0 (jpegr.cpp:98).
+abbrev pub bilinearFracF : (coord : Float) → (idx : ℕ) → Float
+bilinearFracF coord idx = sub binary32 coord (of_int binary32 (pos idx))
+
+-- ---- 2. Shepard inverse-distance weighting (gainmapmath.cpp:40-87, 913-968) -
+
+-- pythDistance(dx, dy) = sqrt(dx*dx + dy*dy) (gainmapmath.cpp:913-915).
+abbrev pub pythDistanceF : (dx dy : Float) → Float
+pythDistanceF dx dy =
+    sqrt binary32 (add binary32 (mul binary32 dx dx) (mul binary32 dy dy))
+
+-- euclideanDistance(x1, x2, y1, y2) = sqrt((y2-y1)^2 + (x2-x1)^2)
+-- (gainmapmath.cpp:40-42; y term first as written in the source).
+abbrev pub euclideanDistanceF : (x1 x2 y1 y2 : Float) → Float
+euclideanDistanceF x1 x2 y1 y2 =
+    let dy = sub binary32 y2 y1 in
+    let dx = sub binary32 x2 x1 in
+    sqrt binary32 (add binary32 (mul binary32 dy dy) (mul binary32 dx dx))
+
+-- Position of a cell in the weight table: pos_x = x/scale (gainmapmath.cpp:49-50),
+-- with float casts of the unsigned operands.
+abbrev pub shepardPosF : (x scale : ℕ) → Float
+shepardPosF x scale =
+    div binary32 (of_int binary32 (pos x)) (of_int binary32 (pos scale))
+
+-- The four corner distances used by fillShepardsIDW / sampleMap.
+-- d1 = |pos - (curr_x, curr_y)|, d2 = |pos - (curr_x, next_y)|,
+-- d3 = |pos - (next_x, curr_y)|, d4 = |pos - (next_x, next_y)|.
+abbrev pub shepardD1F : (posx posy currx curry : Float) → Float
+shepardD1F posx posy currx curry = euclideanDistanceF posx currx posy curry
+
+abbrev pub shepardD2F : (posx posy currx nexty : Float) → Float
+shepardD2F posx posy currx nexty = euclideanDistanceF posx currx posy nexty
+
+abbrev pub shepardD3F : (posx posy nextx curry : Float) → Float
+shepardD3F posx posy nextx curry = euclideanDistanceF posx nextx posy curry
+
+abbrev pub shepardD4F : (posx posy nextx nexty : Float) → Float
+shepardD4F posx posy nextx nexty = euclideanDistanceF posx nextx posy nexty
+
+-- e_weight = 1.0f / e_distance (gainmapmath.cpp:64-76, 959-962).
+abbrev pub shepardWF : Float → Float
+shepardWF d = div binary32 kOneF d
+
+-- total_weight = ((w1 + w2) + w3) + w4 (left-to-right float additions).
+abbrev pub shepardTotalF : (d1 d2 d3 d4 : Float) → Float
+shepardTotalF d1 d2 d3 d4 =
+    add binary32
+      (add binary32 (add binary32 (shepardWF d1) (shepardWF d2)) (shepardWF d3))
+      (shepardWF d4)
+
+-- Normalised weights of one table cell (fillShepardsIDW, gainmapmath.cpp:44-87):
+-- d1 == 0 gives (1,0,0,0); otherwise w_i = (1/d_i) / total.
+abbrev pub shepardWeights4F :
+    (posx posy currx curry nextx nexty : Float) → Float × Float × Float × Float
+shepardWeights4F posx posy currx curry nextx nexty =
+    let d1 = shepardD1F posx posy currx curry in
+    cond (eq d1 kZeroF) (kOneF, kZeroF, kZeroF, kZeroF)
+      (let d2 = shepardD2F posx posy currx nexty in
+       let d3 = shepardD3F posx posy nextx curry in
+       let d4 = shepardD4F posx posy nextx nexty in
+       let total = shepardTotalF d1 d2 d3 d4 in
+       (div binary32 (shepardWF d1) total,
+        div binary32 (shepardWF d2) total,
+        div binary32 (shepardWF d3) total,
+        div binary32 (shepardWF d4) total))
+
+-- Table-path weighted sum (gainmapmath.cpp:1018, 1161):
+--   e1 * w[0] + e2 * w[1] + e3 * w[2] + e4 * w[3], left-to-right additions.
+abbrev pub shepardCombine4F : (e1 e2 e3 e4 w0 w1 w2 w3 : Float) → Float
+shepardCombine4F e1 e2 e3 e4 w0 w1 w2 w3 =
+    add binary32
+      (add binary32
+        (add binary32 (mul binary32 e1 w0) (mul binary32 e2 w1))
+        (mul binary32 e3 w2))
+      (mul binary32 e4 w3)
+
+-- Float-scale IDW result (gainmapmath.cpp:966-967): e_i * (w_i / total), summed
+-- left-to-right.
+abbrev pub shepardWeightedF : (e1 e2 e3 e4 d1 d2 d3 d4 : Float) → Float
+shepardWeightedF e1 e2 e3 e4 d1 d2 d3 d4 =
+    let total = shepardTotalF d1 d2 d3 d4 in
+    add binary32
+      (add binary32
+        (add binary32
+          (mul binary32 e1 (div binary32 (shepardWF d1) total))
+          (mul binary32 e2 (div binary32 (shepardWF d2) total)))
+        (mul binary32 e3 (div binary32 (shepardWF d3) total)))
+      (mul binary32 e4 (div binary32 (shepardWF d4) total))
+
+-- sampleMap(map, float scale, x, y) IDW combination (gainmapmath.cpp:939-967):
+-- any zero corner distance returns that corner value; a non-finite or non-positive
+-- total weight returns e1; otherwise the normalised weighted sum.
+abbrev pub shepardSample4F :
+    (e1 e2 e3 e4 posx posy currx curry nextx nexty : Float) → Float
+shepardSample4F e1 e2 e3 e4 posx posy currx curry nextx nexty =
+    let d1 = shepardD1F posx posy currx curry in
+    cond (eq d1 kZeroF) e1
+      (let d2 = shepardD2F posx posy currx nexty in
+       cond (eq d2 kZeroF) e2
+        (let d3 = shepardD3F posx posy nextx curry in
+         cond (eq d3 kZeroF) e3
+          (let d4 = shepardD4F posx posy nextx nexty in
+           cond (eq d4 kZeroF) e4
+            (let total = shepardTotalF d1 d2 d3 d4 in
+             cond (not (is_finite total) || le total kZeroF) e1
+              (shepardWeightedF e1 e2 e3 e4 d1 d2 d3 d4)))))
