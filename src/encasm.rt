@@ -1,0 +1,223 @@
+//! Full JPEGR container assembly from compressed primary/gain-map JPEG blobs
+//! and gain-map metadata (`JpegR::encodeJPEGR` -> `JpegR::appendGainMap`,
+//! lib/src/jpegr.cpp:1224-1535; notes/formats-metadata.md §3.1,
+//! notes/api-pipeline.md §5.6-5.7).
+//!
+//! Inputs are complete JPEG streams already encoded (`SOI..EOI`).  The
+//! primary blob is scanned for its EXIF APP1 and ICC APP2 payloads (reused by
+//! `append_gain_map`, whose reorder loop would otherwise drop them); the
+//! gain-map JPEG gets its metadata segments recomputed from the supplied
+//! metadata views:
+//!   * XMP secondary packet: `xmp_secondary_packet(meta)` (hdrgm attributes
+//!     from the float descriptor).  C++ uses stringstream `%g`-6 rendering;
+//!     the proved FloatDigits renderer is used here (see specs/XmpWrite.antt
+//!     caveat; `xmp_secondary_packet_g6` is the byte-faithful variant with
+//!     an open refinement proof).
+//!   * ISO secondary body: layout-A fraction stream `encode_layout_a(frac)`;
+//!     the C++ `gainmapMetadataFloatToFraction` step that turns the float
+//!     descriptor into `frac` is caller-side/upstream (not yet in this crate).
+//!   * primary XMP packet's `Item:Length` embeds the exact secondary image
+//!     size: gain-map byte length plus the full APP1/APP2 wrapper bytes
+//!     (2 marker + 2 length + namespace + packet).
+//!   * MPF APP2 is emitted by `append_gain_map`/`appendGainMapCore` with
+//!     primary size = bytes-so-far + MPF segment + SOS..EOI tail and secondary
+//!     offset = primary size - pos - 8, matching C++ `jpegr.cpp:1473-1492`.
+//!
+//! Guards mirroring C++: with XMP enabled, `use_base_cg == false` or
+//! non-identical channels returns `None` (C++ returns UNSUPPORTED_FEATURE,
+//! `jpegr.cpp:1224-1241`).  A gain-map JPEG shorter than its SOI or a primary
+//! without an SOS marker returns `None` via `append_gain_map` (C++ errors at
+//! `jpegr.cpp:1462-1471`).  ICC generation when the primary has no ICC is
+//! the caller's encode-path responsibility (external base colour gamut input);
+//! this assembler reuses an existing base ICC segment, like the
+//! `pIcc == nullptr && decoder.getICCSize() > 0` fallback.
+
+use crate::GainMapMetaReal;
+use crate::MetaFrac;
+use crate::jpegr::append_gain_map;
+use crate::meta::encode_layout_a;
+use crate::scan::find_marker_prefix;
+use crate::xmpwrite::{xmp_primary_packet, xmp_secondary_packet};
+
+ghost {
+    from Rattle.uhdr.specs.EncAsm use
+        same3, channelsIdentical, payloadOf, exifOf, iccOf,
+        encAsmBoth, AssembleBothOut, encAsmIso, AssembleIsoOut
+};
+ghost {
+    from Rattle.uhdr.specs.Markerext use findMarkerPrefix
+};
+ghost {
+    from Rattle.uhdr.specs.Container use
+        kMarkerApp1, kMarkerApp2, kIccSignature,
+        xmpApp1, isoGainmapApp2, secondaryImageSize,
+        kXmpNameSpaceLen, kIsoNameSpaceLen
+};
+ghost { from Rattle.uhdr.specs.ExifApple use kExifPrefix };
+ghost { from Rattle.uhdr.specs.Meta use MetaValid, encodeBytes };
+ghost { from Rattle.uhdr.specs.JpegR use appendGainMap };
+ghost {
+    from Rattle.uhdr.specs.XmpWrite use
+        xmpPrimaryPacket, xmpSecondaryPacketOf, XmpSecondaryPacketOut
+};
+ghost { from RattleIeee.Compare use eq as ieeeEq };
+ghost { from RattleIeee.Float use Float };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2 };
+
+// ---- Field comparison helpers (C++ f32 `==`) ----
+
+/// IEEE binary32 equality matching C++ `==` on float: exact numeric value,
+/// +0 equals -0, NaN never equals anything.
+#[total]
+fn eq_f32(a: f32, b: f32) -> bool
+    ensures { result ≡ ieeeEq a b }
+{
+    a == b
+}
+
+/// Three float values equal to the first (used for `same3`).
+#[total]
+fn same3_f32(a: f32, b: f32, c: f32) -> bool
+    ensures { result ≡ same3 a b c }
+{
+    eq_f32(a, b) && eq_f32(a, c)
+}
+
+/// `uhdr_gainmap_metadata_ext_t::are_all_channels_identical`: the five
+/// three-element float arrays compare channel-wise.
+#[total]
+fn channels_identical(meta: &GainMapMetaReal) -> bool
+    ensures { result ≡ channelsIdentical meta.now }
+{
+    same3_f32(meta.max_content_boost.0, meta.max_content_boost.1, meta.max_content_boost.2)
+        && same3_f32(meta.min_content_boost.0, meta.min_content_boost.1, meta.min_content_boost.2)
+        && same3_f32(meta.gamma.0, meta.gamma.1, meta.gamma.2)
+        && same3_f32(meta.offset_sdr.0, meta.offset_sdr.1, meta.offset_sdr.2)
+        && same3_f32(meta.offset_hdr.0, meta.offset_hdr.1, meta.offset_hdr.2)
+}
+
+// ---- Base JPEG metadata payload extraction ----
+
+/// First APP-marker segment payload of `marker` that starts with `prefix`
+/// and is strictly longer than it; bytes of its payload range, or empty.
+#[total]
+fn extract_marker_payload(primary: &[u8], marker: u8, prefix: &[u8]) -> Vec<u8>
+    ensures { result ≡ payloadOf primary.now (findMarkerPrefix primary.now marker prefix.now) }
+{
+    match find_marker_prefix(primary, marker, prefix) {
+        Some((off, len)) => {
+            if off <= primary.len() && len <= primary.len() - off {
+                let end = off + len;
+                let mut out = Vec::new();
+                out.extend_from_bytes(&primary[off..end]);
+                out
+            } else {
+                Vec::new()
+            }
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Base JPEG EXIF APP1 payload (`jpeg_extract_marker_payload` for APP1 with
+/// prefix "Exif\0\0").
+#[total]
+fn extract_exif(primary: &[u8]) -> Vec<u8>
+    ensures { result ≡ exifOf primary.now }
+{
+    extract_marker_payload(primary, 0xE1, b"Exif\0\0")
+}
+
+/// Base JPEG ICC APP2 payload (`jpeg_extract_marker_payload` for APP2 with
+/// prefix "ICC_PROFILE\0", including chunk header and profile).
+#[total]
+fn extract_icc(primary: &[u8]) -> Vec<u8>
+    ensures { result ≡ iccOf primary.now }
+{
+    extract_marker_payload(primary, 0xE2, b"ICC_PROFILE\0")
+}
+
+// ---- Exact metadata wrapper lengths (C++ size arithmetic) ----
+
+/// Bytes of an APP1 XMP segment carrying `xml`: 2 marker + 2 length field +
+/// 29-byte namespace + XML packet.
+#[total]
+fn xmp_wrapper_len(xml: &[u8]) -> usize
+    ensures { result ≡ length (xmpApp1 xml.now) }
+{
+    4 + 29 + xml.len()
+}
+
+/// Bytes of an APP2 ISO segment carrying `body`: 2 marker + 2 length field +
+/// 28-byte namespace + fraction stream.
+#[total]
+fn iso_wrapper_len(body: &[u8]) -> usize
+    ensures { result ≡ length (isoGainmapApp2 body.now) }
+{
+    4 + 28 + body.len()
+}
+
+// ---- Full JPEGR assembly ----
+
+/// Assemble a complete JPEGR stream from compressed primary and gain-map JPEG
+/// blobs and metadata, with both XMP and ISO metadata segments (the
+/// `UHDR_WRITE_XMP` + `UHDR_WRITE_ISO` build, Android.bp).  `meta` supplies
+/// the float values rendered into the secondary XMP packet; `frac` supplies
+/// the layout-A ISO fraction stream (C++ obtains `frac` via
+/// `gainmapMetadataFloatToFraction`, upstream of assembly).
+///
+/// Returns `None` when the XMP metadata preconditions fail (`use_base_cg`
+/// false or channels non-identical), when the gain-map blob is shorter than
+/// its 2-byte SOI, or when the primary blob has no SOS marker to insert MPF
+/// before.  The `gm_size` bound (< 2^40 bytes, a 1 TiB practical JPEG limit)
+/// keeps the `usize` secondary-length sum inside the 64-bit address space so
+/// the XMP `Item:Length` and MPF size arithmetic equal the C++ `size_t` sum.
+#[total]
+pub fn assemble_jpegr(
+    primary: &[u8], gainmap: &[u8],
+    meta: &GainMapMetaReal, frac: &MetaFrac,
+) -> Option<Vec<u8>>
+    requires valid { MetaValid frac.now }
+    requires back { frac.now.backward ≡ false }
+    requires gm_size { length gainmap.now < 2 ^ 40 }
+    ensures { AssembleBothOut primary.now gainmap.now meta.now frac.now result }
+{
+    if !meta.use_base_cg || !channels_identical(meta) {
+        return None;
+    }
+    let xmp_sec = xmp_secondary_packet(meta);
+    let iso_body = encode_layout_a(frac);
+    let sec_len = gainmap.len()
+        + xmp_wrapper_len(&xmp_sec)
+        + iso_wrapper_len(&iso_body);
+    let xmp_prim = xmp_primary_packet(sec_len);
+    let exif = extract_exif(primary);
+    let icc = extract_icc(primary);
+    append_gain_map(
+        primary, gainmap, &exif, &icc, &xmp_prim, &xmp_sec, &iso_body, true, true,
+    )
+}
+
+/// ISO-only JPEGR assembly (`UHDR_WRITE_XMP` off, `UHDR_WRITE_ISO` on, the
+/// CMake default): primary gets the ISO version placeholder, EXIF/ICC, MPF,
+/// and SOS..EOI; secondary gets the ISO namespace + layout-A fraction stream.
+/// No XMP packets are written, so no `Item:Length` / secondary XMP length is
+/// needed; the MPF secondary image size (`append_gain_map`) is still the exact
+/// ISO-wrapped length.
+#[total]
+pub fn assemble_jpegr_iso(
+    primary: &[u8], gainmap: &[u8], frac: &MetaFrac,
+) -> Option<Vec<u8>>
+    requires valid { MetaValid frac.now }
+    requires back { frac.now.backward ≡ false }
+    ensures { AssembleIsoOut primary.now gainmap.now frac.now result }
+{
+    let iso_body = encode_layout_a(frac);
+    let xmp_prim: [u8; 0] = [];
+    let xmp_sec: [u8; 0] = [];
+    let exif = extract_exif(primary);
+    let icc = extract_icc(primary);
+    append_gain_map(
+        primary, gainmap, &exif, &icc, &xmp_prim, &xmp_sec, &iso_body, false, true,
+    )
+}

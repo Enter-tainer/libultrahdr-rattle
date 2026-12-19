@@ -1,0 +1,129 @@
+-- Full JPEGR container assembly from already-compressed primary and gain-map
+-- JPEG blobs plus gain-map metadata, mirroring the C++ encoder path
+-- `JpegR::encodeJPEGR` -> `JpegR::appendGainMap` (lib/src/jpegr.cpp:
+-- 1224-1284, 1288-1332, 1334-1535; notes/formats-metadata.md §3.1,
+-- notes/api-pipeline.md §5.6-5.7).
+--
+-- C++ computes both metadata payloads first (secondary XMP packet from the
+-- float descriptor and the ISO 21496-1 fraction stream from the fractional
+-- descriptor), then the secondary/gain-map image size that goes into the
+-- primary XMP `Item:Length`, then extracts the base JPEG's EXIF and ICC
+-- segments, and finally runs the byte layout of `appendGainMap`.
+--
+-- The Rattle encoder keeps the same two metadata views explicit: the float
+-- descriptor `meta` supplies the XMP attribute values (`xmp_secondary_packet`),
+-- while the fraction descriptor `frac` supplies the layout-A ISO fraction
+-- stream (`encode_layout_a`).  The C++ `gainmapMetadataFloatToFraction`
+-- conversion is upstream of this assembly step (not yet implemented in this
+-- crate), so the caller passes both views.
+--
+-- With XMP enabled C++ rejects `use_base_cg == false` and non-identical
+-- channels (`jpegr.cpp:1224-1241`); `assemble_jpegr` returns `none` in those
+-- cases, mirroring the C++ error return.  `assemble_jpegr_iso` mirrors a
+-- build with XMP off and ISO on (CMake default `UHDR_WRITE_XMP` false,
+-- `UHDR_WRITE_ISO` true, notes/formats-metadata.md §3.1).
+--
+-- XMP packet rendering: `xmpSecondaryPacketOf` uses the proved shortest
+-- binary32 decimal (`f32Render`) and `xmpPrimaryPacket` the decimal length;
+-- C++ streams `%g`-6.  For values whose shortest digits fit six digits and
+-- flat range the bytes coincide; `src/xmpwrite.rt`'s `xmp_secondary_packet_g6`
+-- remains the byte-faithful variant with an open refinement proof
+-- (specs/XmpWrite.antt caveat).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use leb, ltb, eqb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop
+from std.Option use Option, none, some
+from RattleIeee.Float use Float
+from RattleIeee.Compare use eq as ieeeEq
+from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2
+from Rattle.uhdr.types use GainMapMetaReal, MetaFrac
+from Rattle.uhdr.specs.Meta use encodeBytes
+from Rattle.uhdr.specs.Container use
+    kMarkerApp1, kMarkerApp2, kIccSignature,
+    xmpApp1, isoGainmapApp2, secondaryImageSize
+from Rattle.uhdr.specs.Markerext use findMarkerPrefix
+from Rattle.uhdr.specs.ExifApple use kExifPrefix
+from Rattle.uhdr.specs.XmpWrite use xmpPrimaryPacket, xmpSecondaryPacketOf
+from Rattle.uhdr.specs.JpegR use appendGainMap
+
+-- One float field equal across the three channels, as C++ `==` on f32
+-- (exact numeric equality; NaN never equal, +0 == -0).
+abbrev pub same3 : Float → Float → Float → Bool
+same3 a b c = ieeeEq a b && ieeeEq a c
+
+-- `uhdr_gainmap_metadata_ext_t::are_all_channels_identical`: the five
+-- three-element float arrays compare channel-wise (uhdrcommon.h:246-256).
+abbrev pub channelsIdentical : GainMapMetaReal → Bool
+channelsIdentical m =
+    same3 m.max_content_boost.0 m.max_content_boost.1 m.max_content_boost.2
+  && same3 m.min_content_boost.0 m.min_content_boost.1 m.min_content_boost.2
+  && same3 m.gamma.0 m.gamma.1 m.gamma.2
+  && same3 m.offset_sdr.0 m.offset_sdr.1 m.offset_sdr.2
+  && same3 m.offset_hdr.0 m.offset_hdr.1 m.offset_hdr.2
+
+-- Byte slice of a positive payload range `(offset, length)` inside `bs`; `[]`
+-- when the range does not fit.
+abbrev pub payloadOf : (bs : List ℕ) → (r : Option (ℕ × ℕ)) → List ℕ
+payloadOf bs none = []
+payloadOf bs (some (o, n)) =
+    cond (leb (o + n) (length bs)) (drop o (take (o + n) bs)) []
+
+-- Base JPEG EXIF APP1 payload found by the decoder helper prefix match
+-- (`jpeg_extract_marker_payload`: APP1, payload longer than "Exif\0\0",
+-- starting with it).
+abbrev pub exifOf : List ℕ → List ℕ
+exifOf bs = payloadOf bs (findMarkerPrefix bs kMarkerApp1 kExifPrefix)
+
+-- Base JPEG ICC APP2 payload (identifier "ICC_PROFILE\0" prefix, whole
+-- payload incl. chunk header + profile, jpeg_extract_marker_payload).
+abbrev pub iccOf : List ℕ → List ℕ
+iccOf bs = payloadOf bs (findMarkerPrefix bs kMarkerApp2 kIccSignature)
+
+-- Both XMP and ISO metadata written (Android.bp / `UHDR_WRITE_XMP` +
+-- `UHDR_WRITE_ISO`).  The four float witnesses are the binary32 log2 results
+-- rendered by the secondary XMP writer; `meta`'s channels are identical so
+-- only channel 0 is rendered.
+abbrev pub encAsmBoth :
+    (primary : List ℕ) → (gainmap : List ℕ) → (meta : GainMapMetaReal) →
+    (frac : MetaFrac) → (minA maxA capMinA capMaxA : Float) → Option (List ℕ)
+encAsmBoth primary gainmap meta frac minA maxA capMinA capMaxA =
+    let xmpSec = xmpSecondaryPacketOf meta minA maxA capMinA capMaxA in
+    let isoBody = encodeBytes frac in
+    let secLen = secondaryImageSize (length gainmap) xmpSec isoBody true true in
+    appendGainMap primary gainmap (exifOf primary) (iccOf primary)
+      (xmpPrimaryPacket secLen) xmpSec isoBody true true
+
+abbrev pub AssembleBothOut :
+    (primary : List ℕ) → (gainmap : List ℕ) → (meta : GainMapMetaReal) →
+    (frac : MetaFrac) → Option (List ℕ) → Type 0
+AssembleBothOut primary gainmap meta frac result =
+    cond (meta.use_base_cg && channelsIdentical meta)
+      ((minA maxA capMinA capMaxA : Float)
+       × Near32 (elemLog2 meta.min_content_boost.0) minA
+       × Near32 (elemLog2 meta.max_content_boost.0) maxA
+       × Near32 (elemLog2 meta.hdr_capacity_min) capMinA
+       × Near32 (elemLog2 meta.hdr_capacity_max) capMaxA
+       × (result ≡ encAsmBoth primary gainmap meta frac minA maxA capMinA capMaxA))
+      (result ≡ none)
+
+-- ISO-only build (`UHDR_WRITE_XMP` off, `UHDR_WRITE_ISO` on): primary gets no
+-- XMP APP1, secondary gets the ISO APP2 fraction stream only; primary still
+-- gets the ISO version placeholder, MPF, and the secondary XMP length is not
+-- used.
+abbrev pub encAsmIso :
+    (primary : List ℕ) → (gainmap : List ℕ) → (frac : MetaFrac) → Option (List ℕ)
+encAsmIso primary gainmap frac =
+    let isoBody = encodeBytes frac in
+    let secLen = secondaryImageSize (length gainmap) [] isoBody false true in
+    appendGainMap primary gainmap (exifOf primary) (iccOf primary)
+      [] [] isoBody false true
+
+abbrev pub AssembleIsoOut :
+    (primary : List ℕ) → (gainmap : List ℕ) → (frac : MetaFrac) →
+    Option (List ℕ) → Type 0
+AssembleIsoOut primary gainmap frac result =
+    result ≡ encAsmIso primary gainmap frac
