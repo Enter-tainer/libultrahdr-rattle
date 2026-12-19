@@ -1,0 +1,213 @@
+from RattleGenerated.Prelude use ThisTarget
+mod ApiValid ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, ◌≡◌
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from Rattle.uhdr.types use GainMapMetaReal
+from Rattle.uhdr.specs.ApiValid use
+    chanDescriptorOk, chanDescriptorStep, chanDescriptorCode,
+    metaDescriptorOk, metaDescriptorCode,
+    kValErrOk, kValErrInvalidParam
+from std.Bool use true, false
+from std.Path use refl
+
+-- ---- Concrete binary32 constants (bit patterns) ----------------------------
+
+abbrev pub kZeroF32 : Float
+kZeroF32 = of_bits binary32 0                 -- 0.0f (0x00000000)
+abbrev pub kHalfF32 : Float
+kHalfF32 = of_bits binary32 1056964608        -- 0.5f (0x3f000000)
+abbrev pub kOneF32 : Float
+kOneF32 = of_bits binary32 1065353216         -- 1.0f (0x3f800000)
+abbrev pub kTwoF32 : Float
+kTwoF32 = of_bits binary32 1073741824         -- 2.0f (0x40000000)
+abbrev pub kFourF32 : Float
+kFourF32 = of_bits binary32 1082130432        -- 4.0f (0x40800000)
+abbrev pub kEightF32 : Float
+kEightF32 = of_bits binary32 1090519040       -- 8.0f (0x41000000)
+abbrev pub kNegHalfF32 : Float
+kNegHalfF32 = of_bits binary32 3204448256     -- -0.5f (0xbf000000)
+abbrev pub kNegOneF32 : Float
+kNegOneF32 = of_bits binary32 3212836864      -- -1.0f (0xbf800000)
+abbrev pub kNaN32 : Float
+kNaN32 = of_bits binary32 2143289344          -- quiet NaN (0x7fc00000)
+abbrev pub kInf32 : Float
+kInf32 = of_bits binary32 2139095040          -- +inf (0x7f800000)
+
+-- ---- Concrete descriptor records -------------------------------------------
+
+-- All three channels identical; valid vector uses min 0.5, max 4.0, gamma 1.0,
+-- offsets 0.0, hdr capacity 1.0 .. 4.0 (valid boundaries: offset_sdr == 0,
+-- offset_hdr == 0, hdr_capacity_min == 1, cap_max > cap_min).
+abbrev pub mkMeta : (minB maxB gamma offSdr offHdr capMin capMax : Float) → GainMapMetaReal
+mkMeta minB maxB gamma offSdr offHdr capMin capMax = record {
+    max_content_boost = (maxB, maxB, maxB);
+    min_content_boost = (minB, minB, minB);
+    gamma = (gamma, gamma, gamma);
+    offset_sdr = (offSdr, offSdr, offSdr);
+    offset_hdr = (offHdr, offHdr, offHdr);
+    hdr_capacity_max = capMax;
+    hdr_capacity_min = capMin;
+    use_base_cg = true
+}
+
+abbrev pub vecValid : GainMapMetaReal
+vecValid = mkMeta kHalfF32 kFourF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32
+
+abbrev pub vecMinZero : GainMapMetaReal
+vecMinZero = mkMeta kZeroF32 kFourF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32
+
+abbrev pub vecMinNeg : GainMapMetaReal
+vecMinNeg = mkMeta kNegOneF32 kFourF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32
+
+abbrev pub vecGammaZero : GainMapMetaReal
+vecGammaZero = mkMeta kHalfF32 kFourF32 kZeroF32 kZeroF32 kZeroF32 kOneF32 kFourF32
+
+abbrev pub vecGammaNeg : GainMapMetaReal
+vecGammaNeg = mkMeta kHalfF32 kFourF32 kNegOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32
+
+abbrev pub vecOffSdrNeg : GainMapMetaReal
+vecOffSdrNeg = mkMeta kHalfF32 kFourF32 kOneF32 kNegHalfF32 kZeroF32 kOneF32 kFourF32
+
+abbrev pub vecOffHdrNeg : GainMapMetaReal
+vecOffHdrNeg = mkMeta kHalfF32 kFourF32 kOneF32 kZeroF32 kNegHalfF32 kOneF32 kFourF32
+
+-- max_content_boost < min_content_boost (4.0 < 8.0 no; use max 0.5 < min 2.0).
+abbrev pub vecMaxLtMin : GainMapMetaReal
+vecMaxLtMin = mkMeta kTwoF32 kHalfF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32
+
+-- Equal min/max is allowed by the validator (only max < min is rejected).
+abbrev pub vecBoostEqual : GainMapMetaReal
+vecBoostEqual = mkMeta kTwoF32 kTwoF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32
+
+-- hdr_capacity_max == hdr_capacity_min is rejected (requires strict >).
+abbrev pub vecCapEq : GainMapMetaReal
+vecCapEq = mkMeta kHalfF32 kFourF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kOneF32
+
+-- hdr_capacity_max < hdr_capacity_min.
+abbrev pub vecCapLt : GainMapMetaReal
+vecCapLt = mkMeta kHalfF32 kFourF32 kOneF32 kZeroF32 kZeroF32 kTwoF32 kOneF32
+
+-- hdr_capacity_min < 1.0.
+abbrev pub vecCapMinLow : GainMapMetaReal
+vecCapMinLow = mkMeta kHalfF32 kFourF32 kOneF32 kZeroF32 kZeroF32 kHalfF32 kFourF32
+
+-- NaN in min content boost.
+abbrev pub vecNanMin : GainMapMetaReal
+vecNanMin = mkMeta kNaN32 kFourF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32
+
+-- +inf in max content boost.
+abbrev pub vecInfMax : GainMapMetaReal
+vecInfMax = mkMeta kHalfF32 kInf32 kOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32
+
+-- NaN in gamma.
+abbrev pub vecNanGamma : GainMapMetaReal
+vecNanGamma = mkMeta kHalfF32 kFourF32 kNaN32 kZeroF32 kZeroF32 kOneF32 kFourF32
+
+-- +inf in hdr_capacity_max.
+abbrev pub vecInfCapMax : GainMapMetaReal
+vecInfCapMax = mkMeta kHalfF32 kFourF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kInf32
+
+-- Channel 1 fails while channels 0 and 2 are valid (min boost channel 1 == 0).
+abbrev pub vecChan1MinZero : GainMapMetaReal
+vecChan1MinZero = record {
+    max_content_boost = (kFourF32, kFourF32, kFourF32);
+    min_content_boost = (kHalfF32, kZeroF32, kHalfF32);
+    gamma = (kOneF32, kOneF32, kOneF32);
+    offset_sdr = (kZeroF32, kZeroF32, kZeroF32);
+    offset_hdr = (kZeroF32, kZeroF32, kZeroF32);
+    hdr_capacity_max = kFourF32;
+    hdr_capacity_min = kOneF32;
+    use_base_cg = true
+}
+
+-- Channel 2 has max < min while channels 0 and 1 are valid.
+abbrev pub vecChan2MaxLtMin : GainMapMetaReal
+vecChan2MaxLtMin = record {
+    max_content_boost = (kFourF32, kFourF32, kHalfF32);
+    min_content_boost = (kHalfF32, kHalfF32, kTwoF32);
+    gamma = (kOneF32, kOneF32, kOneF32);
+    offset_sdr = (kZeroF32, kZeroF32, kZeroF32);
+    offset_hdr = (kZeroF32, kZeroF32, kZeroF32);
+    hdr_capacity_max = kFourF32;
+    hdr_capacity_min = kOneF32;
+    use_base_cg = true
+}
+
+-- ---- Reference vectors (refl checks) ---------------------------------------
+
+-- Single-channel predicate and sequential step agree on the valid channel.
+pub chan_ok_valid : chanDescriptorOk kHalfF32 kFourF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32 ≡ true
+chan_ok_valid = refl
+
+pub chan_step_valid : chanDescriptorStep kHalfF32 kFourF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32 ≡ kValErrOk
+chan_step_valid = refl
+
+pub chan_code_valid : chanDescriptorCode kHalfF32 kFourF32 kOneF32 kZeroF32 kZeroF32 kOneF32 kFourF32 ≡ kValErrOk
+chan_code_valid = refl
+
+-- Full descriptor: valid vector → OK.
+pub vecValid_ok : metaDescriptorOk vecValid ≡ true
+vecValid_ok = refl
+
+pub vecValid_code : metaDescriptorCode vecValid ≡ kValErrOk
+vecValid_code = refl
+
+-- Equal min/max boost is accepted (C++ rejects only max < min).
+pub vecBoostEqual_ok : metaDescriptorOk vecBoostEqual ≡ true
+vecBoostEqual_ok = refl
+
+-- Zero / negative violations → INVALID_PARAM.
+pub vecMinZero_bad : metaDescriptorOk vecMinZero ≡ false
+vecMinZero_bad = refl
+
+pub vecMinZero_code : metaDescriptorCode vecMinZero ≡ kValErrInvalidParam
+vecMinZero_code = refl
+
+pub vecMinNeg_bad : metaDescriptorOk vecMinNeg ≡ false
+vecMinNeg_bad = refl
+
+pub vecGammaZero_bad : metaDescriptorOk vecGammaZero ≡ false
+vecGammaZero_bad = refl
+
+pub vecGammaNeg_bad : metaDescriptorOk vecGammaNeg ≡ false
+vecGammaNeg_bad = refl
+
+pub vecOffSdrNeg_bad : metaDescriptorOk vecOffSdrNeg ≡ false
+vecOffSdrNeg_bad = refl
+
+pub vecOffHdrNeg_bad : metaDescriptorOk vecOffHdrNeg ≡ false
+vecOffHdrNeg_bad = refl
+
+-- Ordering violations → INVALID_PARAM.
+pub vecMaxLtMin_bad : metaDescriptorOk vecMaxLtMin ≡ false
+vecMaxLtMin_bad = refl
+
+pub vecCapEq_bad : metaDescriptorOk vecCapEq ≡ false
+vecCapEq_bad = refl
+
+pub vecCapLt_bad : metaDescriptorOk vecCapLt ≡ false
+vecCapLt_bad = refl
+
+pub vecCapMinLow_bad : metaDescriptorOk vecCapMinLow ≡ false
+vecCapMinLow_bad = refl
+
+-- Non-finite inputs (NaN / infinity) → INVALID_PARAM.
+pub vecNanMin_bad : metaDescriptorOk vecNanMin ≡ false
+vecNanMin_bad = refl
+
+pub vecInfMax_bad : metaDescriptorOk vecInfMax ≡ false
+vecInfMax_bad = refl
+
+pub vecNanGamma_bad : metaDescriptorOk vecNanGamma ≡ false
+vecNanGamma_bad = refl
+
+pub vecInfCapMax_bad : metaDescriptorOk vecInfCapMax ≡ false
+vecInfCapMax_bad = refl
+
+-- Channels 1 and 2 are validated too.
+pub vecChan1MinZero_bad : metaDescriptorOk vecChan1MinZero ≡ false
+vecChan1MinZero_bad = refl
+
+pub vecChan2MaxLtMin_bad : metaDescriptorOk vecChan2MaxLtMin ≡ false
+vecChan2MaxLtMin_bad = refl

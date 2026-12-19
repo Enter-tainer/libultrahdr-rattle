@@ -1,0 +1,103 @@
+//! Float metadata descriptor validator, mirroring libultrahdr
+//! `uhdr_validate_gainmap_metadata_descriptor` (lib/src/ultrahdr_api.cpp:533-605;
+//! notes/api-pipeline.md:743, notes/formats-metadata.md:103).
+//!
+//! Non-null pointer case (the Rust parameter is a reference): per channel i=0..2,
+//! in source order, reject non-finite fields (NaN/±inf), max boost < min boost,
+//! min boost <= 0, gamma <= 0, offset_sdr < 0, offset_hdr < 0,
+//! hdr_capacity_max <= hdr_capacity_min, hdr_capacity_min < 1.  Every rejection
+//! yields UHDR_CODEC_INVALID_PARAM (=3); all checks passing yields
+//! UHDR_CODEC_OK (=0).  The C++ only early-returns on `min_content_boost <= 0`;
+//! the other failing branches keep looping with status already INVALID_PARAM
+//! (later failing checks rewrite the same code), so returning immediately on
+//! any rejection gives the identical error_code.
+
+use crate::GainMapMetaReal;
+
+ghost {
+    from Rattle.uhdr.specs.ApiValid use
+        chanDescriptorStep, metaDescriptorOk,
+        kValErrOk, kValErrInvalidParam
+};
+ghost { from Rattle.core.specs.Numbers.F64.Plain use is_finite };
+
+/// One channel + repeated headroom checks of `uhdr_validate_gainmap_metadata_descriptor`
+/// in exact source order.  Returns OK (0) or INVALID_PARAM (3).
+#[total]
+fn validate_meta_channel(
+    min_b: f32, max_b: f32, gamma: f32,
+    off_sdr: f32, off_hdr: f32,
+    cap_min: f32, cap_max: f32,
+) -> u32
+    ensures {
+        result ≡ chanDescriptorStep min_b max_b gamma off_sdr off_hdr cap_min cap_max
+    }
+{
+    if !min_b.is_finite()
+        || !max_b.is_finite()
+        || !off_sdr.is_finite()
+        || !off_hdr.is_finite()
+        || !cap_min.is_finite()
+        || !cap_max.is_finite()
+        || !gamma.is_finite()
+    {
+        return 3;
+    }
+    if max_b < min_b {
+        return 3;
+    }
+    if min_b <= 0.0 {
+        return 3;
+    }
+    if gamma <= 0.0 {
+        return 3;
+    }
+    if off_sdr < 0.0 {
+        return 3;
+    }
+    if off_hdr < 0.0 {
+        return 3;
+    }
+    if cap_max <= cap_min {
+        return 3;
+    }
+    if cap_min < 1.0 {
+        return 3;
+    }
+    0
+}
+
+/// Validate a float gain-map metadata descriptor.  Returns `UHDR_CODEC_OK` (0)
+/// when all checks pass, `UHDR_CODEC_INVALID_PARAM` (3) otherwise.
+#[total]
+pub fn validate_meta_real(m: &GainMapMetaReal) -> u32
+    ensures {
+        result ≡ cond (metaDescriptorOk m.now) kValErrOk kValErrInvalidParam
+    }
+{
+    let c0 = validate_meta_channel(
+        m.min_content_boost.0, m.max_content_boost.0, m.gamma.0,
+        m.offset_sdr.0, m.offset_hdr.0,
+        m.hdr_capacity_min, m.hdr_capacity_max,
+    );
+    if c0 != 0 {
+        return c0;
+    }
+    let c1 = validate_meta_channel(
+        m.min_content_boost.1, m.max_content_boost.1, m.gamma.1,
+        m.offset_sdr.1, m.offset_hdr.1,
+        m.hdr_capacity_min, m.hdr_capacity_max,
+    );
+    if c1 != 0 {
+        return c1;
+    }
+    let c2 = validate_meta_channel(
+        m.min_content_boost.2, m.max_content_boost.2, m.gamma.2,
+        m.offset_sdr.2, m.offset_hdr.2,
+        m.hdr_capacity_min, m.hdr_capacity_max,
+    );
+    if c2 != 0 {
+        return c2;
+    }
+    0
+}
