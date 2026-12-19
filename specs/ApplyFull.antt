@@ -1,0 +1,129 @@
+-- Full apply-output branches: selectable output transfer for the image-level
+-- RGBA8888 gain-map apply loop (libultrahdr jpegr.cpp:1951-1989;
+-- notes/gainmap-math.md §5.3.3).
+--
+-- Reuses the image-level base read/sampling from specs/ImApply and composes:
+--   * specs/ImApply: base linearisation predicate, bilinear sample, bytes
+--   * specs/GainFlow: applyGain pixel predicate
+--   * specs/GainOut: outputLinearPreF / outputHlgPreF / outputPqPreF
+--   * specs/TransferF: SrgbOetfOut / HlgInverseOotfApprox / HlgOetfOut /
+--                      PqOetfOut (relational predicates with witnesses)
+--   * specs/PixWrF: quantU8f / quant1023f and pack8888F / pack1010102F
+--
+-- Branch codes follow the C++ output transfer selection:
+--   0 = LINEAR (pre-clamped linear, RGBA8888 packing as in the existing loop)
+--   1 = sRGB   (linear pre-clamp, srgbOetf, RGBA8888)
+--   2 = HLG    (scale 203/1000 + gamut + clamp [0,1], inverse OOTF approx,
+--               hlgOetf, RGBA1010102)
+--   3 = PQ     (scale 203/10000 + gamut + clamp [0,1], pqOetf, RGBA1010102)
+-- The C++ applyGainMap output branches are LINEAR (RGBAHalfFloat), HLG and PQ
+-- (both RGBA1010102); the sRGB branch is the natural completion of the
+-- linear-pre + OETF path used by the SDR tone-map output.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌
+from RattleIeee.Float use Float
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
+from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
+from Rattle.uhdr.specs.ImApply use baseColorAtF, sampleGainF, le32BytesF
+from Rattle.uhdr.specs.GainFlow use ApplyGainPixelOut
+from Rattle.uhdr.specs.GainOut use
+    outputLinearPreF, outputHlgPreF, outputPqPreF
+from Rattle.uhdr.specs.TransferF use
+    SrgbInvOetfColorOut, SrgbOetfColorOut,
+    HlgInverseOotfApproxOut, HlgOetfColorOut, PqOetfColorOut
+from Rattle.uhdr.specs.PixWrF use
+    quantU8f, quant1023f, pack8888F, pack1010102F
+
+-- ---- Output-transfer branch -------------------------------------------------
+
+-- Pre-transfer colour and packed word for one `applyGain` result, selected by
+-- `tf`.  Every destination word is a 32-bit little-endian pixel word.
+abbrev pub FullBranchOut :
+    (tf : ℕ) → (src dst : ℕ) → (res : Color32) → (word : ℕ) → Type 0
+FullBranchOut zero src dst res word =
+    let q = outputLinearPreF src dst res in
+    word ≡ pack8888F (quantU8f q.r) (quantU8f q.g) (quantU8f q.b)
+FullBranchOut (suc zero) src dst res word =
+    let q = outputLinearPreF src dst res in
+    (o : Color32)
+  × SrgbOetfColorOut q.r q.g q.b o.r o.g o.b
+  × (word ≡ pack8888F (quantU8f o.r) (quantU8f o.g) (quantU8f o.b))
+FullBranchOut (suc (suc zero)) src dst res word =
+    let q = outputHlgPreF src dst res in
+    (l : Color32) × (o : Color32)
+  × HlgInverseOotfApproxOut q.r q.g q.b l.r l.g l.b
+  × HlgOetfColorOut l.r l.g l.b o.r o.g o.b
+  × (word ≡ pack1010102F (quant1023f o.r) (quant1023f o.g) (quant1023f o.b))
+FullBranchOut (suc (suc (suc zero))) src dst res word =
+    let q = outputPqPreF src dst res in
+    (o : Color32)
+  × PqOetfColorOut q.r q.g q.b o.r o.g o.b
+  × (word ≡ pack1010102F (quant1023f o.r) (quant1023f o.g) (quant1023f o.b))
+FullBranchOut (suc (suc (suc (suc n)))) src dst res word =
+    word ≡ 0
+
+-- ---- One output pixel word --------------------------------------------------
+
+abbrev pub ApplyFullPixelWordOut :
+    (base gm : List ℕ) → (width height gm_w gm_h x y : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (tf : ℕ) → (word : ℕ) → Type 0
+ApplyFullPixelWordOut base gm width height gm_w gm_h x y meta src dst weight tf word =
+    (lin : Color32) × (g : Float) × (res : Color32)
+  × let bc = baseColorAtF base ((y * width + x) * 4) in
+    SrgbInvOetfColorOut bc.r bc.g bc.b lin.r lin.g lin.b
+  × (g ≡ sampleGainF gm width height gm_w gm_h x y)
+  × ApplyGainPixelOut lin g meta.gamma.0
+      meta.min_content_boost.0 meta.max_content_boost.0
+      meta.offset_sdr.0 meta.offset_hdr.0 weight
+      res.r res.g res.b
+  × FullBranchOut tf src dst res word
+
+-- ---- Row append: x = x0 .. x0 + rem - 1 in increasing order ----------------
+
+abbrev pub ApplyFullRowOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y x rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (tf : ℕ) → (out : List ℕ) → Type 0
+ApplyFullRowOut base gm width height gm_w gm_h y x zero meta src dst weight tf out =
+    out ≡ []
+ApplyFullRowOut base gm width height gm_w gm_h y x (suc n) meta src dst weight tf out =
+    (word : ℕ) × (rest : List ℕ)
+  × (out ≡ le32BytesF word ++ rest)
+  × ApplyFullPixelWordOut base gm width height gm_w gm_h x y meta src dst weight tf word
+  × ApplyFullRowOut base gm width height gm_w gm_h y (x + 1) n meta src dst weight tf rest
+
+-- ---- Whole image: rows y = y0 .. y0 + rem - 1, row-major -------------------
+
+abbrev pub ApplyFullMapOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (tf : ℕ) → (out : List ℕ) → Type 0
+ApplyFullMapOut base gm width height gm_w gm_h y zero meta src dst weight tf out =
+    out ≡ []
+ApplyFullMapOut base gm width height gm_w gm_h y (suc n) meta src dst weight tf out =
+    (row : List ℕ) × (rest : List ℕ)
+  × (out ≡ row ++ rest)
+  × ApplyFullRowOut base gm width height gm_w gm_h y 0 width meta src dst weight tf row
+  × ApplyFullMapOut base gm width height gm_w gm_h (y + 1) n meta src dst weight tf rest
+
+-- ---- Append forms for the in-place Vec builders ----------------------------
+
+abbrev pub ApplyFullRowAppendOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y x rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (tf : ℕ) → (old new : List ℕ) → Type 0
+ApplyFullRowAppendOut base gm width height gm_w gm_h y x rem meta src dst weight tf old new =
+    (row : List ℕ)
+  × (new ≡ old ++ row)
+  × ApplyFullRowOut base gm width height gm_w gm_h y x rem meta src dst weight tf row
+
+abbrev pub ApplyFullMapAppendOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (tf : ℕ) → (old new : List ℕ) → Type 0
+ApplyFullMapAppendOut base gm width height gm_w gm_h y rem meta src dst weight tf old new =
+    (rows : List ℕ)
+  × (new ≡ old ++ rows)
+  × ApplyFullMapOut base gm width height gm_w gm_h y rem meta src dst weight tf rows
