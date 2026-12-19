@@ -1,0 +1,143 @@
+-- C++ `std::stringstream` defaultfloat precision-6 (`%g`-6) binary32 text.
+--
+-- Rendering rules over digits/exponent (libstdc++ formats a `float` operand as
+-- `%.6g` of its exact widened value):
+--   * sign bit -> leading '-'; NaN -> `nan`/`-nan`, infinity -> `inf`/`-inf`,
+--     zero -> `0`/`-0`;
+--   * finite nonzero: let p be the place of the leading decimal digit (ones
+--     place is 309, digit at place p counts 10^(309-p)); the value is rounded
+--     to six significant digits at place q = p + 5, ties to even, via core
+--     `float_places.rounded_at`; if that rounded integer is 10^6 (rounding
+--     carry) it becomes 10^5 and p decreases by one;
+--   * trailing zeros of the six-digit significand are removed;
+--   * exponent e = 309 - p; scientific iff e < -4 or e >= 6 (p <= 303 or
+--     p >= 314), otherwise fixed notation;
+--   * scientific mantissa is d1[.d2...], exponent is `e` + sign + at least two
+--     digits (`e+06`, `e-05`);
+--   * fixed: for p <= 309 the point sits after k = p - 304 digits of the
+--     six-digit significand, fractional trailing zeros trimmed; for p > 309
+--     the text is `0.` + (p - 310) zeros + the trimmed significand.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌, ◌≤◌, ◌<◌
+from reals.Dedekind use ℝ
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Path use ◌≡◌
+from RattleIeee.Float use Float
+from Rattle.core.specs.Numbers.Bits use of_f32
+from Rattle.core.specs.Numbers.Decimal use digit, minus, plus, of_natural
+from Rattle.core.specs.Numbers.FloatDigits use first_passing, last_digits, unit
+from Rattle.core.specs.Numbers.FloatPlaces use rounded_at, worth
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+
+-- ---- Places and exact magnitude of binary32 bits ----
+
+-- The exact magnitude of finite binary32 bits as a multiple of 2^-1074
+-- (the same number as core `magnitude_of` on the widened binary64 bits):
+--   field 0, fraction F: F * 2^925 (subnormal 2^-149 = 2^(925-1074));
+--   field e in 1..254: (2^23 + F) * 2^(e + 924).
+abbrev pub magOfBits : ℕ → ℕ
+magOfBits b =
+    let field = b % 2147483648 / 8388608 in
+    let frac = b % 8388608 in
+    cond (eqb field 0)
+      (frac * 2 ^ 925)
+      (cond (eqb field 255) 0 ((8388608 + frac) * 2 ^ (field + 924)))
+
+-- Leading digit place: first place p whose digit is at least one unit.
+abbrev pub firstPlaceOf : ℕ → ℕ
+firstPlaceOf m = first_passing 1400 (λ p. leb unit (worth m p)) 0
+
+-- ---- Digit helpers ----
+
+-- Remove trailing decimal zeros from an integer (six steps suffice for the
+-- six-digit significand).
+abbrev pub stripTens : (fuel n : ℕ) → ℕ
+stripTens zero n = n
+stripTens (suc fuel) n = cond (eqb (n % 10) 0) (stripTens fuel (n / 10)) n
+
+-- Number of trailing decimal zeros of n, up to fuel places.
+abbrev pub trailingZeros : (fuel n : ℕ) → ℕ
+trailingZeros zero n = 0
+trailingZeros (suc fuel) n = cond (eqb (n % 10) 0) (1 + trailingZeros fuel (n / 10)) 0
+
+abbrev pub zerosOf : ℕ → List ℕ
+zerosOf zero = []
+zerosOf (suc n) = digit 0 ∷ zerosOf n
+
+-- Trailing zeros removed from the six-digit significand of r.
+abbrev pub sigDigits : ℕ → List ℕ
+sigDigits r = of_natural (stripTens 6 r)
+
+-- k fractional digits of f (zero-padded on the left), trailing zeros removed.
+abbrev pub fracDigits : (k f : ℕ) → List ℕ
+fracDigits k f =
+    let t = trailingZeros k f in
+    last_digits (k - t) (f / 10 ^ t)
+
+-- Exponent digits with at least two places (`06`, `45`).
+abbrev pub padTwo : ℕ → List ℕ
+padTwo n = cond (ltb n 10) ([ digit 0 ] ++ of_natural n) (of_natural n)
+
+-- Scientific exponent tail: sign + at least two digits.  p <= 303 means
+-- e = 309 - p >= 6; otherwise p >= 314 means e = 309 - p <= -5.
+abbrev pub expTail : ℕ → List ℕ
+expTail p =
+    cond (leb p 303)
+      (plus ∷ padTwo (309 - p))
+      (minus ∷ padTwo (p - 309))
+
+-- ---- Rendering from six significant digits ----
+
+-- Rounded-at place p+5 integer is 10^6 on a carry: use 10^5 and move p left.
+abbrev pub normR : ℕ → ℕ
+normR r = cond (leb 1000000 r) (r / 10) r
+
+abbrev pub normP : (r p : ℕ) → ℕ
+normP r p = cond (leb 1000000 r) (p - 1) p
+
+-- Render six significant digits `r` (already rounded at place p + 5) with
+-- leading place p.  `neg` prefixes '-'.
+abbrev pub renderSix : (r p : ℕ) → (neg : Bool) → List ℕ
+renderSix r p neg =
+    let sign : List ℕ = cond neg [ minus ] [] in
+    let r' = normR r in
+    let p' = normP r p in
+    let sig = sigDigits r' in
+    cond (leb p' 303 || leb 314 p')
+      (sign
+        ++ take 1 sig
+        ++ cond (eqb (length (drop 1 sig)) 0) [] (46 ∷ drop 1 sig)
+        ++ [ 101 ]
+        ++ expTail p')
+      (cond (leb p' 309)
+        (let k = p' - 304 in
+         let pow = 10 ^ k in
+         let frac = r' % pow in
+         sign
+           ++ of_natural (r' / pow)
+           ++ cond (eqb frac 0) [] (46 ∷ fracDigits k frac))
+        (sign
+          ++ [ 48, 46 ]
+          ++ zerosOf (p' - 310)
+          ++ sig))
+
+-- ---- Complete binary32 formatter ----
+
+abbrev pub fmtG6 : Float → List ℕ
+fmtG6 x =
+    let b = of_f32 x in
+    let neg = leb 2147483648 b in
+    let sign : List ℕ = cond neg [ minus ] [] in
+    let field = b % 2147483648 / 8388608 in
+    let frac = b % 8388608 in
+    cond (eqb field 255)
+      (cond (eqb frac 0)
+        (sign ++ [ 105, 110, 102 ])
+        (sign ++ [ 110, 97, 110 ]))
+      (cond (eqb field 0 && eqb frac 0)
+        (sign ++ [ 48 ])
+        (let m = magOfBits b in
+         let p = firstPlaceOf m in
+         renderSix (rounded_at m (p + 5)) p neg))
