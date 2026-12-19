@@ -1,0 +1,520 @@
+-- Concrete binary32 vectors and proof obligations for the gain-map metadata
+-- parameter derivation (specs/GenMeta.antt, src/genmeta.rt).  The vectors are
+-- refl checks of the pure spec arithmetic and metadata records; the
+-- transcendental exp2/log2 stages remain the relational Near32 witnesses of
+-- the surrounding spec relations.
+
+from RattleGenerated.Prelude use ThisTarget
+mod GenMeta ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, ◌≡◌, true, false, inl, inr
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from Rattle.uhdr.types use GainMapMetaReal
+from Rattle.uhdr.specs.GenMeta use
+    gmkSdrWhiteNitsF, gmkSdrOffsetF, gmkHdrOffsetF,
+    gmkMinGainLog2F, gmkMaxGainLog2F, gmkFltMinF, gmkFltMaxF,
+    gmkFltEpsF, gmkPointOneF, gmkZeroF, gmkOneF, gmkNegOneF,
+    gmUseBaseCgF, gmClipGainLog2F, gmMinStepF, gmMaxStepF,
+    gmMergedMinF, gmMergedMaxF, gmInMin0F, gmInMin1F, gmInMin2F,
+    gmInMax0F, gmInMax1F, gmInMax2F, gmMergeActiveF,
+    gmAbsF, gmAbsLtEpsF, gmCalibrateRangeOut, gmCapMaxF, gmMetaOnePassF,
+    gmMetaFromExtremesOut
+from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2
+from RattleIeee.Arithmetic use add, sub, div
+from RattleIeee.Compare use lt, le, ne
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits
+from std.Bool use cond
+from std.Path use refl, ap, ap₂, sym, subst, ◌∙◌
+from Rattle.uhdr.crate.needs use
+    genmeta-calibrate_gain_range-returns-goal,
+    genmeta-meta_two_pass_from_extremes-returns-goal
+
+pub genmeta-calibrate_gain_range-returns {𝓁} :
+    genmeta-calibrate_gain_range-returns-goal {𝓁}
+genmeta-calibrate_gain_range-returns known =
+  let mn0 : Float = known.clip_gain_log2-mn.result in
+  let mx0 : Float = known.clip_gain_log2-mx.result in
+  let loW : Float = known.if-min_boost_req-ne.lo in
+  let hiW : Float = known.if-max_boost_req-ne.hi in
+  let loP : cond (ne known.args.min_boost_req gmkFltMinF)
+      ((w : Float) × Near32 (elemLog2 known.args.min_boost_req) w
+       × (loW ≡ w))
+      (loW ≡ mn0) =
+    elim known.if-min_boost_req-ne.branch [
+      | inl way ↦
+          let e : loW ≡ way.log2_f32-lo.result = way.lo-is in
+          rw way.if-min_boost_req-ne.is
+            (way.log2_f32-lo.result, way.log2_f32-lo.ensures.near, e)
+      | inr way ↦ rw way.if-min_boost_req-ne.is way.lo-is
+    ] in
+  let hiP : cond (ne known.args.max_boost_req gmkFltMaxF)
+      ((w : Float) × Near32 (elemLog2 known.args.max_boost_req) w
+       × (hiW ≡ w))
+      (hiW ≡ mx0) =
+    elim known.if-max_boost_req-ne.branch [
+      | inl way ↦
+          let e : hiW ≡ way.log2_f32-hi.result = way.hi-is in
+          rw way.if-max_boost_req-ne.is
+            (way.log2_f32-hi.result, way.log2_f32-hi.ensures.near, e)
+      | inr way ↦ rw way.if-max_boost_req-ne.is way.hi-is
+    ] in
+  let lo2Eq : known.if-mn-lo.lo2 ≡ cond (lt mn0 loW) loW mn0 =
+    elim known.if-mn-lo.branch [
+      | inl way ↦ subst (λ b. known.if-mn-lo.lo2 ≡ cond b loW mn0)
+          (sym way.if-mn-lo.is) way.lo2-is
+      | inr way ↦ subst (λ b. known.if-mn-lo.lo2 ≡ cond b loW mn0)
+          (sym way.if-mn-lo.is) way.lo2-is
+    ] in
+  let hi2Eq : known.if-hi-mx.hi2 ≡ cond (lt hiW mx0) hiW mx0 =
+    elim known.if-hi-mx.branch [
+      | inl way ↦ subst (λ b. known.if-hi-mx.hi2 ≡ cond b hiW mx0)
+          (sym way.if-hi-mx.is) way.hi2-is
+      | inr way ↦ subst (λ b. known.if-hi-mx.hi2 ≡ cond b hiW mx0)
+          (sym way.if-hi-mx.is) way.hi2-is
+    ] in
+  let goalLo2 : Float = cond (lt mn0 loW) loW mn0 in
+  let goalHi2 : Float = cond (lt hiW mx0) hiW mx0 in
+  let finalP : (let ok = le goalLo2 goalHi2 in
+      let m2 = cond ok goalLo2 mn0 in
+      let h2 = cond ok goalHi2 mx0 in
+      let eps = gmAbsLtEpsF (sub binary32 h2 m2) in
+      (known.if-lo2-hi2.mn ≡ m2) ×
+      (known.if-ad-lt.mx ≡ cond eps (add binary32 h2 gmkPointOneF) h2)) =
+    elim known.if-lo2-hi2.branch [
+      | inl way ↦
+          let okT : le goalLo2 goalHi2 ≡ true = rw (sym lo2Eq, sym hi2Eq) way.if-lo2-hi2.is in
+          let r0eq : known.if-lo2-hi2.mn ≡ goalLo2 = way.mn-is ∙ lo2Eq in
+          let h2eq : known.if-lo2-hi2.mx ≡ goalHi2 = way.mx-is ∙ hi2Eq in
+          let r1eq : known.if-ad-lt.mx ≡
+              cond (gmAbsLtEpsF (sub binary32 goalHi2 goalLo2))
+                (add binary32 goalHi2 gmkPointOneF) goalHi2 =
+            grind only (known.if-ad-lt.branch, h2eq, r0eq,
+              known.sub_f32-d.ensures.value, known.to_bits.ensures.value,
+              known.from_bits-ad.ensures.value, gmAbsLtEpsF, gmAbsF) in
+          rw okT (r0eq, r1eq)
+      | inr way ↦
+          let okF : le goalLo2 goalHi2 ≡ false = rw (sym lo2Eq, sym hi2Eq) way.if-lo2-hi2.is in
+          let r0eq : known.if-lo2-hi2.mn ≡ mn0 = way.mn-is in
+          let h2eq : known.if-lo2-hi2.mx ≡ mx0 = way.mx-is in
+          let r1eq : known.if-ad-lt.mx ≡
+              cond (gmAbsLtEpsF (sub binary32 mx0 mn0))
+                (add binary32 mx0 gmkPointOneF) mx0 =
+            grind only (known.if-ad-lt.branch, h2eq, r0eq,
+              known.sub_f32-d.ensures.value, known.to_bits.ensures.value,
+              known.from_bits-ad.ensures.value, gmAbsLtEpsF, gmAbsF) in
+          rw okF (r0eq, r1eq)
+    ] in
+  (mn0, mx0, loW, hiW,
+   known.clip_gain_log2-mn.ensures.value,
+   known.clip_gain_log2-mx.ensures.value,
+   loP, hiP, finalP)
+
+pub genmeta-meta_two_pass_from_extremes-returns {𝓁} :
+    genmeta-meta_two_pass_from_extremes-returns-goal {𝓁}
+unfolding gmMetaFromExtremesOut gmCalibrateRangeOut
+  gmInMin0F gmInMin1F gmInMin2F gmInMax0F gmInMax1F gmInMax2F
+  gmMergeActiveF gmMergedMinF gmMergedMaxF gmMinStepF gmMaxStepF gmCapMaxF
+genmeta-meta_two_pass_from_extremes-returns known =
+  let actEq : gmMergeActiveF known.args.multi known.args.write_xmp
+      ≡ known.after-if-multi.active =
+    elim known.after-if-multi.branch [
+      | inl way ↦
+          rw (way.if-multi.is, way.if-write_xmp.is, way.active-is) refl
+      | inr way ↦
+          elim way.not-then-multi.branch [
+            | inl way2 ↦ rw (way2.if-multi.is, way.active-is) refl
+            | inr way2 ↦
+                rw (way2.if-multi.is, way2.if-write_xmp.is, way.active-is) refl
+          ]
+    ] in
+  let mergedMinEq : known.merge_min3-merged_min.result
+      ≡ gmMergedMinF known.args.min0 known.args.min1 known.args.min2 =
+    known.merge_min3-merged_min.ensures.value in
+  let mergedMaxEq : known.merge_max3-merged_max.result
+      ≡ gmMergedMaxF known.args.max0 known.args.max1 known.args.max2 =
+    known.merge_max3-merged_max.ensures.value in
+  let inMin0Eq : known.if-active.im0
+      ≡ gmInMin0F known.args.multi known.args.write_xmp
+          known.args.min0 known.args.min1 known.args.min2 =
+    elim known.if-active.branch [
+      | inl way ↦
+          let cT : gmMergeActiveF known.args.multi known.args.write_xmp ≡ true =
+            actEq ∙ way.if-active.is in
+          let e : known.if-active.im0
+              ≡ gmMergedMinF known.args.min0 known.args.min1 known.args.min2 =
+            way.im0-is ∙ mergedMinEq in
+          subst (λ b. known.if-active.im0
+              ≡ cond b (gmMergedMinF known.args.min0 known.args.min1 known.args.min2)
+                  known.args.min0) (sym cT) e
+      | inr way ↦
+          let cF : gmMergeActiveF known.args.multi known.args.write_xmp ≡ false =
+            actEq ∙ way.if-active.is in
+          subst (λ b. known.if-active.im0
+              ≡ cond b (gmMergedMinF known.args.min0 known.args.min1 known.args.min2)
+                  known.args.min0) (sym cF) way.im0-is
+    ] in
+  let inMin1Eq : known.if-active-2.im1
+      ≡ gmInMin1F known.args.multi known.args.write_xmp
+          known.args.min0 known.args.min1 known.args.min2 =
+    elim known.if-active-2.branch [
+      | inl way ↦
+          let cT : gmMergeActiveF known.args.multi known.args.write_xmp ≡ true =
+            actEq ∙ way.if-active-2.is in
+          let e : known.if-active-2.im1
+              ≡ gmMergedMinF known.args.min0 known.args.min1 known.args.min2 =
+            way.im1-is ∙ mergedMinEq in
+          subst (λ b. known.if-active-2.im1
+              ≡ cond b (gmMergedMinF known.args.min0 known.args.min1 known.args.min2)
+                  known.args.min1) (sym cT) e
+      | inr way ↦
+          let cF : gmMergeActiveF known.args.multi known.args.write_xmp ≡ false =
+            actEq ∙ way.if-active-2.is in
+          subst (λ b. known.if-active-2.im1
+              ≡ cond b (gmMergedMinF known.args.min0 known.args.min1 known.args.min2)
+                  known.args.min1) (sym cF) way.im1-is
+    ] in
+  let inMin2Eq : known.if-active-3.im2
+      ≡ gmInMin2F known.args.multi known.args.write_xmp
+          known.args.min0 known.args.min1 known.args.min2 =
+    elim known.if-active-3.branch [
+      | inl way ↦
+          let cT : gmMergeActiveF known.args.multi known.args.write_xmp ≡ true =
+            actEq ∙ way.if-active-3.is in
+          let e : known.if-active-3.im2
+              ≡ gmMergedMinF known.args.min0 known.args.min1 known.args.min2 =
+            way.im2-is ∙ mergedMinEq in
+          subst (λ b. known.if-active-3.im2
+              ≡ cond b (gmMergedMinF known.args.min0 known.args.min1 known.args.min2)
+                  known.args.min2) (sym cT) e
+      | inr way ↦
+          let cF : gmMergeActiveF known.args.multi known.args.write_xmp ≡ false =
+            actEq ∙ way.if-active-3.is in
+          subst (λ b. known.if-active-3.im2
+              ≡ cond b (gmMergedMinF known.args.min0 known.args.min1 known.args.min2)
+                  known.args.min2) (sym cF) way.im2-is
+    ] in
+  let inMax0Eq : known.if-active-4.ix0
+      ≡ gmInMax0F known.args.multi known.args.write_xmp
+          known.args.max0 known.args.max1 known.args.max2 =
+    elim known.if-active-4.branch [
+      | inl way ↦
+          let cT : gmMergeActiveF known.args.multi known.args.write_xmp ≡ true =
+            actEq ∙ way.if-active-4.is in
+          let e : known.if-active-4.ix0
+              ≡ gmMergedMaxF known.args.max0 known.args.max1 known.args.max2 =
+            way.ix0-is ∙ mergedMaxEq in
+          subst (λ b. known.if-active-4.ix0
+              ≡ cond b (gmMergedMaxF known.args.max0 known.args.max1 known.args.max2)
+                  known.args.max0) (sym cT) e
+      | inr way ↦
+          let cF : gmMergeActiveF known.args.multi known.args.write_xmp ≡ false =
+            actEq ∙ way.if-active-4.is in
+          subst (λ b. known.if-active-4.ix0
+              ≡ cond b (gmMergedMaxF known.args.max0 known.args.max1 known.args.max2)
+                  known.args.max0) (sym cF) way.ix0-is
+    ] in
+  let inMax1Eq : known.if-active-5.ix1
+      ≡ gmInMax1F known.args.multi known.args.write_xmp
+          known.args.max0 known.args.max1 known.args.max2 =
+    elim known.if-active-5.branch [
+      | inl way ↦
+          let cT : gmMergeActiveF known.args.multi known.args.write_xmp ≡ true =
+            actEq ∙ way.if-active-5.is in
+          let e : known.if-active-5.ix1
+              ≡ gmMergedMaxF known.args.max0 known.args.max1 known.args.max2 =
+            way.ix1-is ∙ mergedMaxEq in
+          subst (λ b. known.if-active-5.ix1
+              ≡ cond b (gmMergedMaxF known.args.max0 known.args.max1 known.args.max2)
+                  known.args.max1) (sym cT) e
+      | inr way ↦
+          let cF : gmMergeActiveF known.args.multi known.args.write_xmp ≡ false =
+            actEq ∙ way.if-active-5.is in
+          subst (λ b. known.if-active-5.ix1
+              ≡ cond b (gmMergedMaxF known.args.max0 known.args.max1 known.args.max2)
+                  known.args.max1) (sym cF) way.ix1-is
+    ] in
+  let inMax2Eq : known.if-active-6.ix2
+      ≡ gmInMax2F known.args.multi known.args.write_xmp
+          known.args.max0 known.args.max1 known.args.max2 =
+    elim known.if-active-6.branch [
+      | inl way ↦
+          let cT : gmMergeActiveF known.args.multi known.args.write_xmp ≡ true =
+            actEq ∙ way.if-active-6.is in
+          let e : known.if-active-6.ix2
+              ≡ gmMergedMaxF known.args.max0 known.args.max1 known.args.max2 =
+            way.ix2-is ∙ mergedMaxEq in
+          subst (λ b. known.if-active-6.ix2
+              ≡ cond b (gmMergedMaxF known.args.max0 known.args.max1 known.args.max2)
+                  known.args.max2) (sym cT) e
+      | inr way ↦
+          let cF : gmMergeActiveF known.args.multi known.args.write_xmp ≡ false =
+            actEq ∙ way.if-active-6.is in
+          subst (λ b. known.if-active-6.ix2
+              ≡ cond b (gmMergedMaxF known.args.max0 known.args.max1 known.args.max2)
+                  known.args.max2) (sym cF) way.ix2-is
+    ] in
+  let m0 : Float = known.calibrate_gain_range-r0min.result.0 in
+  let M0 : Float = known.calibrate_gain_range-r0min.result.1 in
+  let p0 : gmCalibrateRangeOut
+      (gmInMin0F known.args.multi known.args.write_xmp
+        known.args.min0 known.args.min1 known.args.min2)
+      (gmInMax0F known.args.multi known.args.write_xmp
+        known.args.max0 known.args.max1 known.args.max2)
+      known.args.min_boost_req known.args.max_boost_req m0 M0 =
+    rw (sym inMin0Eq, sym inMax0Eq)
+      known.calibrate_gain_range-r0min.ensures.value in
+  let e0m : Float = known.exp2_f32-e0min.result in
+  let e0M : Float = known.exp2_f32-e0max.result in
+  let cmaxEq : known.if-target_disp_peak-ne.cmax
+      ≡ gmCapMaxF known.args.target_disp_peak known.args.hdr_white_nits =
+    elim known.if-target_disp_peak-ne.branch [
+      | inl way ↦
+          let e : known.if-target_disp_peak-ne.cmax
+              ≡ div binary32 known.args.target_disp_peak gmkSdrWhiteNitsF =
+            way.cmax-is ∙ way.div_f32-cmax.ensures.value in
+          rw way.if-target_disp_peak-ne.is e
+      | inr way ↦
+          let e : known.if-target_disp_peak-ne.cmax
+              ≡ div binary32 known.args.hdr_white_nits gmkSdrWhiteNitsF =
+            way.cmax-is ∙ way.div_f32-cmax-else-target_disp_peak-ne.ensures.value in
+          rw way.if-target_disp_peak-ne.is e
+    ] in
+  elim known.if-multi-2.branch [
+    | inl way ↦
+        let m1 : Float = way.calibrate_gain_range-r1min.result.0 in
+        let M1 : Float = way.calibrate_gain_range-r1min.result.1 in
+        let m2 : Float = way.calibrate_gain_range-r2min.result.0 in
+        let M2 : Float = way.calibrate_gain_range-r2min.result.1 in
+        let p1 : gmCalibrateRangeOut
+            (gmInMin1F known.args.multi known.args.write_xmp
+              known.args.min0 known.args.min1 known.args.min2)
+            (gmInMax1F known.args.multi known.args.write_xmp
+              known.args.max0 known.args.max1 known.args.max2)
+            known.args.min_boost_req known.args.max_boost_req m1 M1 =
+          rw (sym inMin1Eq, sym inMax1Eq)
+            way.calibrate_gain_range-r1min.ensures.value in
+        let p1T : gmCalibrateRangeOut
+            (gmInMin1F true known.args.write_xmp
+              known.args.min0 known.args.min1 known.args.min2)
+            (gmInMax1F true known.args.write_xmp
+              known.args.max0 known.args.max1 known.args.max2)
+            known.args.min_boost_req known.args.max_boost_req m1 M1 =
+          subst (λ m. gmCalibrateRangeOut
+              (gmInMin1F m known.args.write_xmp
+                known.args.min0 known.args.min1 known.args.min2)
+              (gmInMax1F m known.args.write_xmp
+                known.args.max0 known.args.max1 known.args.max2)
+              known.args.min_boost_req known.args.max_boost_req m1 M1)
+            way.if-multi-2.is p1 in
+        let p2 : gmCalibrateRangeOut
+            (gmInMin2F known.args.multi known.args.write_xmp
+              known.args.min0 known.args.min1 known.args.min2)
+            (gmInMax2F known.args.multi known.args.write_xmp
+              known.args.max0 known.args.max1 known.args.max2)
+            known.args.min_boost_req known.args.max_boost_req m2 M2 =
+          rw (sym inMin2Eq, sym inMax2Eq)
+            way.calibrate_gain_range-r2min.ensures.value in
+        let p2T : gmCalibrateRangeOut
+            (gmInMin2F true known.args.write_xmp
+              known.args.min0 known.args.min1 known.args.min2)
+            (gmInMax2F true known.args.write_xmp
+              known.args.max0 known.args.max1 known.args.max2)
+            known.args.min_boost_req known.args.max_boost_req m2 M2 =
+          subst (λ m. gmCalibrateRangeOut
+              (gmInMin2F m known.args.write_xmp
+                known.args.min0 known.args.min1 known.args.min2)
+              (gmInMax2F m known.args.write_xmp
+                known.args.max0 known.args.max1 known.args.max2)
+              known.args.min_boost_req known.args.max_boost_req m2 M2)
+            way.if-multi-2.is p2 in
+        let e1m : Float = way.exp2_f32-e1min.result in
+        let e1M : Float = way.exp2_f32-e1max.result in
+        let e2m : Float = way.exp2_f32-e2min.result in
+        let e2M : Float = way.exp2_f32-e2max.result in
+        let mn0eq = ap (λ t. t.0) way.min_cb-is in
+        let mn1eq = ap (λ t. t.1) way.min_cb-is in
+        let mn2eq = ap (λ t. t.2) way.min_cb-is in
+        let mx0eq = ap (λ t. t.0) way.max_cb-is in
+        let mx1eq = ap (λ t. t.1) way.max_cb-is in
+        let mx2eq = ap (λ t. t.2) way.max_cb-is in
+        (m0, M0, m1, M1, m2, M2, p0,
+         rw way.if-multi-2.is (p1T, p2T),
+         e0m, e0M,
+         known.exp2_f32-e0min.ensures.near, known.exp2_f32-e0max.ensures.near,
+         rw way.if-multi-2.is
+            (e1m, e1M, e2m, e2M,
+             way.exp2_f32-e1min.ensures.near, way.exp2_f32-e1max.ensures.near,
+             way.exp2_f32-e2min.ensures.near, way.exp2_f32-e2max.ensures.near,
+             mn0eq, mn1eq, mn2eq, mx0eq, mx1eq, mx2eq),
+         refl, refl, refl,
+         refl, refl, refl,
+         refl, refl, refl,
+         refl, cmaxEq, refl)
+    | inr way ↦
+        let pSingle : (m0 ≡ m0) × (M0 ≡ M0) × (m0 ≡ m0) × (M0 ≡ M0) =
+          (refl, refl, refl, refl) in
+        let mnEq = ap (λ t. t.0) way.min_cb-is in
+        let mn1Eq = ap (λ t. t.1) way.min_cb-is in
+        let mn2Eq = ap (λ t. t.2) way.min_cb-is in
+        let mxEq = ap (λ t. t.0) way.max_cb-is in
+        let mx1Eq = ap (λ t. t.1) way.max_cb-is in
+        let mx2Eq = ap (λ t. t.2) way.max_cb-is in
+        (m0, M0, m0, M0, m0, M0, p0,
+         rw way.if-multi-2.is pSingle,
+         e0m, e0M,
+         known.exp2_f32-e0min.ensures.near, known.exp2_f32-e0max.ensures.near,
+         rw way.if-multi-2.is
+            (mnEq, mn1Eq, mn2Eq, mxEq, mx1Eq, mx2Eq),
+         refl, refl, refl,
+         refl, refl, refl,
+         refl, refl, refl,
+         refl, cmaxEq, refl)
+  ]
+
+-- ---- use_base_cg from SDR/HDR gamut codes (jpegr.cpp:707-740) --------------
+
+-- Same gamut always stays in SDR/base gamut.
+pub useBaseCg_same : gmUseBaseCgF 0 0 false ≡ true
+useBaseCg_same = refl
+
+-- HDR BT.2100 with SDR BT.709 and no XMP => compute in HDR gamut (false).
+pub useBaseCg_2100_709 : gmUseBaseCgF 0 2 false ≡ false
+useBaseCg_2100_709 = refl
+
+-- With kWriteXmpMetadata true the same mismatch forces the SDR gamut (true).
+pub useBaseCg_2100_709_xmp : gmUseBaseCgF 0 2 true ≡ true
+useBaseCg_2100_709_xmp = refl
+
+-- HDR Display P3 with SDR BT.709 and no XMP => HDR gamut (false).
+pub useBaseCg_p3_709 : gmUseBaseCgF 0 1 false ≡ false
+useBaseCg_p3_709 = refl
+
+-- HDR Display P3 with SDR BT.2100 => SDR gamut (true).
+pub useBaseCg_p3_2100 : gmUseBaseCgF 2 1 false ≡ true
+useBaseCg_p3_2100 = refl
+
+-- ---- Range clamp / merge / epsilon guard ----------------------------------
+
+-- -20.0f (0xc1a00000 = 3248488448) clamps up to -14.3f (3244608717).
+pub clip_lo : gmClipGainLog2F (of_bits binary32 3248488448) ≡ gmkMinGainLog2F
+clip_lo = refl
+
+-- 20.0f (0x41a00000 = 1101004800) clamps down to 15.6f (1098488218).
+pub clip_hi : gmClipGainLog2F (of_bits binary32 1101004800) ≡ gmkMaxGainLog2F
+clip_hi = refl
+
+-- 0.5f (1056964608) stays unchanged.
+pub clip_mid : gmClipGainLog2F (of_bits binary32 1056964608) ≡ of_bits binary32 1056964608
+clip_mid = refl
+
+-- min/max loop steps with C++ argument order: min(1,2)=1, max(4,2)=4.
+pub minStep_vec : gmMinStepF (of_bits binary32 1073741824) (of_bits binary32 1065353216)
+    ≡ gmkOneF
+minStep_vec = refl
+
+pub maxStep_vec : gmMaxStepF (of_bits binary32 1073741824) (of_bits binary32 1082130432)
+    ≡ of_bits binary32 1082130432
+maxStep_vec = refl
+
+-- ---- XMP channel merge (jpegr.cpp:1068-1076) ------------------------------
+
+-- min(-5, 1, 0.5) = -5.0f (0xc0a00000 = 3231711232);
+-- max(1, 4, 2) = 4.0f (0x40800000 = 1082130432).
+pub merge_min_vec :
+    gmMergedMinF (of_bits binary32 3231711232) gmkOneF (of_bits binary32 1056964608)
+    ≡ of_bits binary32 3231711232
+merge_min_vec = refl
+
+pub merge_max_vec :
+    gmMergedMaxF gmkOneF (of_bits binary32 1082130432) (of_bits binary32 1073741824)
+    ≡ of_bits binary32 1082130432
+merge_max_vec = refl
+
+-- With merge active, channel 1 receives the merged value.
+pub merge_chan1_min :
+    gmInMin1F true true (of_bits binary32 3231711232) gmkOneF (of_bits binary32 1056964608)
+    ≡ of_bits binary32 3231711232
+merge_chan1_min = refl
+
+-- Without write_xmp channel 1 keeps its own minimum (1.0f).
+pub no_merge_chan1_min :
+    gmInMin1F true false (of_bits binary32 3231711232) gmkOneF (of_bits binary32 1056964608)
+    ≡ gmkOneF
+no_merge_chan1_min = refl
+
+pub merge_chan1_max :
+    gmInMax1F true true gmkOneF (of_bits binary32 1082130432) (of_bits binary32 1073741824)
+    ≡ of_bits binary32 1082130432
+merge_chan1_max = refl
+
+-- ---- epsilon guard --------------------------------------------------------
+
+-- 0.0f is within FLT_EPSILON of 0: both comparisons hold.
+pub absLtEps_zero : gmAbsLtEpsF gmkZeroF ≡ true
+absLtEps_zero = refl
+
+-- 1.0f is not within FLT_EPSILON.
+pub absLtEps_one : gmAbsLtEpsF gmkOneF ≡ false
+absLtEps_one = refl
+
+-- ---- Capacity max formulas (203 nit SDR white) ----------------------------
+
+-- hdr_white_nits 1000 / 203 = 4.92610836f (0x409da2ae = 1084072622).
+pub capMax_hdr1000 : gmCapMaxF gmkNegOneF (of_bits binary32 1148846080)
+    ≡ of_bits binary32 1084072622
+capMax_hdr1000 = refl
+
+-- hdr_white_nits 10000 / 203 = 49.2610855f (0x42450b5a = 1111821146).
+pub capMax_hdr10000 : gmCapMaxF gmkNegOneF (of_bits binary32 1176256512)
+    ≡ of_bits binary32 1111821146
+capMax_hdr10000 = refl
+
+-- target display peak 430 / 203 = 2.11822653f (0x40079106 = 1074237702).
+pub capMax_target430 : gmCapMaxF (of_bits binary32 1138163712) (of_bits binary32 1176256512)
+    ≡ of_bits binary32 1074237702
+capMax_target430 = refl
+
+-- ---- One-pass metadata vector (jpegr.cpp:826-836) --------------------------
+
+-- HLG reference white 1000 nits, no target peak (-1), gamma 1, use_base_cg:
+-- max_content_boost = 1000/203 = 0x409da2ae on all 3 channels,
+-- min_content_boost = 1, offsets 0, capacity [1, 1000/203].
+abbrev pub onePassMetaVec : GainMapMetaReal
+onePassMetaVec = record {
+    max_content_boost = (of_bits binary32 1084072622, of_bits binary32 1084072622,
+                         of_bits binary32 1084072622);
+    min_content_boost = (gmkOneF, gmkOneF, gmkOneF);
+    gamma = (gmkOneF, gmkOneF, gmkOneF);
+    offset_sdr = (gmkZeroF, gmkZeroF, gmkZeroF);
+    offset_hdr = (gmkZeroF, gmkZeroF, gmkZeroF);
+    hdr_capacity_max = of_bits binary32 1084072622;
+    hdr_capacity_min = gmkOneF;
+    use_base_cg = true
+}
+
+pub metaOnePass_vec :
+    gmMetaOnePassF (of_bits binary32 1148846080) gmkNegOneF gmkOneF true
+    ≡ onePassMetaVec
+metaOnePass_vec = refl
+
+-- PQ reference white 10000 nits with a 430-nit target display:
+-- max_content_boost = 10000/203 = 0x42450b5a; capacity max = 430/203 = 0x40079106.
+abbrev pub onePassTargetVec : GainMapMetaReal
+onePassTargetVec = record {
+    max_content_boost = (of_bits binary32 1111821146, of_bits binary32 1111821146,
+                         of_bits binary32 1111821146);
+    min_content_boost = (gmkOneF, gmkOneF, gmkOneF);
+    gamma = (of_bits binary32 1073741824, of_bits binary32 1073741824,
+             of_bits binary32 1073741824);
+    offset_sdr = (gmkZeroF, gmkZeroF, gmkZeroF);
+    offset_hdr = (gmkZeroF, gmkZeroF, gmkZeroF);
+    hdr_capacity_max = of_bits binary32 1074237702;
+    hdr_capacity_min = gmkOneF;
+    use_base_cg = false
+}
+
+pub metaOnePass_target_vec :
+    gmMetaOnePassF (of_bits binary32 1176256512) (of_bits binary32 1138163712)
+      (of_bits binary32 1073741824) false
+    ≡ onePassTargetVec
+metaOnePass_target_vec = refl

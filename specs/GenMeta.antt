@@ -1,0 +1,264 @@
+-- Gain-map metadata parameter derivation from per-channel log2 gain extremes
+-- (libultrahdr jpegr.cpp:707-740 use_base_cg; 826-836 one-pass fixed
+-- metadata; 1066-1099 merge/calibration of the observed min/max log2 gain;
+-- 1145-1162 two-pass final metadata; notes/gainmap-math.md §5.2 and
+-- notes/api-pipeline.md §5.1).
+--
+-- The per-pixel log2 gain itself is computed by specs/GainFlow.antt
+-- (`computeGain` over sampled SDR/HDR luma in nits).  This spec starts at the
+-- accumulated per-channel extrema (initial 127 / -128 in jpegr.cpp:950-951)
+-- and gives the exact IEEE binary32 recipe that turns them into the
+-- `uhdr_gainmap_metadata_ext_t` fields (the code-side `GainMapMetaReal`).
+-- ISO/IEC 21496-1 fraction rationalisation (`gainmapMetadataFloatToFraction`,
+-- gainmapmetadata.cpp:394-469) is metadata serialisation, separate from this
+-- generateGainMap parameter derivation.
+
+from Prim.Native.Nat use ℕ, bit_and
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Arithmetic use add, sub, div
+from RattleIeee.Compare use lt, le, ne
+from Rattle.core.specs.Numbers.Elementary use log2 as elemLog2, exp2 as elemExp2, Near32
+from Rattle.uhdr.types use GainMapMetaReal
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from native.Bool use eqb
+
+-- ---- Exact binary32 constants (C++ f32 literals / float.h values) ---------
+
+-- 203.0f (0x434b0000, bits 1128988672): kSdrWhiteNits.
+abbrev pub gmkSdrWhiteNitsF : Float
+gmkSdrWhiteNitsF = of_bits binary32 1128988672
+
+-- 1.0f / 64.0f = 0.015625 (0x3c800000, bits 1015021568): kSdrOffset/kHdrOffset.
+abbrev pub gmkSdrOffsetF : Float
+gmkSdrOffsetF = of_bits binary32 1015021568
+
+abbrev pub gmkHdrOffsetF : Float
+gmkHdrOffsetF = of_bits binary32 1015021568
+
+-- -14.3f (0xc164cccd, bits 3244608717): clamp lower bound of the log2 gain.
+abbrev pub gmkMinGainLog2F : Float
+gmkMinGainLog2F = of_bits binary32 3244608717
+
+-- 15.6f (0x4179999a, bits 1098488218): clamp upper bound of the log2 gain.
+abbrev pub gmkMaxGainLog2F : Float
+gmkMaxGainLog2F = of_bits binary32 1098488218
+
+-- FLT_MIN = 2^-126 (0x00800000, bits 8388608): "no min boost recommendation".
+abbrev pub gmkFltMinF : Float
+gmkFltMinF = of_bits binary32 8388608
+
+-- FLT_MAX = (2 - 2^-23) * 2^127 (0x7f7fffff, bits 2139095039): "no max boost".
+abbrev pub gmkFltMaxF : Float
+gmkFltMaxF = of_bits binary32 2139095039
+
+-- FLT_EPSILON = 2^-23 (0x34000000, bits 872415232).
+abbrev pub gmkFltEpsF : Float
+gmkFltEpsF = of_bits binary32 872415232
+
+abbrev pub gmkNegFltEpsF : Float
+gmkNegFltEpsF = of_bits binary32 3019898880
+
+-- 0.1f (0x3dcccccd, bits 1036831949): epsilon-guard extension.
+abbrev pub gmkPointOneF : Float
+gmkPointOneF = of_bits binary32 1036831949
+
+abbrev pub gmkZeroF : Float
+gmkZeroF = of_bits binary32 0
+
+-- 1.0f (0x3f800000, bits 1065353216).
+abbrev pub gmkOneF : Float
+gmkOneF = of_bits binary32 1065353216
+
+-- -1.0f (0xbf800000, bits 3212836864): unset target display peak sentinel.
+abbrev pub gmkNegOneF : Float
+gmkNegOneF = of_bits binary32 3212836864
+
+-- ---- Colour gamut codes (public C enum values; -1 unspecified maps to 255) --
+
+abbrev pub gmCgBt709 : ℕ
+gmCgBt709 = 0
+
+abbrev pub gmCgDisplayP3 : ℕ
+gmCgDisplayP3 = 1
+
+abbrev pub gmCgBt2100 : ℕ
+gmCgBt2100 = 2
+
+-- jpegr.cpp:707-740: use_sdr_cg decision (gain ratio computed in SDR gamut).
+abbrev pub gmUseBaseCgF : (sdrCg hdrCg : ℕ) → (writeXmp : Bool) → Bool
+gmUseBaseCgF sdrCg hdrCg writeXmp =
+  cond (eqb sdrCg hdrCg) true
+    (writeXmp || not (eqb hdrCg gmCgBt2100
+      || (eqb hdrCg gmCgDisplayP3 && not (eqb sdrCg gmCgBt2100))))
+
+-- ---- Calibration of one channel's observed log2 gain range ----------------
+
+-- std::clamp(x, -14.3f, 15.6f) = x < lo ? lo : (hi < x ? hi : x).
+abbrev pub gmClipGainLog2F : Float → Float
+gmClipGainLog2F x =
+  cond (lt x gmkMinGainLog2F) gmkMinGainLog2F
+    (cond (lt gmkMaxGainLog2F x) gmkMaxGainLog2F x)
+
+-- std::min(x, cur) with C++ argument order (a=x, b=cur): cur < x ? cur : x.
+abbrev pub gmMinStepF : Float → Float → Float
+gmMinStepF cur x = cond (lt cur x) cur x
+
+-- std::max(x, cur) with C++ argument order: x < cur ? cur : x.
+abbrev pub gmMaxStepF : Float → Float → Float
+gmMaxStepF cur x = cond (lt x cur) cur x
+
+-- Channel merge loop (jpegr.cpp:1068-1076) when XMP metadata is enabled:
+-- min-of-mins / max-of-maxs over the active channels (start channel 0).
+abbrev pub gmMergedMinF : (x0 x1 x2 : Float) → Float
+gmMergedMinF x0 x1 x2 = gmMinStepF (gmMinStepF x0 x1) x2
+
+abbrev pub gmMergedMaxF : (x0 x1 x2 : Float) → Float
+gmMergedMaxF x0 x1 x2 = gmMaxStepF (gmMaxStepF x0 x1) x2
+
+-- The merge only runs with kWriteXmpMetadata and multi-channel output; then all
+-- three temporary channel slots are filled with the merged value.
+abbrev pub gmMergeActiveF : Bool → Bool → Bool
+gmMergeActiveF multi writeXmp = multi && writeXmp
+
+abbrev pub gmInMin0F : (multi writeXmp : Bool) → (x0 x1 x2 : Float) → Float
+gmInMin0F multi writeXmp x0 x1 x2 =
+  cond (gmMergeActiveF multi writeXmp) (gmMergedMinF x0 x1 x2) x0
+
+abbrev pub gmInMin1F : (multi writeXmp : Bool) → (x0 x1 x2 : Float) → Float
+gmInMin1F multi writeXmp x0 x1 x2 =
+  cond (gmMergeActiveF multi writeXmp) (gmMergedMinF x0 x1 x2) x1
+
+abbrev pub gmInMin2F : (multi writeXmp : Bool) → (x0 x1 x2 : Float) → Float
+gmInMin2F multi writeXmp x0 x1 x2 =
+  cond (gmMergeActiveF multi writeXmp) (gmMergedMinF x0 x1 x2) x2
+
+abbrev pub gmInMax0F : (multi writeXmp : Bool) → (x0 x1 x2 : Float) → Float
+gmInMax0F multi writeXmp x0 x1 x2 =
+  cond (gmMergeActiveF multi writeXmp) (gmMergedMaxF x0 x1 x2) x0
+
+abbrev pub gmInMax1F : (multi writeXmp : Bool) → (x0 x1 x2 : Float) → Float
+gmInMax1F multi writeXmp x0 x1 x2 =
+  cond (gmMergeActiveF multi writeXmp) (gmMergedMaxF x0 x1 x2) x1
+
+abbrev pub gmInMax2F : (multi writeXmp : Bool) → (x0 x1 x2 : Float) → Float
+gmInMax2F multi writeXmp x0 x1 x2 =
+  cond (gmMergeActiveF multi writeXmp) (gmMergedMaxF x0 x1 x2) x2
+
+-- C++ `fabs(x)` as the binary32 sign-bit clear, then `< FLT_EPSILON`.
+abbrev pub gmAbsF : Float → Float
+gmAbsF x = of_bits binary32 (bit_and (to_bits binary32 x) 2147483647)
+
+abbrev pub gmAbsLtEpsF : Float → Bool
+gmAbsLtEpsF x = lt (gmAbsF x) gmkFltEpsF
+
+-- jpegr.cpp:1079-1100 for one channel.  `loReq`/`hiReq` are mMinContentBoost /
+-- mMaxContentBoost: FLT_MIN / FLT_MAX mean "no recommendation".  The observed
+-- range is clamped to [-14.3, 15.6], recommendations apply only when the
+-- intervals overlap, and a sub-FLT_EPSILON range grows its max by 0.1f.
+abbrev pub gmCalibrateRangeOut :
+    (minIn maxIn loReq hiReq : Float) → (rmin rmax : Float) → Type 0
+gmCalibrateRangeOut minIn maxIn loReq hiReq rmin rmax =
+    (m1 : Float) × (M1 : Float) × (lo : Float) × (hi : Float)
+  × (m1 ≡ gmClipGainLog2F minIn)
+  × (M1 ≡ gmClipGainLog2F maxIn)
+  × cond (ne loReq gmkFltMinF)
+      ((w : Float) × Near32 (elemLog2 loReq) w × (lo ≡ w))
+      (lo ≡ m1)
+  × cond (ne hiReq gmkFltMaxF)
+      ((w : Float) × Near32 (elemLog2 hiReq) w × (hi ≡ w))
+      (hi ≡ M1)
+  × (let lo2 = cond (lt m1 lo) lo m1 in
+     let hi2 = cond (lt hi M1) hi M1 in
+     let ok = le lo2 hi2 in
+     let m2 = cond ok lo2 m1 in
+     let h2 = cond ok hi2 M1 in
+     let d = sub binary32 h2 m2 in
+     let eps = gmAbsLtEpsF d in
+     (rmin ≡ m2) × (rmax ≡ cond eps (add binary32 h2 gmkPointOneF) h2))
+
+-- ---- Capacity max (both presets) ------------------------------------------
+
+-- target != -1.0f ? target / 203 : hdr_white_nits / 203
+-- (jpegr.cpp:832-836 one-pass, 1158-1162 two-pass; the one-pass fallback is
+-- max_content_boost[0] = hdr_white_nits / 203, the same value).
+abbrev pub gmCapMaxF : (target hdrWhite : Float) → Float
+gmCapMaxF target hdrWhite =
+  cond (ne target gmkNegOneF)
+    (div binary32 target gmkSdrWhiteNitsF)
+    (div binary32 hdrWhite gmkSdrWhiteNitsF)
+
+-- ---- One-pass (realtime) fixed metadata (jpegr.cpp:826-836) ----------------
+
+abbrev pub gmMetaOnePassF :
+    (hdrWhite target gamma : Float) → (useBcg : Bool) → GainMapMetaReal
+gmMetaOnePassF hdrWhite target gamma useBcg =
+  let mx = div binary32 hdrWhite gmkSdrWhiteNitsF in
+  record {
+    max_content_boost = (mx, mx, mx);
+    min_content_boost = (gmkOneF, gmkOneF, gmkOneF);
+    gamma = (gamma, gamma, gamma);
+    offset_sdr = (gmkZeroF, gmkZeroF, gmkZeroF);
+    offset_hdr = (gmkZeroF, gmkZeroF, gmkZeroF);
+    hdr_capacity_max = gmCapMaxF target hdrWhite;
+    hdr_capacity_min = gmkOneF;
+    use_base_cg = useBcg
+  }
+
+-- ---- Two-pass metadata from observed per-channel log2 extrema --------------
+
+-- jpegr.cpp:1066-1162 on top of gmCalibrateRangeOut: merge (XMP), calibrate
+-- active channels (1 channel single, 3 channels multi), exp2 back to linear
+-- boosts, gamma = mGamma, offsets = 1/64, capacity min 1, capacity max as above.
+abbrev pub gmMetaFromExtremesOut :
+    (multi writeXmp : Bool)
+    → (min0 min1 min2 max0 max1 max2 : Float)
+    → (loReq hiReq gamma hdrWhite targetPeak : Float)
+    → (useBcg : Bool) → (meta : GainMapMetaReal) → Type 0
+gmMetaFromExtremesOut multi writeXmp min0 min1 min2 max0 max1 max2
+    loReq hiReq gamma hdrWhite targetPeak useBcg meta =
+  let n0 = gmInMin0F multi writeXmp min0 min1 min2 in
+  let n1 = gmInMin1F multi writeXmp min0 min1 min2 in
+  let n2 = gmInMin2F multi writeXmp min0 min1 min2 in
+  let x0 = gmInMax0F multi writeXmp max0 max1 max2 in
+  let x1 = gmInMax1F multi writeXmp max0 max1 max2 in
+  let x2 = gmInMax2F multi writeXmp max0 max1 max2 in
+    (m0 : Float) × (M0 : Float) × (m1 : Float) × (M1 : Float)
+  × (m2 : Float) × (M2 : Float)
+  × gmCalibrateRangeOut n0 x0 loReq hiReq m0 M0
+  × cond multi
+      (gmCalibrateRangeOut n1 x1 loReq hiReq m1 M1
+       × gmCalibrateRangeOut n2 x2 loReq hiReq m2 M2)
+      ((m1 ≡ m0) × (M1 ≡ M0) × (m2 ≡ m0) × (M2 ≡ M0))
+  × (e0m : Float) × (e0M : Float)
+  × Near32 (elemExp2 m0) e0m
+  × Near32 (elemExp2 M0) e0M
+  × cond multi
+      ((e1m : Float) × (e1M : Float) × (e2m : Float) × (e2M : Float)
+       × Near32 (elemExp2 m1) e1m
+       × Near32 (elemExp2 M1) e1M
+       × Near32 (elemExp2 m2) e2m
+       × Near32 (elemExp2 M2) e2M
+       × (meta.min_content_boost.0 ≡ e0m)
+       × (meta.min_content_boost.1 ≡ e1m)
+       × (meta.min_content_boost.2 ≡ e2m)
+       × (meta.max_content_boost.0 ≡ e0M)
+       × (meta.max_content_boost.1 ≡ e1M)
+       × (meta.max_content_boost.2 ≡ e2M))
+      ((meta.min_content_boost.0 ≡ e0m)
+       × (meta.min_content_boost.1 ≡ e0m)
+       × (meta.min_content_boost.2 ≡ e0m)
+       × (meta.max_content_boost.0 ≡ e0M)
+       × (meta.max_content_boost.1 ≡ e0M)
+       × (meta.max_content_boost.2 ≡ e0M))
+  × (meta.gamma.0 ≡ gamma) × (meta.gamma.1 ≡ gamma) × (meta.gamma.2 ≡ gamma)
+  × (meta.offset_sdr.0 ≡ gmkSdrOffsetF)
+  × (meta.offset_sdr.1 ≡ gmkSdrOffsetF)
+  × (meta.offset_sdr.2 ≡ gmkSdrOffsetF)
+  × (meta.offset_hdr.0 ≡ gmkHdrOffsetF)
+  × (meta.offset_hdr.1 ≡ gmkHdrOffsetF)
+  × (meta.offset_hdr.2 ≡ gmkHdrOffsetF)
+  × (meta.hdr_capacity_min ≡ gmkOneF)
+  × (meta.hdr_capacity_max ≡ gmCapMaxF targetPeak hdrWhite)
+  × (meta.use_base_cg ≡ useBcg)

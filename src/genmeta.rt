@@ -1,0 +1,330 @@
+//! Gain-map metadata parameter derivation from the observed per-channel log2
+//! gain extrema (libultrahdr jpegr.cpp:707-740, 826-836, 1066-1162;
+//! notes/gainmap-math.md §5.2 and notes/api-pipeline.md §5.1).
+//!
+//! The two-pass generator accumulates `computeGain` log2 values
+//! (127.0f / -128.0f initial bounds at jpegr.cpp:950-951; the per-pixel
+//! `computeGain` / `generate_gain_log2` flow lives in `src/gainflow.rt`), then
+//! turns those extrema into `uhdr_gainmap_metadata_ext_t` here:
+//!   * XMP single-packet merge: min-of-mins / max-of-maxs over channels,
+//!   * clamp each channel range to [-14.3f, 15.6f],
+//!   * apply user min/max content-boost recommendations only where the
+//!     intervals overlap (FLT_MIN / FLT_MAX = unset),
+//!   * widen a sub-FLT_EPSILON range by +0.1f on its max,
+//!   * `exp2` the calibrated log2 bounds back to linear min/max content boost
+//!     (single-channel replicates channel 0 to all three) and fill gamma,
+//!     1/64 offsets, capacity [1, target/hdr_white over 203, use_base_cg].
+//! The one-pass (realtime) preset instead initialises fixed metadata from
+//! `hdr_white_nits / mTargetDispPeakBrightness / mGamma` (jpegr.cpp:826-836).
+//! `select_use_base_cg` mirrors the SDR/HDR gamut decision at jpegr.cpp:707-740.
+//!
+//! What is computed from pixels here: nothing directly; the module accepts the
+//! per-channel extrema that the two-pass pixel pass produces.  The per-pixel
+//! log2 gain loop itself is `src/gainflow.rt` (`generate_gain_log2`) and the
+//! one-pass pixel loop is `src/imggen.rt`.  What rests on calibrated inputs:
+//! extrema values (from the pixel pass), user boost recommendations, gamma,
+//! hdr_white_nits (from HDR transfer characteristics), target display peak
+//! brightness (encoder config), and `use_base_cg` (gamut decision).  The spec
+//! `specs/GenMeta.antt` carries the Float-level relations including the
+//! `log2` / `exp2` Near32 witnesses, and `proofs/GenMeta.antt` has refl
+//! vectors for the exact non-transcendental fields.  ISO/IEC 21496-1 fraction
+//! rationalisation (`gainmapMetadataFloatToFraction`) is downstream metadata
+//! serialisation, not part of generateGainMap parameter derivation.
+
+use crate::gain::{exp2_f32, log2_f32};
+use crate::GainMapMetaReal;
+use core::num::MaybeNan;
+
+ghost {
+    from Rattle.uhdr.specs.GenMeta use
+        gmUseBaseCgF, gmMetaOnePassF, gmMetaFromExtremesOut,
+        gmCalibrateRangeOut, gmClipGainLog2F, gmMinStepF, gmMaxStepF,
+        gmCapMaxF
+};
+ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits };
+ghost { from RattleIeee.Arithmetic use add, sub, div };
+ghost { from RattleIeee.Float use binary32 };
+
+const kSdrWhiteNits: f32 = 203.0;
+const kSdrOffset: f32 = 0.015625; // 1.0f / 64.0f exact
+const kHdrOffset: f32 = 0.015625;
+const kMinGainLog2: f32 = -14.3;
+const kMaxGainLog2: f32 = 15.6;
+const kFltMin: f32 = 1.1754943508222875e-38;
+const kFltMax: f32 = 3.4028234663852886e38;
+const kFltEpsilon: f32 = 1.1920929e-7;
+const kPointOne: f32 = 0.1;
+const kOne: f32 = 1.0;
+const kZero: f32 = 0.0;
+const kNegOne: f32 = -1.0;
+
+// ---- Arbitrary-float binary32 arithmetic helpers (canonical NaN) ----------
+
+/// Unpack a `MaybeNan<f32>` as an `f32` with canonical NaN (0x7fc00000).
+#[total]
+fn canon_bits(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forget_nan_bits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// `add binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn add_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm + ym)
+}
+
+/// `sub binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn sub_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ sub binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm - ym)
+}
+
+/// `div binary32 x y` on an arbitrary pair of f32s.
+#[total]
+fn div_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm / ym)
+}
+
+// ---- SDR/HDR gamut -> use_sdr_cg decision (jpegr.cpp:707-740) -------------
+
+/// `use_sdr_cg` (stored as `use_base_cg`): true iff SDR and HDR share a gamut,
+/// or XMP metadata is written, or HDR is not BT.2100 and not (Display P3 with
+/// an SDR intent that is not BT.2100).  Gamut codes are the public C enum
+/// values 0=BT.709, 1=Display P3, 2=BT.2100 (255=unspecified).
+#[total]
+pub fn select_use_base_cg(sdr_cg: u32, hdr_cg: u32, write_xmp: bool) -> bool
+    ensures { result ≡ gmUseBaseCgF sdr_cg hdr_cg write_xmp }
+{
+    if sdr_cg == hdr_cg {
+        true
+    } else {
+        write_xmp || !(hdr_cg == 2 || (hdr_cg == 1 && sdr_cg != 2))
+    }
+}
+
+// ---- Calibration of one channel's log2 gain range (jpegr.cpp:1079-1100) --
+
+/// Clamp one computed log2 gain bound into [-14.3f, 15.6f].
+#[total]
+fn clip_gain_log2(x: f32) -> f32
+    ensures { result ≡ gmClipGainLog2F x }
+{
+    if x < kMinGainLog2 {
+        kMinGainLog2
+    } else if kMaxGainLog2 < x {
+        kMaxGainLog2
+    } else {
+        x
+    }
+}
+
+/// C++ `std::min(x, cur)` loop step (argument order: new sample `x` first).
+#[total]
+fn min_step(cur: f32, x: f32) -> f32
+    ensures { result ≡ gmMinStepF cur x }
+{
+    if cur < x {
+        cur
+    } else {
+        x
+    }
+}
+
+/// C++ `std::max(x, cur)` loop step (argument order: new sample `x` first).
+#[total]
+fn max_step(cur: f32, x: f32) -> f32
+    ensures { result ≡ gmMaxStepF cur x }
+{
+    if x < cur {
+        cur
+    } else {
+        x
+    }
+}
+
+/// Merge three channel extrema as the XMP min-of-mins loop does
+/// (jpegr.cpp:1068-1076, channels visited 0 -> 1 -> 2).
+#[total]
+fn merge_min3(min0: f32, min1: f32, min2: f32) -> f32
+    ensures { result ≡ gmMinStepF (gmMinStepF min0 min1) min2 }
+{
+    let m1 = min_step(min0, min1);
+    min_step(m1, min2)
+}
+
+/// Merge three channel extrema as the XMP max-of-maxs loop does.
+#[total]
+fn merge_max3(max0: f32, max1: f32, max2: f32) -> f32
+    ensures { result ≡ gmMaxStepF (gmMaxStepF max0 max1) max2 }
+{
+    let m1 = max_step(max0, max1);
+    max_step(m1, max2)
+}
+
+/// One channel of the two-pass calibration (jpegr.cpp:1083-1099):
+/// clamp to [-14.3f, 15.6f]; derive `lo`/`hi` from the user recommendations
+/// (FLT_MIN / FLT_MAX sentinels mean unset) via `log2`; if the recommendation
+/// interval overlaps the clamped range, tighten to it; if the resulting span
+/// is below FLT_EPSILON, add 0.1f to the max (avoid affine divide by zero).
+/// Returns `(min_log2, max_log2)`.
+#[total]
+pub fn calibrate_gain_range(
+    min_log2: f32, max_log2: f32,
+    min_boost_req: f32, max_boost_req: f32,
+) -> (f32, f32)
+    ensures {
+        gmCalibrateRangeOut min_log2 max_log2 min_boost_req max_boost_req
+            result.0 result.1
+    }
+{
+    let mut mn: f32 = clip_gain_log2(min_log2);
+    let mut mx: f32 = clip_gain_log2(max_log2);
+    let lo: f32 = if min_boost_req != kFltMin {
+        log2_f32(min_boost_req)
+    } else {
+        mn
+    };
+    let hi: f32 = if max_boost_req != kFltMax {
+        log2_f32(max_boost_req)
+    } else {
+        mx
+    };
+    // std::max(gainmap_min, lo) and std::min(gainmap_max, hi).
+    let lo2: f32 = if mn < lo { lo } else { mn };
+    let hi2: f32 = if hi < mx { hi } else { mx };
+    if lo2 <= hi2 {
+        mn = lo2;
+        mx = hi2;
+    }
+    let d = sub_f32(mx, mn);
+    let ad = f32::from_bits(d.to_bits() & 0x7FFFFFFF);
+    if ad < kFltEpsilon {
+        mx = add_f32(mx, kPointOne);
+    }
+    (mn, mx)
+}
+
+// ---- One-pass (realtime) fixed metadata (jpegr.cpp:826-836) ----------------
+
+/// Realtime preset metadata: max_content_boost = hdr_white_nits / 203 (all
+/// channels), min_content_boost = 1, gamma = mGamma, zero offsets,
+/// hdr_capacity_min = 1, hdr_capacity_max = target/203 if mTargetDispPeak is
+/// set (not -1.0f) else max_content_boost[0], use_base_cg as selected.
+#[total]
+pub fn meta_one_pass(
+    hdr_white_nits: f32, target_disp_peak: f32, gamma: f32,
+    use_base_cg: bool,
+) -> GainMapMetaReal
+    ensures {
+        result ≡ gmMetaOnePassF hdr_white_nits target_disp_peak gamma use_base_cg
+    }
+{
+    let mx = div_f32(hdr_white_nits, kSdrWhiteNits);
+    let cmax = if target_disp_peak != kNegOne {
+        div_f32(target_disp_peak, kSdrWhiteNits)
+    } else {
+        mx
+    };
+    GainMapMetaReal {
+        max_content_boost: (mx, mx, mx),
+        min_content_boost: (kOne, kOne, kOne),
+        gamma: (gamma, gamma, gamma),
+        offset_sdr: (kZero, kZero, kZero),
+        offset_hdr: (kZero, kZero, kZero),
+        hdr_capacity_min: kOne,
+        hdr_capacity_max: cmax,
+        use_base_cg: use_base_cg,
+    }
+}
+
+// ---- Two-pass metadata from per-channel log2 extrema (jpegr.cpp:1066-1162) -
+
+/// Derive float gain-map metadata from the two-pass observed log2 gain
+/// extrema (`gainmap_min`/`gainmap_max`, per channel, before calibration).
+/// Mirrors jpegr.cpp:1066-1162:
+///   1. if `write_xmp && multi`, merge channels by min-of-mins / max-of-maxs
+///      and use the merged value for every channel;
+///   2. calibrate channel 0 (and channels 1 and 2 iff `multi`) via
+///      `calibrate_gain_range`;
+///   3. exp2 back to linear content boosts; single-channel replicates channel
+///      0 to channels 1 and 2;
+///   4. gamma all = `gamma`, offset_sdr = offset_hdr = 1/64, capacity min = 1,
+///      capacity max = target/203 if target != -1.0f else hdr_white/203;
+///   5. `use_base_cg` as supplied.
+///
+/// `write_xmp` is the compile-time kWriteXmpMetadata setting (CMake default
+/// UHDR_WRITE_XMP off, so the merge normally does not run).
+#[total]
+pub fn meta_two_pass_from_extremes(
+    multi: bool, write_xmp: bool,
+    min0: f32, min1: f32, min2: f32,
+    max0: f32, max1: f32, max2: f32,
+    min_boost_req: f32, max_boost_req: f32,
+    gamma: f32, hdr_white_nits: f32, target_disp_peak: f32,
+    use_base_cg: bool,
+) -> GainMapMetaReal
+    ensures {
+        gmMetaFromExtremesOut multi write_xmp min0 min1 min2 max0 max1 max2
+            min_boost_req max_boost_req gamma hdr_white_nits target_disp_peak
+            use_base_cg result
+    }
+{
+    let active = multi && write_xmp;
+    let merged_min = merge_min3(min0, min1, min2);
+    let merged_max = merge_max3(max0, max1, max2);
+    let im0 = if active { merged_min } else { min0 };
+    let im1 = if active { merged_min } else { min1 };
+    let im2 = if active { merged_min } else { min2 };
+    let ix0 = if active { merged_max } else { max0 };
+    let ix1 = if active { merged_max } else { max1 };
+    let ix2 = if active { merged_max } else { max2 };
+
+    let (r0min, r0max) = calibrate_gain_range(im0, ix0, min_boost_req, max_boost_req);
+    let e0min = exp2_f32(r0min);
+    let e0max = exp2_f32(r0max);
+    let mut min_cb = (e0min, e0min, e0min);
+    let mut max_cb = (e0max, e0max, e0max);
+    if multi {
+        let (r1min, r1max) = calibrate_gain_range(im1, ix1, min_boost_req, max_boost_req);
+        let (r2min, r2max) = calibrate_gain_range(im2, ix2, min_boost_req, max_boost_req);
+        let e1min = exp2_f32(r1min);
+        let e2min = exp2_f32(r2min);
+        let e1max = exp2_f32(r1max);
+        let e2max = exp2_f32(r2max);
+        min_cb = (e0min, e1min, e2min);
+        max_cb = (e0max, e1max, e2max);
+    }
+    let cmax = if target_disp_peak != kNegOne {
+        div_f32(target_disp_peak, kSdrWhiteNits)
+    } else {
+        div_f32(hdr_white_nits, kSdrWhiteNits)
+    };
+    GainMapMetaReal {
+        max_content_boost: max_cb,
+        min_content_boost: min_cb,
+        gamma: (gamma, gamma, gamma),
+        offset_sdr: (kSdrOffset, kSdrOffset, kSdrOffset),
+        offset_hdr: (kHdrOffset, kHdrOffset, kHdrOffset),
+        hdr_capacity_min: kOne,
+        hdr_capacity_max: cmax,
+        use_base_cg: use_base_cg,
+    }
+}
