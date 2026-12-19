@@ -1,0 +1,139 @@
+-- Multi-channel (RGB) gain-map apply-output branches: selectable output
+-- transfer for the image-level RGBA8888 3-channel apply loop (libultrahdr
+-- jpegr.cpp:72-154, 1869-1989; gainmapmath.cpp:843-877;
+-- notes/gainmap-math.md §4.2.1 and §5.3.2-5.3.3).
+--
+-- Composes:
+--   * specs/ImApply: base RGBA8888 linearisation (baseColorAtF) and byte view
+--   * this module: `sampleGainColorF` (3-channel interleaved bilinear sample,
+--     map byte at pixel*3 + channel, GainMapBilinearSampler channels == 3)
+--   * specs/GainFlow: `ApplyGainColorOut` (per-channel applyGainChannel with
+--     per-channel metadata gamma[i]/min_content_boost[i]/max_content_boost[i]/
+--     offset_sdr[i]/offset_hdr[i])
+--   * specs/ApplyFull: `FullBranchOut` (output transfer 0 linear / 1 sRGB /
+--     2 HLG / 3 PQ and pixel packing)
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌-◌
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from RattleIeee.Convert use of_int
+from RattleIntegers.Integer use pos
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
+from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
+from Rattle.uhdr.specs.Meta use rd8, natDiv32
+from Rattle.uhdr.specs.PixelF use normY8f, rgba8888f
+from Rattle.uhdr.specs.GainSample use
+    bilinearCoordF, bilinearIndexF, bilinearNextIndexF, bilinearFracF,
+    bilinearChannelF
+from Rattle.uhdr.specs.ImApply use baseColorAtF, le32BytesF
+from Rattle.uhdr.specs.TransferF use SrgbInvOetfColorOut
+from Rattle.uhdr.specs.GainFlow use ApplyGainColorOut
+from Rattle.uhdr.specs.ApplyFull use FullBranchOut
+
+-- ---- 3-channel map pixel (interleaved RGB, stride 3) ------------------------
+
+-- Map pixel at index p: bytes p*3, p*3+1, p*3+2, each normalised /255.
+abbrev pub gainMapPixel3F : List ℕ → ℕ → Color32
+gainMapPixel3F gm p =
+    record {
+        r = normY8f (rd8 gm (p * 3));
+        g = normY8f (rd8 gm (p * 3 + 1));
+        b = normY8f (rd8 gm (p * 3 + 2))
+    }
+
+-- ---- Bilinear 3-channel gain-map sample (jpegr.cpp:72-154) ------------------
+
+-- Same coordinate/index/fraction rules as the monochrome sampler, but the
+-- four corner colours are read from the interleaved 3-byte map pixels and
+-- each channel is interpolated independently (channels == 3).
+abbrev pub sampleGainColorF :
+    (gm : List ℕ) → (width height gm_w gm_h x y : ℕ) → Color32
+sampleGainColorF gm width height gm_w gm_h x y =
+    let sx = natDiv32 gm_w width in
+    let sy = natDiv32 gm_h height in
+    let maxXf = of_int binary32 (pos (gm_w - 1)) in
+    let maxYf = of_int binary32 (pos (gm_h - 1)) in
+    let xf = of_int binary32 (pos x) in
+    let yf = of_int binary32 (pos y) in
+    let mapX = bilinearCoordF xf sx maxXf in
+    let mapY = bilinearCoordF yf sy maxYf in
+    let x0 = bilinearIndexF mapX (gm_w - 1) in
+    let y0 = bilinearIndexF mapY (gm_h - 1) in
+    let x1 = bilinearNextIndexF x0 (gm_w - 1) in
+    let y1 = bilinearNextIndexF y0 (gm_h - 1) in
+    let fx = bilinearFracF mapX x0 in
+    let fy = bilinearFracF mapY y0 in
+    let c00 = gainMapPixel3F gm (x0 + y0 * gm_w) in
+    let c10 = gainMapPixel3F gm (x1 + y0 * gm_w) in
+    let c01 = gainMapPixel3F gm (x0 + y1 * gm_w) in
+    let c11 = gainMapPixel3F gm (x1 + y1 * gm_w) in
+    record {
+        r = bilinearChannelF c00.r c10.r c01.r c11.r fx fy;
+        g = bilinearChannelF c00.g c10.g c01.g c11.g fx fy;
+        b = bilinearChannelF c00.b c10.b c01.b c11.b fx fy
+    }
+
+-- ---- One output pixel word --------------------------------------------------
+
+abbrev pub ApplyMultiPixelWordOut :
+    (base gm : List ℕ) → (width height gm_w gm_h x y : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (tf : ℕ) → (word : ℕ) → Type 0
+ApplyMultiPixelWordOut base gm width height gm_w gm_h x y meta src dst weight tf word =
+    (lin : Color32) × (gc : Color32) × (res : Color32)
+  × let bc = baseColorAtF base ((y * width + x) * 4) in
+    SrgbInvOetfColorOut bc.r bc.g bc.b lin.r lin.g lin.b
+  × (gc.r ≡ (sampleGainColorF gm width height gm_w gm_h x y).r)
+  × (gc.g ≡ (sampleGainColorF gm width height gm_w gm_h x y).g)
+  × (gc.b ≡ (sampleGainColorF gm width height gm_w gm_h x y).b)
+  × ApplyGainColorOut lin gc meta weight res.r res.g res.b
+  × FullBranchOut tf src dst res word
+
+-- ---- Row append: x = x0 .. x0 + rem - 1 in increasing order ----------------
+
+abbrev pub ApplyMultiRowOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y x rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (tf : ℕ) → (out : List ℕ) → Type 0
+ApplyMultiRowOut base gm width height gm_w gm_h y x zero meta src dst weight tf out =
+    out ≡ []
+ApplyMultiRowOut base gm width height gm_w gm_h y x (suc n) meta src dst weight tf out =
+    (word : ℕ) × (rest : List ℕ)
+  × (out ≡ le32BytesF word ++ rest)
+  × ApplyMultiPixelWordOut base gm width height gm_w gm_h x y meta src dst weight tf word
+  × ApplyMultiRowOut base gm width height gm_w gm_h y (x + 1) n meta src dst weight tf rest
+
+-- ---- Whole image: rows y = y0 .. y0 + rem - 1, row-major -------------------
+
+abbrev pub ApplyMultiMapOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (tf : ℕ) → (out : List ℕ) → Type 0
+ApplyMultiMapOut base gm width height gm_w gm_h y zero meta src dst weight tf out =
+    out ≡ []
+ApplyMultiMapOut base gm width height gm_w gm_h y (suc n) meta src dst weight tf out =
+    (row : List ℕ) × (rest : List ℕ)
+  × (out ≡ row ++ rest)
+  × ApplyMultiRowOut base gm width height gm_w gm_h y 0 width meta src dst weight tf row
+  × ApplyMultiMapOut base gm width height gm_w gm_h (y + 1) n meta src dst weight tf rest
+
+-- ---- Append forms for the in-place Vec builders ----------------------------
+
+abbrev pub ApplyMultiRowAppendOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y x rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (tf : ℕ) → (old new : List ℕ) → Type 0
+ApplyMultiRowAppendOut base gm width height gm_w gm_h y x rem meta src dst weight tf old new =
+    (row : List ℕ)
+  × (new ≡ old ++ row)
+  × ApplyMultiRowOut base gm width height gm_w gm_h y x rem meta src dst weight tf row
+
+abbrev pub ApplyMultiMapAppendOut :
+    (base gm : List ℕ) → (width height gm_w gm_h y rem : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (tf : ℕ) → (old new : List ℕ) → Type 0
+ApplyMultiMapAppendOut base gm width height gm_w gm_h y rem meta src dst weight tf old new =
+    (rows : List ℕ)
+  × (new ≡ old ++ rows)
+  × ApplyMultiMapOut base gm width height gm_w gm_h y rem meta src dst weight tf rows
