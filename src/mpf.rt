@@ -3,6 +3,7 @@
 ghost { from Rattle.uhdr.specs.Meta use MetaValid, u32Cast32, fracDiv32, natDiv32, rd16, chanAt, chanAtB, chanDenOk, decodeOk, decodeOkB, decodeBytesA, decodeBytesB, decodeBytes, chanSame, allSame, flagsByte, u32Bytes, s32Bytes, chanBytes, encodeBytes, rd8, rd32, rdS32, headOf, headOfB, metaOf, metaOfB, chansOf, needLen, needLenB, flagsMulti, flagsUseBase, flagsBackward, flagsLegacy, denNonzero };
 ghost { from Rattle.uhdr.specs.Mpf use mpfBlockBe };
 ghost { from Rattle.uhdr.specs.MpfParse use hasValidMpfAssoc, scanTags, finalOk, entriesFieldsOk, versionValueOk, beMarker, leMarker, mpfSigOk, rd16End, rd32End, rd16Le, rd32Le };
+ghost { from Rattle.uhdr.specs.MpfInfo use mpfAssocDetails, scanDetails, detailsFinalOk, mpfSecondaryRange };
 ghost { from Rattle.uhdr.specs.JpegScan use findMarkerPayload, scanFrom, skipFill, payloadEqFrom };
 ghost { from Rattle.uhdr.specs.Markerext use findMarkerPrefix, scanPrefixFrom, prefixAt };
 ghost { from Rattle.uhdr.specs.IsoMeta use isoBody, isoDecode };
@@ -224,6 +225,68 @@ fn final_check(
     tiff + so_usize == sec_begin && (ss as usize) == sec_size
 }
 
+/// Checks after the tag table is exhausted (jpegr.cpp:2125-2152), returning
+/// the parsed secondary entry details instead of a boolean: the secondary
+/// image's absolute beginning `tiff + secondary_offset` and its size, or
+/// `None` when any check fails.
+#[total]
+fn final_details(
+    bytes: &[u8],
+    data_sz: usize,
+    mpf_end: usize,
+    tiff: usize,
+    be: bool,
+    seen_v: bool,
+    seen_i: bool,
+    seen_e: bool,
+    image_count: u32,
+    entries_off: u32,
+    entries_size: u32,
+) -> Option<(usize, usize)>
+    requires { mpf_end ≤ length bytes.now }
+    ensures {
+        result ≡ detailsFinalOk bytes.now data_sz mpf_end tiff be
+                   seen_v seen_i seen_e image_count entries_off entries_size
+    }
+{
+    if !seen_v || !seen_i || !seen_e {
+        return None;
+    }
+    if image_count != 2 {
+        return None;
+    }
+    if entries_size != 32 {
+        return None;
+    }
+    let off = entries_off as usize;
+    if tiff > mpf_end || off > mpf_end - tiff {
+        return None;
+    }
+    let start = tiff + off;
+    if mpf_end - start < 32 {
+        return None;
+    }
+    let pa = rd32_mpf(bytes, start, be);
+    let po = rd32_mpf(bytes, start + 8, be);
+    let sa = rd32_mpf(bytes, start + 16, be);
+    let ss = rd32_mpf(bytes, start + 20, be);
+    let so = rd32_mpf(bytes, start + 24, be);
+    if (pa & 0x0fffffff) != 0x030000 {
+        return None;
+    }
+    if (sa & 0x0fffffff) != 0 {
+        return None;
+    }
+    if po != 0 {
+        return None;
+    }
+    let so_usize = so as usize;
+    if tiff > data_sz || so_usize > data_sz - tiff {
+        return None;
+    }
+    Some((tiff + so_usize, ss as usize))
+}
+
 /// Scan `n` 12-byte tag entries starting at `tag`, inside `[0, mpf_end)`
 /// (jpegr.cpp:2090-2124).  Returns false as soon as an entry is truncated, a
 /// known tag repeats, or a known tag is malformed.
@@ -349,4 +412,154 @@ pub fn has_valid_mpf_assoc(
         bytes, data_sz, mpf_end, tiff, sec_begin, sec_size, be,
         ifd + 2, tag_count as usize, false, false, false, 0, 0, 0,
     )
+}
+
+/// Scan `n` 12-byte tag entries starting at `tag`, inside `[0, mpf_end)`,
+/// returning the parsed secondary details once the table is exhausted
+/// (jpegr.cpp:2090-2124).  Returns `None` as soon as an entry is truncated, a
+/// known tag repeats, or a known tag is malformed.
+#[total]
+fn scan_tags_details(
+    bytes: &[u8],
+    data_sz: usize,
+    mpf_end: usize,
+    tiff: usize,
+    be: bool,
+    tag: usize,
+    n: usize,
+    seen_v: bool,
+    seen_i: bool,
+    seen_e: bool,
+    image_count: u32,
+    entries_off: u32,
+    entries_size: u32,
+) -> Option<(usize, usize)>
+    requires { mpf_end ≤ length bytes.now }
+    ensures {
+        result ≡ scanDetails bytes.now data_sz mpf_end tiff be
+                   tag n seen_v seen_i seen_e image_count entries_off entries_size
+    }
+{
+    if n == 0 {
+        return final_details(
+            bytes, data_sz, mpf_end, tiff, be,
+            seen_v, seen_i, seen_e, image_count, entries_off, entries_size,
+        );
+    }
+    if mpf_end < tag || mpf_end - tag < 12 {
+        return None;
+    }
+    let id = rd16_mpf(bytes, tag, be);
+    let ty = rd16_mpf(bytes, tag + 2, be);
+    let cnt = rd32_mpf(bytes, tag + 4, be);
+    let val = rd32_mpf(bytes, tag + 8, be);
+    if id == 0xB000 {
+        if seen_v || ty != 7 || cnt != 4 || !version_value_ok(bytes, tag) {
+            return None;
+        }
+        return scan_tags_details(
+            bytes, data_sz, mpf_end, tiff, be,
+            tag + 12, n - 1, true, seen_i, seen_e, image_count, entries_off, entries_size,
+        );
+    } else if id == 0xB001 {
+        if seen_i || ty != 4 || cnt != 1 {
+            return None;
+        }
+        return scan_tags_details(
+            bytes, data_sz, mpf_end, tiff, be,
+            tag + 12, n - 1, seen_v, true, seen_e, val, entries_off, entries_size,
+        );
+    } else if id == 0xB002 {
+        if seen_e || ty != 7 || cnt < 32 {
+            return None;
+        }
+        return scan_tags_details(
+            bytes, data_sz, mpf_end, tiff, be,
+            tag + 12, n - 1, seen_v, seen_i, true, image_count, val, cnt,
+        );
+    }
+    scan_tags_details(
+        bytes, data_sz, mpf_end, tiff, be,
+        tag + 12, n - 1, seen_v, seen_i, seen_e, image_count, entries_off, entries_size,
+    )
+}
+
+/// Association parser returning the parsed secondary entry details rather
+/// than a boolean (jpegr.cpp:2053-2153 minus the final range comparison):
+/// validates the MPF APP2 segment `[mpf_begin, mpf_end)` inside `bytes`
+/// (whose first `data_sz` bytes are image data) for a two-image association.
+/// On success returns `(secondary_begin, secondary_size)`, where
+/// `secondary_begin` is the ABSOLUTE byte offset into `bytes` (the MP entry's
+/// offset is relative to the TIFF header at `mpf_begin + 8`; the absolute
+/// value is `tiff + offset`).  Returns `None` when any check fails.  Total and
+/// bounds-safe: every read is guarded.
+#[total]
+pub fn mpf_assoc_details(
+    bytes: &[u8],
+    data_sz: usize,
+    mpf_begin: usize,
+    mpf_end: usize,
+) -> Option<(usize, usize)>
+    ensures { result ≡ mpfAssocDetails bytes.now data_sz mpf_begin mpf_end }
+{
+    if data_sz > bytes.len() {
+        return None;
+    }
+    if mpf_end > data_sz || mpf_begin > mpf_end {
+        return None;
+    }
+    if mpf_begin > mpf_end || mpf_end - mpf_begin < 8 {
+        return None;
+    }
+    let sig = mpf_begin + 4;
+    if !mpf_sig_ok(bytes, sig) {
+        return None;
+    }
+    let tiff = sig + 4;
+    if tiff > mpf_end || mpf_end - tiff < 8 {
+        return None;
+    }
+    let be = be_marker(bytes, tiff);
+    if !be && !le_marker(bytes, tiff) {
+        return None;
+    }
+    let ifd_off = rd32_mpf(bytes, tiff + 4, be);
+    let ifd_off_usize = ifd_off as usize;
+    if ifd_off_usize > mpf_end - tiff {
+        return None;
+    }
+    let ifd = tiff + ifd_off_usize;
+    if ifd > mpf_end || mpf_end - ifd < 2 {
+        return None;
+    }
+    let tag_count = rd16_mpf(bytes, ifd, be);
+    if tag_count > 64 {
+        return None;
+    }
+    scan_tags_details(
+        bytes, data_sz, mpf_end, tiff, be,
+        ifd + 2, tag_count as usize, false, false, false, 0, 0, 0,
+    )
+}
+
+/// Absolute secondary image range `(begin, end)` from `mpf_assoc_details`,
+/// when the whole `[begin, begin + size)` lies within the first `data_sz`
+/// bytes of image data.  `None` when the details do not parse or the range
+/// exceeds `data_sz`.  Total and bounds-safe.
+#[total]
+pub fn mpf_secondary_range(
+    bytes: &[u8],
+    data_sz: usize,
+    mpf_begin: usize,
+    mpf_end: usize,
+) -> Option<(usize, usize)>
+    ensures { result ≡ mpfSecondaryRange bytes.now data_sz mpf_begin mpf_end }
+{
+    let Some((begin, size)) = mpf_assoc_details(bytes, data_sz, mpf_begin, mpf_end) else {
+        return None;
+    };
+    if begin > data_sz || size > data_sz - begin {
+        return None;
+    }
+    Some((begin, begin + size))
 }
