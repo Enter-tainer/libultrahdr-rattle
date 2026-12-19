@@ -1,0 +1,368 @@
+-- Float-operation-level (IEEE binary32) view of libultrahdr's scalar colour math.
+-- Source: lib/src/gainmapmath.cpp:92-246, 627-708; lib/include/ultrahdr/gainmapmath.h:563-607.
+-- Every operation mirrors the C++ expression tree; constants are the exact binary32 values of
+-- the source's f32 literals / compile-time f32 initialisers (bits checked against the C++ build).
+
+from Prim.Native.Nat use ℕ
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Arithmetic use add as ieee-add, div as ieee-div, mul as ieee-mul, sub as ieee-sub
+from RattleIeee.Bits use of_bits
+from Rattle.core.specs.Traits.Cmp use clamped, float_cmp, is_lt, is_gt
+from Rattle.core.specs.Numbers.F64.Plain use is_finite, is_infinite
+from Rattle.uhdr.types use color-Color as Color32
+from std.Bool use Bool, cond
+from std.Path use ◌≡◌
+
+-- ---- f32 constants (binary32 bit patterns from the C++ source)
+
+-- 0.0f (0x00000000)
+abbrev pub kZeroF : Float
+kZeroF = of_bits binary32 0
+
+-- 1.0f / kMaxPixelFloat (0x3f800000)
+abbrev pub kOneF : Float
+kOneF = of_bits binary32 1065353216
+
+-- kMaxPixelFloatHdrLinear = 10000.0f / 203.0f (0x42450b5a, 49.2610855)
+abbrev pub kMaxPixelFloatHdrLinearF : Float
+kMaxPixelFloatHdrLinearF = of_bits binary32 1111821146
+
+-- sRGB / BT.709 (gainmapmath.cpp:93,101,111-112)
+abbrev pub kSrgbRF : Float
+kSrgbRF = of_bits binary32 1046068746        -- 0.212639f
+abbrev pub kSrgbGF : Float
+kSrgbGF = of_bits binary32 1060574545        -- 0.715169f
+abbrev pub kSrgbBF : Float
+kSrgbBF = of_bits binary32 1033099622        -- 0.072192f
+-- kSrgbCb = 2 * (1 - kSrgbB); computed in f32: 0x3fed84d3 (1.85561597)
+abbrev pub kSrgbCbF : Float
+kSrgbCbF = of_bits binary32 1072530643
+-- kSrgbCr = 2 * (1 - kSrgbR); computed in f32: 0x3fc9907e (1.57472205)
+abbrev pub kSrgbCrF : Float
+kSrgbCrF = of_bits binary32 1070174334
+-- kSrgbGCb = kSrgbB * kSrgbCb / kSrgbG; computed in f32: 0x3e3fcf0a (0.187313229)
+abbrev pub kSrgbGCbF : Float
+kSrgbGCbF = of_bits binary32 1044369162
+-- kSrgbGCr = kSrgbR * kSrgbCr / kSrgbG; computed in f32: 0x3eefb8dd (0.46820727)
+abbrev pub kSrgbGCrF : Float
+kSrgbGCrF = of_bits binary32 1055897821
+
+-- Display P3 (gainmapmath.cpp:169,176-177,187-188)
+abbrev pub kP3RF : Float
+kP3RF = of_bits binary32 1047165009          -- 0.2289746f
+abbrev pub kP3GF : Float
+kP3GF = of_bits binary32 1060181446          -- 0.6917385f
+abbrev pub kP3BF : Float
+kP3BF = of_bits binary32 1034051884          -- 0.0792869f
+abbrev pub kP3YRF : Float
+kP3YRF = of_bits binary32 1050220167         -- 0.299f
+abbrev pub kP3YGF : Float
+kP3YGF = of_bits binary32 1058424226         -- 0.587f
+abbrev pub kP3YBF : Float
+kP3YBF = of_bits binary32 1038710997         -- 0.114f
+abbrev pub kP3CbF : Float
+kP3CbF = of_bits binary32 1071829221         -- 1.772f
+abbrev pub kP3CrF : Float
+kP3CrF = of_bits binary32 1068725436         -- 1.402f
+-- kP3GCb = kP3YB * kP3Cb / kP3YG; computed in f32: 0x3eb032a1 (0.344136268)
+abbrev pub kP3GCbF : Float
+kP3GCbF = of_bits binary32 1051734689
+-- kP3GCr = kP3YR * kP3Cr / kP3YG; computed in f32: 0x3f36d1a2 (0.714136243)
+abbrev pub kP3GCrF : Float
+kP3GCrF = of_bits binary32 1060557218
+
+-- BT.2100 (gainmapmath.cpp:200,207,239-240)
+abbrev pub kBt2100RF : Float
+kBt2100RF = of_bits binary32 1049002141       -- 0.2627f
+abbrev pub kBt2100GF : Float
+kBt2100GF = of_bits binary32 1059950919       -- 0.677998f
+abbrev pub kBt2100BF : Float
+kBt2100BF = of_bits binary32 1030940327       -- 0.059302f
+-- kBt2100Cb = 2 * (1 - kBt2100B); computed in f32: 0x3ff0d196 (1.88139606)
+abbrev pub kBt2100CbF : Float
+kBt2100CbF = of_bits binary32 1072746902
+-- kBt2100Cr = 2 * (1 - kBt2100R); computed in f32: 0x3fbcbfb2 (1.47460008)
+abbrev pub kBt2100CrF : Float
+kBt2100CrF = of_bits binary32 1069334450
+-- kBt2100GCb = kBt2100B * kBt2100Cb / kBt2100G; computed in f32: 0x3e28821b (0.164558813)
+abbrev pub kBt2100GCbF : Float
+kBt2100GCbF = of_bits binary32 1042842139
+-- kBt2100GCr = kBt2100R * kBt2100Cr / kBt2100G; computed in f32: 0x3f124450 (0.571354866)
+abbrev pub kBt2100GCrF : Float
+kBt2100GCrF = of_bits binary32 1058161744
+
+-- ---- Clamps (gainmapmath.h:575-607)
+
+-- clamp(x, 0, 1) as C++ ternary; NaN stays NaN (neither comparison holds).
+abbrev pub clampPixelFloatF : Float → Float
+clampPixelFloatF x = clamped float_cmp x kZeroF kOneF
+
+abbrev pub clampPixelFloatColorF : Color32 → Color32
+clampPixelFloatColorF c =
+    record { r = clampPixelFloatF c.r; g = clampPixelFloatF c.g; b = clampPixelFloatF c.b }
+
+-- clamp(x, 0, 10000/203) (CLIP3 ternary); NaN stays NaN.
+abbrev pub clampPixelFloatLinearF : Float → Float
+clampPixelFloatLinearF x = clamped float_cmp x kZeroF kMaxPixelFloatHdrLinearF
+
+abbrev pub clampPixelFloatLinearColorF : Color32 → Color32
+clampPixelFloatLinearColorF c =
+    record { r = clampPixelFloatLinearF c.r; g = clampPixelFloatLinearF c.g;
+             b = clampPixelFloatLinearF c.b }
+
+-- clipNegatives(x) = (x < 0.0f) ? 0.0f : x (gainmapmath.h:566-570); NaN stays NaN.
+abbrev pub clipNegativesF : Float → Float
+clipNegativesF x = cond (is_lt (float_cmp x kZeroF)) kZeroF x
+
+abbrev pub clipNegativesColorF : Color32 → Color32
+clipNegativesColorF c =
+    record { r = clipNegativesF c.r; g = clipNegativesF c.g; b = clipNegativesF c.b }
+
+-- mapNonFiniteFloats (gainmapmath.h:594-601): +inf -> kMaxPixelFloatHdrLinear, -inf/NaN -> 0.
+abbrev pub mapNonFiniteFloatsF : Float → Float
+mapNonFiniteFloatsF x =
+    cond (is_infinite x)
+      (cond (is_gt (float_cmp x kZeroF)) kMaxPixelFloatHdrLinearF kZeroF)
+      kZeroF
+
+-- sanitizePixel channel (gainmapmath.h:602-607): finite -> clampPixelFloatLinear, else non-finite map.
+abbrev pub sanitizeChannelF : Float → Float
+sanitizeChannelF x = cond (is_finite x) (clampPixelFloatLinearF x) (mapNonFiniteFloatsF x)
+
+abbrev pub sanitizePixelF : Color32 → Color32
+sanitizePixelF c =
+    record { r = sanitizeChannelF c.r; g = sanitizeChannelF c.g; b = sanitizeChannelF c.b }
+
+-- ---- A row of a 3x3 matrix applied to a triple, left-to-right like C++ a*x + b*y + c*z.
+
+abbrev pub rowF : (a b c : Float) → (x y z : Float) → Float
+rowF a b c x y z =
+    ieee-add binary32
+      (ieee-add binary32 (ieee-mul binary32 a x) (ieee-mul binary32 b y))
+      (ieee-mul binary32 c z)
+
+-- ---- sRGB / BT.709 (gainmapmath.cpp:92-118)
+
+abbrev pub srgbLuminanceF : Color32 → Float
+srgbLuminanceF c = rowF kSrgbRF kSrgbGF kSrgbBF c.r c.g c.b
+
+abbrev pub srgbRgbToYuvF : Color32 → Color32
+srgbRgbToYuvF c =
+    let y = srgbLuminanceF c
+    in record {
+      r = y;
+      g = ieee-div binary32 (ieee-sub binary32 c.b y) kSrgbCbF;
+      b = ieee-div binary32 (ieee-sub binary32 c.r y) kSrgbCrF
+    }
+
+-- C++: clamp(y + kSrgbCr*v), clamp(y - kSrgbGCb*u - kSrgbGCr*v), clamp(y + kSrgbCb*u)
+-- with (y,u,v) stored in (r,g,b) fields (Color union).
+abbrev pub srgbYuvToRgbF : Color32 → Color32
+srgbYuvToRgbF c =
+    record {
+      r = clampPixelFloatF (ieee-add binary32 c.r (ieee-mul binary32 kSrgbCrF c.b));
+      g = clampPixelFloatF
+            (ieee-sub binary32
+              (ieee-sub binary32 c.r (ieee-mul binary32 kSrgbGCbF c.g))
+              (ieee-mul binary32 kSrgbGCrF c.b));
+      b = clampPixelFloatF (ieee-add binary32 c.r (ieee-mul binary32 kSrgbCbF c.g))
+    }
+
+-- ---- Display P3 (gainmapmath.cpp:166-194)
+-- Luminance uses EG 432-1 weights; RGB->YUV Y uses BT.601 luma coefficients.
+
+abbrev pub p3LuminanceF : Color32 → Float
+p3LuminanceF c = rowF kP3RF kP3GF kP3BF c.r c.g c.b
+
+abbrev pub p3RgbToYuvF : Color32 → Color32
+p3RgbToYuvF c =
+    let y = rowF kP3YRF kP3YGF kP3YBF c.r c.g c.b
+    in record {
+      r = y;
+      g = ieee-div binary32 (ieee-sub binary32 c.b y) kP3CbF;
+      b = ieee-div binary32 (ieee-sub binary32 c.r y) kP3CrF
+    }
+
+abbrev pub p3YuvToRgbF : Color32 → Color32
+p3YuvToRgbF c =
+    record {
+      r = clampPixelFloatF (ieee-add binary32 c.r (ieee-mul binary32 kP3CrF c.b));
+      g = clampPixelFloatF
+            (ieee-sub binary32
+              (ieee-sub binary32 c.r (ieee-mul binary32 kP3GCbF c.g))
+              (ieee-mul binary32 kP3GCrF c.b));
+      b = clampPixelFloatF (ieee-add binary32 c.r (ieee-mul binary32 kP3CbF c.g))
+    }
+
+-- ---- BT.2100 (gainmapmath.cpp:197-246)
+
+abbrev pub bt2100LuminanceF : Color32 → Float
+bt2100LuminanceF c = rowF kBt2100RF kBt2100GF kBt2100BF c.r c.g c.b
+
+abbrev pub bt2100RgbToYuvF : Color32 → Color32
+bt2100RgbToYuvF c =
+    let y = bt2100LuminanceF c
+    in record {
+      r = y;
+      g = ieee-div binary32 (ieee-sub binary32 c.b y) kBt2100CbF;
+      b = ieee-div binary32 (ieee-sub binary32 c.r y) kBt2100CrF
+    }
+
+abbrev pub bt2100YuvToRgbF : Color32 → Color32
+bt2100YuvToRgbF c =
+    record {
+      r = clampPixelFloatF (ieee-add binary32 c.r (ieee-mul binary32 kBt2100CrF c.b));
+      g = clampPixelFloatF
+            (ieee-sub binary32
+              (ieee-sub binary32 c.r (ieee-mul binary32 kBt2100GCbF c.g))
+              (ieee-mul binary32 kBt2100GCrF c.b));
+      b = clampPixelFloatF (ieee-add binary32 c.r (ieee-mul binary32 kBt2100CbF c.g))
+    }
+
+-- ---- Gamut matrices (gainmapmath.cpp:627-708), row-major.
+
+pub record Mat3F : Type 0 where
+  pub m0 : Float
+  pub m1 : Float
+  pub m2 : Float
+  pub m3 : Float
+  pub m4 : Float
+  pub m5 : Float
+  pub m6 : Float
+  pub m7 : Float
+  pub m8 : Float
+
+abbrev pub mat3F : (m0 m1 m2 m3 m4 m5 m6 m7 m8 : Float) → Mat3F
+mat3F m0 m1 m2 m3 m4 m5 m6 m7 m8 =
+    record { m0 = m0; m1 = m1; m2 = m2; m3 = m3; m4 = m4; m5 = m5;
+             m6 = m6; m7 = m7; m8 = m8 }
+
+abbrev pub matApplyF : Mat3F → Color32 → Color32
+matApplyF m c =
+    record {
+      r = rowF m.m0 m.m1 m.m2 c.r c.g c.b;
+      g = rowF m.m3 m.m4 m.m5 c.r c.g c.b;
+      b = rowF m.m6 m.m7 m.m8 c.r c.g c.b
+    }
+
+-- RGB gamut conversion matrices (exact f32 literals from source).
+abbrev pub matBt709P3F : Mat3F
+matBt709P3F =
+    mat3F
+      (of_bits binary32 1062374623) (of_bits binary32 1043713090) (of_bits binary32 897988541)
+      (of_bits binary32 1023932015) (of_bits binary32 1064796330) (of_bits binary32 3045472189)
+      (of_bits binary32 1015804326) (of_bits binary32 1033127271) (of_bits binary32 1063851991)
+
+abbrev pub matBt709Bt2100F : Mat3F
+matBt709Bt2100F =
+    mat3F
+      (of_bits binary32 1059102092) (of_bits binary32 1051236262) (of_bits binary32 1026648581)
+      (of_bits binary32 1032684218) (of_bits binary32 1064003338) (of_bits binary32 1010444207)
+      (of_bits binary32 1015433348) (of_bits binary32 1035223081) (of_bits binary32 1063601591)
+
+abbrev pub matP3Bt709F : Mat3F
+matP3Bt709F =
+    mat3F
+      (of_bits binary32 1067240149) (of_bits binary32 3194377900) (of_bits binary32 0)
+      (of_bits binary32 3173794806) (of_bits binary32 1065706016) (of_bits binary32 0)
+      (of_bits binary32 3164659679) (of_bits binary32 3181448169) (of_bits binary32 1066177598)
+
+abbrev pub matP3Bt2100F : Mat3F
+matP3Bt2100F =
+    mat3F
+      (of_bits binary32 1061223219) (of_bits binary32 1045126403) (of_bits binary32 1027791043)
+      (of_bits binary32 1027300879) (of_bits binary32 1064376396) (of_bits binary32 1011643576)
+      (of_bits binary32 3130955997) (of_bits binary32 1016082425) (of_bits binary32 1065078204)
+
+abbrev pub matBt2100Bt709F : Mat3F
+matBt2100Bt709F =
+    mat3F
+      (of_bits binary32 1070893816) (of_bits binary32 3205918628) (of_bits binary32 3180671585)
+      (of_bits binary32 3187610776) (of_bits binary32 1066468062) (of_bits binary32 3154692670)
+      (of_bits binary32 3163861352) (of_bits binary32 3184393309) (of_bits binary32 1066349195)
+
+abbrev pub matBt2100P3F : Mat3F
+matBt2100P3F =
+    mat3F
+      (of_bits binary32 1068235357) (of_bits binary32 3197139396) (of_bits binary32 3178986885)
+      (of_bits binary32 3179657973) (of_bits binary32 1065988972) (of_bits binary32 3156991552)
+      (of_bits binary32 993587534) (of_bits binary32 3164638204) (of_bits binary32 1065493952)
+
+-- YUV-domain gamut conversion matrices (gainmapmath.cpp:658-708).
+abbrev pub matYuv709_601F : Mat3F
+matYuv709_601F =
+    mat3F
+      (of_bits binary32 1065353216) (of_bits binary32 1037043879) (of_bits binary32 1044957222)
+      (of_bits binary32 0) (of_bits binary32 1065182994) (of_bits binary32 3185745418)
+      (of_bits binary32 0) (of_bits binary32 3180618301) (of_bits binary32 1065074681)
+
+abbrev pub matYuv709_Bt2100F : Mat3F
+matYuv709_Bt2100F =
+    mat3F
+      (of_bits binary32 1065353216) (of_bits binary32 3163226771) (of_bits binary32 1036336954)
+      (of_bits binary32 0) (of_bits binary32 1065274464) (of_bits binary32 3176246964)
+      (of_bits binary32 0) (of_bits binary32 1010599899) (of_bits binary32 1065375337)
+
+abbrev pub matYuv601_709F : Mat3F
+matYuv601_709F =
+    mat3F
+      (of_bits binary32 1065353216) (of_bits binary32 3186756749) (of_bits binary32 3193555481)
+      (of_bits binary32 0) (of_bits binary32 1065509580) (of_bits binary32 1038793944)
+      (of_bits binary32 0) (of_bits binary32 1033483082) (of_bits binary32 1065565674)
+
+abbrev pub matYuv601_Bt2100F : Mat3F
+matYuv601_Bt2100F =
+    mat3F
+      (of_bits binary32 1065353216) (of_bits binary32 3187888808) (of_bits binary32 3186446840)
+      (of_bits binary32 0) (of_bits binary32 1065437236) (of_bits binary32 1031555045)
+      (of_bits binary32 0) (of_bits binary32 1035082958) (of_bits binary32 1065599422)
+
+abbrev pub matYuvBt2100_709F : Mat3F
+matYuvBt2100_709F =
+    mat3F
+      (of_bits binary32 1065353216) (of_bits binary32 1016376630) (of_bits binary32 3183662225)
+      (of_bits binary32 0) (of_bits binary32 1065387802) (of_bits binary32 1028783449)
+      (of_bits binary32 0) (of_bits binary32 3158101801) (of_bits binary32 1065299227)
+
+abbrev pub matYuvBt2100_601F : Mat3F
+matYuvBt2100_601F =
+    mat3F
+      (of_bits binary32 1065353216) (of_bits binary32 1039232701) (of_bits binary32 1037572965)
+      (of_bits binary32 0) (of_bits binary32 1065272870) (of_bits binary32 3178490279)
+      (of_bits binary32 0) (of_bits binary32 3182179522) (of_bits binary32 1064959253)
+
+abbrev pub bt709ToP3F : Color32 → Color32
+bt709ToP3F c = matApplyF matBt709P3F c
+
+abbrev pub bt709ToBt2100F : Color32 → Color32
+bt709ToBt2100F c = matApplyF matBt709Bt2100F c
+
+abbrev pub p3ToBt709F : Color32 → Color32
+p3ToBt709F c = matApplyF matP3Bt709F c
+
+abbrev pub p3ToBt2100F : Color32 → Color32
+p3ToBt2100F c = matApplyF matP3Bt2100F c
+
+abbrev pub bt2100ToBt709F : Color32 → Color32
+bt2100ToBt709F c = matApplyF matBt2100Bt709F c
+
+abbrev pub bt2100ToP3F : Color32 → Color32
+bt2100ToP3F c = matApplyF matBt2100P3F c
+
+abbrev pub yuv709To601F : Color32 → Color32
+yuv709To601F c = matApplyF matYuv709_601F c
+
+abbrev pub yuv709ToBt2100F : Color32 → Color32
+yuv709ToBt2100F c = matApplyF matYuv709_Bt2100F c
+
+abbrev pub yuv601To709F : Color32 → Color32
+yuv601To709F c = matApplyF matYuv601_709F c
+
+abbrev pub yuv601ToBt2100F : Color32 → Color32
+yuv601ToBt2100F c = matApplyF matYuv601_Bt2100F c
+
+abbrev pub yuvBt2100To709F : Color32 → Color32
+yuvBt2100To709F c = matApplyF matYuvBt2100_709F c
+
+abbrev pub yuvBt2100To601F : Color32 → Color32
+yuvBt2100To601F c = matApplyF matYuvBt2100_601F c
