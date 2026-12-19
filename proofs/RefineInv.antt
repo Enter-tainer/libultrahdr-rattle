@@ -1,0 +1,902 @@
+-- Real-level refinement bounds for non-transcendental transfer and pixel-write
+-- pieces: the sRGB inverse-OETF linear/polynomial threshold branch and the
+-- pixel-write scaling/clipping/truncation helpers.
+--
+-- Proved here:
+--   * sRGB inverse OETF threshold branch: the binary32 literal 12.92f is
+--     slightly above 12.92 = 323/25 (exact difference 1/(25*2^19)); the
+--     branch-selection predicate `e <= 0.04045f` selects the linear branch
+--     (including negative inputs and zero, mirroring specs/Transfer.antt),
+--     and its negation selects the Near32 pow branch (`srgbInvOetfOut_linear`,
+--     `srgbInvOetfOut_pow`). The literal threshold rounds below 0.04045, so on
+--     the selected branch the real spec is exactly e * 25/323
+--     (`srgbInvOetf_le_thresh`); the f32 division has real error
+--     <= 10*2^-24 + 2^-150 against that spec value when |val e| <= 1
+--     (`srgbInvOetf_linear_bound`, covering [0,1] and negative [-1,0]).
+--   * pixwr scale_half / quant_u8: least/greatest pick an operand and compute
+--     the real min/max on finite inputs (`least_real_min`, `clipF_real`);
+--     clipF range in [0,255] (`clipF_between_zero_hi`,
+--     `quantScaledF_range`); scaleHalfF two-stage rational/real bound
+--     (`scaleHalfF_q_bound`) and the coarse [0,1] closeness <= 1/2
+--     (`scaleHalf255_near_half`); float_as_unsigned saturation <= 2^bits-1
+--     (`float_as_unsigned_le`) and floor/truncation bounds
+--     floor <= val <= floor + 1 (`float_as_unsigned_floor_bounds`,
+--     `quantU8f_floor_bounds`); combined real quantization error over
+--     x in [0,1] against 255*x + 0.5 <= 2^-1 + 1 = 3/2 (`quantU8f_real_bound`).
+--
+-- Assumptions / open goals:
+--   * srgb_inv_oetf's polynomial (pow) branch is only related through the
+--     existing `Near32 (elemPowf ...) result` predicate, as a real/transcendental
+--     error bound for powf is out of scope; only its branch selection and the
+--     linear branch's real bound are closed here.
+--   * the linear branch real bound assumes |val e| <= 1 (covering [0,1] and the
+--     negative branch inputs in [-1,0]); arbitrary huge finite negative inputs
+--     are outside the stated bound.
+--   * scale_half and clipping bounds take the intermediate binary32 results
+--     finite as explicit hypotheses (overflow to infinity/NaN is excluded).
+--   * the coarse scaleHalf255_near_half and final quantization error assume
+--     the input x is finite with 0 <= val x <= 1 (and finite mul/add stages).
+--   * floor/truncation bounds are stated for finite scaled values in
+--     [0, 2^bits - 1]; monotonicity of quantU8f in the input is not proved here.
+--   * HLG/PQ and the pow part of sRGB inverse OETF remain relational (Near32,
+--     ln/exp/powf); no real/transcendental error bound is attempted.
+--   * theorems are stated at the Float-level spec expressions (as in
+--     RefineTone/RefineOps); lifting through Rattle function contracts is left
+--     as usual.
+
+from RattleGenerated.Prelude use ThisTarget
+mod RefineInv ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, true, false, cond, not
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌ as ◌*ℕ◌, ◌-◌, ◌<◌ as ◌<ℕ◌, ◌≤◌ as ◌≤ℕ◌, ◌/◌ as ◌/ℕ◌, ◌%◌, ◌+◌ as ◌+ℕ◌, ◌^◌
+from RattleIeee.Float use Float, Format, binary32, fin, inf, nan, is_nan
+from RattleIeee.Arithmetic use add, mul, div, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use to_signed
+from RattleIntegers.Integer use pos, negsuc, positive_part, magnitude, neg_ℤ, negative
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from RattleFloats.Value use val, IsFinite as VIsFinite, fl, HasVal, least_normal, largest, grid_of, signed
+from RattleFloats.Ieee use up, down
+from RattleSep.Proofs.Ieee.Fits use down_pos, up_pos
+from RattleFloats.Proofs.FloatOps use InRange, Gives, round_gives, add_val, mul_val, div_val, lt_iff, eq_iff, le_iff, add_made, sub_made, mul_made, sub_val, mul_gives
+from RattleFloats.Proofs.RoundRat use round_rat-//, same_val, fl-nat, bit_pos
+from RattleFloats.Proofs.Rounding use fl_of_steps, fl_mono, fl_of_nonneg, fl-neg, fl_error, fl_error_normal, fl_of_abs, fl-fl, grid_of-//, abs-fl
+from RattleFloats.Proofs.Rounds use bounds_of_Within
+from RattleFloats.Proofs.Fractions use //_pos, //_same, //_le_iff, zero-//, //_mono, nat-mul-//, sub-//
+from RattleFloats.Rounds use Rounds, RoundsWithin, Within, bit, real, round_rat
+from RattleFloats.Proofs.Real use rat-add, rat-mul, rat-sub, rat_mono, rat_reflects, ℝ_algebra, rat_nonneg, rat_pos, of_abs_le, abs_le, ≤_trans, ≤_antisymm
+from RattleFloats.Proofs.Sizes use rat-abs
+from RattleFloats.Support.Numbers use pow_pos, pow_mono, pow-add, T, ltb→lt, ltb
+from RattleFloats.Proofs.Bounds use true_of_T, T_of_true
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, alike, ring as ringℚ
+from RattleFloats.Solve.Real use atom as atomℝ, follows as followsℝ, lin as linℝ, ◌&◌ as ◌&ℝ◌, ◌✕◌ as ◌✕ℝ◌
+from Rattle.core.specs.Numbers.Elementary use Near32, powf as elemPowf
+from Rattle.core.specs.Numbers.F64.Plain use greatest, least
+use Prim.Native.Nat as PtNat
+from native.Nat use div-add-mod, div-add-mod', mod-lt, mul-pos, one-mul, mul-one, eq-zero-or-pos, min-eq_left as nat-min-eq_left, min-le_left, min-le_right
+from native.Bool use eqb, leb, ltb as bltb
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use
+    rat, neg, abs, inv, min, max, whole, 𝟘 as ℝ𝟘, 𝟙 as ℝ𝟙, ◌*◌, ◌+◌, ◌-◌ as ◌-ℝ◌, ◌<◌ as ◌<ℝ◌, ◌≤◌ as ◌≤ℝ◌
+from reals.Rational.Rat use
+    nat, neg as qneg, ℚ, 𝟘 as ℚ𝟘, 𝟙 as ℚ𝟙, ◌//◌, ◌/◌, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌<◌, ◌≤◌, abs as qabs, computes, inv as qinv
+from reals.Rational.RatLaws use //_nonneg, //-mul, nat-mul, nat-add, nat_mono, nat_reflects, mul_comm, ℚ_algebra, ≤_dec, total
+use reals.Rational.RatLaws as QL
+use reals.Field.FieldLaws as FL
+use reals.Solver.Linear as Lin
+from reals.Rational.RatFacts use inv-pos, mul-inv_of_pos
+from reals.Solver.Order use abs_nonneg, abs-neg, abs_of_nonneg, abs_of_nonpos, neg-neg, neg_anti, ≤-abs, neg-≤-abs, abs-≤, abs-add, abs-mul, mul_mono, mul_mono₂, add-le-add, mul_cancel
+from reals.Field.FieldLaws use
+    rat-pos, ≤_prop, ≤_of_<, <_irrefl, ≤_refl, rat-lt, not-≤_of_<, <_of_<_of_≤,
+    max-le, le-min, max-eq_left, max-eq_right, min-eq_left, min-eq_right, ≤_of_not-lt, add-neg
+from reals.Solver.Ring use cond_ind
+from reals_classical.Theorems use trichotomy
+from std.Bool use Bool, false, true, not, ◌||◌, or-false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, sym, subst, subst₂, ◌∙◌, ◌≡◌
+
+from Rattle.uhdr.specs.TransferF use
+    kSrgbThreshInF, kSrgb1292F, srgbInvLinearF, SrgbInvOetfOut, fle32,
+    kSrgb055F, kSrgb1055F, kSrgbExp24F
+from Rattle.uhdr.specs.Transfer use
+    srgbInvOetf, kSrgbThreshIn, kSrgbInv1292, kSrgb055, kSrgbInv1055, kExp24
+from Rattle.uhdr.specs.Color use rpow
+from Rattle.uhdr.specs.PixWrF use
+    scaleHalfF, clipF, quantScaledF, quantU8f, quant1023f, k255F, kHalfF, k1023F, kZeroF
+from Rattle.uhdr.crate.proofs.Refine use
+    least_normal32, least_normal_le_one, fl_any_abs, fl_normal_abs, abs_tri3, qinv_mul, qinv_le_one,
+    qle_of_lt, qnotzero_of_pos, qdiv_mul_cancel, qdiv_abs, nat_pos_z, in_range_rat33
+from Rattle.uhdr.crate.proofs.RefineOps use
+    fl_real_abs_bound_any, den_conditions, div_abs_perturb, f32_div_spec_bound, rat_abs_le_real,
+    inRange_le1, qabs_sub_le, bit24_nn
+from Rattle.uhdr.crate.proofs.RefineTone use
+    greatest_member, greatest_real_max, greatest_finite, made_gives, finite_nan_false,
+    mul_real_bound, add_real_bound, abs_real_sub_self
+from Rattle.uhdr.types use color-Color as Color32
+
+-- ============================================================================
+-- 1. sRGB inverse OETF linear / threshold branch
+-- ============================================================================
+
+abbrev pub qInv1292 : ℚ
+qInv1292 = (323 // 25)
+
+abbrev pub qInv1292Inv : ℚ
+qInv1292Inv = (25 // 323)
+
+abbrev pub boundSrgbLin : ℚ
+boundSrgbLin = nat 10 *ℚ bit 24 +ℚ bit 150
+
+pub val_kSrgb1292F : val kSrgb1292F ≡ (6773801 // 524288)
+unfolding val computes
+val_kSrgb1292F = refl
+
+pub val_kSrgbThreshInF_le_exact :
+    val kSrgbThreshInF ≤ (809 // 20000)
+unfolding val computes
+val_kSrgbThreshInF_le_exact = tt
+
+pub finite_kSrgb1292F : VIsFinite kSrgb1292F
+finite_kSrgb1292F = tt
+
+pub finite_kSrgbThreshInF : VIsFinite kSrgbThreshInF
+finite_kSrgbThreshInF = tt
+
+pub qInv1292_lit_diff :
+    qabs (val kSrgb1292F -ℚ qInv1292) ≤ bit 27 *ℚ qInv1292
+unfolding val bit computes
+qInv1292_lit_diff = tt
+
+pub qInv1292_lit_diff_u :
+    qabs (val kSrgb1292F -ℚ qInv1292) ≤ bit 24 *ℚ qInv1292
+unfolding val bit computes
+qInv1292_lit_diff_u = tt
+
+pub qInv1292_pos : ℚ𝟘 < qInv1292
+unfolding qInv1292 computes
+qInv1292_pos = //_pos 323 25 omega omega
+
+pub qInv1292_ge_one : ℚ𝟙 ≤ qInv1292
+unfolding qInv1292 computes
+qInv1292_ge_one = tt
+
+pub qInv1292_lit_pos : ℚ𝟘 < val kSrgb1292F
+unfolding val computes
+qInv1292_lit_pos = λ h. h
+
+pub qInv1292_lit_ge_one : ℚ𝟙 ≤ val kSrgb1292F
+unfolding val computes
+qInv1292_lit_ge_one = tt
+
+pub qInv1292_lit_ge_exact : qInv1292 ≤ val kSrgb1292F
+unfolding val qInv1292 computes
+qInv1292_lit_ge_exact = tt
+
+pub qInv1292_exact_le_two_lit : qInv1292 ≤ nat 2 *ℚ val kSrgb1292F
+unfolding val qInv1292 computes
+qInv1292_exact_le_two_lit = tt
+
+pub qinv_qInv1292 : qinv qInv1292 ≡ qInv1292Inv
+unfolding qInv1292 qInv1292Inv computes
+qinv_qInv1292 = refl
+
+pub qabs_div_le_one : (x b : ℚ) → ℚ𝟘 < b → ℚ𝟙 ≤ b → qabs x ≤ ℚ𝟙 →
+    qabs (x / b) ≤ ℚ𝟙
+qabs_div_le_one x b bpos bge1 xle1 =
+    let hdiv : qabs (x / b) ≡ qabs x / b = qdiv_abs x b bpos in
+    let invle : qinv b ≤ ℚ𝟙 = qinv_le_one b bge1 in
+    let inv_nn : ℚ𝟘 ≤ qinv b = qle_of_lt ℚ𝟘 (qinv b) (inv-pos b bpos) in
+    let xnn : ℚ𝟘 ≤ qabs x = abs_nonneg ℚ_algebra x in
+    let prod_le : qabs x *ℚ qinv b ≤ ℚ𝟙 *ℚ ℚ𝟙 =
+        mul_mono₂ ℚ_algebra (qabs x) ℚ𝟙 (qinv b) ℚ𝟙 xnn inv_nn xle1 invle in
+    let one_eq : ℚ𝟙 *ℚ ℚ𝟙 ≡ ℚ𝟙 = ringℚ (reify atom) unfold alike in tt in
+    let prod1 : qabs x *ℚ qinv b ≤ ℚ𝟙 =
+        subst (λ z. qabs x *ℚ qinv b ≤ z) one_eq prod_le in
+    subst (λ z. z ≤ ℚ𝟙) (sym hdiv) prod1
+
+-- The threshold predicate selects the linear branch (also for e <= 0), and
+-- its negation selects the relational power branch.
+pub cond_false_right : (b : Bool) (A B : Type 0) → b ≡ false → cond b A B → B
+cond_false_right b A B p h = subst (λ z. cond z A B) p h
+
+pub srgbInvOetfOut_pow :
+    (e r : Float) → fle32 e kSrgbThreshInF ≡ false → SrgbInvOetfOut e r →
+    Near32 (elemPowf (div binary32 (add binary32 e kSrgb055F) kSrgb1055F) kSrgbExp24F) r
+srgbInvOetfOut_pow e r p h =
+    let A : Type 0 = r ≡ srgbInvLinearF e in
+    let B : Type 0 =
+        Near32 (elemPowf (div binary32 (add binary32 e kSrgb055F) kSrgb1055F) kSrgbExp24F) r in
+    cond_false_right (fle32 e kSrgbThreshInF) A B p h
+
+-- The threshold predicate selects the linear branch (also for e <= 0).
+pub srgbInvOetfOut_linear :
+    (e r : Float) → fle32 e kSrgbThreshInF ≡ true → SrgbInvOetfOut e r →
+    r ≡ srgbInvLinearF e
+srgbInvOetfOut_linear e r p h =
+    let A : Type 0 = r ≡ srgbInvLinearF e in
+    let B : Type 0 =
+        Near32 (elemPowf (div binary32 (add binary32 e kSrgb055F) kSrgb1055F) kSrgbExp24F) r in
+    let h' : cond (fle32 e kSrgbThreshInF) A B = h in
+    subst (λ z. cond z A B) p h'
+
+-- Real spec on the selected branch is the exact linear form e * 25/323.
+abbrev pub srgbInvPowTerm : ℝ → ℝ
+srgbInvPowTerm x = rpow ((x + kSrgb055) * kSrgbInv1055) kExp24
+
+pub srgbInvOetf_branch :
+    (x : ℝ) (hle : x ≤ℝ rat {R = ℝ} (809 // 20000))
+    → (t : (x <ℝ rat {R = ℝ} (809 // 20000))
+         ⊎ ((x ≡ rat {R = ℝ} (809 // 20000))
+            ⊎ (rat {R = ℝ} (809 // 20000) <ℝ x)))
+    → elim t [
+        | inl _ ↦ x * rat {R = ℝ} (25 // 323)
+        | inr (inl _) ↦ x * rat {R = ℝ} (25 // 323)
+        | inr (inr _) ↦ srgbInvPowTerm x
+      ] ≡ x * rat {R = ℝ} (25 // 323)
+srgbInvOetf_branch x hle (inl _) = refl
+srgbInvOetf_branch x hle (inr (inl _)) = refl
+srgbInvOetf_branch x hle (inr (inr hgt)) =
+    absurd (not-≤_of_< (rat {R = ℝ} (809 // 20000)) x hgt hle)
+
+pub srgbInvOetf_le_thresh : (x : ℝ) → x ≤ℝ rat {R = ℝ} (809 // 20000) →
+    srgbInvOetf x ≡ x * rat {R = ℝ} (25 // 323)
+unfolding srgbInvOetf rat ℝ_field ◌*◌ ◌//◌ kSrgbThreshIn kSrgbInv1292 kSrgb055 kSrgbInv1055 kExp24 srgbInvPowTerm rpow
+srgbInvOetf_le_thresh x hle =
+    srgbInvOetf_branch x hle (trichotomy x (rat {R = ℝ} (809 // 20000)))
+
+-- Rational rounding bound for the f32 division e / 12.92f against X / (323/25).
+pub srgbInvLinear_q_bound :
+    (e : Float) → VIsFinite e → qabs (val e) ≤ ℚ𝟙 →
+    qabs (val (srgbInvLinearF e) -ℚ (val e / qInv1292)) ≤ boundSrgbLin
+srgbInvLinear_q_bound e efin hx1 =
+    let X : ℚ = val e in
+    let A : ℚ = val e in
+    let δ : ℚ = ℚ𝟘 in
+    let den : Float = kSrgb1292F in
+    let D : ℚ = val den in
+    let B : ℚ = qInv1292 in
+    let denfin : VIsFinite den = finite_kSrgb1292F in
+    let Bpos : ℚ𝟘 < B = qInv1292_pos in
+    let Dpos : ℚ𝟘 < D = qInv1292_lit_pos in
+    let nzD : ¬ (D ≡ ℚ𝟘) = qnotzero_of_pos D Dpos in
+    let Dge1 : ℚ𝟙 ≤ D = qInv1292_lit_ge_one in
+    let Ble2D : B ≤ nat 2 *ℚ D = qInv1292_exact_le_two_lit in
+    let Drel : qabs (D -ℚ B) ≤ bit 24 *ℚ B = qInv1292_lit_diff_u in
+    let hquot_le1 : qabs (val e / D) ≤ ℚ𝟙 =
+        qabs_div_le_one (val e) D Dpos Dge1 hx1 in
+    let hquot_le8 : qabs (val e / D) ≤ nat 8 =
+        QL.≤_trans (qabs (val e / D)) ℚ𝟙 (nat 8) hquot_le1
+          (nat_mono 1 8 omega) in
+    let range : InRange binary32 (val e / D) =
+        inRange_le1 (val e / D) hquot_le1 in
+    let delta_zero : qabs (val e -ℚ A) ≤ δ =
+        let z_eq : val e -ℚ A ≡ ℚ𝟘 = ringℚ (reify atom) unfold alike in tt in
+        let z_abs : qabs (val e -ℚ A) ≡ ℚ𝟘 =
+            ap qabs z_eq ∙ abs_of_nonneg ℚ_algebra ℚ𝟘 (Lin.≤_of_≡ ℚ_algebra ℚ𝟘 ℚ𝟘 refl) in
+        Lin.≤_of_≡ ℚ_algebra (qabs (val e -ℚ A)) ℚ𝟘 z_abs in
+    let hraw : qabs (val (srgbInvLinearF e) -ℚ (A / B))
+        ≤ (nat 8 *ℚ bit 24 +ℚ bit 150)
+          +ℚ (nat 2 *ℚ (δ +ℚ bit 24 *ℚ qabs A)) / B =
+        f32_div_spec_bound e den A B δ efin denfin Bpos Dpos Ble2D nzD
+          range hquot_le8 delta_zero Drel in
+    let qABeq : qabs (A / B) ≡ (qabs A) / B = qdiv_abs A B Bpos in
+    let hXdivB_raw : qabs (A / B) ≤ ℚ𝟙 =
+        qabs_div_le_one A B Bpos qInv1292_ge_one hx1 in
+    let hXdivB_le1 : (qabs A) / B ≤ ℚ𝟙 =
+        subst (λ z. z ≤ ℚ𝟙) qABeq hXdivB_raw in
+    let hterm_eq : (nat 2 *ℚ (δ +ℚ bit 24 *ℚ qabs A)) / B
+        ≡ (nat 2 *ℚ bit 24) *ℚ ((qabs A) / B) =
+        ringℚ (reify atom) unfold alike in tt in
+    let Cnn : ℚ𝟘 ≤ nat 2 *ℚ bit 24 =
+        QL.mul_nonneg (nat 2) (bit 24) (//_nonneg 2 1) bit24_nn in
+    let hABnn_raw : ℚ𝟘 ≤ qabs (A / B) = abs_nonneg ℚ_algebra (A / B) in
+    let hABnn : ℚ𝟘 ≤ (qabs A) / B = subst (λ z. ℚ𝟘 ≤ z) qABeq hABnn_raw in
+    let hprod_le : (nat 2 *ℚ bit 24) *ℚ ((qabs A) / B)
+        ≤ (nat 2 *ℚ bit 24) *ℚ ℚ𝟙 =
+        mul_mono₂ ℚ_algebra (nat 2 *ℚ bit 24) (nat 2 *ℚ bit 24)
+          ((qabs A) / B) ℚ𝟙 Cnn hABnn
+          (Lin.≤_of_≡ ℚ_algebra _ _ refl) hXdivB_le1 in
+    let Cm1 : (nat 2 *ℚ bit 24) *ℚ ℚ𝟙 ≡ nat 2 *ℚ bit 24 =
+        ringℚ (reify atom) unfold alike in tt in
+    let hprod_c : (nat 2 *ℚ bit 24) *ℚ ((qabs A) / B) ≤ nat 2 *ℚ bit 24 =
+        subst (λ z. (nat 2 *ℚ bit 24) *ℚ ((qabs A) / B) ≤ z) Cm1 hprod_le in
+    let hterm_le : (nat 2 *ℚ (δ +ℚ bit 24 *ℚ qabs A)) / B
+        ≤ nat 2 *ℚ bit 24 =
+        subst (λ z. z ≤ nat 2 *ℚ bit 24) (sym hterm_eq) hprod_c in
+    let hcomb : qabs (val (srgbInvLinearF e) -ℚ (A / B))
+        ≤ (nat 8 *ℚ bit 24 +ℚ bit 150) +ℚ nat 2 *ℚ bit 24 =
+        lin (hraw & hterm_le) (reify atom) unfold follows in tt in
+    let hrhs_eq : (nat 8 *ℚ bit 24 +ℚ bit 150) +ℚ nat 2 *ℚ bit 24
+        ≡ boundSrgbLin =
+        ringℚ (reify atom) unfold alike in tt in
+    subst (λ z. qabs (val (srgbInvLinearF e) -ℚ (A / B)) ≤ z) hrhs_eq hcomb
+
+-- Combined branch-selection + real-level linear error theorem.
+pub srgbInvOetf_linear_bound :
+    (e r : Float) → VIsFinite e → qabs (val e) ≤ ℚ𝟙 →
+    fle32 e kSrgbThreshInF ≡ true → SrgbInvOetfOut e r →
+    (r ≡ srgbInvLinearF e)
+    × (abs (real r -ℝ srgbInvOetf (real e)) ≤ℝ rat {R = ℝ} boundSrgbLin)
+srgbInvOetf_linear_bound e r efin hx1 p h =
+    let hbranch : r ≡ srgbInvLinearF e = srgbInvOetfOut_linear e r p h in
+    let hle_lit : val e ≤ val kSrgbThreshInF =
+        (le_iff e kSrgbThreshInF efin finite_kSrgbThreshInF).0 (T_of_true _ p) in
+    let hle_exact : val e ≤ (809 // 20000) =
+        QL.≤_trans (val e) (val kSrgbThreshInF) (809 // 20000)
+          hle_lit val_kSrgbThreshInF_le_exact in
+    let hreal_le : real e ≤ℝ rat {R = ℝ} (809 // 20000) =
+        rat_mono (val e) (809 // 20000) hle_exact in
+    let hspec : srgbInvOetf (real e) ≡ real e * rat {R = ℝ} (25 // 323) =
+        srgbInvOetf_le_thresh (real e) hreal_le in
+    let hq : qabs (val (srgbInvLinearF e) -ℚ (val e / qInv1292)) ≤ boundSrgbLin =
+        srgbInvLinear_q_bound e efin hx1 in
+    let veq : val r ≡ val (srgbInvLinearF e) = ap val hbranch in
+    let qt_eq : val e / qInv1292 ≡ val e *ℚ (25 // 323) =
+        ap (λ z. val e *ℚ z) qinv_qInv1292 in
+    let hq_r : qabs (val r -ℚ (val e / qInv1292)) ≤ boundSrgbLin =
+        subst (λ z. qabs (z -ℚ (val e / qInv1292)) ≤ boundSrgbLin) (sym veq) hq in
+    let hq_final : qabs (val r -ℚ (val e *ℚ (25 // 323))) ≤ boundSrgbLin =
+        subst (λ z. qabs (val r -ℚ z) ≤ boundSrgbLin) qt_eq hq_r in
+    let hreal_raw : abs (rat {R = ℝ} (val r) -ℝ rat {R = ℝ} (val e *ℚ (25 // 323)))
+        ≤ℝ rat {R = ℝ} boundSrgbLin =
+        rat_abs_le_real (val r) (val e *ℚ (25 // 323)) boundSrgbLin hq_final in
+    let hmul_eq : rat {R = ℝ} (val e *ℚ (25 // 323))
+        ≡ real e * rat {R = ℝ} (25 // 323) =
+        rat-mul (val e) (25 // 323) in
+    let hsub_eq : rat {R = ℝ} (val e *ℚ (25 // 323))
+        ≡ srgbInvOetf (real e) =
+        hmul_eq ∙ sym hspec in
+    let hreal : abs (real r -ℝ srgbInvOetf (real e)) ≤ℝ rat {R = ℝ} boundSrgbLin =
+        subst (λ z. abs (rat {R = ℝ} (val r) -ℝ z) ≤ℝ rat {R = ℝ} boundSrgbLin)
+          hsub_eq hreal_raw in
+    (hbranch, hreal)
+
+-- ============================================================================
+-- 2. Pixel write: least/greatest, clipping, scale_half, quant_u8
+-- ============================================================================
+
+pub finite_kZeroF : VIsFinite kZeroF
+finite_kZeroF = tt
+
+pub val_kZeroF : val kZeroF ≡ ℚ𝟘
+unfolding val computes
+val_kZeroF = refl
+
+pub finite_kHalfF : VIsFinite kHalfF
+finite_kHalfF = tt
+
+pub val_kHalfF : val kHalfF ≡ bit 1
+unfolding val bit computes
+val_kHalfF = refl
+
+pub finite_k255F : VIsFinite k255F
+finite_k255F = tt
+
+pub val_k255F : val k255F ≡ (255 // 1)
+unfolding val computes
+val_k255F = refl
+
+pub finite_k1023F : VIsFinite k1023F
+finite_k1023F = tt
+
+-- least picks one of its two operands.
+pub least_member : (x y : Float) → (least x y ≡ x) ⊎ (least x y ≡ y)
+least_member x y =
+    cond_ind (λ z. (z ≡ x) ⊎ (z ≡ y)) (lt x y || is_nan y) x y
+      (λ _. inl refl) (λ _. inr refl)
+
+-- On finite operands, `least` is the real min.
+pub least_real_min : (x y : Float) → VIsFinite x → VIsFinite y →
+    real (least x y) ≡ min (real x) (real y)
+least_real_min x y xfin yfin =
+    let isn : is_nan y ≡ false = finite_nan_false y yfin in
+    let beq : (lt x y || is_nan y) ≡ lt x y =
+        ap (λ b. lt x y || b) isn ∙ or-false (lt x y) in
+    cond_ind (λ z. real z ≡ min (real x) (real y))
+      (lt x y || is_nan y) x y
+      (λ h.
+        let hlt : T (lt x y) = subst (λ w. T w) beq h in
+        let hval : val x < val y = (lt_iff x y xfin yfin).0 hlt in
+        let hreal : real x <ℝ real y = (rat-lt ℝ (val x) (val y)).0 hval in
+        let hle : real x ≤ℝ real y = ≤_of_< (real x) (real y) hreal in
+        sym (min-eq_left ℝ (real x) (real y) hle))
+      (λ h.
+        let hnot : ¬ T (lt x y) = λ t. h (subst (λ w. T w) (sym beq) t) in
+        let hval : ¬ (val x < val y) =
+            λ less. hnot ((lt_iff x y xfin yfin).1 less) in
+        let hreal : ¬ (real x <ℝ real y) =
+            λ less. hval ((rat-lt ℝ (val x) (val y)).1 less) in
+        let hle : real y ≤ℝ real x = ≤_of_not-lt (real y) (real x) hreal in
+        sym (min-eq_right ℝ (real x) (real y) hle))
+
+pub least_finite : (x y : Float) → VIsFinite x → VIsFinite y →
+    VIsFinite (least x y)
+least_finite x y xfin yfin =
+  elim (least_member x y) [
+    | inl p ↦ subst (λ z. VIsFinite z) (sym p) xfin
+    | inr p ↦ subst (λ z. VIsFinite z) (sym p) yfin
+  ]
+
+pub real_le_max_left : (a b : ℝ) → a ≤ℝ max a b
+real_le_max_left a b = ((max-le a b (max a b)).0 (≤_refl (max a b))).0
+
+pub real_le_max_right : (a b : ℝ) → b ≤ℝ max a b
+real_le_max_right a b = ((max-le a b (max a b)).0 (≤_refl (max a b))).1
+
+pub real_max_comm : (a b : ℝ) → max a b ≡ max b a
+real_max_comm a b =
+    let h1 : max a b ≤ℝ max b a =
+        (max-le a b (max b a)).1
+          (real_le_max_right b a, real_le_max_left b a) in
+    let h2 : max b a ≤ℝ max a b =
+        (max-le b a (max a b)).1
+          (real_le_max_right a b, real_le_max_left a b) in
+    ≤_antisymm (max a b) (max b a) h1 h2
+
+-- Real reading of clipF = max lo (min x hi).
+pub clipF_real : (lo hi x : Float) →
+    VIsFinite lo → VIsFinite hi → VIsFinite x →
+    real (clipF lo hi x) ≡ max (real lo) (min (real x) (real hi))
+clipF_real lo hi x lofin hifin xfin =
+    let lfin : VIsFinite (least x hi) = least_finite x hi xfin hifin in
+    let h1 : real (greatest (least x hi) lo)
+        ≡ max (real (least x hi)) (real lo) =
+        greatest_real_max (least x hi) lo lfin lofin in
+    let h2 : real (least x hi) ≡ min (real x) (real hi) =
+        least_real_min x hi xfin hifin in
+    let h3 : real (clipF lo hi x)
+        ≡ max (min (real x) (real hi)) (real lo) =
+        h1 ∙ ap (λ z. max z (real lo)) h2 in
+    h3 ∙ real_max_comm (min (real x) (real hi)) (real lo)
+
+pub real_kZeroF : real kZeroF ≡ ℝ𝟘
+real_kZeroF = ap rat val_kZeroF
+
+-- Clipping to [0, hi] gives a finite result between 0 and hi.
+pub clipF_between_zero_hi : (hi x : Float) →
+    VIsFinite hi → VIsFinite x → ℚ𝟘 ≤ val hi →
+    (VIsFinite (clipF kZeroF hi x))
+    × (ℝ𝟘 ≤ℝ real (clipF kZeroF hi x))
+    × (real (clipF kZeroF hi x) ≤ℝ real hi)
+clipF_between_zero_hi hi x hifin xfin himnn =
+    let lfin : VIsFinite (least x hi) = least_finite x hi xfin hifin in
+    let cfin : VIsFinite (clipF kZeroF hi x) =
+        greatest_finite (least x hi) kZeroF lfin finite_kZeroF in
+    let hreal : real (clipF kZeroF hi x)
+        ≡ max (real kZeroF) (min (real x) (real hi)) =
+        clipF_real kZeroF hi x finite_kZeroF hifin xfin in
+    let hi_nn : ℝ𝟘 ≤ℝ real hi = rat_nonneg (val hi) himnn in
+    let lo_le_hi : real kZeroF ≤ℝ real hi =
+        subst (λ z. z ≤ℝ real hi) (sym real_kZeroF) hi_nn in
+    let min_le_hi : min (real x) (real hi) ≤ℝ real hi =
+        ((le-min (real x) (real hi) (min (real x) (real hi))).0
+          (≤_refl (min (real x) (real hi)))).1 in
+    let hi_le_max : max (real kZeroF) (min (real x) (real hi)) ≤ℝ real hi =
+        (max-le (real kZeroF) (min (real x) (real hi)) (real hi)).1
+          (lo_le_hi, min_le_hi) in
+    let lo_le_max : real kZeroF ≤ℝ max (real kZeroF) (min (real x) (real hi)) =
+        real_le_max_left (real kZeroF) (min (real x) (real hi)) in
+    let lower : ℝ𝟘 ≤ℝ real (clipF kZeroF hi x) =
+        subst (λ z. ℝ𝟘 ≤ℝ z) (sym hreal)
+          (subst (λ z. z ≤ℝ max (real kZeroF) (min (real x) (real hi)))
+            real_kZeroF lo_le_max) in
+    let upper : real (clipF kZeroF hi x) ≤ℝ real hi =
+        subst (λ z. z ≤ℝ real hi) (sym hreal) hi_le_max in
+    (cfin, lower, upper)
+
+-- ---- scale_half: rational composition of mul then add 0.5 ----------------
+
+abbrev pub scaleHalfP : (x scale : Float) → ℚ
+scaleHalfP x scale = val x *ℚ val scale
+
+abbrev pub scaleHalfA : (x scale : Float) → ℚ
+scaleHalfA x scale = val (mul binary32 x scale) +ℚ bit 1
+
+abbrev pub scaleHalfBound : (scale x : Float) → ℚ
+scaleHalfBound scale x =
+    bit 24 *ℚ qabs (scaleHalfP x scale) +ℚ bit 150
+    +ℚ bit 24 *ℚ qabs (scaleHalfA x scale) +ℚ bit 150
+
+pub scaleHalfF_q_bound : (x scale : Float) →
+    VIsFinite x → VIsFinite scale →
+    VIsFinite (mul binary32 x scale) →
+    VIsFinite (add binary32 (mul binary32 x scale) kHalfF) →
+    qabs (val (scaleHalfF scale x) -ℚ (val x *ℚ val scale +ℚ bit 1))
+      ≤ scaleHalfBound scale x
+scaleHalfF_q_bound x scale xfin scalefin mfin afin =
+    let m : Float = mul binary32 x scale in
+    let a : Float = add binary32 m kHalfF in
+    let P : ℚ = val x *ℚ val scale in
+    let M : ℚ = val m in
+    let KH : ℚ = val kHalfF in
+    let A : ℚ = M +ℚ KH in
+    let A1 : ℚ = M +ℚ bit 1 in
+    let Hm : HasVal m (fl binary32 P) =
+        mul_gives binary32 x scale xfin scalefin (inr mfin) in
+    let hm0 : qabs (val m -ℚ P) ≤ bit 24 *ℚ qabs P +ℚ bit 150 =
+        subst (λ z. qabs (z -ℚ P) ≤ bit 24 *ℚ qabs P +ℚ bit 150) (sym Hm.1)
+          (fl_any_abs P) in
+    let Ha : HasVal a (fl binary32 A) =
+        made_gives binary32 a A (add_made binary32 m kHalfF mfin finite_kHalfF) (inr afin) in
+    let ha0 : qabs (val a -ℚ A) ≤ bit 24 *ℚ qabs A +ℚ bit 150 =
+        subst (λ z. qabs (z -ℚ A) ≤ bit 24 *ℚ qabs A +ℚ bit 150) (sym Ha.1)
+          (fl_any_abs A) in
+    let Aeq : A ≡ A1 = ap (λ z. M +ℚ z) val_kHalfF in
+    let ha_A1_lhs : qabs (val a -ℚ A1) ≤ bit 24 *ℚ qabs A1 +ℚ bit 150 =
+        let RHS_eq : bit 24 *ℚ qabs A +ℚ bit 150
+                ≡ bit 24 *ℚ qabs A1 +ℚ bit 150 =
+            ap (λ z. bit 24 *ℚ qabs z +ℚ bit 150) Aeq in
+        subst (λ z. qabs (val a -ℚ A1) ≤ z) RHS_eq
+          (subst (λ z. qabs (val a -ℚ z) ≤ bit 24 *ℚ qabs A +ℚ bit 150) Aeq ha0) in
+    let hD_eq : A -ℚ (P +ℚ bit 1) ≡ M -ℚ P =
+        let hD1 : A1 -ℚ (P +ℚ bit 1) ≡ M -ℚ P =
+            ringℚ (reify atom) unfold alike in tt in
+        subst (λ z. z -ℚ (P +ℚ bit 1) ≡ M -ℚ P) (sym Aeq) hD1 in
+    let h2abs : qabs (A -ℚ (P +ℚ bit 1)) ≡ qabs (M -ℚ P) =
+        ap qabs hD_eq in
+    let h2 : qabs (A -ℚ (P +ℚ bit 1)) ≤ bit 24 *ℚ qabs P +ℚ bit 150 =
+        subst (λ z. z ≤ bit 24 *ℚ qabs P +ℚ bit 150) (sym h2abs) hm0 in
+    let htri : qabs (val a -ℚ (P +ℚ bit 1))
+        ≤ qabs (val a -ℚ A) +ℚ qabs (A -ℚ (P +ℚ bit 1)) =
+        abs_tri3 (val a) A (P +ℚ bit 1) in
+    let htotal : qabs (val a -ℚ (P +ℚ bit 1))
+        ≤ bit 24 *ℚ qabs A +ℚ bit 150 +ℚ (bit 24 *ℚ qabs P +ℚ bit 150) =
+        lin (htri & ha0 & h2) (reify atom) unfold follows in tt in
+    let hbA : bit 24 *ℚ qabs A +ℚ bit 150 +ℚ (bit 24 *ℚ qabs P +ℚ bit 150)
+        ≡ bit 24 *ℚ qabs A1 +ℚ bit 150 +ℚ (bit 24 *ℚ qabs P +ℚ bit 150) =
+        ap (λ z. z +ℚ (bit 24 *ℚ qabs P +ℚ bit 150))
+          (ap (λ z. bit 24 *ℚ qabs z +ℚ bit 150) Aeq) in
+    let hb1 : bit 24 *ℚ qabs A1 +ℚ bit 150 +ℚ (bit 24 *ℚ qabs P +ℚ bit 150)
+        ≡ scaleHalfBound scale x =
+        ringℚ (reify atom) unfold alike in tt in
+    let hbeq = hbA ∙ hb1 in
+    subst (λ z. qabs (val a -ℚ (P +ℚ bit 1)) ≤ z) hbeq htotal
+
+-- ---- Natural floor of a fraction: floor <= fraction < floor + 1 ----------
+
+abbrev pub natDiv : (a c : ℕ) → ℕ
+natDiv a c = PtNat.◌/◌ a c
+
+pub frac_floor_lower : (a c : ℕ) → ◌<ℕ◌ 0 c → nat (natDiv a c) ≤ a // c
+frac_floor_lower a c cpos =
+    let q : ℕ = natDiv a c in
+    let eq : PtNat.◌+◌ (PtNat.◌*◌ q c) (PtNat.◌%◌ a c) ≡ a = div-add-mod' a c in
+    let hcond : PtNat.◌≤◌ (PtNat.◌*◌ q c) (PtNat.◌*◌ a 1) = omega only (eq) in
+    ((//_le_iff q 1 a c omega cpos).1 hcond)
+
+pub frac_floor_upper : (a c : ℕ) → ◌<ℕ◌ 0 c →
+    a // c ≤ nat (natDiv a c) +ℚ ℚ𝟙
+frac_floor_upper a c cpos =
+    let q : ℕ = natDiv a c in
+    let eq : PtNat.◌+◌ (PtNat.◌*◌ q c) (PtNat.◌%◌ a c) ≡ a = div-add-mod' a c in
+    let rem : PtNat.◌<◌ (PtNat.◌%◌ a c) c = mod-lt a cpos in
+    let hcond : PtNat.◌≤◌ (PtNat.◌*◌ a 1) (PtNat.◌*◌ (PtNat.◌+◌ q 1) c) =
+        omega only (eq, rem) in
+    let hraw : a // c ≤ (PtNat.◌+◌ q 1) // 1 =
+        ((//_le_iff a c (PtNat.◌+◌ q 1) 1 cpos omega).1 hcond) in
+    let nadd : nat (PtNat.◌+◌ q 1) ≡ nat q +ℚ ℚ𝟙 = nat-add q 1 in
+    subst (λ z. a // c ≤ z) nadd hraw
+
+-- ---- Float -> unsigned integer cast: saturation and floor bounds ----------
+
+abbrev pub maxU : (bits : ℕ) → ℕ
+maxU bits = 2 ^ bits - 1
+
+pub positive_part_neg : (n : ℕ) → positive_part (neg_ℤ (pos n)) ≡ 0
+unfolding positive_part neg_ℤ negative
+positive_part_neg zero = refl
+positive_part_neg (suc n) = refl
+
+pub maxU_nn : (bits : ℕ) → ◌≤ℕ◌ 0 (maxU bits)
+unfolding maxU
+maxU_nn bits = omega only (pow_pos bits)
+
+pub float_as_unsigned_le : (bits : ℕ) (x : Float) →
+    ◌≤ℕ◌ (float_as_unsigned bits x) (maxU bits)
+unfolding float_as_unsigned to_signed positive_part neg_ℤ negative maxU
+float_as_unsigned_le bits (nan _ _ _) = maxU_nn bits
+float_as_unsigned_le bits (inf false) = omega only (pow_pos bits)
+float_as_unsigned_le bits (inf true) =
+    subst (λ z. ◌≤ℕ◌ z (maxU bits)) (sym (positive_part_neg (2 ^ bits))) (maxU_nn bits)
+float_as_unsigned_le bits (fin false m e) =
+    min-le_right (PtNat.◌/◌ (PtNat.◌*◌ m (up e)) (down e)) (2 ^ bits - 1)
+float_as_unsigned_le bits (fin true m e) =
+    subst (λ z. ◌≤ℕ◌ z (maxU bits))
+      (sym (positive_part_neg (PtNat.min (PtNat.◌/◌ (PtNat.◌*◌ m (up e)) (down e)) (2 ^ bits))))
+      (maxU_nn bits)
+
+-- Floor/truncation bounds of `float_as_unsigned` for finite non-negative values.
+pub float_as_unsigned_floor_bounds :
+    (bits : ℕ) (q : Float) → VIsFinite q →
+    ℚ𝟘 ≤ val q → val q ≤ nat (maxU bits) →
+    (nat (float_as_unsigned bits q) ≤ val q)
+    × (val q ≤ nat (float_as_unsigned bits q) +ℚ ℚ𝟙)
+unfolding float_as_unsigned to_signed positive_part neg_ℤ negative maxU val signed natDiv
+float_as_unsigned_floor_bounds bits (nan s m e) qfin _ _ = absurd qfin
+float_as_unsigned_floor_bounds bits (inf s) qfin _ _ = absurd qfin
+float_as_unsigned_floor_bounds bits (fin false m e) qfin hnn hle =
+    let a : ℕ = PtNat.◌*◌ m (up e) in
+    let c : ℕ = down e in
+    let cpos : ◌<ℕ◌ 0 c = down_pos e in
+    let q0 : ℕ = natDiv a c in
+    let hv : val (fin false m e) ≡ a // c = refl in
+    let hqle : a // c ≤ nat (maxU bits) =
+        subst (λ z. z ≤ nat (maxU bits)) (sym hv) hle in
+    let hlow0 : nat q0 ≤ a // c = frac_floor_lower a c cpos in
+    let hnatle : nat q0 ≤ nat (maxU bits) =
+        QL.≤_trans (nat q0) (a // c) (nat (maxU bits)) hlow0 hqle in
+    let qle : ◌≤ℕ◌ q0 (maxU bits) = nat_reflects q0 (maxU bits) hnatle in
+    let hmin : PtNat.min q0 (2 ^ bits - 1) ≡ q0 = nat-min-eq_left qle in
+    let hres : float_as_unsigned bits (fin false m e) ≡ q0 = hmin in
+    let low : nat (float_as_unsigned bits (fin false m e)) ≤ val (fin false m e) =
+        let h1 : nat (float_as_unsigned bits (fin false m e)) ≤ a // c =
+            subst (λ z. nat z ≤ a // c) (sym hres) hlow0 in
+        subst (λ z. nat (float_as_unsigned bits (fin false m e)) ≤ z) (sym hv) h1 in
+    let hup0 : a // c ≤ nat q0 +ℚ ℚ𝟙 = frac_floor_upper a c cpos in
+    let hup1 : val (fin false m e) ≤ nat q0 +ℚ ℚ𝟙 =
+        subst (λ z. z ≤ nat q0 +ℚ ℚ𝟙) (sym hv) hup0 in
+    let hres_nat : nat (float_as_unsigned bits (fin false m e)) ≡ nat q0 =
+        ap nat hres in
+    let rhs_eq : nat q0 +ℚ ℚ𝟙 ≡ nat (float_as_unsigned bits (fin false m e)) +ℚ ℚ𝟙 =
+        ap (λ z. z +ℚ ℚ𝟙) (sym hres_nat) in
+    let up : val (fin false m e) ≤ nat (float_as_unsigned bits (fin false m e)) +ℚ ℚ𝟙 =
+        subst (λ z. val (fin false m e) ≤ z) rhs_eq hup1 in
+    (low, up)
+float_as_unsigned_floor_bounds bits (fin true m e) qfin hnn hle =
+    let a : ℕ = PtNat.◌*◌ m (up e) in
+    let c : ℕ = down e in
+    let cpos : ◌<ℕ◌ 0 c = down_pos e in
+    let hv : val (fin true m e) ≡ qneg (a // c) = refl in
+    let hnn_neg : ℚ𝟘 ≤ qneg (a // c) =
+        subst (λ z. ℚ𝟘 ≤ z) hv hnn in
+    let qnn : ℚ𝟘 ≤ a // c = //_nonneg a c in
+    let qle0 : a // c ≤ ℚ𝟘 =
+        lin (hnn_neg) (reify atom) unfold follows in tt in
+    let qzero : a // c ≡ ℚ𝟘 = QL.≤_antisymm (a // c) ℚ𝟘 qle0 qnn in
+    let neg0 : qneg ℚ𝟘 ≡ ℚ𝟘 =
+        ringℚ (reify atom) unfold alike in tt in
+    let vzero : val (fin true m e) ≡ ℚ𝟘 =
+        hv ∙ ap qneg qzero ∙ neg0 in
+    let hres : float_as_unsigned bits (fin true m e) ≡ 0 =
+        positive_part_neg (PtNat.min (PtNat.◌/◌ a c) (2 ^ bits)) in
+    let hres_nat : nat (float_as_unsigned bits (fin true m e)) ≡ ℚ𝟘 =
+        ap nat hres in
+    let low : nat (float_as_unsigned bits (fin true m e)) ≤ val (fin true m e) =
+        subst (λ z. z ≤ val (fin true m e)) (sym hres_nat) hnn in
+    let one_nn : ℚ𝟘 ≤ ℚ𝟙 = //_nonneg 1 1 in
+    let lhs0 : val (fin true m e) ≤ ℚ𝟙 =
+        subst (λ z. z ≤ ℚ𝟙) (sym vzero) one_nn in
+    let rhs_eq : nat (float_as_unsigned bits (fin true m e)) +ℚ ℚ𝟙 ≡ ℚ𝟙 =
+        ap (λ z. z +ℚ ℚ𝟙) hres_nat ∙
+          (ringℚ (reify atom) unfold alike in tt) in
+    let up : val (fin true m e) ≤ nat (float_as_unsigned bits (fin true m e)) +ℚ ℚ𝟙 =
+        subst (λ z. val (fin true m e) ≤ z) (sym rhs_eq) lhs0 in
+    (low, up)
+
+-- ---- quant_scaled / quant_u8: real clipping and truncation ----------------
+
+pub natMax8 : nat (maxU 8) ≡ (255 // 1)
+unfolding maxU computes
+natMax8 = refl
+
+pub quantScaledF_range : (x : Float) → VIsFinite x →
+    VIsFinite (scaleHalfF k255F x) →
+    (VIsFinite (quantScaledF k255F x))
+    × (ℚ𝟘 ≤ val (quantScaledF k255F x))
+    × (val (quantScaledF k255F x) ≤ nat (maxU 8))
+unfolding quantScaledF clipF scaleHalfF
+quantScaledF_range x xfin sfin =
+    let hhi : ℚ𝟘 ≤ val k255F =
+        subst (λ z. ℚ𝟘 ≤ z) (sym val_k255F) (//_nonneg 255 1) in
+    let hclip = clipF_between_zero_hi k255F (scaleHalfF k255F x)
+        finite_k255F sfin hhi in
+    let q : Float = quantScaledF k255F x in
+    let hnn : ℚ𝟘 ≤ val q = rat_reflects ℚ𝟘 (val q) hclip.1 in
+    let hle_r : real q ≤ℝ real k255F = hclip.2 in
+    let hle_v : val q ≤ val k255F = rat_reflects (val q) (val k255F) hle_r in
+    let hle_255 : val q ≤ (255 // 1) =
+        subst (λ z. val q ≤ z) val_k255F hle_v in
+    let hle : val q ≤ nat (maxU 8) =
+        subst (λ z. val q ≤ z) (sym natMax8) hle_255 in
+    (hclip.0, hnn, hle)
+
+pub quantU8f_floor_bounds :
+    (x : Float) → VIsFinite x →
+    VIsFinite (scaleHalfF k255F x) →
+    (nat (quantU8f x) ≤ val (quantScaledF k255F x))
+    × (val (quantScaledF k255F x) ≤ nat (quantU8f x) +ℚ ℚ𝟙)
+unfolding quantU8f quantScaledF
+quantU8f_floor_bounds x xfin sfin =
+    let q : Float = quantScaledF k255F x in
+    let hr = quantScaledF_range x xfin sfin in
+    float_as_unsigned_floor_bounds 8 q hr.0 hr.1 hr.2
+
+pub scale255_c1 : bit 24 *ℚ (255 // 1) +ℚ bit 150 ≤ ℚ𝟙
+unfolding bit computes
+scale255_c1 = tt
+
+pub scale255_c2 :
+    bit 24 *ℚ (255 // 1) +ℚ bit 150 +ℚ (bit 24 *ℚ nat 257 +ℚ bit 150) ≤ bit 1
+unfolding bit computes
+scale255_c2 = tt
+
+-- For x in [0,1] with finite intermediates, scale_half(255) is within 1/2
+-- of the ideal 255*x + 0.5 (a coarse, but sufficient, closeness bound).
+pub scaleHalf255_near_half :
+    (x : Float) → VIsFinite x → ℚ𝟘 ≤ val x → val x ≤ ℚ𝟙 →
+    VIsFinite (mul binary32 x k255F) →
+    VIsFinite (scaleHalfF k255F x) →
+    qabs (val (scaleHalfF k255F x) -ℚ (val x *ℚ val k255F +ℚ bit 1)) ≤ bit 1
+scaleHalf255_near_half x xfin hx0 hx1 mfin sfin =
+    let scale : Float = k255F in
+    let K : ℚ = val scale in
+    let X : ℚ = val x in
+    let P : ℚ = X *ℚ K in
+    let K_eq : K ≡ (255 // 1) = val_k255F in
+    let K_nn : ℚ𝟘 ≤ K = subst (λ z. ℚ𝟘 ≤ z) (sym K_eq) (//_nonneg 255 1) in
+    let P_nn : ℚ𝟘 ≤ P = QL.mul_nonneg X K hx0 K_nn in
+    let P_le_K : P ≤ K =
+        let h = mul_mono ℚ_algebra X ℚ𝟙 K K_nn hx1 in
+        subst (λ z. X *ℚ K ≤ z) (sym (ringℚ (reify atom) unfold alike in tt)) h in
+    let P_le_255 : P ≤ (255 // 1) =
+        subst (λ z. P ≤ z) K_eq P_le_K in
+    let Pabs : qabs P ≤ (255 // 1) =
+        subst (λ z. z ≤ (255 // 1)) (sym (abs_of_nonneg ℚ_algebra P P_nn)) P_le_255 in
+    let Hm : HasVal (mul binary32 x scale) (fl binary32 P) =
+        mul_gives binary32 x scale xfin finite_k255F (inr mfin) in
+    let hm0 : qabs (val (mul binary32 x scale) -ℚ P) ≤ bit 24 *ℚ qabs P +ℚ bit 150 =
+        subst (λ z. qabs (z -ℚ P) ≤ bit 24 *ℚ qabs P +ℚ bit 150) (sym Hm.1)
+          (fl_any_abs P) in
+    let split : val (mul binary32 x scale)
+        ≡ (val (mul binary32 x scale) -ℚ P) +ℚ P =
+        ringℚ (reify atom) unfold alike in tt in
+    let hadd : qabs ((val (mul binary32 x scale) -ℚ P) +ℚ P)
+        ≤ qabs (val (mul binary32 x scale) -ℚ P) +ℚ qabs P =
+        abs-add ℚ_algebra (val (mul binary32 x scale) -ℚ P) P in
+    let hM1 : qabs (val (mul binary32 x scale))
+        ≤ qabs (val (mul binary32 x scale) -ℚ P) +ℚ qabs P =
+        subst (λ z. qabs z ≤ qabs (val (mul binary32 x scale) -ℚ P) +ℚ qabs P)
+          (sym split) hadd in
+    let c1 = scale255_c1 in
+    let M_le256 : qabs (val (mul binary32 x scale)) ≤ nat 256 =
+        lin (hM1 & hm0 & Pabs & c1) (reify atom) unfold follows in tt in
+    let M : ℚ = val (mul binary32 x scale) in
+    let hAadd : qabs (M +ℚ bit 1) ≤ qabs M +ℚ qabs (bit 1) =
+        abs-add ℚ_algebra M (bit 1) in
+    let bit1_nonneg : ℚ𝟘 ≤ bit 1 = qle_of_lt ℚ𝟘 (bit 1) (bit_pos 1) in
+    let bit1_abs : qabs (bit 1) ≡ bit 1 =
+        abs_of_nonneg ℚ_algebra (bit 1) bit1_nonneg in
+    let hA1 : qabs (M +ℚ bit 1) ≤ qabs M +ℚ bit 1 =
+        subst (λ z. qabs (M +ℚ bit 1) ≤ qabs M +ℚ z) bit1_abs hAadd in
+    let A_le257 : qabs (M +ℚ bit 1) ≤ nat 257 =
+        lin (hA1 & M_le256) (reify atom) unfold follows in tt in
+    let c2 = scale255_c2 in
+    let bound_le : scaleHalfBound scale x ≤ bit 1 =
+        lin (Pabs & A_le257 & c2) (reify atom) unfold follows in tt in
+    let hraw = scaleHalfF_q_bound x scale xfin finite_k255F mfin sfin in
+    QL.≤_trans (qabs (val (scaleHalfF scale x) -ℚ (P +ℚ bit 1)))
+      (scaleHalfBound scale x) (bit 1) hraw bound_le
+
+-- ---- quant_u8: combined real error against 255*x + 0.5 --------------------
+
+abbrev pub quantIdealQ : Float → ℚ
+quantIdealQ x = val x *ℚ (255 // 1) +ℚ bit 1
+
+pub rat_one : rat {R = ℝ} ℚ𝟙 ≡ ℝ𝟙
+rat_one = refl
+
+pub quantU8f_real_bound :
+    (x : Float) →
+    VIsFinite x → ℚ𝟘 ≤ val x → val x ≤ ℚ𝟙 →
+    VIsFinite (mul binary32 x k255F) →
+    VIsFinite (scaleHalfF k255F x) →
+    abs (rat {R = ℝ} (nat (quantU8f x)) -ℝ rat {R = ℝ} (quantIdealQ x))
+      ≤ℝ rat {R = ℝ} (bit 1) + ℝ𝟙
+unfolding quantU8f quantScaledF clipF scaleHalfF
+quantU8f_real_bound x xfin hx0 hx1 mfin sfin =
+    let s : Float = scaleHalfF k255F x in
+    let q : Float = quantScaledF k255F x in
+    let X : ℚ = val x in
+    let K : ℚ = (255 // 1) in
+    let vQ : ℚ = bit 1 in
+    let Y : ℚ = quantIdealQ x in
+    let v : ℝ = rat {R = ℝ} vQ in
+    let Yr : ℝ = rat {R = ℝ} Y in
+    -- scale_half nearness, rewritten to quantIdealQ
+    let hnear_k : qabs (val s -ℚ (X *ℚ val k255F +ℚ bit 1)) ≤ bit 1 =
+        scaleHalf255_near_half x xfin hx0 hx1 mfin sfin in
+    let Yeq : X *ℚ val k255F +ℚ bit 1 ≡ Y =
+        ap (λ z. X *ℚ z +ℚ bit 1) val_k255F in
+    let hnear_q : qabs (val s -ℚ Y) ≤ bit 1 =
+        subst (λ z. qabs (val s -ℚ z) ≤ bit 1) Yeq hnear_k in
+    let hnear_r : abs (real s -ℝ Yr) ≤ℝ v =
+        rat_abs_le_real (val s) Y vQ hnear_q in
+    let hpair = of_abs_le (real s -ℝ Yr) v hnear_r in
+    let s_low : Yr -ℝ v ≤ℝ real s =
+        linℝ (hpair.0) (reify atomℝ) unfold followsℝ in tt in
+    let s_up : real s ≤ℝ Yr + v =
+        linℝ (hpair.1) (reify atomℝ) unfold followsℝ in tt in
+    -- rational bounds on Y = 255*X + 1/2 for X in [0,1]
+    let K_nn : ℚ𝟘 ≤ K = //_nonneg 255 1 in
+    let Pnn : ℚ𝟘 ≤ X *ℚ K = QL.mul_nonneg X K hx0 K_nn in
+    let vQ_nn : ℚ𝟘 ≤ vQ = qle_of_lt ℚ𝟘 vQ (bit_pos 1) in
+    let Y_low_q : vQ ≤ Y = lin (Pnn) (reify atom) unfold follows in tt in
+    let PleK : X *ℚ K ≤ K =
+        let h = mul_mono ℚ_algebra X ℚ𝟙 K K_nn hx1 in
+        subst (λ z. X *ℚ K ≤ z) (sym (ringℚ (reify atom) unfold alike in tt)) h in
+    let Y_up_q : Y ≤ K +ℚ vQ =
+        add-le-add ℚ_algebra (X *ℚ K) K vQ vQ PleK
+          (Lin.≤_of_≡ ℚ_algebra vQ vQ refl) in
+    let v_nn : ℝ𝟘 ≤ℝ v = rat_nonneg vQ vQ_nn in
+    let Y_low_r : v ≤ℝ Yr = rat_mono vQ Y Y_low_q in
+    let Y_up_r : Yr ≤ℝ rat {R = ℝ} K + v =
+        let hm = rat_mono Y (K +ℚ vQ) Y_up_q in
+        subst (λ z. Yr ≤ℝ z) (rat-add K vQ) hm in
+    -- clip real bounds
+    let hr = quantScaledF_range x xfin sfin in
+    let qfin : VIsFinite q = hr.0 in
+    let qnn : ℚ𝟘 ≤ val q = hr.1 in
+    let qle : val q ≤ nat (maxU 8) = hr.2 in
+    let hq_real : real q ≡ max (real kZeroF) (min (real s) (real k255F)) =
+        clipF_real kZeroF k255F s finite_kZeroF finite_k255F sfin in
+    let rk255 : real k255F ≡ rat {R = ℝ} K = ap rat val_k255F in
+    let K_le_realhi : Yr -ℝ v ≤ℝ real k255F =
+        let hY_K : Yr -ℝ v ≤ℝ rat {R = ℝ} K =
+            linℝ (Y_up_r) (reify atomℝ) unfold followsℝ in tt in
+        subst (λ z. Yr -ℝ v ≤ℝ z) (sym rk255) hY_K in
+    let min_low : Yr -ℝ v ≤ℝ min (real s) (real k255F) =
+        (le-min (real s) (real k255F) (Yr -ℝ v)).1 (s_low, K_le_realhi) in
+    let max_low : Yr -ℝ v ≤ℝ max (real kZeroF) (min (real s) (real k255F)) =
+        ≤_trans (Yr -ℝ v) (min (real s) (real k255F))
+          (max (real kZeroF) (min (real s) (real k255F)))
+          min_low (real_le_max_right (real kZeroF) (min (real s) (real k255F))) in
+    let q_low : Yr -ℝ v ≤ℝ real q =
+        subst (λ z. Yr -ℝ v ≤ℝ z) (sym hq_real) max_low in
+    -- upper side of the clip
+    let U : ℝ = Yr + v in
+    let zero_le_U : ℝ𝟘 ≤ℝ U =
+        let y_nn : ℝ𝟘 ≤ℝ Yr = ≤_trans ℝ𝟘 v Yr v_nn Y_low_r in
+        linℝ (y_nn & v_nn) (reify atomℝ) unfold followsℝ in tt in
+    let zk_U : real kZeroF ≤ℝ U =
+        subst (λ z. z ≤ℝ U) (sym real_kZeroF) zero_le_U in
+    let min_up : min (real s) (real k255F) ≤ℝ U =
+        let min_le_s : min (real s) (real k255F) ≤ℝ real s =
+            ((le-min (real s) (real k255F) (min (real s) (real k255F))).0
+              (≤_refl (min (real s) (real k255F)))).0 in
+        let s_le_U : real s ≤ℝ U = s_up in
+        ≤_trans (min (real s) (real k255F)) (real s) U min_le_s s_le_U in
+    let max_up : max (real kZeroF) (min (real s) (real k255F)) ≤ℝ U =
+        (max-le (real kZeroF) (min (real s) (real k255F)) U).1 (zk_U, min_up) in
+    let q_up : real q ≤ℝ U =
+        subst (λ z. z ≤ℝ U) (sym hq_real) max_up in
+    let q_near : abs (real q -ℝ Yr) ≤ℝ v =
+        let lower : neg v ≤ℝ real q -ℝ Yr =
+            linℝ (q_low) (reify atomℝ) unfold followsℝ in tt in
+        let upper : real q -ℝ Yr ≤ℝ v =
+            linℝ (q_up) (reify atomℝ) unfold followsℝ in tt in
+        abs_le (real q -ℝ Yr) v lower upper in
+    -- truncation near clipped q
+    let hfloor = quantU8f_floor_bounds x xfin sfin in
+    let RR : ℝ = rat {R = ℝ} (nat (quantU8f x)) in
+    let res_le_q : RR ≤ℝ real q =
+        let h = rat_mono (nat (quantU8f x)) (val q) hfloor.0 in
+        h in
+    let q_le_R1 : real q ≤ℝ RR + ℝ𝟙 =
+        let raw : real q ≤ℝ rat {R = ℝ} (nat (quantU8f x) +ℚ ℚ𝟙) =
+            rat_mono (val q) (nat (quantU8f x) +ℚ ℚ𝟙) hfloor.1 in
+        let h1 : real q ≤ℝ rat {R = ℝ} (nat (quantU8f x)) + rat {R = ℝ} ℚ𝟙 =
+            subst (λ z. real q ≤ℝ z)
+              (rat-add (nat (quantU8f x)) ℚ𝟙) raw in
+        let h2 : rat {R = ℝ} (nat (quantU8f x)) + rat {R = ℝ} ℚ𝟙
+            ≡ RR + ℝ𝟙 =
+            ap (λ z. rat {R = ℝ} (nat (quantU8f x)) + z) rat_one in
+        subst (λ z. real q ≤ℝ z) h2 h1 in
+    let one_nnR : ℝ𝟘 ≤ℝ ℝ𝟙 = rat_nonneg ℚ𝟙 (//_nonneg 1 1) in
+    let w : ℝ = v + ℝ𝟙 in
+    let lower : neg w ≤ℝ RR -ℝ Yr =
+        linℝ (q_low & q_le_R1) (reify atomℝ) unfold followsℝ in tt in
+    let upper : RR -ℝ Yr ≤ℝ w =
+        linℝ (res_le_q & q_up & v_nn & one_nnR)
+          (reify atomℝ) unfold followsℝ in tt in
+    abs_le (RR -ℝ Yr) w lower upper 
