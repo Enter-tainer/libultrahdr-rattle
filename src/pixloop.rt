@@ -23,6 +23,7 @@ ghost { from Rattle.uhdr.specs.Pixel use p010Raw, p010Avail, p010MaxChromaX, p01
 ghost { from Rattle.uhdr.specs.PixelF use yuv8f, yuv10f };
 ghost { from Rattle.uhdr.specs.Half use halfToFloatF };
 ghost { from Rattle.uhdr.specs.ColorF use sanitizeChannelF };
+ghost { from RattleSep.Proofs.Ieee.Class use IsFinite, NotNan };
 ghost { from RattleIeee.Arithmetic use add, div };
 ghost { from RattleIeee.Float use binary32 };
 ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits as forgetNanBits };
@@ -92,9 +93,31 @@ fn rgba8888_at(bytes: &[u8], e: usize) -> Color
         result.r ≡ (rgba8888PixAt bytes.now e).0
       × result.g ≡ (rgba8888PixAt bytes.now e).1
       × result.b ≡ (rgba8888PixAt bytes.now e).2
+      × IsFinite result.r × IsFinite result.g × IsFinite result.b
     }
 {
     rgba8888_color(rd32_le(bytes, e))
+}
+
+/// Plain-arithmetic channel update for rgba8888: the accumulator stays non-NaN
+/// and each normalised sample channel is finite, so `acc + px` is a binary32
+/// add with no NaN intermediate (exactly `add binary32 acc.c px.c`).
+#[total]
+fn add_color_rgba(acc: Color, px: Color) -> Color
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
+    requires fin_px_r { IsFinite px.r }
+    requires fin_px_g { IsFinite px.g }
+    requires fin_px_b { IsFinite px.b }
+    ensures {
+        result.r ≡ add binary32 acc.r px.r
+      × result.g ≡ add binary32 acc.g px.g
+      × result.b ≡ add binary32 acc.b px.b
+      × NotNan result.r × NotNan result.g × NotNan result.b
+    }
+{
+    Color { r: acc.r + px.r, g: acc.g + px.g, b: acc.b + px.b }
 }
 
 /// RGBA1010102 word at byte offset e (little-endian dword) -> Color /1023.
@@ -131,17 +154,21 @@ fn yuv444_at(ys: &[u8], us: &[u8], vs: &[u8], ey: usize, eu: usize, ev: usize) -
 #[total]
 fn rgba8888_row(rem: usize, bytes: &[u8], e: usize, acc: Color) -> Color
     requires { e + rem * 4 ≤ length bytes.now }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (rgba8888RowF bytes.now e rem acc.r acc.g acc.b).0
       × result.g ≡ (rgba8888RowF bytes.now e rem acc.r acc.g acc.b).1
       × result.b ≡ (rgba8888RowF bytes.now e rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     if rem == 0 {
         return acc;
     }
     let px = rgba8888_at(bytes, e);
-    rgba8888_row(rem - 1, bytes, e + 4, add_color(acc, px))
+    rgba8888_row(rem - 1, bytes, e + 4, add_color_rgba(acc, px))
 }
 
 /// Accumulate `rem` block rows: row `j` starts at byte offset `r_row + j*row_bytes`
@@ -160,10 +187,14 @@ fn rgba8888_rows(
     requires { col_off + s * 4 ≤ row_bytes }
     requires { r_row + rem * row_bytes ≤ length bytes.now }
     requires { 0 < rem }
+    requires nn_acc_r { NotNan acc.r }
+    requires nn_acc_g { NotNan acc.g }
+    requires nn_acc_b { NotNan acc.b }
     ensures {
         result.r ≡ (rgba8888RowsF bytes.now s row_bytes (r_row + col_off) rem acc.r acc.g acc.b).0
       × result.g ≡ (rgba8888RowsF bytes.now s row_bytes (r_row + col_off) rem acc.r acc.g acc.b).1
       × result.b ≡ (rgba8888RowsF bytes.now s row_bytes (r_row + col_off) rem acc.r acc.g acc.b).2
+      × NotNan result.r × NotNan result.g × NotNan result.b
     }
 {
     let row = rgba8888_row(s, bytes, r_row + col_off, acc);

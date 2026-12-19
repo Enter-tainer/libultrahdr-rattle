@@ -9,22 +9,36 @@ mod PixLoop ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌≡◌, ◌-◌, inl, inr, true, false,
     ◌≤◌, ◌<◌, leb
-from Prim.Native.Nat use suc, ◌+◌
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, ◌+◌, bit_and, ◌≤◌ as ◌≤ℕ◌
 from RattleIeee.Bits use of_bits
-from RattleIeee.Float use Float, binary32
+from RattleIeee.Float use Float, binary32, fin, inf, nan
 from RattleIeee.Arithmetic use add
-from std.Path use refl, sym
+from RattleSep.Proofs.Ieee.Class use IsFinite, NotNan, is_finite
+from RattleSep.Proofs.Ieee.Nan use is_nan-add
+from RattleFloats.Value use IsFinite as VIsFinite
+from native.Bits use bit_and-le_right
+from std.Path use refl, sym, subst
 from native.Bool use leb-eq-true_iff, leb-eq-false_iff
 from Rattle.uhdr.crate.needs use
     pixloop-yuv422_row-returns-goal,
     pixloop-yuv420_row-returns-goal,
     pixloop-p010_at-returns-goal,
     pixloop-p010_row-returns-goal,
-    pixloop-rgba_f16_row-returns-goal
+    pixloop-rgba_f16_row-returns-goal,
+    pixloop-rgba8888_at-returns-goal,
+    pixloop-add_color_rgba-not_nan_add-result-goal,
+    pixloop-add_color_rgba-not_nan_add-result-2-goal,
+    pixloop-add_color_rgba-not_nan_add-result-3-goal,
+    pixloop-add_color_rgba-returns-goal
 from Rattle.uhdr.specs.PixLoop use
     sampleRgba8888F, sampleRgba1010102F, sampleYuv444F,
     sampleYuv422F, sampleYuv420F, sampleYuv44410F, sampleP010F, sampleRgbaF16F,
-    yuv422RowF, yuv420RowF, yuv444Row10F, p010PixAt, p010RowF, rgbaF16RowF
+    yuv422RowF, yuv420RowF, yuv444Row10F, p010PixAt, p010RowF, rgbaF16RowF,
+    rgba8888PixAt
+from Rattle.uhdr.specs.MpfParse use rd32Le
+from Rattle.uhdr.specs.PixelF use rgba8888f, normY8f
+from Rattle.uhdr.crate.proofs.RefineOps use normY8_hasval
 
 -- ---- Contracts of the added recursive row helpers ------------------------
 
@@ -118,6 +132,72 @@ pixloop-rgba_f16_row-returns known =
     let (ar, ag, ab) = known.add_color.ensures.value in
     let (rr, rg, rb) = known.rgba_f16_row.ensures.value in
     rw (rs, rr, rg, rb, ar, ag, ab, pr, pg, pb) (refl, refl, refl)
+
+-- ---- RGBA8888 plain-add helper: non-NaN arithmetic goals ----------------
+
+-- A non-NaN value plus a finite value is never NaN (only a NaN operand or
+-- opposite infinities could produce one).
+finite_add : (x y : Float) → NotNan x → IsFinite y → NotNan (add binary32 x y)
+unfolding is_finite
+finite_add x (fin t n d) nx _ = grind_qf only (is_nan-add binary32 x (fin t n d), nx)
+finite_add _ _ _ never = absurd never
+
+pub pixloop-add_color_rgba-not_nan_add-result {𝓁} :
+    pixloop-add_color_rgba-not_nan_add-result-goal {𝓁}
+pixloop-add_color_rgba-not_nan_add-result known =
+    finite_add known.args.acc.r known.args.px.r
+      known.requires.nn_acc_r known.requires.fin_px_r
+
+pub pixloop-add_color_rgba-not_nan_add-result-2 {𝓁} :
+    pixloop-add_color_rgba-not_nan_add-result-2-goal {𝓁}
+pixloop-add_color_rgba-not_nan_add-result-2 known =
+    finite_add known.args.acc.g known.args.px.g
+      known.requires.nn_acc_g known.requires.fin_px_g
+
+pub pixloop-add_color_rgba-not_nan_add-result-3 {𝓁} :
+    pixloop-add_color_rgba-not_nan_add-result-3-goal {𝓁}
+pixloop-add_color_rgba-not_nan_add-result-3 known =
+    finite_add known.args.acc.b known.args.px.b
+      known.requires.nn_acc_b known.requires.fin_px_b
+
+pub pixloop-add_color_rgba-returns {𝓁} :
+    pixloop-add_color_rgba-returns-goal {𝓁}
+pixloop-add_color_rgba-returns known =
+    let nr = finite_add known.args.acc.r known.args.px.r
+        known.requires.nn_acc_r known.requires.fin_px_r in
+    let ng = finite_add known.args.acc.g known.args.px.g
+        known.requires.nn_acc_g known.requires.fin_px_g in
+    let nb = finite_add known.args.acc.b known.args.px.b
+        known.requires.nn_acc_b known.requires.fin_px_b in
+    grind_qf only (nr, ng, nb)
+
+-- ---- RGBA8888 sample normalisation finiteness ---------------------------
+
+vseg_finite32 : (x : Float) → VIsFinite x → IsFinite x
+unfolding is_finite
+vseg_finite32 (fin _ _ _) _ = tt
+vseg_finite32 (inf _) never = absurd never
+vseg_finite32 (nan _ _ _) never = absurd never
+
+pub pixloop-rgba8888_at-returns {𝓁} : pixloop-rgba8888_at-returns-goal {𝓁}
+unfolding rgba8888PixAt rgba8888f normY8f
+pixloop-rgba8888_at-returns known =
+    let w : ℕ = known.rd32_le.result in
+    let wr : w ≡ rd32Le known.args.bytes.now known.args.e =
+        known.rd32_le.ensures.value in
+    let (er, eg, eb) = known.rgba8888_color.ensures.value in
+    let hR : ◌≤ℕ◌ (bit_and w 255) 255 = omega only (bit_and-le_right w 255) in
+    let hG : ◌≤ℕ◌ (bit_and (N.◌/◌ w (N.◌^◌ 2 8)) 255) 255 =
+        omega only (bit_and-le_right (N.◌/◌ w (N.◌^◌ 2 8)) 255) in
+    let hB : ◌≤ℕ◌ (bit_and (N.◌/◌ w (N.◌^◌ 2 16)) 255) 255 =
+        omega only (bit_and-le_right (N.◌/◌ w (N.◌^◌ 2 16)) 255) in
+    let fr : IsFinite (normY8f (bit_and w 255)) =
+        vseg_finite32 _ (normY8_hasval (bit_and w 255) hR).0 in
+    let fg : IsFinite (normY8f (bit_and (N.◌/◌ w (N.◌^◌ 2 8)) 255)) =
+        vseg_finite32 _ (normY8_hasval (bit_and (N.◌/◌ w (N.◌^◌ 2 8)) 255) hG).0 in
+    let fb : IsFinite (normY8f (bit_and (N.◌/◌ w (N.◌^◌ 2 16)) 255)) =
+        vseg_finite32 _ (normY8_hasval (bit_and (N.◌/◌ w (N.◌^◌ 2 16)) 255) hB).0 in
+    grind_qf only (wr, er, eg, eb, fr, fg, fb)
 
 -- ---- RGBA8888 2x2, s = 2 ------------------------------------------------
 
