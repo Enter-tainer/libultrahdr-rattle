@@ -1,0 +1,138 @@
+//! GContainer XMP packet writers as bytes (libultrahdr jpegrutils.cpp:892-955,
+//! vendored image_io XmlWriter).  Exact byte template/indentation matches the
+//! XmlWriter output; numeric values use the shortest binary32 decimal printer
+//! (core print_float via std Display) -- see specs/XmpWrite.antt caveats vs
+//! C++ stringstream defaultfloat precision 6.
+
+ghost {
+  from Rattle.uhdr.specs.XmpWrite use
+    xmpPrimaryPacket, xmpSecondaryPacketOf, XmpSecondaryPacketOut,
+    attrLine, f32Render, kSecondaryOpen, kSecondaryTail,
+    kPrimaryBeforeLength, kPrimaryAfterLength
+};
+ghost { from Rattle.core.specs.Numbers.Decimal use of_natural };
+ghost { from Rattle.core.specs.Numbers.FloatDigits use text as floatText, binary32 };
+ghost { from Rattle.core.specs.Numbers.Bits use of_f32 };
+ghost { from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2 };
+
+use crate::gain::log2_f32;
+use crate::GainMapMetaReal;
+
+// ---- Decimal renderers (core proved Display contracts) ----
+
+/// Decimal bytes of an unsigned word (`usize` Display -> Decimal.of_natural).
+#[total]
+fn usize_text(n: usize) -> Vec<u8>
+    ensures { result ≡ of_natural n }
+{
+    format!("{}", n).into_bytes()
+}
+
+/// Shortest-round-trip binary32 decimal bytes (core FloatDigits.text, i.e.
+/// std Display `{}` plain form, no exponent).
+#[total]
+fn f32_text(value: f32) -> Vec<u8>
+    ensures { result ≡ f32Render value }
+{
+    format!("{}", value).into_bytes()
+}
+
+// ---- Byte template helpers ----
+
+/// Append one `rdf:Description` attribute line: `\n` + 6 spaces + name + `="` +
+/// value + `"` (XmlWriter WriteAttributeName/Value layout).
+#[total]
+fn push_attr_line(out: &mut Vec<u8>, name: &[u8], value: &[u8])
+    ensures { out.new ≡ out.old ++ attrLine name.now value.now }
+{
+    out.extend_from_bytes(b"\n      ");
+    out.extend_from_bytes(name);
+    out.extend_from_bytes(b"=\"");
+    out.extend_from_bytes(value);
+    out.push(34);
+}
+
+// ---- Primary-image XMP packet (jpegrutils.cpp:892-929) ----
+
+/// `generateXmpForPrimaryImage`: x:xmpmeta/rdf:RDF/rdf:Description with the
+/// GContainer namespace attrs and the two-item Container:Directory sequence;
+/// the second Item carries `Item:Length` = decimal `secondary_len`.
+#[total]
+pub fn xmp_primary_packet(secondary_len: usize) -> Vec<u8>
+    ensures { result ≡ xmpPrimaryPacket secondary_len }
+{
+    let len_bytes = usize_text(secondary_len);
+    let mut out = Vec::new();
+    let pre_arr = primary_pre();
+    out.extend_from_bytes(&pre_arr);
+    out.extend_from_bytes(&len_bytes);
+    let after_arr = primary_after();
+    out.extend_from_bytes(&after_arr);
+    out
+}
+
+// ---- Secondary gain-map XMP packet (jpegrutils.cpp:931-955) ----
+
+/// `generateXmpForSecondaryImage`: rdf:Description with rdf:about="" and the
+/// hdrgm attributes in C++ order (Version "1.0", GainMapMin/Max = binary32
+/// log2 of channel-0 boost, Gamma, OffsetSDR, OffsetHDR, HDRCapacityMin/Max =
+/// binary32 log2 of capacity, BaseRenditionIsHDR="False").
+#[total]
+pub fn xmp_secondary_packet(meta: &GainMapMetaReal) -> Vec<u8>
+    ensures { XmpSecondaryPacketOut meta.now result }
+{
+    let min_a = log2_f32(meta.min_content_boost.0);
+    let max_a = log2_f32(meta.max_content_boost.0);
+    let cap_min_a = log2_f32(meta.hdr_capacity_min);
+    let cap_max_a = log2_f32(meta.hdr_capacity_max);
+    let min_b = f32_text(min_a);
+    let max_b = f32_text(max_a);
+    let gamma_b = f32_text(meta.gamma.0);
+    let sdr_b = f32_text(meta.offset_sdr.0);
+    let hdr_b = f32_text(meta.offset_hdr.0);
+    let cap_min_b = f32_text(cap_min_a);
+    let cap_max_b = f32_text(cap_max_a);
+    let mut out = Vec::new();
+    let open_arr = secondary_open();
+    out.extend_from_bytes(&open_arr);
+    push_attr_line(&mut out, b"hdrgm:GainMapMin", &min_b);
+    push_attr_line(&mut out, b"hdrgm:GainMapMax", &max_b);
+    push_attr_line(&mut out, b"hdrgm:Gamma", &gamma_b);
+    push_attr_line(&mut out, b"hdrgm:OffsetSDR", &sdr_b);
+    push_attr_line(&mut out, b"hdrgm:OffsetHDR", &hdr_b);
+    push_attr_line(&mut out, b"hdrgm:HDRCapacityMin", &cap_min_b);
+    push_attr_line(&mut out, b"hdrgm:HDRCapacityMax", &cap_max_b);
+    let tail_arr = secondary_tail();
+    out.extend_from_bytes(&tail_arr);
+    out
+}
+
+// ---- Fixed byte templates (array literals, contracts equal spec constants) ----
+
+#[total]
+fn primary_pre() -> [u8; 797]
+    ensures { result ≡ kPrimaryBeforeLength }
+{
+    [ 60, 120, 58, 120, 109, 112, 109, 101, 116, 97, 10, 32, 32, 120, 109, 108, 110, 115, 58, 120, 61, 34, 97, 100, 111, 98, 101, 58, 110, 115, 58, 109, 101, 116, 97, 47, 34, 10, 32, 32, 120, 58, 120, 109, 112, 116, 107, 61, 34, 65, 100, 111, 98, 101, 32, 88, 77, 80, 32, 67, 111, 114, 101, 32, 53, 46, 49, 46, 50, 34, 62, 10, 32, 32, 60, 114, 100, 102, 58, 82, 68, 70, 10, 32, 32, 32, 32, 120, 109, 108, 110, 115, 58, 114, 100, 102, 61, 34, 104, 116, 116, 112, 58, 47, 47, 119, 119, 119, 46, 119, 51, 46, 111, 114, 103, 47, 49, 57, 57, 57, 47, 48, 50, 47, 50, 50, 45, 114, 100, 102, 45, 115, 121, 110, 116, 97, 120, 45, 110, 115, 35, 34, 62, 10, 32, 32, 32, 32, 60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110, 10, 32, 32, 32, 32, 32, 32, 120, 109, 108, 110, 115, 58, 67, 111, 110, 116, 97, 105, 110, 101, 114, 61, 34, 104, 116, 116, 112, 58, 47, 47, 110, 115, 46, 103, 111, 111, 103, 108, 101, 46, 99, 111, 109, 47, 112, 104, 111, 116, 111, 115, 47, 49, 46, 48, 47, 99, 111, 110, 116, 97, 105, 110, 101, 114, 47, 34, 10, 32, 32, 32, 32, 32, 32, 120, 109, 108, 110, 115, 58, 73, 116, 101, 109, 61, 34, 104, 116, 116, 112, 58, 47, 47, 110, 115, 46, 103, 111, 111, 103, 108, 101, 46, 99, 111, 109, 47, 112, 104, 111, 116, 111, 115, 47, 49, 46, 48, 47, 99, 111, 110, 116, 97, 105, 110, 101, 114, 47, 105, 116, 101, 109, 47, 34, 10, 32, 32, 32, 32, 32, 32, 120, 109, 108, 110, 115, 58, 104, 100, 114, 103, 109, 61, 34, 104, 116, 116, 112, 58, 47, 47, 110, 115, 46, 97, 100, 111, 98, 101, 46, 99, 111, 109, 47, 104, 100, 114, 45, 103, 97, 105, 110, 45, 109, 97, 112, 47, 49, 46, 48, 47, 34, 10, 32, 32, 32, 32, 32, 32, 104, 100, 114, 103, 109, 58, 86, 101, 114, 115, 105, 111, 110, 61, 34, 49, 46, 48, 34, 62, 10, 32, 32, 32, 32, 32, 32, 60, 67, 111, 110, 116, 97, 105, 110, 101, 114, 58, 68, 105, 114, 101, 99, 116, 111, 114, 121, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 60, 114, 100, 102, 58, 83, 101, 113, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 114, 100, 102, 58, 108, 105, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 114, 100, 102, 58, 112, 97, 114, 115, 101, 84, 121, 112, 101, 61, 34, 82, 101, 115, 111, 117, 114, 99, 101, 34, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 67, 111, 110, 116, 97, 105, 110, 101, 114, 58, 73, 116, 101, 109, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 73, 116, 101, 109, 58, 83, 101, 109, 97, 110, 116, 105, 99, 61, 34, 80, 114, 105, 109, 97, 114, 121, 34, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 73, 116, 101, 109, 58, 77, 105, 109, 101, 61, 34, 105, 109, 97, 103, 101, 47, 106, 112, 101, 103, 34, 47, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 47, 114, 100, 102, 58, 108, 105, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 114, 100, 102, 58, 108, 105, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 114, 100, 102, 58, 112, 97, 114, 115, 101, 84, 121, 112, 101, 61, 34, 82, 101, 115, 111, 117, 114, 99, 101, 34, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 67, 111, 110, 116, 97, 105, 110, 101, 114, 58, 73, 116, 101, 109, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 73, 116, 101, 109, 58, 83, 101, 109, 97, 110, 116, 105, 99, 61, 34, 71, 97, 105, 110, 77, 97, 112, 34, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 73, 116, 101, 109, 58, 77, 105, 109, 101, 61, 34, 105, 109, 97, 103, 101, 47, 106, 112, 101, 103, 34, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 73, 116, 101, 109, 58, 76, 101, 110, 103, 116, 104, 61, 34 ]
+}
+
+#[total]
+fn primary_after() -> [u8; 121]
+    ensures { result ≡ kPrimaryAfterLength }
+{
+    [ 34, 47, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 47, 114, 100, 102, 58, 108, 105, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 60, 47, 114, 100, 102, 58, 83, 101, 113, 62, 10, 32, 32, 32, 32, 32, 32, 60, 47, 67, 111, 110, 116, 97, 105, 110, 101, 114, 58, 68, 105, 114, 101, 99, 116, 111, 114, 121, 62, 10, 32, 32, 32, 32, 60, 47, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110, 62, 10, 32, 32, 60, 47, 114, 100, 102, 58, 82, 68, 70, 62, 10, 60, 47, 120, 58, 120, 109, 112, 109, 101, 116, 97, 62, 10 ]
+}
+
+#[total]
+fn secondary_open() -> [u8; 267]
+    ensures { result ≡ kSecondaryOpen }
+{
+    [ 60, 120, 58, 120, 109, 112, 109, 101, 116, 97, 10, 32, 32, 120, 109, 108, 110, 115, 58, 120, 61, 34, 97, 100, 111, 98, 101, 58, 110, 115, 58, 109, 101, 116, 97, 47, 34, 10, 32, 32, 120, 58, 120, 109, 112, 116, 107, 61, 34, 65, 100, 111, 98, 101, 32, 88, 77, 80, 32, 67, 111, 114, 101, 32, 53, 46, 49, 46, 50, 34, 62, 10, 32, 32, 60, 114, 100, 102, 58, 82, 68, 70, 10, 32, 32, 32, 32, 120, 109, 108, 110, 115, 58, 114, 100, 102, 61, 34, 104, 116, 116, 112, 58, 47, 47, 119, 119, 119, 46, 119, 51, 46, 111, 114, 103, 47, 49, 57, 57, 57, 47, 48, 50, 47, 50, 50, 45, 114, 100, 102, 45, 115, 121, 110, 116, 97, 120, 45, 110, 115, 35, 34, 62, 10, 32, 32, 32, 32, 60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110, 10, 32, 32, 32, 32, 32, 32, 114, 100, 102, 58, 97, 98, 111, 117, 116, 61, 34, 34, 10, 32, 32, 32, 32, 32, 32, 120, 109, 108, 110, 115, 58, 104, 100, 114, 103, 109, 61, 34, 104, 116, 116, 112, 58, 47, 47, 110, 115, 46, 97, 100, 111, 98, 101, 46, 99, 111, 109, 47, 104, 100, 114, 45, 103, 97, 105, 110, 45, 109, 97, 112, 47, 49, 46, 48, 47, 34, 10, 32, 32, 32, 32, 32, 32, 104, 100, 114, 103, 109, 58, 86, 101, 114, 115, 105, 111, 110, 61, 34, 49, 46, 48, 34 ]
+}
+
+#[total]
+fn secondary_tail() -> [u8; 68]
+    ensures { result ≡ kSecondaryTail }
+{
+    [ 10, 32, 32, 32, 32, 32, 32, 104, 100, 114, 103, 109, 58, 66, 97, 115, 101, 82, 101, 110, 100, 105, 116, 105, 111, 110, 73, 115, 72, 68, 82, 61, 34, 70, 97, 108, 115, 101, 34, 47, 62, 10, 32, 32, 60, 47, 114, 100, 102, 58, 82, 68, 70, 62, 10, 60, 47, 120, 58, 120, 109, 112, 109, 101, 116, 97, 62, 10 ]
+}
