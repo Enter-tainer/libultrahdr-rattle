@@ -42,26 +42,36 @@
 --    1x1 plane-sample reads equal them in bounds, and the 4:4:4 fast row /
 --    image byte list equals the old plane-sample reference list; every
 --    rendered pixel store offset is within the pre-sized output.
---  * rgb_fast_chain_eq: the fast RGB->YCbCr model's three projections equal
---    rgbToYcbcrF's projections as soon as the pointwise cast equality holds,
---    so the chain grouping and constants themselves are definitional.
+--  * rgb_fast_chain_eq / rgb_fast_chain_eq_fin: the fast RGB->YCbCr model's
+--    three projections equal rgbToYcbcrF's projections; the finite-input form
+--    plugs the proved cast lemma in directly with no remaining assumption.
+--  * fastRoundU8F_eq: the saturating float->u8 cast after +0.5 equals
+--    clampRoundU8F for every finite binary32 x (three rational-order regions
+--    0, (0,255), [255,inf)); helpers cast_below_half, cast_atleast_255,
+--    cast_le_half, cast_ge_255, clip_nonpos/mid/ge and add_half_* cover the
+--    round-half-up, truncation and saturation cases.
+--  * render_rows_440_eq / rows440_fast_eq / row440_fast_eq / pix440_fast_eq:
+--    the 4:4:0 h1v2 vertical-blend fast row/image byte list equals the old
+--    plane-sample reference list (under dh <= ph and height <= 2*dh in-bounds
+--    geometry preconditions); direct flat reads equal guarded plane samples.
 --
 -- Remaining exact goals (honest partial):
---  * rgb_to_ycbcr_fast pointwise cast: fast saturating float->u8 cast equals
---    clampRoundU8F for finite x, i.e. cast(round(x+0.5)) = clampRoundU8F x
---    on the finite fit binary32 inputs of the chain.
+--  * rgb_to_ycbcr_fast unconditional equality on arbitrary r,g,b: the cast
+--    lemma is proved for all finite values, but discharging IsFinite of the
+--    three rowF/add results for byte inputs (or proving the byte domain
+--    preserves finite binary32 range) is not yet closed.
 --  * huff_decode_fb_fast 8-bit LUT vs old recursive decode: need
 --    build_huff_table invariants (lut_dec/dec_first9/dec_valptr8 are canonical
 --    exact length/value pointer), then LUT lookup equals huffDecodeStepF and
 --    bulk refill equals bit loop.
---  * render_rows_422/440/420 fast loops vs old vertical/horizontal fancy
---    upsample render specs (4:4:4 row/image model is proved above): need
---    old render list maps/placement predicates per subsample.
+--  * render_rows_422/420 fast loops vs old vertical/horizontal fancy upsample
+--    render specs: the 4:4:4 image model and 4:4:0 row/image model are proved
+--    above; 4:2:2 paired-pixel and 4:2:0 cached-column-sum models remain.
 --  * fill_blocks_color_420 fast quadrant fill vs old per-component block spec
 --    (#94).
---  * the render/store lemmas above are byte-list/arithmetic models; lifting
---    them through the runtime Vec mutation/checked-index contracts of
---    render_rows_444 and store_rgba is left as the contract-lift step.
+--  * the render/store/cast lemmas above are byte-list/arithmetic models;
+--    lifting them through the runtime Vec mutation/checked-index contracts of
+--    render_rows_444/440 and store_rgba is left as the contract-lift step.
 
 from RattleGenerated.Prelude use ThisTarget
 mod JpegFast ⦃this_target : ThisTarget⦄ where
@@ -69,11 +79,11 @@ mod JpegFast ⦃this_target : ThisTarget⦄ where
 from RattleGenerated.Prelude use
     ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, ◌≢◌
 from Prim.Native.Nat use
-    zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and
+    zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and, min
 from RattleIntegers.Integer use
     pos, negsuc, magnitude, neg_ℤ, floor_div, modulo, ltb_ℤ, leb_ℤ, eqb_ℤ,
     ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
-from std.Bool use cond, not, ◌&&◌, ◌||◌
+from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true
 from Rattle.uhdr.crate.proofs.JpegGrayEnc use mag_lt_two_pow_cat
 from std.Path use refl, sym, ap, subst, ◌∙◌
 from native.List use length, get_or, get_or-eq_default
@@ -92,19 +102,47 @@ from Rattle.uhdr.specs.JpegIslow use
 from Rattle.uhdr.specs.JpegIfdct use quantISLOWF, quantSafeISLOWF, clampI16F
 from Rattle.uhdr.specs.JpegGrayEnc use sampleAtF, clampX, blockZF, blockZFrom, levelShiftZ, dcCategoryF, valueBitsF
 from Rattle.uhdr.specs.JpegColorDec use
-    yccRZ, yccGZ, yccBZ, yccRInt, yccGInt, yccBInt, rAdjZ, bAdjZ, gCbZ, gCrZ, ZLutOut
+    yccRZ, yccGZ, yccBZ, yccRInt, yccGInt, yccBInt, rAdjZ, bAdjZ, gCbZ, gCrZ, ZLutOut,
+    h1v2EvenF, h1v2OddF
 from std.Option use Option, some, none
+from std.Logic use inl, inr
 from Rattle.uhdr.specs.JpegBits use
     huffEncodeSymbol, optCode, optLen, optHas, lookupCodeList, lookupLenList,
     lookupHasList, buildCodeList, buildLensList, canonicalAt
 from Rattle.core.specs.Numbers.Int use wrapped, signed, unsigned, Fits, least, greatest
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
-from RattleIeee.Float use Float, binary32
+from RattleIeee.Float use Float, Format, binary32, fin, inf, nan, up, down, is_nan, is_sign_negative
+from RattleIeee.Compare use lt, le
 from RattleIeee.Arithmetic use add
-from RattleIeee.Convert use of_int
+from RattleIeee.Convert use of_int, to_signed
+from RattleIeee.Round use round
+from RattleSep.Proofs.Ieee.Signs use with_sign-round
+from RattleSep.Proofs.Ieee.Class use is_sign_negative-with_sign
+from RattleIntegers.Integer use positive_part, negative
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from native.Nat use min-eq_left, min-eq_right
+from RattleFloats.Value use val, IsFinite, HasVal, largest, signed as valSigned, fl
+from RattleFloats.Proofs.FloatOps use Made, add_made, InRange, Gives, round_gives
+from RattleFloats.Proofs.RoundRat use
+    round_rat-//, round_rat-neg-//, round_rat_mono,
+    val-round_rat, fl-nat, HasVal-round_rat
+from RattleFloats.Proofs.Rounding use fl_mono, fl_of_nonneg, fl_nonneg
+from RattleFloats.Proofs.Fractions use //_le_iff, //_pos, //_same, //_mono, ratio_is, add-//
+from RattleFloats.Proofs.Compare use lt_iff, le_iff
+from RattleFloats.Proofs.Bounds use val_mono, val_strict, true_of_T, T_of_true
+from Rattle.core.specs.Numbers.F64.Plain use least as fLeast, greatest as fGreatest
+from RattleFloats.Rounds use round_rat
+from RattleFloats.Solve.Rat use atom, follows, lin, ring, alike, ◌&◌
+from RattleFloats.Support.Numbers use T
+from reals.Rational.Rat use
+    nat, neg as qneg, ℚ, 𝟘, 𝟙,
+    ◌*◌ as mulQ, ◌+◌ as addQ, ◌-◌ as subQ, ◌//◌, ◌<◌ as ltQ, ◌≤◌ as leQ
+from reals.Rational.RatLaws use //_nonneg, ≤_trans, ℚ_algebra, ≤_dec, add_mono
+from reals.Solver.Order use neg_anti, ≤_refl
+from RattleFloats.Proofs.Signed use signed-zero
 from Rattle.uhdr.specs.JpegColor use
-    rgbToYcbcrF, rgbToYF, rgbToCbF, rgbToCrF, clampRoundU8F, rowF,
-    kHalfF, k128F, kYRF, kYGF, kYBF,
+    rgbToYcbcrF, rgbToYF, rgbToCbF, rgbToCrF, clampRoundU8F, rowF, clipF,
+    kZeroF, kHalfF, k128F, k255F, kYRF, kYGF, kYBF,
     kCbRF, kCbGF, kCbBF, kCrRF, kCrGF, kCrBF
 
 -- ---- Post-IDCT range mask (src/jpegislow.rt::range_mask_i64) ---------------
@@ -1693,3 +1731,792 @@ render_rows_444_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
     width height 0 height hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hh1 hh2
     hl0 hl1 hl2 (omega only)
 
+
+-- ---- Cast equality: helpers ------------------------------------------------
+
+-- Exact binary32 values of 0, 0.5 and 255 as rationals.
+mod _ where
+  unfolding val
+  val_kZeroF : val kZeroF ≡ 𝟘
+  val_kZeroF = refl
+
+  val_kHalfF : val kHalfF ≡ 1 // 2
+  val_kHalfF = refl
+
+  val_k255F : val k255F ≡ nat 255
+  val_k255F = refl
+
+neg_pos_zero : (n : ℕ) → positive_part (neg_ℤ (pos n)) ≡ 0
+unfolding neg_ℤ negative positive_part
+neg_pos_zero zero = refl
+neg_pos_zero (suc n) = refl
+
+-- Concrete rounded values 0.5 and 255.5 are their own nearest binary32s.
+mod _ where
+  unfolding ◌//◌ val
+  round_half_eq : round_rat binary32 (1 // 2) ≡ kHalfF
+  round_half_eq = rw (round_rat-// binary32 1 2 (omega only)) refl
+
+  round_2555_eq : round_rat binary32 (511 // 2) ≡ fin false 511 (negsuc 0)
+  round_2555_eq = rw (round_rat-// binary32 511 2 (omega only)) refl
+
+  val_511_2 : val (fin false 511 (negsuc 0)) ≡ 511 // 2
+  val_511_2 = refl
+
+  fl_half32 : fl binary32 (1 // 2) ≡ 1 // 2
+  fl_half32 =
+    let finR : IsFinite (round_rat binary32 (1 // 2)) =
+        subst IsFinite (sym round_half_eq) tt in
+    let ev : val (round_rat binary32 (1 // 2)) ≡ fl binary32 (1 // 2) =
+        val-round_rat binary32 (1 // 2) finR in
+    let ee : val (round_rat binary32 (1 // 2)) ≡ 1 // 2 =
+        rw (round_half_eq, val_kHalfF) refl in
+    sym ev ∙ ee
+
+  fl_2555 : fl binary32 (511 // 2) ≡ 511 // 2
+  fl_2555 =
+    let finR : IsFinite (round_rat binary32 (511 // 2)) =
+        subst IsFinite (sym round_2555_eq) tt in
+    let ev : val (round_rat binary32 (511 // 2)) ≡ fl binary32 (511 // 2) =
+        val-round_rat binary32 (511 // 2) finR in
+    let ee : val (round_rat binary32 (511 // 2)) ≡ 511 // 2 =
+        rw round_2555_eq val_511_2 in
+    sym ev ∙ ee
+
+mod _ where
+  unfolding val ◌//◌
+  val_fin_false : (m : ℕ) (e : ℤ) → val (fin false m e) ≡ (m * up e) // down e
+  val_fin_false m e = refl
+
+  val_fin_true : (m : ℕ) (e : ℤ) → val (fin true m e) ≡ qneg ((m * up e) // down e)
+  val_fin_true m e = refl
+
+-- Cast bounds on finite binary32 values.
+mod _ where
+  unfolding val float_as_unsigned to_signed positive_part neg_ℤ negative ◌//◌
+  cast_below_half : (h : ℕ) (y : Float) → IsFinite y → leQ (val y) (1 // 2)
+    → float_as_unsigned h y ≡ 0
+  cast_below_half h (nan _ _ _) never _ = absurd never
+  cast_below_half h (inf false) never _ = absurd never
+  cast_below_half h (inf true) never _ = absurd never
+  cast_below_half h (fin true m e) _ _ =
+    neg_pos_zero (min (m * up e / down e) (2 ^ h))
+  cast_below_half h (fin false m e) _ hle =
+    let n = m * up e in
+    let d = down e in
+    let hle' : leQ (n // d) (1 // 2) =
+        subst (λ z. leQ z (1 // 2)) (val_fin_false m e) hle in
+    let hd : 0 < d = down_pos e in
+    let h2 : n * 2 ≤ 1 * d = (//_le_iff n d 1 2 hd (omega only)).0 hle' in
+    let hlt : n < d = omega only (hd, h2) in
+    let hz : n / d ≡ 0 = div-eq_of_lt hlt in
+    let hm : min (n / d) ((2 ^ h) - 1) ≡ 0 =
+        rw hz (min-eq_left {n = 0} {m = (2 ^ h) - 1} (omega only)) in
+    rw hm refl
+
+mod _ where
+  unfolding val float_as_unsigned to_signed positive_part ◌//◌
+  cast_atleast_255 : (y : Float) → IsFinite y → leQ (nat 255) (val y)
+    → float_as_unsigned 8 y ≡ 255
+  cast_atleast_255 (nan _ _ _) never _ = absurd never
+  cast_atleast_255 (inf false) never _ = absurd never
+  cast_atleast_255 (inf true) never _ = absurd never
+  cast_atleast_255 (fin true m e) _ hge =
+    let hge' : leQ (nat 255) (qneg ((m * up e) // down e)) =
+        subst (λ z. leQ (nat 255) z) (val_fin_true m e) hge in
+    let hp : ltQ 𝟘 (nat 255) = //_pos 255 1 (omega only) (omega only) in
+    let hn : leQ 𝟘 ((m * up e) // down e) = //_nonneg (m * up e) (down e) in
+    let hneg0 : leQ (qneg ((m * up e) // down e)) 𝟘 =
+        subst (λ z. leQ (qneg ((m * up e) // down e)) z) (signed-zero true)
+          (neg_anti ℚ_algebra 𝟘 ((m * up e) // down e) hn) in
+    let hle0 : leQ (nat 255) 𝟘 = ≤_trans _ _ _ hge' hneg0 in
+    absurd (hp hle0)
+  cast_atleast_255 (fin false m e) _ hge =
+    let n = m * up e in
+    let d = down e in
+    let hge' : leQ (nat 255) (n // d) =
+        subst (λ z. leQ (nat 255) z) (val_fin_false m e) hge in
+    let hd : 0 < d = down_pos e in
+    let hmul : 255 * d ≤ n * 1 =
+        (//_le_iff 255 1 n d (omega only) hd).0 hge' in
+    let hdiv : 255 ≤ n / d = (le-div_iff_mul-le hd).1 (omega only hmul) in
+    let hm : min (n / d) 255 ≡ 255 = min-eq_right hdiv in
+    rw hm refl
+
+mod _ where
+  unfolding is_nan
+  nan_false_of_finite : (x : Float) → IsFinite x → is_nan x ≡ false
+  nan_false_of_finite (fin s m e) _ = refl
+  nan_false_of_finite (nan s q p) never = absurd never
+  nan_false_of_finite (inf s) never = absurd never
+
+pub lt_true_of_val_lt : (a b : Float) → IsFinite a → IsFinite b
+  → ltQ (val a) (val b) → lt a b ≡ true
+lt_true_of_val_lt a b af bf h =
+  true_of_T (lt a b) ((lt_iff a b af bf).1 h)
+
+pub lt_false_of_le : (a b : Float) → IsFinite a → IsFinite b
+  → leQ (val b) (val a) → lt a b ≡ false
+lt_false_of_le a b af bf hle =
+  (elim (lt a b) as (λ k. (lt a b ≡ k) → lt a b ≡ false) [
+    | true ↦ λ hk.
+        absurd (((lt_iff a b af bf).0 (T_of_true (lt a b) hk)) hle)
+    | false ↦ λ hk. hk
+  ]) refl
+
+mod _ where
+  unfolding clipF fLeast fGreatest
+  h0k255 : ltQ 𝟘 (val k255F)
+  h0k255 = subst (λ z. ltQ 𝟘 z) (sym val_k255F)
+      (//_pos 255 1 (omega only) (omega only))
+
+  clip_nonpos : (x : Float) → IsFinite x → leQ (val x) 𝟘
+    → clipF kZeroF k255F x ≡ kZeroF
+  clip_nonpos x xfin hle =
+    let hxv : ltQ (val x) (val k255F) =
+        λ q. h0k255 (≤_trans _ _ _ q hle) in
+    let hlt255 : lt x k255F ≡ true =
+        lt_true_of_val_lt x k255F xfin tt hxv in
+    let hle0 : leQ (val x) (val kZeroF) =
+        subst (λ z. leQ (val x) z) (sym val_kZeroF) hle in
+    let h0x_false : lt kZeroF x ≡ false =
+        lt_false_of_le kZeroF x tt xfin hle0 in
+    let hnz : is_nan kZeroF ≡ false = refl in
+    let hleast : fLeast x k255F ≡ x = rw hlt255 refl in
+    let hgreat : fGreatest x kZeroF ≡ kZeroF = rw (h0x_false, hnz) refl in
+    rw (hleast, hgreat) refl
+
+  clip_mid : (x : Float) → IsFinite x → ltQ 𝟘 (val x)
+    → ltQ (val x) (val k255F) → clipF kZeroF k255F x ≡ x
+  clip_mid x xfin hpos hxv =
+    let hlt255 : lt x k255F ≡ true =
+        lt_true_of_val_lt x k255F xfin tt hxv in
+    let h0x : ltQ (val kZeroF) (val x) =
+        subst (λ z. ltQ z (val x)) (sym val_kZeroF) hpos in
+    let hlt0x : lt kZeroF x ≡ true =
+        lt_true_of_val_lt kZeroF x tt xfin h0x in
+    let hleast : fLeast x k255F ≡ x = rw hlt255 refl in
+    let hgreat : fGreatest x kZeroF ≡ x = rw hlt0x refl in
+    rw (hleast, hgreat) refl
+
+  clip_ge : (x : Float) → IsFinite x → leQ (val k255F) (val x)
+    → clipF kZeroF k255F x ≡ k255F
+  clip_ge x xfin hge =
+    let hlt255_false : lt x k255F ≡ false =
+        lt_false_of_le x k255F xfin tt hge in
+    let h0kval : ltQ (val kZeroF) (val k255F) =
+        subst (λ z. ltQ z (val k255F)) (sym val_kZeroF) h0k255 in
+    let hlt0k : lt kZeroF k255F ≡ true =
+        lt_true_of_val_lt kZeroF k255F tt tt h0kval in
+    let hnk : is_nan k255F ≡ false = refl in
+    let hleast : fLeast x k255F ≡ k255F = rw (hlt255_false, hnk) refl in
+    let hgreat : fGreatest k255F kZeroF ≡ k255F = refl in
+    rw (hleast, hgreat) refl
+
+round_sign : (f : Format) (s : Bool) (a c : ℕ) → is_sign_negative (round f s a c) ≡ s
+round_sign f s a c =
+  sym (ap is_sign_negative (with_sign-round s f s a c)) ∙ is_sign_negative-with_sign s _
+
+mod _ where
+  unfolding float_as_unsigned to_signed positive_part neg_ℤ negative is_sign_negative
+  cast_sign_negative_zero : (h : ℕ) (x : Float)
+    → is_sign_negative x ≡ true → float_as_unsigned h x ≡ 0
+  cast_sign_negative_zero h (nan s q p) _ = refl
+  cast_sign_negative_zero h (inf false) hsign = absurd (false≢true hsign)
+  cast_sign_negative_zero h (inf true) _ = neg_pos_zero (2 ^ h)
+  cast_sign_negative_zero h (fin false m e) hsign = absurd (false≢true hsign)
+  cast_sign_negative_zero h (fin true m e) _ =
+    neg_pos_zero (min (m * up e / down e) (2 ^ h))
+
+mod _ where
+  unfolding ◌//◌
+  neg_rat_nonpos : (q : ℚ) → leQ 𝟘 q → leQ (qneg q) 𝟘
+  neg_rat_nonpos q hq =
+    subst (λ z. leQ (qneg q) z) (signed-zero true)
+      (neg_anti ℚ_algebra 𝟘 q hq)
+
+  half_plus_255 : addQ (nat 255) (1 // 2) ≡ 511 // 2
+  half_plus_255 =
+    let h1 : 510 // 2 ≡ 255 // 1 =
+        sym (//_same 255 1 510 2 (omega only) (omega only) (omega only)) in
+    let h2 : 511 // 2 ≡ addQ (510 // 2) (1 // 2) = add-// 510 1 2 in
+    sym (h2 ∙ ap (λ z. addQ z (1 // 2)) h1)
+
+mod _ where
+  unfolding float_as_unsigned to_signed positive_part neg_ℤ negative
+  cast_le_half : (r : Float) → le r kHalfF ≡ true → float_as_unsigned 8 r ≡ 0
+  cast_le_half (nan s q p) hle = absurd (false≢true hle)
+  cast_le_half (inf false) hle = absurd (false≢true hle)
+  cast_le_half (inf true) _ = neg_pos_zero (2 ^ 8)
+  cast_le_half (fin true m e) _ = neg_pos_zero (min (m * up e / down e) (2 ^ 8))
+  cast_le_half (fin false m e) hle =
+    let hv : leQ (val (fin false m e)) (val kHalfF) =
+        (le_iff (fin false m e) kHalfF tt tt).0 (T_of_true _ hle) in
+    let hh : leQ (val (fin false m e)) (1 // 2) =
+        subst (λ z. leQ (val (fin false m e)) z) val_kHalfF hv in
+    cast_below_half 8 (fin false m e) tt hh
+
+  cast_ge_255 : (r : Float) → le (fin false 511 (negsuc 0)) r ≡ true
+    → float_as_unsigned 8 r ≡ 255
+  cast_ge_255 (nan s q p) hle = absurd (false≢true hle)
+  cast_ge_255 (inf false) _ = refl
+  cast_ge_255 (inf true) hle = absurd (false≢true hle)
+  cast_ge_255 (fin true m e) hle =
+    let hv : leQ (val (fin false 511 (negsuc 0))) (val (fin true m e)) =
+        (le_iff (fin false 511 (negsuc 0)) (fin true m e) tt tt).0
+          (T_of_true _ hle) in
+    let hv' : leQ (511 // 2) (val (fin true m e)) =
+        subst (λ z. leQ z (val (fin true m e))) val_511_2 hv in
+    let hv'' : leQ (511 // 2) (qneg ((m * up e) // down e)) =
+        subst (λ z. leQ (511 // 2) z) (val_fin_true m e) hv' in
+    let hpos511 : ltQ 𝟘 (511 // 2) =
+        //_pos 511 2 (omega only) (omega only) in
+    let hn : leQ 𝟘 ((m * up e) // down e) = //_nonneg (m * up e) (down e) in
+    let hqnn : leQ (qneg ((m * up e) // down e)) 𝟘 = neg_rat_nonpos _ hn in
+    absurd (hpos511 (≤_trans _ _ _ hv'' hqnn))
+  cast_ge_255 (fin false m e) hle =
+    let h255le : leQ (nat 255) (511 // 2) =
+        (//_le_iff 255 1 511 2 (omega only) (omega only)).1 (omega only) in
+    let hv : leQ (val (fin false 511 (negsuc 0))) (val (fin false m e)) =
+        (le_iff (fin false 511 (negsuc 0)) (fin false m e) tt tt).0
+          (T_of_true _ hle) in
+    let hv' : leQ (511 // 2) (val (fin false m e)) =
+        subst (λ z. leQ z (val (fin false m e))) val_511_2 hv in
+    cast_atleast_255 (fin false m e) tt (≤_trans _ _ _ h255le hv')
+
+mod _ where
+  unfolding float_as_unsigned to_signed positive_part neg_ℤ negative
+  round_le_half_cast_zero : (q : ℚ) → leQ q (1 // 2)
+    → float_as_unsigned 8 (round_rat binary32 q) ≡ 0
+  round_le_half_cast_zero q hq =
+    let r = round_rat binary32 q in
+    let hmono : T (le r (round_rat binary32 (1 // 2))) =
+        round_rat_mono binary32 q (1 // 2) hq in
+    let hle0 : le r (round_rat binary32 (1 // 2)) ≡ true =
+        true_of_T _ hmono in
+    let hle : le r kHalfF ≡ true =
+        subst (λ z. le r z ≡ true) round_half_eq hle0 in
+    cast_le_half r hle
+
+  round_ge_2555_cast_max : (q : ℚ) → leQ (511 // 2) q
+    → float_as_unsigned 8 (round_rat binary32 q) ≡ 255
+  round_ge_2555_cast_max q hq =
+    let r = round_rat binary32 q in
+    let hmono : T (le (round_rat binary32 (511 // 2)) r) =
+        round_rat_mono binary32 (511 // 2) q hq in
+    let hle0 : le (round_rat binary32 (511 // 2)) r ≡ true =
+        true_of_T _ hmono in
+    let hle : le (fin false 511 (negsuc 0)) r ≡ true =
+        subst (λ z. le z r ≡ true) round_2555_eq hle0 in
+    cast_ge_255 r hle
+
+mod _ where
+  add_kZero_half : add binary32 kZeroF kHalfF ≡ kHalfF
+  add_kZero_half = refl
+
+  add_k255_half : add binary32 k255F kHalfF ≡ fin false 511 (negsuc 0)
+  add_k255_half = refl
+
+mod _ where
+  unfolding float_as_unsigned to_signed positive_part neg_ℤ negative
+  add_half_le_half_cast_zero :
+      (x : Float) → IsFinite x → leQ (val x) 𝟘
+    → float_as_unsigned 8 (add binary32 x kHalfF) ≡ 0
+  add_half_le_half_cast_zero x xfin hxle0 =
+    let q = addQ (val x) (val kHalfF) in
+    let hqle : leQ q (1 // 2) =
+      let hlin : leQ (addQ (val x) (1 // 2)) (1 // 2) =
+          lin hxle0 (reify atom) unfold follows in tt in
+      subst (λ z. leQ (addQ (val x) z) (1 // 2)) (sym val_kHalfF) hlin in
+    let (s, a, c, hc, rEq, vEq) = add_made binary32 x kHalfF xfin tt in
+    (elim s as (λ k. (s ≡ k)
+        → float_as_unsigned 8 (add binary32 x kHalfF) ≡ 0) [
+      | true ↦ λ hs.
+          let rEq' : add binary32 x kHalfF ≡ round binary32 true a c =
+              subst (λ z. add binary32 x kHalfF ≡ round binary32 z a c) hs rEq in
+          let hsign : is_sign_negative (add binary32 x kHalfF) ≡ true =
+              ap is_sign_negative rEq' ∙ round_sign binary32 true a c in
+          cast_sign_negative_zero 8 (add binary32 x kHalfF) hsign
+      | false ↦ λ hs.
+          let rEq' : add binary32 x kHalfF ≡ round binary32 false a c =
+              subst (λ z. add binary32 x kHalfF ≡ round binary32 z a c) hs rEq in
+          let vEq' : q ≡ a // c =
+              subst (λ z. q ≡ valSigned z (a // c)) hs vEq in
+          let hqle_a : leQ (a // c) (1 // 2) =
+              subst (λ z. leQ z (1 // 2)) vEq' hqle in
+          let hround : round_rat binary32 (a // c) ≡ round binary32 false a c =
+              round_rat-// binary32 a c hc in
+          let heq : add binary32 x kHalfF ≡ round_rat binary32 (a // c) =
+              rEq' ∙ sym hround in
+          rw heq (round_le_half_cast_zero (a // c) hqle_a)
+    ]) refl
+
+  add_half_ge_2555_cast_max :
+      (x : Float) → IsFinite x → leQ (val k255F) (val x)
+    → float_as_unsigned 8 (add binary32 x kHalfF) ≡ 255
+  add_half_ge_2555_cast_max x xfin hxge =
+    let q = addQ (val x) (val kHalfF) in
+    let hxge_nat : leQ (nat 255) (val x) =
+        subst (λ z. leQ z (val x)) val_k255F hxge in
+    let hqge : leQ (511 // 2) q =
+      let hlin : leQ (addQ (nat 255) (1 // 2)) (addQ (val x) (1 // 2)) =
+          lin hxge_nat (reify atom) unfold follows in tt in
+      let hleft : leQ (511 // 2) (addQ (val x) (1 // 2)) =
+          subst (λ z. leQ z (addQ (val x) (1 // 2))) half_plus_255 hlin in
+      subst (λ z. leQ (511 // 2) (addQ (val x) z)) (sym val_kHalfF) hleft in
+    let (s, a, c, hc, rEq, vEq) = add_made binary32 x kHalfF xfin tt in
+    let h511pos : ltQ 𝟘 (511 // 2) =
+        //_pos 511 2 (omega only) (omega only) in
+    (elim s as (λ k. (s ≡ k)
+        → float_as_unsigned 8 (add binary32 x kHalfF) ≡ 255) [
+      | true ↦ λ hs.
+          let vEq' : q ≡ qneg (a // c) =
+              subst (λ z. q ≡ valSigned z (a // c)) hs vEq in
+          let hn : leQ 𝟘 (a // c) = //_nonneg a c in
+          let hneg : leQ (qneg (a // c)) 𝟘 = neg_rat_nonpos (a // c) hn in
+          let hqnn : leQ q 𝟘 = subst (λ z. leQ z 𝟘) (sym vEq') hneg in
+          absurd (h511pos (≤_trans _ _ _ hqge hqnn))
+      | false ↦ λ hs.
+          let rEq' : add binary32 x kHalfF ≡ round binary32 false a c =
+              subst (λ z. add binary32 x kHalfF ≡ round binary32 z a c) hs rEq in
+          let vEq' : q ≡ a // c =
+              subst (λ z. q ≡ valSigned z (a // c)) hs vEq in
+          let hqge_a : leQ (511 // 2) (a // c) =
+              subst (λ z. leQ (511 // 2) z) vEq' hqge in
+          let hround : round_rat binary32 (a // c) ≡ round binary32 false a c =
+              round_rat-// binary32 a c hc in
+          let heq : add binary32 x kHalfF ≡ round_rat binary32 (a // c) =
+              rEq' ∙ sym hround in
+          rw heq (round_ge_2555_cast_max (a // c) hqge_a)
+    ]) refl
+
+mod _ where
+  unfolding val ◌//◌ fastRoundU8F clampRoundU8F
+  hval2555_ge : leQ (nat 255) (val (fin false 511 (negsuc 0)))
+  hval2555_ge =
+    let h255le : leQ (nat 255) (511 // 2) =
+        (//_le_iff 255 1 511 2 (omega only) (omega only)).1 (omega only) in
+    subst (λ z. leQ (nat 255) z) val_511_2 h255le
+
+  hcast_half_zero : float_as_unsigned 8 kHalfF ≡ 0
+  hcast_half_zero =
+    let hle : le kHalfF kHalfF ≡ true =
+        true_of_T _ ((le_iff kHalfF kHalfF tt tt).1
+          (≤_refl ℚ_algebra (val kHalfF))) in
+    cast_le_half kHalfF hle
+
+  hcast_zero_half : float_as_unsigned 8 (add binary32 kZeroF kHalfF) ≡ 0
+  hcast_zero_half =
+    subst (λ z. float_as_unsigned 8 z ≡ 0) (sym add_kZero_half) hcast_half_zero
+
+  hcast_255_half : float_as_unsigned 8 (add binary32 k255F kHalfF) ≡ 255
+  hcast_255_half =
+    subst (λ z. float_as_unsigned 8 z ≡ 255) (sym add_k255_half)
+      (cast_atleast_255 (fin false 511 (negsuc 0)) tt hval2555_ge)
+
+  pub fastRoundU8F_eq : (x : Float) → IsFinite x
+    → fastRoundU8F x ≡ clampRoundU8F x
+  fastRoundU8F_eq x xfin =
+    elim (≤_dec (val x) 𝟘) [
+      | inl hxle0 ↦
+          let hclip : clipF kZeroF k255F x ≡ kZeroF = clip_nonpos x xfin hxle0 in
+          let hfast : float_as_unsigned 8 (add binary32 x kHalfF) ≡ 0 =
+              add_half_le_half_cast_zero x xfin hxle0 in
+          let hclamp0 : float_as_unsigned 8
+              (add binary32 (clipF kZeroF k255F x) kHalfF) ≡ 0 =
+              subst (λ z. float_as_unsigned 8 (add binary32 z kHalfF) ≡ 0)
+                (sym hclip) hcast_zero_half in
+          hfast ∙ sym hclamp0
+      | inr hxgt0 ↦
+          elim (≤_dec (val k255F) (val x)) [
+            | inl hxge ↦
+                let hclip : clipF kZeroF k255F x ≡ k255F =
+                    clip_ge x xfin hxge in
+                let hfast : float_as_unsigned 8 (add binary32 x kHalfF) ≡ 255 =
+                    add_half_ge_2555_cast_max x xfin hxge in
+                let hclamp255 : float_as_unsigned 8
+                    (add binary32 (clipF kZeroF k255F x) kHalfF) ≡ 255 =
+                    subst (λ z. float_as_unsigned 8 (add binary32 z kHalfF) ≡ 255)
+                      (sym hclip) hcast_255_half in
+                hfast ∙ sym hclamp255
+            | inr hxlt ↦
+                let hclip : clipF kZeroF k255F x ≡ x =
+                    clip_mid x xfin hxgt0 hxlt in
+                sym (ap (λ z. float_as_unsigned 8 (add binary32 z kHalfF)) hclip)
+          ]
+    ]
+
+-- ---- 4:4:0 (h1v2) fancy-upsample render model ------------------------------
+-- Fast loop model (direct flat plane reads behind the in-bounds guard) vs
+-- old plane-sample model; both apply libjpeg h1v2 vertical triangle blends.
+
+abbrev row440Cur : ℕ → ℕ
+row440Cur y = y / 2
+
+abbrev row440Even : ℕ → Bool
+row440Even y = eqb (y % 2) 0
+
+abbrev prevClamp : ℕ → ℕ
+prevClamp r = cond (eqb r 0) 0 (r - 1)
+
+abbrev nextClamp : ℕ → ℕ → ℕ
+nextClamp rp h = cond (ltb rp h) rp (cond (eqb h 0) 0 (h - 1))
+
+abbrev row440Other : ℕ → ℕ → ℕ
+row440Other y dh =
+  cond (row440Even y) (prevClamp (row440Cur y)) (nextClamp (row440Cur y + 1) dh)
+
+abbrev blend440 : Bool → ℕ → ℕ → ℕ
+blend440 even near far = cond even (h1v2EvenF near far) (h1v2OddF near far)
+
+abbrev fastY440 : (plane0 : List ℕ) → (pw0 y x : ℕ) → ℕ
+fastY440 plane0 pw0 y x = get_or plane0 (y * pw0 + x) 0
+
+abbrev fastCb440 : (plane1 : List ℕ) → (pw1 dh1 y x : ℕ) → ℕ
+fastCb440 plane1 pw1 dh1 y x =
+  blend440 (row440Even y)
+    (get_or plane1 (row440Cur y * pw1 + x) 0)
+    (get_or plane1 (row440Other y dh1 * pw1 + x) 0)
+
+abbrev fastCr440 : (plane2 : List ℕ) → (pw2 dh2 y x : ℕ) → ℕ
+fastCr440 plane2 pw2 dh2 y x =
+  blend440 (row440Even y)
+    (get_or plane2 (row440Cur y * pw2 + x) 0)
+    (get_or plane2 (row440Other y dh2 * pw2 + x) 0)
+
+abbrev oldY440 : (plane0 : List ℕ) → (pw0 x y : ℕ) → ℕ
+oldY440 plane0 pw0 x y = planeSampleOld plane0 pw0 x y
+
+abbrev oldCb440 : (plane1 : List ℕ) → (pw1 dh1 y x : ℕ) → ℕ
+oldCb440 plane1 pw1 dh1 y x =
+  blend440 (row440Even y)
+    (planeSampleOld plane1 pw1 x (row440Cur y))
+    (planeSampleOld plane1 pw1 x (row440Other y dh1))
+
+abbrev oldCr440 : (plane2 : List ℕ) → (pw2 dh2 y x : ℕ) → ℕ
+oldCr440 plane2 pw2 dh2 y x =
+  blend440 (row440Even y)
+    (planeSampleOld plane2 pw2 x (row440Cur y))
+    (planeSampleOld plane2 pw2 x (row440Other y dh2))
+
+abbrev pix440Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dh1 : ℕ)
+  → (plane2 : List ℕ) (pw2 dh2 : ℕ) (y x : ℕ) → List ℕ
+pix440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x =
+  rgbaPixel (fastY440 plane0 pw0 y x)
+    (fastCb440 plane1 pw1 dh1 y x)
+    (fastCr440 plane2 pw2 dh2 y x)
+
+abbrev pix440Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dh1 : ℕ)
+  → (plane2 : List ℕ) (pw2 dh2 : ℕ) (y x : ℕ) → List ℕ
+pix440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x =
+  rgbaPixel (oldY440 plane0 pw0 x y)
+    (oldCb440 plane1 pw1 dh1 y x)
+    (oldCr440 plane2 pw2 dh2 y x)
+
+mod _ where
+  unfolding prevClamp
+  prevClamp_le : (r : ℕ) → prevClamp r ≤ r
+  prevClamp_le r =
+    (elim (eqb r 0) as (λ k. (eqb r 0 ≡ k) → prevClamp r ≤ r) [
+      | true ↦ λ hk. rw hk (omega only)
+      | false ↦ λ hk. rw hk (omega only)
+    ]) refl
+
+mod _ where
+  unfolding nextClamp
+  nextClamp_lt : (rp h : ℕ) → 0 < h → nextClamp rp h < h
+  nextClamp_lt rp h hh =
+    (elim (ltb rp h) as (λ k. (ltb rp h ≡ k) → nextClamp rp h < h) [
+      | true ↦ λ hk.
+          let hlt : rp < h = (ltb-eq-true_iff rp h).0 hk in
+          rw hk (omega only hlt)
+      | false ↦ λ hk.
+          let hz : eqb h 0 ≡ false =
+              (eqb-eq-false_iff h 0).1 (omega only hh) in
+          rw (hk, hz) (omega only hh)
+    ]) refl
+
+mod _ where
+  unfolding row440Other row440Cur row440Even
+  row440Other_lt_dh : (y dh : ℕ) → 0 < dh → row440Cur y < dh
+    → row440Other y dh < dh
+  row440Other_lt_dh y dh hd hr =
+    (elim (row440Even y) as (λ k. (row440Even y ≡ k) → row440Other y dh < dh) [
+      | true ↦ λ hk.
+          rw hk (omega only (hr, prevClamp_le (y / 2)))
+      | false ↦ λ hk.
+          rw hk (nextClamp_lt (y / 2 + 1) dh hd)
+    ]) refl
+
+div2_lt : (n d : ℕ) → n < 2 * d → n / 2 < d
+div2_lt n d h =
+  (div-lt_iff_lt-mul {k = 2} {x = n} {y = d} (omega only)).1 (omega only h)
+
+mod _ where
+  unfolding blend440 h1v2EvenF h1v2OddF
+  blend440_eq : (b : Bool) (x1 y1 x2 y2 : ℕ)
+    → x1 ≡ x2 → y1 ≡ y2
+    → blend440 b x1 y1 ≡ blend440 b x2 y2
+  blend440_eq b x1 y1 x2 y2 hx hy =
+    (elim b as (λ k. (b ≡ k) → blend440 b x1 y1 ≡ blend440 b x2 y2) [
+      | true ↦ λ hb. rw (hb, hx, hy) refl
+      | false ↦ λ hb. rw (hb, hx, hy) refl
+    ]) refl
+
+mod _ where
+  unfolding fastY440 fastCb440 fastCr440 oldY440 oldCb440 oldCr440 pix440Fast pix440Old rgbaPixel
+  fastCb440_eq :
+      (plane1 : List ℕ) (pw1 ph1 dh1 x y : ℕ)
+    → 0 < pw1 → x < pw1 → dh1 ≤ ph1 → 0 < dh1 → row440Cur y < dh1
+    → length plane1 ≡ pw1 * ph1
+    → fastCb440 plane1 pw1 dh1 y x
+      ≡ oldCb440 plane1 pw1 dh1 y x
+  fastCb440_eq plane1 pw1 ph1 dh1 x y hpw hx hdh hd hrdh hlen =
+    let r = row440Cur y in
+    let o = row440Other y dh1 in
+    let hrph : r < ph1 = omega only (hrdh, hdh) in
+    let hoph : o < ph1 =
+        omega only (row440Other_lt_dh y dh1 hd hrdh, hdh) in
+    let hidxr : r * pw1 + x < length plane1 =
+        idx_lt_len plane1 pw1 ph1 r x hrph hx hlen in
+    let hidxo : o * pw1 + x < length plane1 =
+        idx_lt_len plane1 pw1 ph1 o x hoph hx hlen in
+    let h1 : get_or plane1 (r * pw1 + x) 0
+        ≡ planeSampleOld plane1 pw1 x r =
+        sym (plane_sample_eq_get plane1 pw1 x r hpw hx hidxr) in
+    let h2 : get_or plane1 (o * pw1 + x) 0
+        ≡ planeSampleOld plane1 pw1 x o =
+        sym (plane_sample_eq_get plane1 pw1 x o hpw hx hidxo) in
+    blend440_eq (row440Even y) _ _ _ _ h1 h2
+
+  fastCr440_eq :
+      (plane2 : List ℕ) (pw2 ph2 dh2 x y : ℕ)
+    → 0 < pw2 → x < pw2 → dh2 ≤ ph2 → 0 < dh2 → row440Cur y < dh2
+    → length plane2 ≡ pw2 * ph2
+    → fastCr440 plane2 pw2 dh2 y x
+      ≡ oldCr440 plane2 pw2 dh2 y x
+  fastCr440_eq plane2 pw2 ph2 dh2 x y hpw hx hdh hd hrdh hlen =
+    let r = row440Cur y in
+    let o = row440Other y dh2 in
+    let hrph : r < ph2 = omega only (hrdh, hdh) in
+    let hoph : o < ph2 =
+        omega only (row440Other_lt_dh y dh2 hd hrdh, hdh) in
+    let hidxr : r * pw2 + x < length plane2 =
+        idx_lt_len plane2 pw2 ph2 r x hrph hx hlen in
+    let hidxo : o * pw2 + x < length plane2 =
+        idx_lt_len plane2 pw2 ph2 o x hoph hx hlen in
+    let h1 : get_or plane2 (r * pw2 + x) 0
+        ≡ planeSampleOld plane2 pw2 x r =
+        sym (plane_sample_eq_get plane2 pw2 x r hpw hx hidxr) in
+    let h2 : get_or plane2 (o * pw2 + x) 0
+        ≡ planeSampleOld plane2 pw2 x o =
+        sym (plane_sample_eq_get plane2 pw2 x o hpw hx hidxo) in
+    blend440_eq (row440Even y) _ _ _ _ h1 h2
+
+  pix440_fast_eq :
+      (plane0 : List ℕ) (pw0 ph0 : ℕ)
+    → (plane1 : List ℕ) (pw1 ph1 dh1 : ℕ)
+    → (plane2 : List ℕ) (pw2 ph2 dh2 : ℕ)
+    → (width height y x : ℕ)
+    → 0 < pw0 → 0 < pw1 → 0 < pw2
+    → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+    → height ≤ ph0 → dh1 ≤ ph1 → dh2 ≤ ph2
+    → height ≤ 2 * dh1 → height ≤ 2 * dh2
+    → 0 < dh1 → 0 < dh2
+    → length plane0 ≡ pw0 * ph0
+    → length plane1 ≡ pw1 * ph1
+    → length plane2 ≡ pw2 * ph2
+    → y < height → x < width
+    → pix440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x
+      ≡ pix440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x
+  pix440_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+      width height y x hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2
+      hh21 hh22 hd1 hd2 hl0 hl1 hl2 hy hx =
+    let hx0 : x < pw0 = omega only (hx, hw0) in
+    let hx1 : x < pw1 = omega only (hx, hw1) in
+    let hx2 : x < pw2 = omega only (hx, hw2) in
+    let hy0 : y < ph0 = omega only (hy, hh0) in
+    let hidx0 : y * pw0 + x < length plane0 =
+        idx_lt_len plane0 pw0 ph0 y x hy0 hx0 hl0 in
+    let hyeq : get_or plane0 (y * pw0 + x) 0
+        ≡ planeSampleOld plane0 pw0 x y =
+        sym (plane_sample_eq_get plane0 pw0 x y hpw0 hx0 hidx0) in
+    let hrdh1 : row440Cur y < dh1 =
+        div2_lt y dh1 (omega only (hy, hh21)) in
+    let hrdh2 : row440Cur y < dh2 =
+        div2_lt y dh2 (omega only (hy, hh22)) in
+    let hcb : fastCb440 plane1 pw1 dh1 y x
+        ≡ oldCb440 plane1 pw1 dh1 y x =
+        fastCb440_eq plane1 pw1 ph1 dh1 x y hpw1 hx1 hdh1 hd1 hrdh1 hl1 in
+    let hcr : fastCr440 plane2 pw2 dh2 y x
+        ≡ oldCr440 plane2 pw2 dh2 y x =
+        fastCr440_eq plane2 pw2 ph2 dh2 x y hpw2 hx2 hdh2 hd2 hrdh2 hl2 in
+    rgba_pixel_eq _ _ _ _ _ _ hyeq hcb hcr
+
+abbrev row440Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dh1 : ℕ)
+  → (plane2 : List ℕ) (pw2 dh2 : ℕ)
+  → (y x : ℕ) → ℕ → List ℕ
+row440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x zero = []
+row440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x (suc n) =
+  pix440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x
+    ++ row440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y (x + 1) n
+
+abbrev row440Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dh1 : ℕ)
+  → (plane2 : List ℕ) (pw2 dh2 : ℕ)
+  → (y x : ℕ) → ℕ → List ℕ
+row440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x zero = []
+row440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x (suc n) =
+  pix440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x
+    ++ row440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y (x + 1) n
+
+pub row440_fast_eq :
+    (plane0 : List ℕ) (pw0 ph0 : ℕ)
+  → (plane1 : List ℕ) (pw1 ph1 dh1 : ℕ)
+  → (plane2 : List ℕ) (pw2 ph2 dh2 : ℕ)
+  → (width height y x n : ℕ)
+  → 0 < pw0 → 0 < pw1 → 0 < pw2
+  → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+  → height ≤ ph0 → dh1 ≤ ph1 → dh2 ≤ ph2
+  → height ≤ 2 * dh1 → height ≤ 2 * dh2
+  → 0 < dh1 → 0 < dh2
+  → length plane0 ≡ pw0 * ph0
+  → length plane1 ≡ pw1 * ph1
+  → length plane2 ≡ pw2 * ph2
+  → y < height → x + n ≤ width
+  → row440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x n
+    ≡ row440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x n
+unfolding row440Fast row440Old
+row440_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+    width height y x zero hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2
+    hh21 hh22 hd1 hd2 hl0 hl1 hl2 hy hxn = refl
+row440_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+    width height y x (suc m) hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2
+    hh21 hh22 hd1 hd2 hl0 hl1 hl2 hy hle =
+  let hx : x < width = omega only hle in
+  let htail : (x + 1) + m ≤ width = omega only hle in
+  let hpix = pix440_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+      width height y x hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2
+      hh21 hh22 hd1 hd2 hl0 hl1 hl2 hy hx in
+  let ih = row440_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+      width height y (x + 1) m hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2
+      hh21 hh22 hd1 hd2 hl0 hl1 hl2 hy htail in
+  let h1 = ap (λ l. l ++ row440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2
+                    y (x + 1) m) hpix in
+  let h2 = ap (λ l. pix440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y x ++ l) ih in
+  h1 ∙ h2
+
+abbrev rows440Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dh1 : ℕ)
+  → (plane2 : List ℕ) (pw2 dh2 : ℕ)
+  → (width height y : ℕ) → ℕ → List ℕ
+rows440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 width height y zero = []
+rows440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 width height y (suc n) =
+  row440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y 0 width
+    ++ rows440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 width height
+         (y + 1) n
+
+abbrev rows440Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dh1 : ℕ)
+  → (plane2 : List ℕ) (pw2 dh2 : ℕ)
+  → (width height y : ℕ) → ℕ → List ℕ
+rows440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 width height y zero = []
+rows440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 width height y (suc n) =
+  row440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y 0 width
+    ++ rows440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 width height
+         (y + 1) n
+
+pub rows440_fast_eq :
+    (plane0 : List ℕ) (pw0 ph0 : ℕ)
+  → (plane1 : List ℕ) (pw1 ph1 dh1 : ℕ)
+  → (plane2 : List ℕ) (pw2 ph2 dh2 : ℕ)
+  → (width height y n : ℕ)
+  → 0 < pw0 → 0 < pw1 → 0 < pw2
+  → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+  → height ≤ ph0 → dh1 ≤ ph1 → dh2 ≤ ph2
+  → height ≤ 2 * dh1 → height ≤ 2 * dh2
+  → 0 < dh1 → 0 < dh2
+  → length plane0 ≡ pw0 * ph0
+  → length plane1 ≡ pw1 * ph1
+  → length plane2 ≡ pw2 * ph2
+  → y + n ≤ height
+  → rows440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 width height y n
+    ≡ rows440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 width height y n
+unfolding rows440Fast rows440Old row440Fast row440Old
+rows440_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+    width height y zero hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2
+    hh21 hh22 hd1 hd2 hl0 hl1 hl2 hyn = refl
+rows440_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+    width height y (suc m) hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2
+    hh21 hh22 hd1 hd2 hl0 hl1 hl2 hyn =
+  let hy : y < height = omega only hyn in
+  let hrow = row440_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+      width height y 0 width hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2
+      hh21 hh22 hd1 hd2 hl0 hl1 hl2 hy (omega only) in
+  let htail : (y + 1) + m ≤ height = omega only hyn in
+  let ih = rows440_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+      width height (y + 1) m hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2
+      hh21 hh22 hd1 hd2 hl0 hl1 hl2 htail in
+  let h1 = ap (λ l. l ++ rows440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2
+                    width height (y + 1) m) hrow in
+  let h2 = ap (λ l. row440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 y 0 width ++ l) ih in
+  h1 ∙ h2
+
+pub render_rows_440_eq :
+    (plane0 : List ℕ) (pw0 ph0 : ℕ)
+  → (plane1 : List ℕ) (pw1 ph1 dh1 : ℕ)
+  → (plane2 : List ℕ) (pw2 ph2 dh2 : ℕ)
+  → (width height : ℕ)
+  → 0 < pw0 → 0 < pw1 → 0 < pw2
+  → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+  → height ≤ ph0 → dh1 ≤ ph1 → dh2 ≤ ph2
+  → height ≤ 2 * dh1 → height ≤ 2 * dh2
+  → 0 < dh1 → 0 < dh2
+  → length plane0 ≡ pw0 * ph0
+  → length plane1 ≡ pw1 * ph1
+  → length plane2 ≡ pw2 * ph2
+  → rows440Fast plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 width height 0 height
+    ≡ rows440Old plane0 pw0 plane1 pw1 dh1 plane2 pw2 dh2 width height 0 height
+render_rows_440_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+    width height hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2 hh21 hh22 hd1 hd2
+    hl0 hl1 hl2 =
+  rows440_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 dh1 plane2 pw2 ph2 dh2
+    width height 0 height hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hdh1 hdh2
+    hh21 hh22 hd1 hd2 hl0 hl1 hl2 (omega only)
+
+
+mod _ where
+  unfolding fastRgbChainF fastRoundU8F rgbToYcbcrF rgbToYF rgbToCbF rgbToCrF
+  pub rgb_fast_chain_eq_fin : (r g b : ℕ)
+    → IsFinite (rowF kYRF kYGF kYBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+    → IsFinite (add binary32
+        (rowF kCbRF kCbGF kCbBF
+          (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        k128F)
+    → IsFinite (add binary32
+        (rowF kCrRF kCrGF kCrBF
+          (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        k128F)
+    → ((fastRgbChainF r g b).0 ≡ (rgbToYcbcrF r g b).0)
+      × ((fastRgbChainF r g b).1 ≡ (rgbToYcbcrF r g b).1)
+      × ((fastRgbChainF r g b).2 ≡ (rgbToYcbcrF r g b).2)
+  rgb_fast_chain_eq_fin r g b hYfin hCbfin hCrfin =
+    let rf = of_int binary32 (pos r) in
+    let gf = of_int binary32 (pos g) in
+    let bf = of_int binary32 (pos b) in
+    let hY = fastRoundU8F_eq (rowF kYRF kYGF kYBF rf gf bf) hYfin in
+    let hCb = fastRoundU8F_eq
+        (add binary32 (rowF kCbRF kCbGF kCbBF rf gf bf) k128F) hCbfin in
+    let hCr = fastRoundU8F_eq
+        (add binary32 (rowF kCrRF kCrGF kCrBF rf gf bf) k128F) hCrfin in
+    (hY, hCb, hCr)
