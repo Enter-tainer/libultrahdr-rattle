@@ -24,15 +24,17 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   C++ 67.311; 1.43× slower than shim 17.043). Pure stream 213046 B ≈ shim 212694 B; C++ 399974 B
   (4:4:4); pure 4:4:4 variant 401157 B (enc 30.760 ns/px, dec 36.982). Caveat: C++ baseline is
   directional (RGBA1010102/HLG pack, HalfFloat/LINEAR/FLT_MAX decode vs RGBA8888/LINEAR/weight 1.0).
-- **Optimization proofs** (`proofs/JpegFast.antt` ~5.7k lines): spec-equality proved for fast
+- **Optimization proofs** (`proofs/JpegFast.antt` ~6.6k lines): spec-equality proved for fast
   range mask, ISLOW quantizer (incl. reciprocal multiply), chunked bit writer / symbol bits
   composition, encode LUT, sample block/sample row, ZLut tables, `fastRoundU8F ≡ clampRoundU8F`
   for all finite binary32, unconditional u8 RGB→YCbCr chain, render models for 444/440/422/420,
-  gray quantizer branch, and Huffman decode-table invariants (`canonicalAt` plain walk,
-  prefix-free canonical ranges, LUT fill / `dec_first9` / `dec_valptr8` canonical first match).
-  Open gaps: `huff_decode_fb_fast` runtime `FastBits` refill loop vs bit-by-bit decode,
-  Q20 `ycbcr8_row_simd` per-lane proof / `fill_blocks_color_420` block equality, runtime Vec
-  contract lifts for byte-list render models.
+  gray quantizer branch, Huffman decode-table invariants (`canonicalAt` plain walk,
+  prefix-free canonical ranges, LUT fill / `dec_first9` / `dec_valptr8` canonical first match),
+  and the `FastBits` wider-refill byte-list model (`widthBits_append`, `entropyBits` stuffing/marker
+  stream, `fbStep`/`fbFillM` tail preservation and pos/nbits/buf bounds through bulk refill).
+  Open gaps: `fb_read_bits`/`fb_read_bit` and `huff_decode_fb_fast` control equality to
+  `huffDecodeFrom`, Q20 `ycbcr8_row_simd` per-lane proof / `fill_blocks_color_420` block
+  equality, runtime Vec contract lifts for byte-list render models.
 - **Known blockers / deferred**: `fmt_g6` formal ensures blocked by core `rounded_word` None arm
   (`notes/fmtg6-core-blocker.md`); `fraction_to_float` ExpFinite only conditional on
   `MetaRangeBound126`; codec shim is the 6-axiom FFI trust boundary; HEIF/AVIF deferred
