@@ -682,6 +682,71 @@ const k_quant_magic: [u32; 256] = [
     2164803, 2156109, 2147484, 2138928, 2130441, 2122020, 2113666, 2105377,
 ];
 
+/// Build the natural-order per-coefficient quantizer tables from the zigzag
+/// quant table: `out[n] = 4*q`, `out[64+n] = 8*q`, `out[128+n] =
+/// ceil(2^32/(8*q))` for the zigzag position whose natural index is `n`.
+#[total]
+#[inline(always)]
+fn build_nat_qtab(qtab: &[u8], out: &mut [u32; 192])
+    requires { length qtab.now ≡ 64 }
+{
+    let mut t: usize = 0;
+    while t < 64 {
+        let q: u8 = qtab_get_or(qtab, t);
+        let nat: usize = zigzag_nat(t);
+        out[nat] = (q as u32) * 4u32;
+        out[64 + nat] = (q as u32) * 8u32;
+        out[128 + nat] = k_quant_magic[q as usize];
+        t = t + 1;
+    }
+}
+
+/// Quantize an 8x8 coefficient block into natural order `out[n]` using a
+/// counted loop with contiguous table reads so the O3 vectorizer runs four
+/// coefficients at once.  Each lane caps the coefficient magnitude at
+/// 8*255*32768 (beyond that every quotient saturates to the i16 ends), uses
+/// the ceil(2^32/(8q)) reciprocal high product with a one-step `z*d > n`
+/// correction, and clamps to i16; this is exact for every i64 coefficient
+/// and q in 0..255, so the result is identical to `quantize_islow_fast`.
+#[total]
+#[inline(always)]
+fn quantize_block_fast(
+    coeffs: &JIBlock, qt: &[u32], out: &mut [i32; 64],
+)
+    requires { length coeffs.now ≡ 64 × length qt.now ≡ 192 }
+{
+    let mut u: usize = 0;
+    while u < 64 {
+        let c: i64 = coeffs[u];
+        let cc: i64 = if c > 66846720i64 {
+            66846720i64
+        } else if c < -66846720i64 {
+            -66846720i64
+        } else {
+            c
+        };
+        out[u] = cc as i32;
+        u = u + 1;
+    }
+    let mut i: usize = 0;
+    while i < 64 {
+        let c: i32 = out[i];
+        let neg = c < 0i32;
+        let mag_u: u32 = c.unsigned_abs();
+        let sum: u32 = mag_u.wrapping_add(qt[i]);
+        let prod: u64 = (sum as u64) * (qt[128 + i] as u64);
+        let z: u32 = (prod >> 32u32) as u32;
+        let zd: u32 = z.wrapping_mul(qt[64 + i]);
+        let z2: u32 = if zd > sum { z.wrapping_sub(1u32) } else { z };
+        let zc: u32 = if z2 > 32768u32 { 32768u32 } else { z2 };
+        let zi: i32 = zc as i32;
+        let signed: i32 = if neg { -zi } else { zi };
+        let clamped: i32 = if signed > 32767i32 { 32767i32 } else { signed };
+        out[i] = clamped;
+        i = i + 1;
+    }
+}
+
 /// Fast exact ISLOW forward quantization for bounded coefficients using the
 /// reciprocal table; out-of-range magnitudes fall back to `quantize_islow_safe`.
 #[total]
@@ -801,12 +866,11 @@ fn put_symbol_bits_fast(
 #[total]
 #[inline(always)]
 fn ac_run_terms_fast(
-    coeffs: &JIBlock,
-    qtab: &[u8],
+    qcz: &[i32; 64],
     table: &HuffTable,
     state: (Vec<u8>, u32, u32),
 ) -> (Vec<u8>, u32, u32)
-    requires { length coeffs.now ≡ 64 × length qtab.now ≡ 64 }
+    requires { length qcz.now ≡ 64 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length table.now.codes ≡ length table.now.symbols }
     requires { length table.now.lens ≡ length table.now.symbols }
@@ -817,10 +881,8 @@ fn ac_run_terms_fast(
     let mut run: u32 = 0;
     while k < 64 {
         let nat: usize = zigzag_nat(k);
-        let q: u8 = qtab_at(qtab, k);
-        let coeff: i64 = block_get_or_block(coeffs, nat);
-        let qc: i16 = quantize_islow_fast(coeff, q);
-        let c32: i32 = qc as i32;
+        let qc: i32 = qcz[nat];
+        let c32: i32 = qc;
         if c32 == 0 {
             if run == 15 {
                 st = put_symbol_bits_fast(st, table, 0xF0, 0, 0);
@@ -854,7 +916,7 @@ fn encode_block_comp(
     width: usize,
     height: usize,
     comp: usize,
-    qtab: &[u8],
+    qt: &[u32],
     dc_table: &HuffTable,
     ac_table: &HuffTable,
     state: (Vec<u8>, u32, u32),
@@ -862,7 +924,7 @@ fn encode_block_comp(
 ) -> ((Vec<u8>, u32, u32), i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
     requires { length rgba.now ≡ width * height * 4 }
-    requires { length qtab.now ≡ 64 }
+    requires { length qt.now ≡ 192 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
     requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
@@ -871,7 +933,7 @@ fn encode_block_comp(
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = sample_block_comp(rgba, width, height, comp, x0, y0);
-    encode_block_blk(&blk, qtab, dc_table, ac_table, state, prev_dc)
+    encode_block_blk(&blk, qt, dc_table, ac_table, state, prev_dc)
 }
 
 /// Encode one 8x8 sample block (natural order, level-shifted samples):
@@ -881,13 +943,13 @@ fn encode_block_comp(
 #[inline(always)]
 fn encode_block_blk(
     blk: &JIBlock,
-    qtab: &[u8],
+    qt: &[u32],
     dc_table: &HuffTable,
     ac_table: &HuffTable,
     state: (Vec<u8>, u32, u32),
     prev_dc: i32,
 ) -> ((Vec<u8>, u32, u32), i32)
-    requires { length qtab.now ≡ 64 }
+    requires { length qt.now ≡ 192 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
     requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
@@ -896,14 +958,15 @@ fn encode_block_blk(
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let coeffs = fdct_islow(blk);
-    let dc_q: i16 = quantize_islow_fast(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
-    let dc32: i32 = dc_q as i32;
+    let mut qcz: [i32; 64] = [0i32; 64];
+    quantize_block_fast(&coeffs, qt, &mut qcz);
+    let dc32: i32 = qcz[0];
     let diff: i32 = dc32.wrapping_sub(prev_dc);
     let cat = dc_category(diff);
     let sy: u32 = cat & 0xFF;
     let sym: u8 = sy as u8;
     let st2 = put_symbol_bits_fast(state, dc_table, sym, diff, cat);
-    let st3 = ac_run_terms_fast(&coeffs, qtab, ac_table, st2);
+    let st3 = ac_run_terms_fast(&qcz, ac_table, st2);
     (st3, dc32)
 }
 
@@ -918,7 +981,7 @@ fn encode_chroma_block_420(
     width: usize,
     height: usize,
     comp: usize,
-    qtab: &[u8],
+    qt: &[u32],
     dc_table: &HuffTable,
     ac_table: &HuffTable,
     state: (Vec<u8>, u32, u32),
@@ -926,7 +989,7 @@ fn encode_chroma_block_420(
 ) -> ((Vec<u8>, u32, u32), i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
     requires { length rgba.now ≡ width * height * 4 }
-    requires { length qtab.now ≡ 64 }
+    requires { length qt.now ≡ 192 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
     requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
@@ -935,7 +998,7 @@ fn encode_chroma_block_420(
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = chroma_block_comp(rgba, width, height, comp, cx0, cy0);
-    encode_block_blk(&blk, qtab, dc_table, ac_table, state, prev_dc)
+    encode_block_blk(&blk, qt, dc_table, ac_table, state, prev_dc)
 }
 
 /// Encode one 4:4:4 MCU (Y, Cb, Cr 8x8 blocks at the same pixel origin), with
@@ -947,8 +1010,8 @@ fn encode_mcu_color(
     rgba: &[u8],
     width: usize,
     height: usize,
-    qlum: &[u8],
-    qchrom: &[u8],
+    qlum: &[u32],
+    qchrom: &[u32],
     dc_lum: &HuffTable,
     ac_lum: &HuffTable,
     dc_chrom: &HuffTable,
@@ -960,8 +1023,8 @@ fn encode_mcu_color(
 ) -> ((Vec<u8>, u32, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
-    requires { length qlum.now ≡ 64 }
-    requires { length qchrom.now ≡ 64 }
+    requires { length qlum.now ≡ 192 }
+    requires { length qchrom.now ≡ 192 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
     requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
@@ -1000,8 +1063,8 @@ fn encode_mcu_color_420(
     rgba: &[u8],
     width: usize,
     height: usize,
-    qlum: &[u8],
-    qchrom: &[u8],
+    qlum: &[u32],
+    qchrom: &[u32],
     dc_lum: &HuffTable,
     ac_lum: &HuffTable,
     dc_chrom: &HuffTable,
@@ -1013,8 +1076,8 @@ fn encode_mcu_color_420(
 ) -> ((Vec<u8>, u32, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
-    requires { length qlum.now ≡ 64 }
-    requires { length qchrom.now ≡ 64 }
+    requires { length qlum.now ≡ 192 }
+    requires { length qchrom.now ≡ 192 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
     requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
@@ -1054,8 +1117,8 @@ fn scan_row_color(
     rgba: &[u8],
     width: usize,
     height: usize,
-    qlum: &[u8],
-    qchrom: &[u8],
+    qlum: &[u32],
+    qchrom: &[u32],
     dc_lum: &HuffTable,
     ac_lum: &HuffTable,
     dc_chrom: &HuffTable,
@@ -1067,8 +1130,8 @@ fn scan_row_color(
 ) -> ((Vec<u8>, u32, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
-    requires { length qlum.now ≡ 64 }
-    requires { length qchrom.now ≡ 64 }
+    requires { length qlum.now ≡ 192 }
+    requires { length qchrom.now ≡ 192 }
     requires { bx + rem ≡ mcuCountF width }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
@@ -1104,8 +1167,8 @@ fn scan_rows_color(
     rgba: &[u8],
     width: usize,
     height: usize,
-    qlum: &[u8],
-    qchrom: &[u8],
+    qlum: &[u32],
+    qchrom: &[u32],
     dc_lum: &HuffTable,
     ac_lum: &HuffTable,
     dc_chrom: &HuffTable,
@@ -1117,8 +1180,8 @@ fn scan_rows_color(
 ) -> ((Vec<u8>, u32, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
-    requires { length qlum.now ≡ 64 }
-    requires { length qchrom.now ≡ 64 }
+    requires { length qlum.now ≡ 192 }
+    requires { length qchrom.now ≡ 192 }
     requires { by + rem_y ≡ mcuCountF height }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
@@ -1155,8 +1218,8 @@ fn scan_row_color_420(
     rgba: &[u8],
     width: usize,
     height: usize,
-    qlum: &[u8],
-    qchrom: &[u8],
+    qlum: &[u32],
+    qchrom: &[u32],
     dc_lum: &HuffTable,
     ac_lum: &HuffTable,
     dc_chrom: &HuffTable,
@@ -1168,8 +1231,8 @@ fn scan_row_color_420(
 ) -> ((Vec<u8>, u32, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
-    requires { length qlum.now ≡ 64 }
-    requires { length qchrom.now ≡ 64 }
+    requires { length qlum.now ≡ 192 }
+    requires { length qchrom.now ≡ 192 }
     requires { bx + rem ≡ mcuCount420F width }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
@@ -1205,8 +1268,8 @@ fn scan_rows_color_420(
     rgba: &[u8],
     width: usize,
     height: usize,
-    qlum: &[u8],
-    qchrom: &[u8],
+    qlum: &[u32],
+    qchrom: &[u32],
     dc_lum: &HuffTable,
     ac_lum: &HuffTable,
     dc_chrom: &HuffTable,
@@ -1218,8 +1281,8 @@ fn scan_rows_color_420(
 ) -> ((Vec<u8>, u32, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
-    requires { length qlum.now ≡ 64 }
-    requires { length qchrom.now ≡ 64 }
+    requires { length qlum.now ≡ 192 }
+    requires { length qchrom.now ≡ 192 }
     requires { by + rem_y ≡ mcuCount420F height }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
@@ -1395,9 +1458,13 @@ pub fn encode_color_jpeg(
     let cav = std_chrom_ac_vals();
     let ac_chrom = build_huff_table(cab, &cav);
     let state: (Vec<u8>, u32, u32) = (Vec::with_capacity(width * height), 0, 0);
+    let mut qt_lum: [u32; 192] = [0u32; 192];
+    build_nat_qtab(&qlum, &mut qt_lum);
+    let mut qt_chrom: [u32; 192] = [0u32; 192];
+    build_nat_qtab(&qchrom, &mut qt_chrom);
     let mcu_y: usize = mcu_count(height);
     let (st1, _py, _pcb, _pcr) = scan_rows_color(
-        mcu_y, 0, rgba, width, height, &qlum, &qchrom,
+        mcu_y, 0, rgba, width, height, &qt_lum, &qt_chrom,
         &dc_lum, &ac_lum, &dc_chrom, &ac_chrom, state, 0, 0, 0,
     );
     let (ent, _bn, _rem) = crate::jpegbits::flush_bits(st1);
@@ -1459,9 +1526,13 @@ pub fn encode_color_jpeg_420(
     let cav = std_chrom_ac_vals();
     let ac_chrom = build_huff_table(cab, &cav);
     let state: (Vec<u8>, u32, u32) = (Vec::with_capacity(width * height), 0, 0);
+    let mut qt_lum: [u32; 192] = [0u32; 192];
+    build_nat_qtab(&qlum, &mut qt_lum);
+    let mut qt_chrom: [u32; 192] = [0u32; 192];
+    build_nat_qtab(&qchrom, &mut qt_chrom);
     let mcu_y: usize = mcu_count_420(height);
     let (st1, _py, _pcb, _pcr) = scan_rows_color_420(
-        mcu_y, 0, rgba, width, height, &qlum, &qchrom,
+        mcu_y, 0, rgba, width, height, &qt_lum, &qt_chrom,
         &dc_lum, &ac_lum, &dc_chrom, &ac_chrom, state, 0, 0, 0,
     );
     let (ent, _bn, _rem) = crate::jpegbits::flush_bits(st1);
