@@ -13,6 +13,9 @@
 use uhdr::codecshim::{jpeg_decode_gray, jpeg_encode_gray, jpeg_encode_rgba};
 use uhdr::codeciface::JpegDecodeDims;
 use uhdr::jpeggraydec::decode_jpeg_gray_pure;
+use uhdr::jpegbits::{
+    BitReader, FastBits, build_huff_table, huff_decode_fb_fast, huff_decode_symbol_fast,
+};
 
 fn check_fixture(gray: &[u8], w: u32, h: u32, q: u32, label: &str) -> (bool, f32, u32) {
     let mut buf = [0u8; 8192];
@@ -110,6 +113,72 @@ fn check_fixture(gray: &[u8], w: u32, h: u32, q: u32, label: &str) -> (bool, f32
         label, lib_ok, lib_diff_pixels, lib_max_diff
     );
     (mean < 15.0 && lib_ok, mean, maxd)
+}
+
+
+/// Exhaustively compare the 8-bit-peek Huffman decoder against the exact
+/// bit-by-bit canonical walk over all 65536 16-bit stream prefixes (plus
+/// trailing bytes to verify multi-symbol bit consumption agreement).
+fn check_huff_exhaustive(counts: [u8; 16], syms: &[u8], label: &str) -> bool {
+    let table = build_huff_table(counts, syms);
+    let mut mismatches: u32 = 0;
+    let mut matched: u32 = 0;
+    for p in 0..65536usize {
+        let mut bytes = [0u8; 8];
+        bytes[0] = ((p >> 8) & 0xFF) as u8;
+        bytes[1] = (p & 0xFF) as u8;
+        bytes[2] = 0xA5;
+        bytes[3] = 0x5A;
+        bytes[4] = 0x33;
+        bytes[5] = 0xCC;
+        bytes[6] = 0x11;
+        bytes[7] = 0x22;
+        let sl: &[u8] = &bytes[..];
+        let mut fb = FastBits { pos: 0, buf: 0, nbits: 0 };
+        let mut st = BitReader { pos: 0, buf: 0, nbits: 0 };
+        let mut ok = true;
+        let mut k: usize = 0;
+        while k < 6 {
+            let rf = huff_decode_fb_fast(&table, sl, fb);
+            let rs = huff_decode_symbol_fast(&table, sl, st);
+            match (rf, rs) {
+                (Some((sf, fbn)), Some((ss, stn))) => {
+                    if sf != ss {
+                        ok = false;
+                        if mismatches < 4 {
+                            println!(
+                                "{}: symbol mismatch p={:#06x} k={} fast={} slow={}",
+                                label, p, k, sf, ss
+                            );
+                        }
+                    }
+                    fb = fbn;
+                    st = stn;
+                }
+                (None, None) => {
+                    break;
+                }
+                _ => {
+                    ok = false;
+                    if mismatches < 4 {
+                        println!("{}: result mismatch p={:#06x} k={}", label, p, k);
+                    }
+                    break;
+                }
+            }
+            k += 1;
+        }
+        if ok {
+            matched += 1;
+        } else {
+            mismatches += 1;
+        }
+    }
+    println!(
+        "huff_exhaustive {}: patterns=65536 matched={} mismatches={}",
+        label, matched, mismatches
+    );
+    mismatches == 0
 }
 
 fn main() -> u8 {
@@ -210,12 +279,38 @@ fn main() -> u8 {
         }
     }
 
+    // Exhaustive fast-vs-bit-by-bit Huffman decode vectors: standard JPEG AC
+    // luminance table (lengths 1..16) and a uniform 2-per-length table.
+    let ac_counts: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
+    let ac_syms: [u8; 162] = [
+        1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7,
+        34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240,
+        36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40,
+        41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73,
+        74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105,
+        106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137,
+        138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167,
+        168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197,
+        198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226,
+        227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248,
+        249, 250
+    ];
+    let huff_ok1 = check_huff_exhaustive(ac_counts, &ac_syms, "ac_std");
+    let unif_counts: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2];
+    let mut unif_syms = [0u8; 32];
+    for i in 0..32usize {
+        unif_syms[i] = i as u8;
+    }
+    let huff_ok2 = check_huff_exhaustive(unif_counts, &unif_syms, "uniform2");
+    let huff_ok = huff_ok1 && huff_ok2;
+
     println!("bad_ok={}", bad_ok);
     println!(
         "summary: gray8x8 mean={} max={} ok={}; gray17x13 mean={} max={} ok={}; gray23x19 mean={} max={} ok={}",
         mean8, max8, ok8, mean17, max17, ok17, mean23, max23, ok23
     );
-    if ok8 && ok17 && ok23 && bad_ok {
+    println!("huff_ok={}", huff_ok);
+    if ok8 && ok17 && ok23 && bad_ok && huff_ok {
         0
     } else {
         1

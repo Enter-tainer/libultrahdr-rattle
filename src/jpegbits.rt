@@ -134,6 +134,22 @@ pub struct FastBits {
     pub nbits: u32,
 }
 
+/// Append one unstuffed byte `b` to a bit buffer with room for eight more
+/// bits (≤ 24 pending bits before); result buffer fits its new bit count.
+#[total]
+#[inline(always)]
+fn fb_push_byte(buf: u32, nbits: u32, b: u8) -> (u32, u32)
+    requires { nbits ≤ 24 }
+    requires { buf < 2 ^ nbits }
+    ensures { result.1 ≡ nbits + 8 }
+    ensures { result.1 ≤ 32 }
+    ensures { result.0 < 2 ^ result.1 }
+{
+    let b32: u32 = b as u32;
+    let shifted: u32 = buf.wrapping_shl(8).wrapping_add(b32);
+    (shifted, nbits + 8)
+}
+
 /// Fill `fb` up to `want` pending bits (stopping at marker/end-of-data or
 /// when the byte slice ends) without consuming any bits.
 #[total]
@@ -163,13 +179,26 @@ pub fn fb_fill_up_to(bytes: &[u8], fb: FastBits, want: u32) -> FastBits
             if nxt != 0 {
                 return FastBits { pos, buf, nbits };
             }
-            buf = buf.wrapping_shl(8).wrapping_add(255u32);
-            nbits = nbits + 8;
+            let r = fb_push_byte(buf, nbits, 255u8);
+            buf = r.0;
+            nbits = r.1;
             pos = pos + 2;
         } else {
-            buf = buf.wrapping_shl(8).wrapping_add(b as u32);
-            nbits = nbits + 8;
+            let r = fb_push_byte(buf, nbits, b);
+            buf = r.0;
+            nbits = r.1;
             pos = pos + 1;
+            // Bulk refill: if this iteration still needs bits and the next
+            // byte is also unstuffed, load it in the same pass.
+            if nbits < want && pos < bytes.len() {
+                let b2 = byte_at(bytes, pos);
+                if b2 != 0xFF {
+                    let r2 = fb_push_byte(buf, nbits, b2);
+                    buf = r2.0;
+                    nbits = r2.1;
+                    pos = pos + 1;
+                }
+            }
         }
     }
     FastBits { pos, buf, nbits }
@@ -187,7 +216,8 @@ pub fn fb_read_bits(bytes: &[u8], fb: FastBits, n: u32) -> Option<(u32, FastBits
     ensures {
         elim result [
             | Some p ↦
-                (p.1.pos ≤ length bytes.now)
+                (p.0 < 2 ^ n)
+              × (p.1.pos ≤ length bytes.now)
               × (p.1.nbits ≤ 32)
               × (p.1.buf < 2 ^ p.1.nbits)
             | None ↦ ⊤
@@ -244,8 +274,12 @@ pub fn fb_read_bit(bytes: &[u8], fb: FastBits) -> Option<(u32, FastBits)>
     Some((bit, FastBits { pos: f1.pos, buf: buf2, nbits: nb - 1 }))
 }
 
-/// Iterative canonical Huffman decode over the wider bit state: same
-/// bit-by-bit Annex C matching as `huff_decode_symbol_fast` / `decode_loop`.
+/// Fast Huffman decode over the wider bit state: peek the next 8 bits and use
+/// the table's 8-bit prefix lookup when a short canonical code (length 1..8)
+/// matches, consuming exactly that code's bits; otherwise fall back to the
+/// exact bit-by-bit Annex C walk (T.81 F.2.2.3) over the already-filled
+/// buffer.  Result bitstream consumption is identical to the canonical
+/// bit-by-bit walk; only the buffered lookahead differs.
 #[total]
 #[inline(always)]
 pub fn huff_decode_fb_fast(
@@ -262,27 +296,77 @@ pub fn huff_decode_fb_fast(
     ensures {
         elim result [
             | Some p ↦
-                (p.1.pos ≤ length bytes.now)
+                (p.0 ≤ 255)
+              × (p.1.pos ≤ length bytes.now)
               × (p.1.nbits ≤ 32)
               × (p.1.buf < 2 ^ p.1.nbits)
             | None ↦ ⊤
         ]
     }
 {
+    let f8 = fb_fill_up_to(bytes, fb, 8u32);
     let mut fuel_l: usize = 16;
     let mut len_l: usize = 0;
     let mut first_l: u32 = 0;
     let mut valptr_l: u32 = 0;
     let mut code_l: u32 = 0;
-    let mut fb_l: FastBits = fb;
+    let mut fb_l: FastBits = f8;
+    if f8.nbits >= 8 {
+        let shift8: u32 = f8.nbits - 8;
+        let pfx32: u32 = (f8.buf >> shift8) & 0xFFu32;
+        if pfx32 < 256 {
+            let pfx: usize = pfx32 as usize;
+            let entry: u32 = table.lut_dec[pfx] as u32;
+            let l: u32 = entry >> 8;
+            if l >= 1 && l <= 8 && l <= f8.nbits {
+                let s: u32 = entry & 0xFFu32;
+                let sh: u32 = f8.nbits - l;
+                let buf2: u32 = if sh == 0 {
+                    0u32
+                } else {
+                    f8.buf & ((1u32 << sh).wrapping_sub(1u32))
+                };
+                return Some((
+                    s,
+                    FastBits { pos: f8.pos, buf: buf2, nbits: sh },
+                ));
+            }
+            // No short code matched: fill for a long code, consume the 8-bit
+            // prefix, and resume the canonical walk at length 9 with the
+            // prefix as the accumulated code, skipping lengths 1..8.
+            let f16 = fb_fill_up_to(bytes, f8, 16u32);
+            if f16.nbits >= 8 {
+                let rem8: u32 = f16.nbits - 8;
+                let low8: u32 = if rem8 == 0 {
+                    0u32
+                } else {
+                    f16.buf & ((1u32 << rem8).wrapping_sub(1u32))
+                };
+                fb_l = FastBits { pos: f16.pos, buf: low8, nbits: rem8 };
+                len_l = 8;
+                fuel_l = 8;
+                first_l = table.dec_first9;
+                valptr_l = table.dec_valptr8;
+                code_l = pfx32;
+            }
+        }
+    }
     while fuel_l > 0 {
         if len_l >= 16 {
             return None;
         }
-        let Some((bit, fb1)) = fb_read_bit(bytes, fb_l) else {
+        if fb_l.nbits == 0 {
             return None;
+        }
+        let nb: u32 = fb_l.nbits;
+        let bit: u32 = (fb_l.buf >> (nb - 1)) & 1u32;
+        let mask: u32 = if nb == 1 {
+            0u32
+        } else {
+            (1u32 << (nb - 1)).wrapping_sub(1u32)
         };
-        fb_l = fb1;
+        let buf2: u32 = fb_l.buf & mask;
+        fb_l = FastBits { pos: fb_l.pos, buf: buf2, nbits: nb - 1 };
         let c = counts_at(&table.counts, len_l) as u32;
         let l1 = len_l + 1;
         let code1 = code_l.wrapping_mul(2).wrapping_add(bit);
@@ -540,7 +624,11 @@ pub struct HuffCodes {
 
 /// Huffman table for one DHT class/id: `counts[l]` codes of length `l+1`
 /// (16 entries), `symbols` in canonical order, plus the derived canonical
-/// codes and lengths parallel to `symbols`.
+/// codes and lengths parallel to `symbols`.  `lut_dec_sym`/`lut_dec_len`
+/// is the packed 8-bit-prefix Huffman decode lookup built from the canonical
+/// codes: entry `p` holds `(length << 8) | symbol` when a canonical code of
+/// length 1..=8 matches the top bits of `p` (0 when no short code matches,
+/// deferring to the exact bit-by-bit Annex C walk).
 #[derive(Drop)]
 pub struct HuffTable {
     pub counts: [u8; 16],
@@ -550,6 +638,9 @@ pub struct HuffTable {
     pub lut_code: Vec<u32>,
     pub lut_len: Vec<u8>,
     pub lut_has: Vec<u8>,
+    pub lut_dec: [u16; 256],
+    pub dec_first9: u32,
+    pub dec_valptr8: u32,
     ghost lookup_ok: {
         (length lut_code ≡ 256) × (length lut_len ≡ 256) × (length lut_has ≡ 256)
         × (lut_code ≡ lookupCodeList symbols codes lens 0 256)
@@ -689,6 +780,69 @@ pub fn build_huff_codes(counts: &[u8; 16], symbols: &[u8]) -> HuffCodes
     HuffCodes { code, len }
 }
 
+/// Fill `rem` consecutive 8-bit prefixes from `p` with decoded symbol `sym`
+/// and code length `l` (bounds-guarded tail recursion).
+#[total]
+#[inline(always)]
+fn fill_dec_prefix_run(
+    sym: u8,
+    l: u32,
+    p: usize,
+    rem: usize,
+    out: &mut [u16; 256],
+) -> ()
+    requires { l ≤ 8 }
+{
+    if rem == 0 {
+        return;
+    }
+    if p >= 256 {
+        return;
+    }
+    let entry: u16 = ((l as u16).wrapping_shl(8)).wrapping_add(sym as u16);
+    out[p] = entry;
+    fill_dec_prefix_run(sym, l, p + 1, rem - 1, out)
+}
+
+/// Populate the 8-bit decode lookup from canonical codes `k .. k+rem-1`:
+/// a code of length `l ≤ 8` owns the `2^(8-l)` prefixes whose top `l` bits
+/// equal the code.  Longer codes and non-canonical entries leave `out_len`
+/// at zero so the decoder falls back to the exact bit-by-bit Annex C walk.
+#[total]
+#[inline(always)]
+fn fill_dec_lut_k(
+    codes: &[u32],
+    lens: &[u8],
+    symbols: &[u8],
+    k: usize,
+    rem: usize,
+    out: &mut [u16; 256],
+) -> ()
+{
+    if rem == 0 {
+        return;
+    }
+    if k >= codes.len() || k >= lens.len() || k >= symbols.len() {
+        return;
+    }
+    let l: u32 = lens[k] as u32;
+    if l >= 1 && l <= 8 {
+        let c: u32 = codes[k];
+        let lim: u32 = 1u32 << l;
+        if c < lim {
+            let base32: u32 = c << (8 - l);
+            let count: usize = 1usize << (8 - l);
+            if base32 < 256 {
+                let base: usize = base32 as usize;
+                if base + count <= 256 {
+                    fill_dec_prefix_run(symbols[k], l, base, count, out);
+                }
+            }
+        }
+    }
+    fill_dec_lut_k(codes, lens, symbols, k + 1, rem - 1, out)
+}
+
 /// Build the full `HuffTable` from DHT counts and symbol list.
 #[total]
 pub fn build_huff_table(counts: [u8; 16], symbols: &[u8]) -> HuffTable
@@ -720,6 +874,37 @@ pub fn build_huff_table(counts: [u8; 16], symbols: &[u8]) -> HuffTable
         &sym, &code, &len, 0, 256,
         &mut lut_code, &mut lut_len, &mut lut_has,
     );
+    let mut lut_dec: [u16; 256] = [0u16; 256];
+    fill_dec_lut_k(&code, &len, &sym, 0, sym.len(), &mut lut_dec);
+    // Canonical decode state after the first eight lengths: first canonical
+    // code at length 9 and the symbol index preceding length 9.  Long-code
+    // fallback resumes here instead of re-walking lengths 1..8.
+    let mut dec_first9: u32 = 0;
+    let mut dec_valptr8: u32 = 0;
+    let c0: u32 = counts[0] as u32;
+    dec_first9 = dec_first9.wrapping_add(c0).wrapping_mul(2);
+    dec_valptr8 = dec_valptr8.wrapping_add(c0);
+    let c1: u32 = counts[1] as u32;
+    dec_first9 = dec_first9.wrapping_add(c1).wrapping_mul(2);
+    dec_valptr8 = dec_valptr8.wrapping_add(c1);
+    let c2: u32 = counts[2] as u32;
+    dec_first9 = dec_first9.wrapping_add(c2).wrapping_mul(2);
+    dec_valptr8 = dec_valptr8.wrapping_add(c2);
+    let c3: u32 = counts[3] as u32;
+    dec_first9 = dec_first9.wrapping_add(c3).wrapping_mul(2);
+    dec_valptr8 = dec_valptr8.wrapping_add(c3);
+    let c4: u32 = counts[4] as u32;
+    dec_first9 = dec_first9.wrapping_add(c4).wrapping_mul(2);
+    dec_valptr8 = dec_valptr8.wrapping_add(c4);
+    let c5: u32 = counts[5] as u32;
+    dec_first9 = dec_first9.wrapping_add(c5).wrapping_mul(2);
+    dec_valptr8 = dec_valptr8.wrapping_add(c5);
+    let c6: u32 = counts[6] as u32;
+    dec_first9 = dec_first9.wrapping_add(c6).wrapping_mul(2);
+    dec_valptr8 = dec_valptr8.wrapping_add(c6);
+    let c7: u32 = counts[7] as u32;
+    dec_first9 = dec_first9.wrapping_add(c7).wrapping_mul(2);
+    dec_valptr8 = dec_valptr8.wrapping_add(c7);
     HuffTable {
         counts,
         symbols: sym,
@@ -728,6 +913,9 @@ pub fn build_huff_table(counts: [u8; 16], symbols: &[u8]) -> HuffTable
         lut_code,
         lut_len,
         lut_has,
+        lut_dec,
+        dec_first9,
+        dec_valptr8,
     }
 }
 
