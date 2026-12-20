@@ -76,6 +76,16 @@ pub struct YccImage {
     pub cr: Vec<u8>,
 }
 
+/// 64-bit pending-bit state for the fast entropy path: `buf` holds the next
+/// `nbits` (≤ 64) bits MSB-first, and `pos` is the index of the next unstuffed
+/// input byte.  Same bit semantics as `FastBits`, with four-byte refills.
+#[derive(Clone, Copy)]
+struct Bits64 {
+    pub pos: usize,
+    pub buf: u64,
+    pub nbits: u32,
+}
+
 /// Geometry of one component's padded plane and its chroma sampling ratios.
 #[derive(Clone, Copy)]
 struct CompGeom {
@@ -1512,8 +1522,172 @@ fn read_ext_fb_nz(bytes: &[u8], fb: FastBits, size: u32) -> Option<(i16, FastBit
     Some((diff, fb1))
 }
 
+
+/// Narrow a u64 known to fit 32 bits to u32 (exact, proved by the caller's
+/// bound).
+#[total]
+#[inline(always)]
+fn take_low32(v: u64) -> u32
+    requires { v < 2 ^ 32 }
+    ensures { result ≡ v }
+{
+    v as u32
+}
+
+/// Refill the 64-bit pending buffer to at least 32 bits when possible: four
+/// unstuffed bytes are loaded in one shift/OR (adding 32 bits, result ≤ 63),
+/// otherwise bytes are appended singly with the same marker/end and 0xFF 0x00
+/// stuffing semantics as `fb_fill_up_to`.
+#[total]
+#[inline(always)]
+fn refill64(bytes: &[u8], wb: Bits64) -> Bits64
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+    }
+    ensures {
+        result.pos ≤ length bytes.now
+        × result.nbits ≤ 64
+        × result.buf < 2 ^ result.nbits
+    }
+{
+    if wb.nbits >= 32u32 {
+        return wb;
+    }
+    let pos = wb.pos;
+    let nbits = wb.nbits;
+    let buf = wb.buf;
+    if pos + 4 <= bytes.len() {
+        let b0 = bytes[pos];
+        let b1 = bytes[pos + 1];
+        let b2 = bytes[pos + 2];
+        let b3 = bytes[pos + 3];
+        if b0 != 0xFF && b1 != 0xFF && b2 != 0xFF && b3 != 0xFF {
+            let buf2 = buf.wrapping_shl(32)
+                | ((b0 as u64) << 24)
+                | ((b1 as u64) << 16)
+                | ((b2 as u64) << 8)
+                | (b3 as u64);
+            return Bits64 { pos: pos + 4, buf: buf2, nbits: nbits + 32 };
+        }
+    }
+    let mut p: usize = pos;
+    let mut b: u64 = buf;
+    let mut n: u32 = nbits;
+    while n < 32u32 {
+        if p >= bytes.len() {
+            return Bits64 { pos: p, buf: b, nbits: n };
+        }
+        let x = bytes[p];
+        if x == 0xFF {
+            if p + 1 >= bytes.len() {
+                return Bits64 { pos: p, buf: b, nbits: n };
+            }
+            let nx = bytes[p + 1];
+            if nx != 0 {
+                return Bits64 { pos: p, buf: b, nbits: n };
+            }
+            b = b.wrapping_shl(8) | 255u64;
+            n = n + 8;
+            p = p + 2;
+        } else {
+            b = b.wrapping_shl(8) | (x as u64);
+            n = n + 8;
+            p = p + 1;
+        }
+    }
+    Bits64 { pos: p, buf: b, nbits: n }
+}
+
+/// Read `size` bits and sign-extend over `Bits64`, matching `read_ext_fb`;
+/// refills when fewer than `size` bits are pending and fails at marker/end
+/// with insufficient bits.
+#[total]
+#[inline(always)]
+fn read_ext64(bytes: &[u8], wb: Bits64, size: u32) -> Option<(i16, Bits64)>
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+        × size ≤ 15
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 64)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if size == 0 {
+        let z: i16 = 0;
+        return Some((z, wb));
+    }
+    let w = if wb.nbits >= size {
+        wb
+    } else {
+        refill64(bytes, wb)
+    };
+    if w.nbits < size {
+        return None;
+    }
+    let sh: u32 = w.nbits - size;
+    let val64: u64 = w.buf >> sh;
+    let lim64: u64 = 1u64 << size;
+    if val64 >= lim64 {
+        return None;
+    }
+    if val64 > 32767u64 {
+        return None;
+    }
+    let val: u32 = take_low32(val64);
+    let buf2: u64 = w.buf & ((1u64 << sh).wrapping_sub(1u64));
+    let wb1 = Bits64 { pos: w.pos, buf: buf2, nbits: sh };
+    let diff = extend_signed(val, size);
+    Some((diff, wb1))
+}
+
+/// Read a nonzero magnitude over `Bits64` and branchlessly sign-extend it,
+/// matching `read_ext_fb_nz`; refills when fewer than `size` bits are pending.
+#[total]
+#[inline(always)]
+fn read_ext64_nz(bytes: &[u8], wb: Bits64, size: u32) -> Option<(i16, Bits64)>
+    requires wb_pos { wb.pos ≤ length bytes.now }
+    requires wb_bits { wb.nbits ≤ 64 }
+    requires wb_buf { wb.buf < 2 ^ wb.nbits }
+    requires size_pos { 1 ≤ size }
+    requires size_lim { size ≤ 15 }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 64)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let w = if wb.nbits >= size {
+        wb
+    } else {
+        refill64(bytes, wb)
+    };
+    if w.nbits < size {
+        return None;
+    }
+    let sh: u32 = w.nbits - size;
+    let val64: u64 = w.buf >> sh;
+    let val: u32 = take_low32(val64);
+    let buf2: u64 = w.buf & ((1u64 << sh).wrapping_sub(1u64));
+    let diff = extend_signed_nz(val, size);
+    Some((diff, Bits64 { pos: w.pos, buf: buf2, nbits: sh }))
+}
+
 /// Fill `rem` consecutive 16-bit prefixes from `p` with decoded symbol `sym`
-/// and code length `l` (9..=16) in a local second-level LUT.
+/// and code length `l` (1..=16) in a local second-level LUT.
 #[total]
 #[inline(always)]
 fn fill_wide_run(
@@ -1537,9 +1711,8 @@ fn fill_wide_run(
     fill_wide_run(sym, l, p + 1, rem - 1, out)
 }
 
-/// Populate the 16-bit long-code decode LUT from canonical codes `k..k+rem-1`:
-/// codes of length 9..=16 own the `2^(16-l)` prefixes below their 16-bit
-/// extension; shorter/longer codes leave zero.
+/// Populate the 16-bit decode LUT from canonical codes `k..k+rem-1`: codes
+/// of length 1..=16 own the `2^(16-l)` prefixes below their 16-bit extension.
 #[total]
 #[inline(always)]
 fn fill_wide_lut_k(
@@ -1559,13 +1732,13 @@ fn fill_wide_lut_k(
         return;
     }
     let l: u32 = lens[k] as u32;
-    if l >= 9 && l <= 16 {
+    if l >= 1 && l <= 16 {
         let c: u32 = codes[k];
         let lim: u32 = 1u32 << l;
         if c < lim {
             let base32: u32 = c << (16 - l);
             let count: usize = 1usize << (16 - l);
-            if base32 < 65536 {
+            if base32 < 65536 && count <= 65536 {
                 let base: usize = base32 as usize;
                 if base + count <= 65536 {
                     fill_wide_run(symbols[k], l, base, count, out);
@@ -1598,32 +1771,8 @@ fn fill_wide_vec(entry: u16, p: usize, rem: usize, out: &mut Vec<u16>) -> ()
     }
 }
 
-/// Overlay the 8-bit short-code decode entries from `lut_dec` into the full
-/// 16-bit lookup: every 8-bit prefix `p` with a valid short code owns all 256
-/// 16-bit entries with that top byte (matching the short-before-long order of
-/// `huff_decode_fb_wide`).  Prefixes without a short code keep the long-code
-/// entries from `fill_wide_lut_k`.
-#[total]
-fn overlay_short_wide(lut_dec: &[u16; 256], out: &mut Vec<u16>, p: usize) -> ()
-    requires { length out.old ≡ 65536 }
-    ensures { length out.new ≡ length out.old }
-{
-    if p >= 256 {
-        return;
-    }
-    let ent: u32 = lut_dec[p] as u32;
-    let l: u32 = ent >> 8;
-    if l >= 1 && l <= 8 {
-        let entry: u16 = ent as u16;
-        let base: usize = p * 256;
-        fill_wide_vec(entry, base, 256, out);
-    }
-    overlay_short_wide(lut_dec, out, p + 1)
-}
-
-/// Build the full 65536-entry 16-bit decode lookup for `table`: long codes
-/// (lengths 9..=16) own their 16-bit prefix runs, and short codes (lengths
-/// 1..=8) overlay all 256 suffixes of their 8-bit prefix, so a single 16-bit
+/// Build the full 65536-entry 16-bit decode lookup for `table`: codes of
+/// length 1..=16 own their `2^(16-l)` 16-bit prefix runs, so a single 16-bit
 /// lookup resolves every code length in one step.
 #[total]
 fn build_wide_lut(table: &DecHuff) -> Vec<u16>
@@ -1638,7 +1787,6 @@ fn build_wide_lut(table: &DecHuff) -> Vec<u16>
         table.symbols.len(),
         &mut out,
     );
-    overlay_short_wide(&table.lut_dec, &mut out, 0);
     out
 }
 
@@ -2036,38 +2184,267 @@ fn huff_decode_fb_wide(
     huff_decode_dec_fast(table, bytes, fb)
 }
 
+
+/// Out-of-line exact canonical Huffman decode over `Bits64` (identical bit
+/// semantics to `huff_decode_dec_slow` / `jpegbits::huff_decode_fb_fast`):
+/// 8-bit prefix LUT hit, then bit-at-a-time canonical walk from length 9
+/// using `dec_first9`/`dec_valptr8`.
+#[total]
+#[inline(never)]
+fn huff_decode_dec_slow64(
+    table: &DecHuff,
+    bytes: &[u8],
+    wb: Bits64,
+) -> Option<(u32, Bits64)>
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.0 ≤ 255)
+              × (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 64)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let w0 = refill64(bytes, wb);
+    let mut fuel_l: usize = 16;
+    let mut len_l: usize = 0;
+    let mut first_l: u32 = 0;
+    let mut valptr_l: u32 = 0;
+    let mut code_l: u32 = 0;
+    let mut fb_l: Bits64 = w0;
+    if w0.nbits >= 8 {
+        let shift8: u32 = w0.nbits - 8;
+        let pfx64: u64 = (w0.buf >> shift8) & 0xFFu64;
+        let pfx32: u32 = take_low32(pfx64);
+        let pfx: usize = pfx32 as usize;
+        let entry: u32 = table.lut_dec[pfx] as u32;
+        let l: u32 = entry >> 8;
+        if l >= 1 && l <= 8 && l <= w0.nbits {
+            let s: u32 = entry & 0xFFu32;
+            let sh: u32 = w0.nbits - l;
+            let buf2: u64 = if sh == 0 {
+                0u64
+            } else {
+                w0.buf & ((1u64 << sh).wrapping_sub(1u64))
+            };
+            return Some((s, Bits64 { pos: w0.pos, buf: buf2, nbits: sh }));
+        }
+        let rem8: u32 = w0.nbits - 8;
+        let low8: u64 = if rem8 == 0 {
+            0u64
+        } else {
+            w0.buf & ((1u64 << rem8).wrapping_sub(1u64))
+        };
+        fb_l = Bits64 { pos: w0.pos, buf: low8, nbits: rem8 };
+        len_l = 8;
+        fuel_l = 8;
+        first_l = table.dec_first9;
+        valptr_l = table.dec_valptr8;
+        code_l = pfx32;
+    }
+    while fuel_l > 0 {
+        if len_l >= 16 {
+            return None;
+        }
+        if fb_l.nbits == 0 {
+            return None;
+        }
+        let nb: u32 = fb_l.nbits;
+        let top: u64 = (fb_l.buf >> (nb - 1)) & 1u64;
+        let bit: u32 = if top != 0 { 1u32 } else { 0u32 };
+        let mask: u64 = if nb == 1 {
+            0u64
+        } else {
+            (1u64 << (nb - 1)).wrapping_sub(1u64)
+        };
+        let buf2: u64 = fb_l.buf & mask;
+        fb_l = Bits64 { pos: fb_l.pos, buf: buf2, nbits: nb - 1 };
+        let c = counts_at16(&table.counts, len_l) as u32;
+        let l1 = len_l + 1;
+        let code1 = code_l.wrapping_mul(2).wrapping_add(bit);
+        let next_first = first_l.wrapping_add(c).wrapping_mul(2);
+        let next_valptr = valptr_l.wrapping_add(c);
+        if c != 0 && code1 >= first_l && code1 < first_l.wrapping_add(c) {
+            let off = code1 - first_l;
+            let idx = valptr_l.wrapping_add(off);
+            let i = idx as usize;
+            if i < table.symbols.len() {
+                let s = table.symbols[i];
+                return Some((s as u32, fb_l));
+            }
+            return None;
+        }
+        first_l = next_first;
+        valptr_l = next_valptr;
+        code_l = code1;
+        len_l = l1;
+        fuel_l = fuel_l - 1;
+    }
+    None
+}
+
+/// Fast Huffman decode over `Bits64` using the full 16-bit lookup table:
+/// refill to at least 32 pending bits, one 16-bit lookup resolves every code
+/// length 1..=16; misses fall to the exact canonical decoder.  At marker/end
+/// boundaries with under 16 bits it still handles an 8-bit short prefix hit,
+/// otherwise delegates to the exact canonical decoder.
+#[total]
+#[inline(always)]
+fn huff_decode_fb_wide64(
+    table: &DecHuff,
+    wide: &[u16],
+    bytes: &[u8],
+    wb: Bits64,
+) -> Option<(u32, Bits64)>
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+        × length wide.now ≡ 65536
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.0 ≤ 255)
+              × (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 64)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let w = refill64(bytes, wb);
+    if w.nbits >= 16 {
+        let nbits: u32 = w.nbits;
+        let pfx16u: u64 = w.buf >> (nbits - 16);
+        let pfx16: usize = (pfx16u & 0xFFFFu64) as usize;
+        let ent: u32 = wide[pfx16] as u32;
+        let wl: u32 = ent >> 8;
+        if wl >= 1 && wl <= 16 {
+            let ws: u32 = ent & 0xFFu32;
+            let sh: u32 = nbits - wl;
+            let buf2: u64 = if sh == 0 {
+                0u64
+            } else {
+                w.buf & ((1u64 << sh).wrapping_sub(1u64))
+            };
+            return Some((ws, Bits64 { pos: w.pos, buf: buf2, nbits: sh }));
+        }
+        return huff_decode_dec_slow64(table, bytes, w);
+    }
+    if w.nbits >= 8 {
+        let shift8: u32 = w.nbits - 8;
+        let pfx64: u64 = (w.buf >> shift8) & 0xFFu64;
+        let pfx32: u32 = take_low32(pfx64);
+        let pfx: usize = pfx32 as usize;
+        let entry: u32 = table.lut_dec[pfx] as u32;
+        let l: u32 = entry >> 8;
+        if l >= 1 && l <= 8 {
+            let s: u32 = entry & 0xFFu32;
+            let sh: u32 = w.nbits - l;
+            let buf2: u64 = if sh == 0 {
+                0u64
+            } else {
+                w.buf & ((1u64 << sh).wrapping_sub(1u64))
+            };
+            return Some((s, Bits64 { pos: w.pos, buf: buf2, nbits: sh }));
+        }
+    }
+    huff_decode_dec_slow64(table, bytes, w)
+}
+
+/// DC symbol decode over `Bits64`: refill, 8-bit short LUT hit, otherwise the
+/// exact canonical decoder.
+#[total]
+#[inline(always)]
+fn huff_decode_dc64(
+    table: &DecHuff,
+    bytes: &[u8],
+    wb: Bits64,
+) -> Option<(u32, Bits64)>
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.0 ≤ 255)
+              × (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 64)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let w = refill64(bytes, wb);
+    if w.nbits >= 8 {
+        let shift8: u32 = w.nbits - 8;
+        let pfx64: u64 = (w.buf >> shift8) & 0xFFu64;
+        let pfx32: u32 = take_low32(pfx64);
+        let pfx: usize = pfx32 as usize;
+        let entry: u32 = table.lut_dec[pfx] as u32;
+        let l: u32 = entry >> 8;
+        if l >= 1 && l <= 8 {
+            let s: u32 = entry & 0xFFu32;
+            let sh: u32 = w.nbits - l;
+            let buf2: u64 = if sh == 0 {
+                0u64
+            } else {
+                w.buf & ((1u64 << sh).wrapping_sub(1u64))
+            };
+            return Some((s, Bits64 { pos: w.pos, buf: buf2, nbits: sh }));
+        }
+    }
+    huff_decode_dec_slow64(table, bytes, w)
+}
+
 /// Decode AC coefficients over the wider bit state, matching `fill_ac`.
 #[total]
 #[inline(always)]
 fn fill_ac_fast(
     k: usize,
     bytes: &[u8],
-    fb: FastBits,
+    wb: Bits64,
     ac: &DecHuff,
     wide: &[u16],
     coeff: &mut [i16; 64],
-) -> Option<FastBits>
+) -> Option<Bits64>
     requires {
         k ≤ 64
-        × fb.pos ≤ length bytes.now
-        × fb.nbits ≤ 32
-        × fb.buf < 2 ^ fb.nbits
+        × wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
         × length wide.now ≡ 65536
     }
     ensures {
         elim result [
             | Some r ↦
                 (r.pos ≤ length bytes.now)
-              × (r.nbits ≤ 32)
+              × (r.nbits ≤ 64)
               × (r.buf < 2 ^ r.nbits)
             | None ↦ ⊤
         ]
     }
 {
+    let zz: [u8; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+        12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
     let mut kk: usize = k;
-    let mut fb_l: FastBits = fb;
+    let mut fb_l: Bits64 = wb;
     while kk < 64 {
-        let Some((sym, fb1)) = huff_decode_fb_wide(ac, wide, bytes, fb_l) else {
+        let Some((sym, fb1)) = huff_decode_fb_wide64(ac, wide, bytes, fb_l) else {
             return None;
         };
         fb_l = fb1;
@@ -2088,10 +2465,10 @@ fn fill_ac_fast(
                 return None;
             }
             let k2 = kk + run;
-            let Some((diff, fb2)) = read_ext_fb_nz(bytes, fb_l, size) else {
+            let Some((diff, fb2)) = read_ext64_nz(bytes, fb_l, size) else {
                 return None;
             };
-            let nat0 = zigzag_to_natural(k2 as u8);
+            let nat0 = zz[(k2 as u8) as usize];
             let nat: usize = nat0 as usize;
             if nat >= 64 {
                 return None;
@@ -2485,18 +2862,18 @@ fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
 #[inline(always)]
 fn decode_block_fast(
     bytes: &[u8],
-    fb: FastBits,
+    wb: Bits64,
     prev_dc: i16,
     quant: &[u8],
     dc: &DecHuff,
     ac: &DecHuff,
     wide: &[u16],
     blk: &mut [u8; 64],
-) -> Option<(i16, FastBits)>
+) -> Option<(i16, Bits64)>
     requires {
-        fb.pos ≤ length bytes.now
-        × fb.nbits ≤ 32
-        × fb.buf < 2 ^ fb.nbits
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
         × length quant.now ≡ 64
         × length wide.now ≡ 65536
     }
@@ -2504,20 +2881,20 @@ fn decode_block_fast(
         elim result [
             | Some p ↦
                 (p.1.pos ≤ length bytes.now)
-              × (p.1.nbits ≤ 32)
+              × (p.1.nbits ≤ 64)
               × (p.1.buf < 2 ^ p.1.nbits)
             | None ↦ ⊤
         ]
     }
 {
-    let Some((hdc, fb1)) = huff_decode_dec_fast(dc, bytes, fb) else {
+    let Some((hdc, fb1)) = huff_decode_dc64(dc, bytes, wb) else {
         return None;
     };
     if hdc > 15 {
         return None;
     }
     let cat: u32 = hdc;
-    let Some((diff, fb2)) = read_ext_fb(bytes, fb1, cat) else {
+    let Some((diff, fb2)) = read_ext64(bytes, fb1, cat) else {
         return None;
     };
     let p32: i32 = i32::from(prev_dc);
@@ -2555,7 +2932,7 @@ fn decode_comp_blocks_fast(
     mcu_x: usize,
     mcu_y: usize,
     bytes: &[u8],
-    fb: FastBits,
+    wb: Bits64,
     prev_dc: i16,
     quant: &[u8],
     dc: &DecHuff,
@@ -2563,11 +2940,11 @@ fn decode_comp_blocks_fast(
     wide: &[u16],
     geom: CompGeom,
     plane: &mut Vec<u8>,
-) -> Option<(FastBits, i16)>
+) -> Option<(Bits64, i16)>
     requires {
-        fb.pos ≤ length bytes.now
-        × fb.nbits ≤ 32
-        × fb.buf < 2 ^ fb.nbits
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
         × length quant.now ≡ 64
         × length wide.now ≡ 65536
     }
@@ -2575,7 +2952,7 @@ fn decode_comp_blocks_fast(
         elim result [
             | Some p ↦
                 (p.0.pos ≤ length bytes.now)
-              × (p.0.nbits ≤ 32)
+              × (p.0.nbits ≤ 64)
               × (p.0.buf < 2 ^ p.0.nbits)
             | None ↦ ⊤
         ]
@@ -2601,7 +2978,7 @@ fn decode_comp_blocks_fast(
     };
     let mut rem_l: usize = rem;
     let mut bi_l: usize = bi;
-    let mut fb_l: FastBits = fb;
+    let mut fb_l: Bits64 = wb;
     let mut dc_l: i16 = prev_dc;
     let mut blk: [u8; 64] = [0u8; 64];
     while rem_l > 0 {
@@ -2648,7 +3025,7 @@ fn decode_mcus_fast(
     rem: usize,
     mcu_idx: usize,
     bytes: &[u8],
-    fb: FastBits,
+    wb: Bits64,
     dc0p: i16,
     dc1p: i16,
     dc2p: i16,
@@ -2673,11 +3050,11 @@ fn decode_mcus_fast(
     plane0: &mut Vec<u8>,
     plane1: &mut Vec<u8>,
     plane2: &mut Vec<u8>,
-) -> Option<FastBits>
+) -> Option<Bits64>
     requires {
-        fb.pos ≤ length bytes.now
-        × fb.nbits ≤ 32
-        × fb.buf < 2 ^ fb.nbits
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
         × length q0.now ≡ 64
         × length q1.now ≡ 64
         × length q2.now ≡ 64
@@ -2689,7 +3066,7 @@ fn decode_mcus_fast(
         elim result [
             | Some r ↦
                 (r.pos ≤ length bytes.now)
-              × (r.nbits ≤ 32)
+              × (r.nbits ≤ 64)
               × (r.buf < 2 ^ r.nbits)
             | None ↦ ⊤
         ]
@@ -2702,7 +3079,7 @@ fn decode_mcus_fast(
     let mut mcu_l: usize = mcu_idx;
     let mut mx_l: usize = mcu_idx % nx;
     let mut my_l: usize = mcu_idx / nx;
-    let mut fb_l: FastBits = fb;
+    let mut fb_l: Bits64 = wb;
     let mut dc0_l: i16 = dc0p;
     let mut dc1_l: i16 = dc1p;
     let mut dc2_l: i16 = dc2p;
@@ -2753,17 +3130,18 @@ fn decode_mcus_fast(
         } else {
             mx_l = mx_l + 1;
         }
-        let mut fb_next: FastBits = fb3;
+        let mut fb_next: Bits64 = fb3;
         let mut dc0_next: i16 = d0;
         let mut dc1_next: i16 = d1;
         let mut dc2_next: i16 = d2;
         if restart_interval > 0 && rem_l > 0 {
             rest_l = rest_l - 1;
             if rest_l == 0 {
-                let Some(fbr) = fb_restart(bytes, fb3, rst_num) else {
+                let dummy = FastBits { pos: fb3.pos, buf: 0, nbits: 0 };
+                let Some(fbr) = fb_restart(bytes, dummy, rst_num) else {
                     return None;
                 };
-                fb_next = fbr;
+                fb_next = Bits64 { pos: fbr.pos, buf: fbr.buf as u64, nbits: fbr.nbits };
                 dc0_next = 0;
                 dc1_next = 0;
                 dc2_next = 0;
@@ -4219,7 +4597,7 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
     let mut plane0: Vec<u8> = vec![0u8; len0];
     let mut plane1: Vec<u8> = vec![0u8; len1];
     let mut plane2: Vec<u8> = vec![0u8; len2];
-    let start_fb = FastBits {
+    let start_wb = Bits64 {
         pos: basic.entropy_start,
         buf: 0,
         nbits: 0,
@@ -4228,7 +4606,7 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
         total_mcus,
         0,
         bytes,
-        start_fb,
+        start_wb,
         0,
         0,
         0,
@@ -4580,7 +4958,7 @@ pub fn decode_color_jpeg_ycc(bytes: &[u8]) -> Option<YccImage> {
     let mut plane0: Vec<u8> = vec![0u8; len0];
     let mut plane1: Vec<u8> = vec![0u8; len1];
     let mut plane2: Vec<u8> = vec![0u8; len2];
-    let start_fb = FastBits {
+    let start_wb = Bits64 {
         pos: basic.entropy_start,
         buf: 0,
         nbits: 0,
@@ -4589,7 +4967,7 @@ pub fn decode_color_jpeg_ycc(bytes: &[u8]) -> Option<YccImage> {
         total_mcus,
         0,
         bytes,
-        start_fb,
+        start_wb,
         0,
         0,
         0,
