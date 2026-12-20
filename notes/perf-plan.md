@@ -374,3 +374,41 @@ encode path was ~17 ns/map px. `make_encode_gain_pre` computes `log2(min_b)`,
 fuses `sub`+`div` into one maybe-NaN chain, and keeps bit-identical results.
 Also verified bit-identical output hashes vs the baseline across 8 metadata/size
 cases (gamma 1/2.2/0.5/1.3/2, luminance on/off, s=1/3/4/8).
+
+
+### 8.1 optgen2: 256-entry normY8f LUT + inlineable sampler loops
+
+Branch `optgen2` (HEAD before this work `bbf01b4`). Same unproved O3
+whole-program harness and 512x512/s=8 inputs; min/median of 20 interleaved
+runs pinned to core 5:
+
+| Implementation | min ns per map px | median ns per map px | checksum (5 iters) |
+|---|---:|---:|---:|
+| baseline | 366.0 | 369.6 | 5222400 |
+| optgen2 | 154.0 | 157.4 | 5222400 |
+
+Cause: `gen_gainmap_rgba8888` samples `s*s = 64` base pixels from *both* SDR and
+HDR per map pixel (128 normalisations). The baseline `rgba8888_row` emitted a
+`vdivss` for every byte lane (`(b as f32)/255.0`) and called the recursive
+`rgba8888_rows`/`rgba8888_row` helpers out of line: 2 outer calls plus 16 row
+calls per map pixel. `sample_rgba8888`'s own 2.7 ns/base-px micro number times
+128 base px accounts for the ~340 ns/map-px sampling cost, so there was no
+missing mystery factor; the win came from cutting the per-pixel normalise/div
+and call overhead.
+
+Change: `pixloop` gains `rgba8888_at_lut`, `rgba8888_row_lut`,
+`rgba8888_rows_lut` and `sample_rgba8888_lut`, all `#[inline(always)]` and
+written as `while` loops (not recursive helpers, which the backend refuses to
+inline). They look up each byte lane in the existing proved 256-entry
+`NormLutOut` table built by `imapply::build_norm_lut()`; `norm_lut_at`'s
+contract gives `result ≡ normY8f idx`, so the sequential binary32 accumulation
+is exactly `rgba8888RowF`/`rgba8888RowsF` and output is bit-identical to the
+baseline across all 8 metadata/size cases (checked `eq_main` diff). The public
+`sample_rgba8888` is unchanged; `imggen` builds the table once per call and
+threads it through `gen_rows`/`gen_row` with new internal `norm_lut`
+preconditions, while `gen_gainmap_rgba8888`'s public contract and ensures
+(`GenMapOut`, length) are unchanged. Proofs: append-step lemmas
+`rgba8888_rowF_step`/`rgba8888_rowsF_step`, LUT-at return finiteness, loop
+invariants and preservation/return goals in `proofs/PixLoop.antt`,
+`proofs/Invariants.antt`, and updated `proofs/ImgGen.antt`. `bazel run //:uhdr.dev`
+and `bazel build //:uhdr` are green.
