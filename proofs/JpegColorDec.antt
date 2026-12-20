@@ -8,7 +8,7 @@ mod JpegColorDec ⦃this_target : ThisTarget⦄ where
 from RattleGenerated.Prelude use ℕ, ℤ, List, [], ◌∷◌, ◌+◌, ◌≡◌, ⊤, Bool, true, false, ◌⊎◌
 from Prim.Native.Nat use zero, suc, min, ◌+◌, ◌-◌, ◌≤◌, ◌*◌, ◌/◌, ◌^◌, ◌<◌
 from std.Path use refl, ap, sym, subst, ◌∙◌
-from std.List use append-nil
+from std.List use append-nil, append_assoc, ◌++◌
 from RattleIntegers.Integer use pos, negsuc, neg_ℤ
 from native.List use length
 from Prim.Native.Nat use ◌%◌
@@ -20,17 +20,25 @@ from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow
 from native.Nat use mod-eq_of_lt, pow-suc
 from Rattle.uhdr.specs.JpegGrayDec use extendF, sumFromIdx
 from Rattle.uhdr.specs.JpegBits use sumCounts
+from Rattle.uhdr.specs.JpegIslow use sub64, mul64
 from Rattle.uhdr.specs.JpegColorDec use
     colorImageOk, ratioOk,
     h2v1EvenF, h2v1OddF, h1v2EvenF, h1v2OddF, h2v2EvenF, h2v2OddF,
     h2v2ExpandedF, clampZNat, yccRInt, yccGInt, yccBInt,
-    yccRZ, yccGZ, yccBZ
+    yccRZ, yccGZ, yccBZ, kYccCbG, kYccCrG,
+    rAdjZ, bAdjZ, gCbZ, gCrZ, ZLutOut, ZLutAppendOut
 from Rattle.uhdr.crate.needs use
     jpegcolordec-sum_from_idx-returns-goal,
     jpegcolordec-extend_signed-overflow_sub-mag_u-goal,
     jpegcolordec-extend_signed-overflow_sub-mag_u-then-value-half-goal,
     jpegcolordec-extend_signed-cast-mag-goal,
-    jpegcolordec-extend_signed-returns-goal
+    jpegcolordec-extend_signed-returns-goal,
+    jpegcolordec-fill_gcb_lut-returns-goal,
+    jpegcolordec-fill_gcr_lut-returns-goal,
+    jpegcolordec-r_term_at-returns-goal,
+    jpegcolordec-b_term_at-returns-goal,
+    jpegcolordec-gcb_term_at-returns-goal,
+    jpegcolordec-gcr_term_at-returns-goal
 
 -- ---- Fancy upsampling blend vectors (exact natural arithmetic) ------------
 
@@ -307,3 +315,154 @@ jpegcolordec-extend_signed-returns known =
           extendF_pos_suc value (size - 1) vge in
         wh.value-is ∙ wh.v.is ∙ sym (u1 ∙ u2)
   ]
+
+
+-- ---- RGB term table lookup and fill proofs ---------------------------------
+
+pub ZLutOut_at :
+    (f : ℕ → ℤ) → (idx rem : ℕ) → (out : List ℤ) → (k : ℕ) → (v : ℤ) →
+    ZLutOut f idx rem out → get_elem? out k ≡ some v → k < rem →
+    v ≡ f (idx + k)
+unfolding ZLutOut get_elem?
+ZLutOut_at f idx zero out k v h g hk =
+  let eq : out ≡ [] = h in
+  let ge : get_elem? [] k ≡ some v =
+    subst (λ l. get_elem? l k ≡ some v) eq g in
+  grind only (ge)
+ZLutOut_at f idx (suc n) out zero v h g hk =
+  let (v0, rest, vEq0, eqout, rec) = h in
+  let gc : get_elem? (v0 ∷ rest) zero ≡ some v =
+    subst (λ l. get_elem? l zero ≡ some v) eqout g in
+  let vEq : v0 ≡ v = grind only (gc) in
+  let nv : v ≡ f idx = sym vEq ∙ vEq0 in
+  let z : idx + 0 ≡ idx = omega in
+  nv ∙ ap f (sym z)
+ZLutOut_at f idx (suc n) out (suc m) v h g hk =
+  let (v0, rest, vEq0, eqout, rec) = h in
+  let gc : get_elem? (v0 ∷ rest) (suc m) ≡ some v =
+    subst (λ l. get_elem? l (suc m) ≡ some v) eqout g in
+  let gr : get_elem? rest m ≡ some v = grind only (gc) in
+  let hk' : m < n = omega only hk in
+  let r = ZLutOut_at f (idx + 1) n rest m v rec gr hk' in
+  let z : (idx + 1) + m ≡ idx + suc m = omega in
+  r ∙ ap f z
+
+pub jpegcolordec-fill_gcb_lut-returns {𝓁} :
+    jpegcolordec-fill_gcb_lut-returns-goal {𝓁}
+unfolding ZLutAppendOut ZLutOut
+jpegcolordec-fill_gcb_lut-returns known =
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
+  let v : ℤ = known.mul_i64-v.result in
+  let bEq : known.b.result ≡ known.args.idx = known.b.is in
+  let fromEq : known.from.result ≡ pos known.b.result =
+    known.from.ensures.value in
+  let idxEq : known.from.result ≡ pos known.args.idx =
+    fromEq ∙ ap pos bEq in
+  let subEq : known.sub_i64-x.result ≡ sub64 known.from.result (pos 128) =
+    known.sub_i64-x.ensures.value in
+  let subRef : known.sub_i64-x.result ≡ sub64 (pos known.args.idx) (pos 128) =
+    subEq ∙ ap (λ z. sub64 z (pos 128)) idxEq in
+  let gt : 1 ≤ 22554 = omega in
+  let constEq : neg_ℤ (pos 22554) ≡ kYccCbG = neg_pos_suc 22554 gt in
+  let mulEq : v ≡ mul64 (neg_ℤ (pos 22554)) known.sub_i64-x.result =
+    known.mul_i64-v.ensures.value in
+  let mul1 : v ≡ mul64 kYccCbG known.sub_i64-x.result =
+    mulEq ∙ ap (λ c. mul64 c known.sub_i64-x.result) constEq in
+  let mul2 : v ≡ mul64 kYccCbG (sub64 (pos known.args.idx) (pos 128)) =
+    mul1 ∙ ap (λ s. mul64 kYccCbG s) subRef in
+  let pred : v ≡ gCbZ known.args.idx = mul2 in
+  let pushEq : known.borrow-push.new ≡ known.args.out.old ++ [ v ] =
+    known.push.ensures.value in
+  let recApp : ZLutAppendOut gCbZ (known.args.idx + 1) (rem - 1)
+      known.borrow-push.new known.args.out.new =
+    known.fill_gcb_lut.ensures.value in
+  let (row', eqr, prow') = recApp in
+  let eqGoal : known.args.out.new ≡ known.args.out.old ++ (v ∷ row') =
+    eqr ∙ ap (λ l. l ++ row') pushEq
+      ∙ append_assoc known.args.out.old [ v ] row' in
+  let prow : ZLutOut gCbZ known.args.idx (suc (rem - 1)) (v ∷ row') =
+    (v, row', pred, refl, prow') in
+  (v ∷ row', eqGoal, rw rs prow)
+
+pub jpegcolordec-fill_gcr_lut-returns {𝓁} :
+    jpegcolordec-fill_gcr_lut-returns-goal {𝓁}
+unfolding ZLutAppendOut ZLutOut
+jpegcolordec-fill_gcr_lut-returns known =
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
+  let v : ℤ = known.mul_i64-v.result in
+  let bEq : known.b.result ≡ known.args.idx = known.b.is in
+  let fromEq : known.from.result ≡ pos known.b.result =
+    known.from.ensures.value in
+  let idxEq : known.from.result ≡ pos known.args.idx =
+    fromEq ∙ ap pos bEq in
+  let subEq : known.sub_i64-x.result ≡ sub64 known.from.result (pos 128) =
+    known.sub_i64-x.ensures.value in
+  let subRef : known.sub_i64-x.result ≡ sub64 (pos known.args.idx) (pos 128) =
+    subEq ∙ ap (λ z. sub64 z (pos 128)) idxEq in
+  let gt : 1 ≤ 46802 = omega in
+  let constEq : neg_ℤ (pos 46802) ≡ kYccCrG = neg_pos_suc 46802 gt in
+  let mulEq : v ≡ mul64 (neg_ℤ (pos 46802)) known.sub_i64-x.result =
+    known.mul_i64-v.ensures.value in
+  let mul1 : v ≡ mul64 kYccCrG known.sub_i64-x.result =
+    mulEq ∙ ap (λ c. mul64 c known.sub_i64-x.result) constEq in
+  let mul2 : v ≡ mul64 kYccCrG (sub64 (pos known.args.idx) (pos 128)) =
+    mul1 ∙ ap (λ s. mul64 kYccCrG s) subRef in
+  let pred : v ≡ gCrZ known.args.idx = mul2 in
+  let pushEq : known.borrow-push.new ≡ known.args.out.old ++ [ v ] =
+    known.push.ensures.value in
+  let recApp : ZLutAppendOut gCrZ (known.args.idx + 1) (rem - 1)
+      known.borrow-push.new known.args.out.new =
+    known.fill_gcr_lut.ensures.value in
+  let (row', eqr, prow') = recApp in
+  let eqGoal : known.args.out.new ≡ known.args.out.old ++ (v ∷ row') =
+    eqr ∙ ap (λ l. l ++ row') pushEq
+      ∙ append_assoc known.args.out.old [ v ] row' in
+  let prow : ZLutOut gCrZ known.args.idx (suc (rem - 1)) (v ∷ row') =
+    (v, row', pred, refl, prow') in
+  (v ∷ row', eqGoal, rw rs prow)
+
+pub jpegcolordec-r_term_at-returns {𝓁} :
+    jpegcolordec-r_term_at-returns-goal {𝓁}
+jpegcolordec-r_term_at-returns known =
+  let h = known.requires.table in
+  let g = known.element-lut.is in
+  let hk : known.args.idx < 256 = known.requires.idx_in in
+  let r = ZLutOut_at rAdjZ 0 256 known.args.lut.now known.args.idx
+      known.element-lut.value h g hk in
+  let z : 0 + known.args.idx ≡ known.args.idx = omega in
+  r ∙ ap rAdjZ z
+
+pub jpegcolordec-b_term_at-returns {𝓁} :
+    jpegcolordec-b_term_at-returns-goal {𝓁}
+jpegcolordec-b_term_at-returns known =
+  let h = known.requires.table in
+  let g = known.element-lut.is in
+  let hk : known.args.idx < 256 = known.requires.idx_in in
+  let r = ZLutOut_at bAdjZ 0 256 known.args.lut.now known.args.idx
+      known.element-lut.value h g hk in
+  let z : 0 + known.args.idx ≡ known.args.idx = omega in
+  r ∙ ap bAdjZ z
+
+pub jpegcolordec-gcb_term_at-returns {𝓁} :
+    jpegcolordec-gcb_term_at-returns-goal {𝓁}
+jpegcolordec-gcb_term_at-returns known =
+  let h = known.requires.table in
+  let g = known.element-lut.is in
+  let hk : known.args.idx < 256 = known.requires.idx_in in
+  let r = ZLutOut_at gCbZ 0 256 known.args.lut.now known.args.idx
+      known.element-lut.value h g hk in
+  let z : 0 + known.args.idx ≡ known.args.idx = omega in
+  r ∙ ap gCbZ z
+
+pub jpegcolordec-gcr_term_at-returns {𝓁} :
+    jpegcolordec-gcr_term_at-returns-goal {𝓁}
+jpegcolordec-gcr_term_at-returns known =
+  let h = known.requires.table in
+  let g = known.element-lut.is in
+  let hk : known.args.idx < 256 = known.requires.idx_in in
+  let r = ZLutOut_at gCrZ 0 256 known.args.lut.now known.args.idx
+      known.element-lut.value h g hk in
+  let z : 0 + known.args.idx ≡ known.args.idx = omega in
+  r ∙ ap gCrZ z
