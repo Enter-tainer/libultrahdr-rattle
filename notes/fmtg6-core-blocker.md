@@ -1,7 +1,22 @@
 # `fmt_g6` formal-ensures blocker: core `Magnitude::rounded_word` `None` arm
 
-Status: **blocked outside this crate**; no contract weakening and no ensures
-added to `src/xmpfmt.rt`. The source and proof tree stay build-green.
+Status: **resolved** by the core contract strengthening carried in
+`notes/fmtg6-core-patch.diff` (applied to the rattle worktree copy) and the
+proofs in `proofs/RefineFmt5.antt`. `src/xmpfmt.rt::fmt_g6` now has
+`ensures { result ≡ fmtG6 x }`, and all four generated goals are proved. No
+contract weakening. The source and full `//:uhdr` verdict stay build-green.
+
+## Resolution
+
+- Core `Magnitude::rounded_word` gained an `ensures some` clause exposing
+  `result ≡ Some (rounded_at self place)` when `IsFirstPlace self p`,
+  `2^52 ≤ self`, and `place ≤ p + 16`; `finest_place` and `estimate` are now
+  spec-visible (`FloatSteps.antt`) and proved in
+  `proofs/Numbers/Floats/Rounded.antt` (`near_place_le`, `near_place_ge`,
+  `first_finest`, `rounded_zero`, and the `rounded_word` clause-some theorem).
+- `fmt_g6`'s finite-nonzero proof uses that clause to rule out `None` and
+  `rounded_at_bounds` / `render_six` for `Some`; the special branches and
+  the zero branch are proved directly in `RefineFmt5.antt`.
 
 ## What is blocked
 

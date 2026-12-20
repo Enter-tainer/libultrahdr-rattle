@@ -1,0 +1,388 @@
+diff --git a/rattle/library/core/proofs/Numbers/Floats/Rounded.antt b/rattle/library/core/proofs/Numbers/Floats/Rounded.antt
+index 7da172a78..d1761d721 100644
+--- a/rattle/library/core/proofs/Numbers/Floats/Rounded.antt
++++ b/rattle/library/core/proofs/Numbers/Floats/Rounded.antt
+@@ -14,17 +14,199 @@ from Rattle.core.crate.proofs.Numbers.Floats.Quotients use quotient_of
+ from Rattle.core.crate.proofs.Numbers.Floats.Tens use ten_to_pos
+ from Rattle.core.specs.Lemmas.Numbers.Decimal use last_digit
+ from Rattle.core.specs.Numbers.Decimal use digit, of_natural
+-from Rattle.core.specs.Numbers.FloatPlaces use halved
++from Rattle.core.specs.Numbers.FloatPlaces use halved, IsFirstPlace, rounded_at, worth
++from Rattle.core.specs.Numbers.FloatSteps use IsPlaceOf, IsNearPlace, estimate, finest_place
++from Rattle.core.specs.Numbers.FloatDigits use scale, unit
++from Rattle.core.crate.proofs.Numbers.Floats.Closest use closest_below
++from Rattle.core.crate.proofs.Numbers.Floats.Fewest use unit_pos
++from Rattle.core.crate.proofs.Numbers.Floats.Scaled use estimate_is
+ from Rattle.core.specs.Numbers.Limbs use IsQuotient
+-from RattleSep.Proofs.Ieee.Numbers use pow_pos
+-from native.Bool use eqb, ltb
++from RattleIeee.Arithmetic use closest
++from RattleSep.Proofs.Ieee.Numbers use pow-add, pow_pos
++from native.Bool use eqb, ltb, ltb-eq-true_iff, ltb-eq-false_iff
++from native.Decide use dec_le
+ from native.List use drop, drop_of_length-le, get_elem?, set
+-from native.Nat use div-add-mod', eq-zero-or-pos, mul-pos, pow-suc
+-from std.Bool use Bool, false, true
++from native.Nat use div-add-mod', eq-zero-or-pos, mul-pos, pow-suc, pow-zero, mul_assoc, mul_comm, mul-one, one-mul, one-le-pow, mul-le-mul_left, mul-le-mul_right, mul-lt-mul_of_pos_right, le_of_lt
++from std.Bool use Bool, false, true, cond
+ from std.List use List, [], append-nil, append_assoc, ◌∷◌
+ from std.Logic use inl, inr
+ from std.Option use some
+-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
++from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
++
++-- ---- Places and words
++
++-- A large significand (`2^52 ≤ sig < 2^53`) has its leading digit at least 15
++-- places before the place of `4 * 2^twos`.
++pub near_place_le : (sig twos p : ℕ) → 2 ^ 52 ≤ sig → sig < 2 ^ 53
++    → IsPlaceOf twos (estimate twos)
++    → IsFirstPlace (sig * 2 ^ twos) p
++    → p + 15 ≤ estimate twos
++unfolding worth scale unit estimate
++near_place_le sig twos p sigBig sigSmall placed first =
++    let s = estimate twos in
++    let m = sig * 2 ^ twos in
++    let mpos : 0 < m = mul-pos (omega only sigBig) (pow_pos twos) in
++    let wp = first.1 mpos in
++    let below : 4 * m * 10 ^ p < 10 * unit = wp.1 in
++    let B = 4 * scale twos s in
++    let fromB : unit ≤ B = placed.from in
++    elim (dec_le s (p + 14)) [
++      | yes close ↦
++          elim (dec_le p s) [
++            | yes ps ↦
++                let k = s - p in
++                let ksmall : k ≤ 14 = omega only (ps, close) in
++                let sum : p + k ≡ s = omega only ps in
++                let powk : 10 ^ s ≡ 10 ^ p * 10 ^ k =
++                  sym (ap (λ e. 10 ^ e) {x = p + k} {y = s} sum) ∙ pow-add 10 p k in
++                let eq : B * sig ≡ (4 * m * 10 ^ p) * 10 ^ k =
++                  grind only (powk) in
++                let low : unit * sig ≤ B * sig = mul-le-mul_right sig fromB in
++                let bigUnit : unit * 2 ^ 52 ≤ unit * sig = mul-le-mul_left unit sigBig in
++                let smallPow : 10 ^ k ≤ 10 ^ 14 = tens_mono k 14 ksmall in
++                let up1 : (4 * m * 10 ^ p) * 10 ^ k ≤ (4 * m * 10 ^ p) * 10 ^ 14 =
++                  mul-le-mul_left (4 * m * 10 ^ p) smallPow in
++                let up2 : (4 * m * 10 ^ p) * 10 ^ 14 < (10 * unit) * 10 ^ 14 =
++                  mul-lt-mul_of_pos_right below (omega only) in
++                let same : (10 * unit) * 10 ^ 14 ≡ unit * 10 ^ 15 = omega only in
++                let tiny : 10 ^ 15 < 2 ^ 52 = omega only in
++                let tinyUnit : unit * 10 ^ 15 < unit * 2 ^ 52 =
++                  let side : 10 ^ 15 * unit < 2 ^ 52 * unit =
++                    mul-lt-mul_of_pos_right tiny unit_pos in
++                  let left : unit * 10 ^ 15 < 2 ^ 52 * unit =
++                    subst (λ x. x < 2 ^ 52 * unit) (sym (mul_comm (10 ^ 15) unit)) side in
++                  subst (λ x. unit * 10 ^ 15 < x) (sym (mul_comm (2 ^ 52) unit)) left in
++                absurd (omega only (bigUnit, low, eq, up1, up2, same, tinyUnit))
++            | no ps ↦
++                let k = p - s in
++                let sum : s + k ≡ p = omega only ps in
++                let powk : 10 ^ p ≡ 10 ^ s * 10 ^ k =
++                  sym (ap (λ e. 10 ^ e) {x = s + k} {y = p} sum) ∙ pow-add 10 s k in
++                let eq : 4 * m * 10 ^ p ≡ B * sig * 10 ^ k =
++                  grind only (powk) in
++                let low : unit * sig ≤ B * sig = mul-le-mul_right sig fromB in
++                let bigUnit : unit * 2 ^ 52 ≤ unit * sig = mul-le-mul_left unit sigBig in
++                let oneK : 1 ≤ 10 ^ k = one-le-pow k 10 (omega only) in
++                let grow : B * sig ≤ B * sig * 10 ^ k =
++                  let p0 : B * sig * 1 ≤ B * sig * 10 ^ k =
++                    mul-le-mul_left (B * sig) oneK in
++                  subst (λ x. x ≤ B * sig * 10 ^ k) (mul-one (B * sig)) p0 in
++                let huge : 10 * unit < 2 ^ 52 * unit =
++                  mul-lt-mul_of_pos_right {m = 10} {n = 2 ^ 52} (omega only) unit_pos in
++                let huge2 : 10 * unit < unit * 2 ^ 52 =
++                  rw (mul_comm (2 ^ 52) unit) huge in
++                absurd (omega only (bigUnit, low, grow, eq, below, huge2))
++          ]
++      | no away ↦
++          let ge : p + 15 ≤ s = omega only away in ge
++    ]
++
++-- A large significand is at most 16 places before the place of `4 * 2^twos`.
++pub near_place_ge : (sig twos p : ℕ) → 2 ^ 52 ≤ sig → sig < 2 ^ 53
++    → IsPlaceOf twos (estimate twos)
++    → IsFirstPlace (sig * 2 ^ twos) p
++    → estimate twos ≤ p + 16
++unfolding worth scale unit estimate
++near_place_ge sig twos p sigBig sigSmall placed first =
++    let s = estimate twos in
++    let m = sig * 2 ^ twos in
++    let mpos : 0 < m = mul-pos (omega only sigBig) (pow_pos twos) in
++    let wp = first.1 mpos in
++    let fromP : unit ≤ 4 * m * 10 ^ p = wp.0 in
++    let belowB : 4 * scale twos s < 10 * unit = placed.below in
++    let B = 4 * scale twos s in
++    elim (dec_le s (p + 16)) [
++      | yes okay ↦ okay
++      | no far ↦
++          let k = s - p in
++          let kbig : 17 ≤ k = omega only far in
++          let sum : p + k ≡ s = omega only far in
++          let powk : 10 ^ s ≡ 10 ^ p * 10 ^ k =
++            sym (ap (λ e. 10 ^ e) {x = p + k} {y = s} sum) ∙ pow-add 10 p k in
++          let eq : B * sig ≡ (4 * m * 10 ^ p) * 10 ^ k =
++            grind only (powk) in
++          let w = 4 * m * 10 ^ p in
++          let lower1 : unit * 10 ^ 17 ≤ w * 10 ^ 17 =
++            mul-le-mul_right (10 ^ 17) fromP in
++          let lower2 : w * 10 ^ 17 ≤ w * 10 ^ k =
++            mul-le-mul_left w (tens_mono 17 k kbig) in
++          let Bpos : 0 < B = omega only (placed.from, unit_pos) in
++          let upper1 : sig * B < 2 ^ 53 * B =
++            mul-lt-mul_of_pos_right sigSmall Bpos in
++          let t2 : B * 2 ^ 53 < (10 * unit) * 2 ^ 53 =
++            mul-lt-mul_of_pos_right belowB (pow_pos 53) in
++          let t2a : 2 ^ 53 * B < (10 * unit) * 2 ^ 53 =
++            rw (sym (mul_comm B (2 ^ 53))) t2 in
++          let t3 : (10 * unit) * 2 ^ 53 ≡ unit * (10 * 2 ^ 53) =
++            mul_assoc 10 unit (2 ^ 53)
++            ∙ mul_comm 10 (unit * 2 ^ 53)
++            ∙ sym (mul_assoc unit (2 ^ 53) 10)
++            ∙ ap (λ x. unit * x) (mul_comm (2 ^ 53) 10) in
++          let upper : sig * B < unit * (10 * 2 ^ 53) =
++            omega only (upper1, t2a, t3) in
++          let numlt : 10 * 2 ^ 53 < 10 ^ 17 = omega only in
++          let numUnit : unit * (10 * 2 ^ 53) < unit * 10 ^ 17 =
++            let raw : 10 * 2 ^ 53 * unit < 10 ^ 17 * unit =
++              mul-lt-mul_of_pos_right numlt unit_pos in
++            let left : unit * (10 * 2 ^ 53) < 10 ^ 17 * unit =
++              subst (λ x. x < 10 ^ 17 * unit) (sym (mul_comm (10 * 2 ^ 53) unit)) raw in
++            subst (λ x. unit * (10 * 2 ^ 53) < x)
++              (sym (mul_comm (10 ^ 17) unit)) left in
++          absurd (omega only (lower1, lower2, eq, mul_comm B sig, upper, numUnit))
++    ]
++
++-- Both sides of the `finest_place` bound for a large significand.
++pub first_finest : (sig twos p : ℕ) → 2 ^ 52 ≤ sig → sig < 2 ^ 53
++    → IsPlaceOf twos (estimate twos)
++    → IsFirstPlace (sig * 2 ^ twos) p
++    → (p + 16 ≤ finest_place twos) × (finest_place twos ≤ p + 18)
++unfolding finest_place estimate cond
++first_finest sig twos p sigBig sigSmall placed first =
++    let s = estimate twos in
++    let le15 = near_place_le sig twos p sigBig sigSmall placed first in
++    let ge16 = near_place_ge sig twos p sigBig sigSmall placed first in
++    let maxS : s ≤ 633 = placed.bounds.1 in
++    elim (dec_le s 632) [
++      | yes small ↦
++          let lt : s < 633 = omega only small in
++          let bt : ltb s 633 ≡ true = (ltb-eq-true_iff s 633).1 lt in
++          let def : finest_place twos ≡ s + 2 = simp (bt, cond) refl in
++          (omega only (le15, def), omega only (ge16, def))
++      | no big ↦
++          let eqs : s ≡ 633 = omega only (big, maxS) in
++          let ge633 : 633 ≤ s = omega only big in
++          let bf : ltb s 633 ≡ false = (ltb-eq-false_iff s 633).1 ge633 in
++          let def : finest_place twos ≡ s + 1 = simp (bf, cond) refl in
++          (omega only (le15, def, eqs), omega only (ge16, def, eqs))
++    ]
++
++-- A value far to the left of its leading digit rounds to zero.
++pub rounded_zero : (m p place : ℕ) → 0 < m → IsFirstPlace m p
++    → place + 2 ≤ p → rounded_at m place ≡ 0
++unfolding rounded_at worth closest
++rounded_zero m p place mpos first far =
++    let wp = first.1 mpos in
++    let below : 4 * m * 10 ^ p < 10 * unit = wp.1 in
++    let k = p - place in
++    let sum : place + k ≡ p = omega only far in
++    let powk : 10 ^ p ≡ 10 ^ place * 10 ^ k =
++      sym (ap (λ e. 10 ^ e) {x = place + k} {y = p} sum) ∙ pow-add 10 place k in
++    let eq : 4 * m * 10 ^ p ≡ (4 * m * 10 ^ place) * 10 ^ k =
++      grind only (powk) in
++    let twoK : 2 ≤ k = omega only far in
++    let powSmall : 10 ^ 2 ≤ 10 ^ k = tens_mono 2 k twoK in
++    let w = 4 * m * 10 ^ place in
++    let wlarge : 100 * w ≤ w * 10 ^ k =
++      let p0 : w * 10 ^ 2 ≤ w * 10 ^ k =
++        mul-le-mul_left w powSmall in
++      let ten2 : 10 ^ 2 ≡ 100 = omega only in
++      let p1 : w * 100 ≤ w * 10 ^ k =
++        subst (λ x. w * x ≤ w * 10 ^ k) ten2 p0 in
++      subst (λ x. x ≤ w * 10 ^ k) (mul_comm w 100) p1 in
++    let below100 : 100 * w < 10 * unit =
++      omega only (wlarge, eq, below) in
++    let small : 2 * w < unit = omega only below100 in
++    closest_below w unit 0 (omega only small) (omega only small) (omega only small)
+ 
+ -- ---- Places
+ 
+@@ -63,6 +245,19 @@ str-print_float-rounded-impl-Magnitude-needed_place-returns-clause-room it =
+     let fits = it.invariant_of-self.fits in
+     rw self.is (has_room self.significand self.twos it.if-place-last.value fits.0 fits.1 grind_qf)
+ 
++-- The leading place's significand is at least `2^52` for a normal value.
++large_sig : (sig twos self : ℕ) → self ≡ sig * 2 ^ twos → 2 ^ 52 ≤ self
++    → (0 < twos → 2 ^ 52 ≤ sig) → 2 ^ 52 ≤ sig
++large_sig sig twos self him large hint =
++    elim (eq-zero-or-pos twos) [
++      | inl t0 ↦
++          let same : sig * 2 ^ twos ≡ sig = rw (t0, pow-zero 2, mul-one sig) refl in
++          let tight : 2 ^ 52 ≤ sig * 2 ^ twos =
++            subst (λ z. 2 ^ 52 ≤ z) him large in
++          subst (λ z. 2 ^ 52 ≤ z) same tight
++      | inr tpos ↦ hint tpos
++    ]
++
+ -- ---- In a word
+ 
+ pub str-print_float-rounded-impl-Magnitude-rounded_word-returns-then-known-gt19 :
+@@ -89,6 +284,76 @@ str-print_float-rounded-impl-Magnitude-rounded_word-returns it =
+       it.halved.ensures.value ∙ by_word it.args.place it.if-place-known.is it.scaled-halves.ensures.value cut in
+     λ digits is. let same : digits ≡ it.halved.result = cc only is in rw it.fields_of-self.is (same ∙ found)
+ 
++
++pub str-print_float-rounded-impl-Magnitude-rounded_word-returns-then-place-known-clause-some :
++    needs.str-print_float-rounded-impl-Magnitude-rounded_word-returns-then-place-known-clause-some-goal
++str-print_float-rounded-impl-Magnitude-rounded_word-returns-then-place-known-clause-some it =
++    λ p first large close.
++    let sig = it.fields_of-self.significand in
++    let twos = it.fields_of-self.twos in
++    let him : it.args.self ≡ sig * 2 ^ twos = it.fields_of-self.is in
++    let first' : IsFirstPlace (sig * 2 ^ twos) p =
++      subst (λ z. IsFirstPlace z p) him first in
++    let fits = it.invariant_of-self.fits in
++    let sigSmall : sig < 2 ^ 53 = fits.0 in
++    let twosFew : twos < 2047 = fits.1 in
++    let sigBig : 2 ^ 52 ≤ sig =
++      large_sig sig twos it.args.self him large fits.3 in
++    let placed : IsPlaceOf twos (estimate twos) =
++      estimate_is twos twosFew in
++    let bounds = first_finest sig twos p sigBig sigSmall placed first' in
++    let exact : it.finest_place-known.result ≡ finest_place twos =
++      it.finest_place-known.ensures.exact in
++    let enough : p + 16 ≤ it.finest_place-known.result =
++      subst (λ z. p + 16 ≤ z) (sym exact) bounds.0 in
++    absurd (omega only (close, enough, it.if-place-known.is))
++
++pub str-print_float-rounded-impl-Magnitude-rounded_word-returns-then-known-gt19-clause-some :
++    needs.str-print_float-rounded-impl-Magnitude-rounded_word-returns-then-known-gt19-clause-some-goal
++str-print_float-rounded-impl-Magnitude-rounded_word-returns-then-known-gt19-clause-some it =
++    λ p first large close.
++    let sig = it.fields_of-self.significand in
++    let twos = it.fields_of-self.twos in
++    let him : it.args.self ≡ sig * 2 ^ twos = it.fields_of-self.is in
++    let first' : IsFirstPlace (sig * 2 ^ twos) p =
++      subst (λ z. IsFirstPlace z p) him first in
++    let fits = it.invariant_of-self.fits in
++    let sigSmall : sig < 2 ^ 53 = fits.0 in
++    let twosFew : twos < 2047 = fits.1 in
++    let sigBig : 2 ^ 52 ≤ sig =
++      large_sig sig twos it.args.self him large fits.3 in
++    let placed : IsPlaceOf twos (estimate twos) =
++      estimate_is twos twosFew in
++    let bounds = first_finest sig twos p sigBig sigSmall placed first' in
++    let exact : it.finest_place-known.result ≡ finest_place twos =
++      it.finest_place-known.ensures.exact in
++    let knownHigh : it.finest_place-known.result ≤ p + 18 =
++      subst (λ z. z ≤ p + 18) (sym exact) bounds.1 in
++    let low : it.args.place + 2 ≤ p =
++      omega only (it.if-place-known.is, it.if-known-gt19.is, knownHigh) in
++    let mpos : 0 < sig * 2 ^ twos =
++      mul-pos (omega only sigBig) (pow_pos twos) in
++    let rzero : rounded_at (sig * 2 ^ twos) it.args.place ≡ 0 =
++      rounded_zero (sig * 2 ^ twos) p it.args.place mpos first' low in
++    let rz : rounded_at it.args.self it.args.place ≡ 0 =
++      subst (λ z. rounded_at z it.args.place ≡ 0) (sym him) rzero in
++    ap some (sym rz)
++
++pub str-print_float-rounded-impl-Magnitude-rounded_word-returns-clause-some :
++    needs.str-print_float-rounded-impl-Magnitude-rounded_word-returns-clause-some-goal
++str-print_float-rounded-impl-Magnitude-rounded_word-returns-clause-some it =
++    λ p first large close.
++    let halves = it.scaled-halves.result.0 in
++    let unit = it.ten_to-unit.result in
++    let is_exact = eqb (it.kept.result * unit) halves in
++    let cut : IsQuotient halves (10 ^ (it.finest_place-known.result - it.args.place)) it.kept.result is_exact =
++      rw (← it.ten_to-unit.ensures.value)
++        (record { value = it.kept.is; rest = rw it.kept.is (grind_qf only (div-add-mod' halves unit)) }) in
++    let found : it.halved.result ≡
++        rounded_at (it.fields_of-self.significand * 2 ^ it.fields_of-self.twos) it.args.place =
++      it.halved.ensures.value ∙ by_word it.args.place it.if-place-known.is it.scaled-halves.ensures.value cut in
++    rw it.fields_of-self.is (ap some found)
++
+ -- ---- In limbs
+ 
+ halved_last : (front last halves : ℕ) (is_exact : Bool)
+diff --git a/rattle/library/core/specs/Numbers/FloatSteps.antt b/rattle/library/core/specs/Numbers/FloatSteps.antt
+index 51e1235ed..8c3172a1f 100644
+--- a/rattle/library/core/specs/Numbers/FloatSteps.antt
++++ b/rattle/library/core/specs/Numbers/FloatSteps.antt
+@@ -3,14 +3,24 @@
+ 
+ -- What the steps from a float to its digits say.
+ 
+-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
++from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+ from Rattle.core.specs.Numbers.FloatDigits use scale, unit
+ from Rattle.core.specs.Numbers.Powers use power_scale
+-from native.Bool use eqb
+-from std.Bool use Bool
++from native.Bool use eqb, ltb
++from std.Bool use Bool, cond
+ from std.Path use ◌≡◌
+ 
+ -- Four quarters are at most 1000 digits of this place, and the table has a row for it.
++-- The place of the first digit of `2^twos`, as `place_of` computes it.
++abbrev pub estimate : ℕ → ℕ
++estimate twos = 633 - (twos * 78913 + 182094) / 2 ^ 18
++
++-- The last place at which any significand's halves fit a word.
++abbrev pub finest_place : ℕ → ℕ
++finest_place twos =
++    let place = estimate twos in
++    cond (ltb place 633) (place + 2) (place + 1)
++
+ pub record IsNearPlace (twos place : ℕ) : Type 0 where
+   pub bounds : (twos < 2047) × (place ≤ 634)
+   pub below : 4 * scale twos place < 1000 * unit
+diff --git a/rattle/library/core/src/str/print_float/rounded.rt b/rattle/library/core/src/str/print_float/rounded.rt
+index dd13b484d..26ed0e81f 100644
+--- a/rattle/library/core/src/str/print_float/rounded.rt
++++ b/rattle/library/core/src/str/print_float/rounded.rt
+@@ -17,7 +17,11 @@ pub const MOST_DIGITS: usize = 767;
+ pub struct Magnitude {
+     significand: u64,
+     twos: u64,
+-    ghost fits: { (significand < 2 ^ 53) × (twos < 2047) },
++    ghost fits: {
++        (significand < 2 ^ 53) × (twos < 2047)
++        × (significand ≡ 0 → twos ≡ 0)
++        × (0 < twos → 2 ^ 52 ≤ significand)
++    },
+ }
+ 
+ impl Model for Magnitude {
+@@ -78,6 +82,11 @@ impl Magnitude {
+     /// Its digits as a number. It may give up on more than 18, or on fewer for a subnormal float.
+     pub fn rounded_word(self, place: usize) -> Option<u64>
+         ensures { (digits : ℕ) → result ≡ Some digits → digits ≡ specs.float_places.rounded_at self place }
++        ensures some {
++            (p : ℕ) → specs.float_places.IsFirstPlace self p →
++            2 ^ 52 ≤ self → place ≤ p + 16 →
++            result ≡ Some (specs.float_places.rounded_at self place)
++        }
+     {
+         if self.significand == 0 {
+             return Some(0);
+@@ -119,6 +128,7 @@ impl Magnitude {
+ fn finest_place(twos: u64) -> usize
+     requires { twos < 2047 }
+     ensures { specs.float_steps.IsNearPlace twos result }
++    ensures exact { result ≡ specs.float_steps.finest_place twos }
+ {
+     // The table of powers ends at place 634.
+     let place = place_of(twos);
+diff --git a/rattle/library/third_party/go/core/src/str/print_float.rt b/rattle/library/third_party/go/core/src/str/print_float.rt
+index e2254f230..03376956d 100644
+--- a/rattle/library/third_party/go/core/src/str/print_float.rt
++++ b/rattle/library/third_party/go/core/src/str/print_float.rt
+@@ -101,6 +101,7 @@ fn shortest(significand: u64, is_narrow: bool, twos: u64) -> (u64, usize)
+ fn place_of(twos: u64) -> usize
+     requires { twos < 2047 }
+     ensures { specs.float_steps.IsPlaceOf twos result }
++    ensures estimate { result ≡ specs.float_steps.estimate twos }
+ {
+     633 - ((twos * 78_913 + 182_094) >> 18) as usize
+ }
