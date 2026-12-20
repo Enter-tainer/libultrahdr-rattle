@@ -1,15 +1,22 @@
-//! Verified driver exercising the minimal C JPEG-probe shim.
+//! Verified driver exercising the C JPEG-probe + real libjpeg shim.
 //!
-//! Runtime checks are observations, not proof claims: exit 0 iff the tiny
-//! SOF0 fixture probes as width=64 height=32 components=3, the non-SOI 2-byte
-//! slice gives CODEC_ERROR (1), and SOI detection is 1/0 as expected;
-//! otherwise exit 1.  The proved contract only says `result ∈ {0,1}` and
-//! that the foreign calls total.
+//! Runtime checks are observations, not proof claims: exit 0 iff
+//!   - the tiny SOI/SOF0 fixture probes as width=64 height=32 components=3,
+//!     non-SOI gives CODEC_ERROR (1), and SOI detection is 1/0;
+//!   - an 8x8 synthetic RGBA gradient encodes via libjpeg to JPEG bytes
+//!     (status 0), which probe as 8x8/3 components and pass the pure Rattle
+//!     envelope check (SOI/EOI);
+//!   - decoding those bytes back through libjpeg returns status 0, dims
+//!     8x8/3/out_fmt=3, written=256, alpha 255 and RGB within lossy tolerance;
+//!   - capacity probes return status 4 with required byte count > capacity
+//!     for both encode and decode;
+//! otherwise exit 1.  The proved contract only says the result is 0 or 1 and
+//! that the foreign calls total under their listed axioms.
 
 #![total]
 
-use uhdr::codeciface::JpegHeaderInfo;
-use uhdr::codecshim::{jpeg_parse, jpeg_probe, jpeg_soi_ok};
+use uhdr::codeciface::{JpegDecodeDims, JpegHeaderInfo, jpeg_envelope_ok};
+use uhdr::codecshim::{jpeg_decode_rgba, jpeg_encode_rgba, jpeg_parse, jpeg_probe, jpeg_soi_ok};
 
 fn main() -> u8
     ensures { result ≡ 0 ⊎ result ≡ 1 }
@@ -40,7 +47,7 @@ fn main() -> u8
     let code = jpeg_parse(hdr, &mut info);
     let probed = jpeg_probe(hdr);
 
-    let ok = code == 0
+    let probe_ok = code == 0
         && bad_code == 1
         && soi == 1
         && soi_bad == 0
@@ -55,5 +62,126 @@ fn main() -> u8
         && info.plane_height[1] == 16
         && info.color_space == 3
         && probed.is_some();
-    if ok { 0 } else { 1 }
+
+    // 8x8 RGBA gradient: R=x*32, G=y*32, B=(x+y)*16, A=255.
+    let pixels: [u8; 256] = [
+        0x00, 0x00, 0x00, 0xff, 0x20, 0x00, 0x10, 0xff, 0x40, 0x00, 0x20, 0xff, 0x60, 0x00, 0x30, 0xff,
+        0x80, 0x00, 0x40, 0xff, 0xa0, 0x00, 0x50, 0xff, 0xc0, 0x00, 0x60, 0xff, 0xe0, 0x00, 0x70, 0xff,
+        0x00, 0x20, 0x10, 0xff, 0x20, 0x20, 0x20, 0xff, 0x40, 0x20, 0x30, 0xff, 0x60, 0x20, 0x40, 0xff,
+        0x80, 0x20, 0x50, 0xff, 0xa0, 0x20, 0x60, 0xff, 0xc0, 0x20, 0x70, 0xff, 0xe0, 0x20, 0x80, 0xff,
+        0x00, 0x40, 0x20, 0xff, 0x20, 0x40, 0x30, 0xff, 0x40, 0x40, 0x40, 0xff, 0x60, 0x40, 0x50, 0xff,
+        0x80, 0x40, 0x60, 0xff, 0xa0, 0x40, 0x70, 0xff, 0xc0, 0x40, 0x80, 0xff, 0xe0, 0x40, 0x90, 0xff,
+        0x00, 0x60, 0x30, 0xff, 0x20, 0x60, 0x40, 0xff, 0x40, 0x60, 0x50, 0xff, 0x60, 0x60, 0x60, 0xff,
+        0x80, 0x60, 0x70, 0xff, 0xa0, 0x60, 0x80, 0xff, 0xc0, 0x60, 0x90, 0xff, 0xe0, 0x60, 0xa0, 0xff,
+        0x00, 0x80, 0x40, 0xff, 0x20, 0x80, 0x50, 0xff, 0x40, 0x80, 0x60, 0xff, 0x60, 0x80, 0x70, 0xff,
+        0x80, 0x80, 0x80, 0xff, 0xa0, 0x80, 0x90, 0xff, 0xc0, 0x80, 0xa0, 0xff, 0xe0, 0x80, 0xb0, 0xff,
+        0x00, 0xa0, 0x50, 0xff, 0x20, 0xa0, 0x60, 0xff, 0x40, 0xa0, 0x70, 0xff, 0x60, 0xa0, 0x80, 0xff,
+        0x80, 0xa0, 0x90, 0xff, 0xa0, 0xa0, 0xa0, 0xff, 0xc0, 0xa0, 0xb0, 0xff, 0xe0, 0xa0, 0xc0, 0xff,
+        0x00, 0xc0, 0x60, 0xff, 0x20, 0xc0, 0x70, 0xff, 0x40, 0xc0, 0x80, 0xff, 0x60, 0xc0, 0x90, 0xff,
+        0x80, 0xc0, 0xa0, 0xff, 0xa0, 0xc0, 0xb0, 0xff, 0xc0, 0xc0, 0xc0, 0xff, 0xe0, 0xc0, 0xd0, 0xff,
+        0x00, 0xe0, 0x70, 0xff, 0x20, 0xe0, 0x80, 0xff, 0x40, 0xe0, 0x90, 0xff, 0x60, 0xe0, 0xa0, 0xff,
+        0x80, 0xe0, 0xb0, 0xff, 0xa0, 0xe0, 0xc0, 0xff, 0xc0, 0xe0, 0xd0, 0xff, 0xe0, 0xe0, 0xe0, 0xff,
+    ];
+
+    // Real RGBA -> baseline JPEG encode (capacity 4096 is ample for 8x8 @ q85).
+    let mut jpeg_buf = [0u8; 4096];
+    let mut jpeg_len: usize = 0;
+    let enc_code = jpeg_encode_rgba(&pixels, 8, 8, 85, &mut jpeg_buf, &mut jpeg_len);
+    if enc_code != 0 {
+        return 1;
+    }
+    let n = jpeg_len;
+    if n < 4 || n > 4096 {
+        return 1;
+    }
+    let jpeg_bytes = &jpeg_buf[..n];
+
+    // Probe header through the C marker parser and check structural envelope.
+    let mut enc_info = JpegHeaderInfo {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        max_h_samp: 0,
+        max_v_samp: 0,
+        h_samp: [0, 0, 0],
+        v_samp: [0, 0, 0],
+        plane_width: [0, 0, 0],
+        plane_height: [0, 0, 0],
+        color_space: 0,
+        out_fmt: 0,
+    };
+    let enc_parse_code = jpeg_parse(jpeg_bytes, &mut enc_info);
+    let envelope_ok = jpeg_envelope_ok(jpeg_bytes);
+
+    // Capacity probe: 8-byte output must yield status 4 with needed > 8.
+    let mut tiny_buf = [0u8; 8];
+    let mut tiny_len: usize = 0;
+    let tiny_enc_code = jpeg_encode_rgba(&pixels, 8, 8, 85, &mut tiny_buf, &mut tiny_len);
+
+    // Real decode back to RGBA8888.
+    let mut dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut decoded = [0u8; 256];
+    let mut written: u32 = 0;
+    let dec_code = jpeg_decode_rgba(jpeg_bytes, &mut dims, &mut decoded, &mut written);
+
+    // Decode capacity probe: 16-byte output needs 256 -> status 4, written=256.
+    let mut tiny_dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut tiny_dec = [0u8; 16];
+    let mut tiny_written: u32 = 0;
+    let tiny_dec_code = jpeg_decode_rgba(
+        jpeg_bytes,
+        &mut tiny_dims,
+        &mut tiny_dec,
+        &mut tiny_written,
+    );
+
+    // Lossy RGB observations: black corner (0,1,0), white-ish corner (228,222,224),
+    // centre pixel (128,128,128) within a generous +/-40 window; alpha 255.
+    let roundtrip_ok = enc_parse_code == 0
+        && enc_info.width == 8
+        && enc_info.height == 8
+        && enc_info.num_components == 3
+        && envelope_ok
+        && tiny_enc_code == 4
+        && tiny_len > 8
+        && dec_code == 0
+        && dims.width == 8
+        && dims.height == 8
+        && dims.num_components == 3
+        && dims.out_fmt == 3
+        && written == 256
+        && decoded[3] == 255
+        && decoded[0] <= 40
+        && decoded[1] <= 40
+        && decoded[2] <= 40
+        && decoded[31] == 255
+        && decoded[28] >= 180
+        && decoded[29] <= 40
+        && decoded[30] >= 80
+        && decoded[147] == 255
+        && decoded[144] >= 90
+        && decoded[144] <= 170
+        && decoded[145] >= 90
+        && decoded[145] <= 170
+        && decoded[146] >= 90
+        && decoded[146] <= 170
+        && decoded[255] == 255
+        && decoded[252] >= 180
+        && decoded[253] >= 180
+        && decoded[254] >= 180
+        && tiny_dec_code == 4
+        && tiny_dims.out_fmt == 3
+        && tiny_written == 256;
+
+    if probe_ok && roundtrip_ok { 0 } else { 1 }
 }
