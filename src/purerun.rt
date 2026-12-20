@@ -1,0 +1,189 @@
+//! End-to-end JPEGR encode/decode drivers over the pure-Rattle JPEG codecs (no
+//! FFI shim).
+//!
+//! Encode flow: `prepare_encode` (`src/encstage.rt`) -> pure baseline 4:4:4
+//! colour encoder `encode_color_jpeg` (`src/jpegcolorenc.rt`) for the SDR
+//! primary RGBA8888 image -> pure baseline grayscale encoder
+//! `encode_jpeg_gray_pure` (`src/jpeggrayenc.rt`) for the scalar gain map
+//! (`stage.map_bytes`, `(w/s) x (h/s)`) -> `finalize_encode`
+//! (`src/encfinalize.rt`) for rationalisation + XMP/ISO assembly.
+//!
+//! Decode flow: `probe_plan` (`src/decplan.rt`) -> bounds-checked slices of
+//! primary/secondary image ranges -> pure baseline colour decoder
+//! `decode_color_jpeg` (`src/jpegcolordec.rt`) for the RGBA8888 base -> pure
+//! baseline grayscale decoder `decode_jpeg_gray_pure` (`src/jpeggraydec.rt`)
+//! for a 1-component gain map (3-component gain maps fall back to
+//! `decode_color_jpeg` + `repack_rgb` to interleaved RGB888) -> `apply_decoded`
+//! (`src/decapply.rt`) at channel count 1 or 3.
+//!
+//! Both drivers are total and bounds-safe: scalar dimension/quality guards and
+//! slice guards mirror the shim drivers, and any downstream guard failure or
+//! decode/encode failure returns `None`.  On success the output is the
+//! assembled JPEGR stream (encode) or `width * height * 4` rendered bytes
+//! (decode).
+//!
+//! Remaining / out of scope: the pure colour encoder is baseline 4:4:4 only
+//! (no 4:2:0/4:2:2 chroma subsampling yet), and no encoder format options
+//! beyond the pure codecs' fixed baseline profile.
+
+ghost { from Rattle.uhdr.specs.Purerun use purEncOut, purDecOut };
+
+use crate::decapply::apply_decoded;
+use crate::decplan::probe_plan;
+use crate::encfinalize::finalize_encode;
+use crate::encstage::prepare_encode;
+use crate::jpegcolordec::decode_color_jpeg;
+use crate::jpegcolorenc::encode_color_jpeg;
+use crate::jpeggraydec::decode_jpeg_gray_pure;
+use crate::jpeggrayenc::encode_jpeg_gray_pure;
+
+/// Repack the first `n` RGBA8888 pixels of `rgba` into interleaved RGB888
+/// bytes (dropping alpha), preserving pixel order.  Total recursion on `n`.
+#[total]
+fn repack_rgb(rgba: &[u8], n: usize) -> Vec<u8>
+    requires { 4 * n ≤ length rgba.now }
+    ensures { length result ≡ 3 * n }
+{
+    if n == 0 {
+        Vec::new()
+    } else {
+        let mut out = repack_rgb(rgba, n - 1);
+        let off = (n - 1) * 4;
+        out.push(rgba[off]);
+        out.push(rgba[off + 1]);
+        out.push(rgba[off + 2]);
+        out
+    }
+}
+
+/// Encode an SDR/HDR RGBA8888 pair into a full JPEGR stream using only the
+/// pure-Rattle JPEG codecs: pre-codec gain-map stage, pure 4:4:4 colour
+/// primary encode, pure grayscale gain-map encode, then final XMP/ISO
+/// assembly.  Total and bounds-safe on arbitrary inputs; `None` on any guard
+/// or encode/finalize failure.
+#[total]
+pub fn encode_jpegr_full_pure(
+    sdr_rgba: &[u8],
+    hdr_rgba: &[u8],
+    width: usize,
+    height: usize,
+    s: usize,
+    realtime: bool,
+    min_log2: f32,
+    max_log2: f32,
+    min_boost_req: f32,
+    max_boost_req: f32,
+    gamma: f32,
+    hdr_white_nits: f32,
+    target_disp_peak: f32,
+    write_xmp: bool,
+    hdr_is_linear: bool,
+    use_luminance: bool,
+    use_base_cg: bool,
+    rgb_quality: u32,
+    gm_quality: u32,
+) -> Option<Vec<u8>>
+    ensures {
+        purEncOut sdr_rgba.now hdr_rgba.now width height s
+            rgb_quality gm_quality realtime
+            min_log2 max_log2 min_boost_req max_boost_req gamma
+            hdr_white_nits target_disp_peak write_xmp hdr_is_linear
+            use_luminance use_base_cg result
+    }
+{
+    if width < 1 || width > 8192 || height < 1 || height > 8192 {
+        return None;
+    }
+    if rgb_quality > 100 || gm_quality > 100 {
+        return None;
+    }
+    let Some(stage) = prepare_encode(
+        sdr_rgba, hdr_rgba, width, height, s,
+        realtime, min_log2, max_log2,
+        min_boost_req, max_boost_req, gamma,
+        hdr_white_nits, target_disp_peak,
+        write_xmp, hdr_is_linear, use_luminance, use_base_cg,
+    ) else {
+        return None;
+    };
+    let Some(primary) = encode_color_jpeg(sdr_rgba, width, height, rgb_quality) else {
+        return None;
+    };
+    let mw = width / s;
+    let mh = height / s;
+    let Some(gainmap) = encode_jpeg_gray_pure(&stage.map_bytes, mw, mh, gm_quality) else {
+        return None;
+    };
+    finalize_encode(&primary, &gainmap, &stage)
+}
+
+/// Decode+render a complete JPEGR stream using only the pure-Rattle JPEG
+/// decoders: probe the container, slice the primary/secondary image ranges,
+/// decode the primary as RGBA8888 and the gain map as grayscale (or 3-component
+/// fallback repacked to RGB888), then apply the gain map and render or return
+/// `None` when any guard or decode/apply step fails.  Total and bounds-safe on
+/// arbitrary byte slices; on success the output is `width * height * 4` bytes
+/// at the decoded primary dimensions.
+#[total]
+pub fn decode_render_full_pure(
+    bytes: &[u8],
+    out_tf: u8,
+    src_gamut: u8,
+    dst_gamut: u8,
+) -> Option<Vec<u8>>
+    ensures { purDecOut bytes.now out_tf src_gamut dst_gamut result }
+{
+    let plan = probe_plan(bytes);
+    if plan.stage != 0 {
+        return None;
+    }
+    let Some(ranges) = plan.ranges else {
+        return None;
+    };
+    let Some(meta) = plan.meta else {
+        return None;
+    };
+    if ranges.primary_begin > bytes.len() {
+        return None;
+    }
+    if ranges.primary_size > bytes.len() - ranges.primary_begin {
+        return None;
+    }
+    if ranges.secondary_begin > bytes.len() {
+        return None;
+    }
+    if ranges.secondary_size > bytes.len() - ranges.secondary_begin {
+        return None;
+    }
+    let primary = &bytes[ranges.primary_begin..ranges.primary_begin + ranges.primary_size];
+    let secondary = &bytes[ranges.secondary_begin..ranges.secondary_begin + ranges.secondary_size];
+    if primary.len() < 2 || secondary.len() < 2 {
+        return None;
+    }
+    let Some(pimg) = decode_color_jpeg(primary) else {
+        return None;
+    };
+    let width = pimg.width;
+    let height = pimg.height;
+    let base = pimg.pixels;
+    let Some(gimg) = decode_jpeg_gray_pure(secondary) else {
+        // 1-component gain map was rejected; try the 3-component colour path.
+        let Some(cimg) = decode_color_jpeg(secondary) else {
+            return None;
+        };
+        let gm_w = cimg.width;
+        let gm_h = cimg.height;
+        let gm = repack_rgb(&cimg.pixels, gm_w * gm_h);
+        return apply_decoded(
+            &base, &gm, width, height, gm_w, gm_h,
+            &meta, 3, out_tf, src_gamut, dst_gamut,
+        );
+    };
+    let gm_w = gimg.width;
+    let gm_h = gimg.height;
+    let gm = gimg.pixels;
+    apply_decoded(
+        &base, &gm, width, height, gm_w, gm_h,
+        &meta, 1, out_tf, src_gamut, dst_gamut,
+    )
+}

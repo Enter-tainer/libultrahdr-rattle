@@ -1,0 +1,274 @@
+-- Proofs and concrete vectors for the pure-Rattle end-to-end drivers
+-- (specs/Purerun.antt, src/purerun.rt): scalar guards, encode composition and
+-- decode composition/structural None lemmas.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Purerun ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌≡◌, Bool, true, false, cond, ⊤
+from Prim.Native.Nat use ◌/◌, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from native.Bool use leb, leb-eq-true_iff, ltb, eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length
+from RattleIeee.Float use Float
+from std.Path use refl, sym, subst
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Bool use false≢true
+from Rattle.uhdr.types use GainMapMetaReal
+from Rattle.uhdr.specs.Purerun use purEncPreOk, purDecOut, purDecSomeOut
+from Rattle.uhdr.specs.DecodeDrv use decodeHeaderHas, decodeHeaderSpec
+from Rattle.uhdr.specs.DecRun use decodeRunPreOk
+from Rattle.uhdr.specs.DecApply use DecApplyOut
+from Rattle.uhdr.specs.JpegColorDec use colorImageOk
+from Rattle.uhdr.specs.JpegGrayDec use grayImageOk
+from Rattle.uhdr.crate.proofs.DecRun use decodeRunPreOk_of_header
+from Rattle.uhdr.specs.EncStage use StageOneOut, StageTwoOut
+from Rattle.uhdr.specs.EncFinalize use finalizeOut
+from Rattle.uhdr.specs.JpegColorEnc use ColorEncOut
+from Rattle.uhdr.specs.JpegGrayEnc use GrayEncOut
+from Rattle.uhdr.crate.needs use
+    purerun-encode_jpegr_full_pure-returns-goal,
+    purerun-decode_render_full_pure-returns-goal,
+    purerun-decode_render_full_pure-returns-else-decode_jpeg_gray_pure-goal
+
+-- Every option is either `none` or `some a`, with a path to the scrutinee.
+pub option_split {ℓ} : {A : Type ℓ} → (o : Option A)
+    → (o ≡ none) ⊎ ((a : A) × (o ≡ some a))
+option_split {A = A} o =
+  elim o as (λ k. (k ≡ none) ⊎ ((a : A) × (k ≡ some a))) [
+    | none ↦ inl refl
+    | some a ↦ inr (a, refl)
+  ]
+
+pub purerun-encode_jpegr_full_pure-returns {𝓁} : purerun-encode_jpegr_full_pure-returns-goal {𝓁}
+purerun-encode_jpegr_full_pure-returns known =
+  let w = known.args.width in
+  let h = known.args.height in
+  let rq = known.args.rgb_quality in
+  let gq = known.args.gm_quality in
+  let g1 : leb 1 w ≡ true = (leb-eq-true_iff 1 w).1 known.if-width-lt1.is in
+  let g2 : leb w 8192 ≡ true = (leb-eq-true_iff w 8192).1 known.if-width-gt8192.is in
+  let g3 : leb 1 h ≡ true = (leb-eq-true_iff 1 h).1 known.if-height-lt1.is in
+  let g4 : leb h 8192 ≡ true = (leb-eq-true_iff h 8192).1 known.if-height-gt8192.is in
+  let g5 : leb rq 100 ≡ true = (leb-eq-true_iff rq 100).1 known.if-rgb_quality-gt100.is in
+  let g6 : leb gq 100 ≡ true = (leb-eq-true_iff gq 100).1 known.if-gm_quality-gt100.is in
+  let pre : purEncPreOk w h rq gq ≡ true = rw (g1, g2, g3, g4, g5, g6) refl in
+  let stageRel : cond known.args.realtime
+      (StageOneOut known.args.sdr_rgba.now known.args.hdr_rgba.now w h known.args.s
+        known.args.use_luminance known.args.gamma known.args.hdr_white_nits
+        known.args.target_disp_peak known.args.hdr_is_linear known.args.use_base_cg
+        known.in-Some.field-0.meta known.in-Some.field-0.map_bytes)
+      (StageTwoOut known.args.sdr_rgba.now known.args.hdr_rgba.now w h known.args.s
+        known.args.use_luminance known.args.min_log2 known.args.max_log2
+        known.args.min_boost_req known.args.max_boost_req known.args.gamma
+        known.args.hdr_white_nits known.args.target_disp_peak known.args.write_xmp
+        known.args.hdr_is_linear known.args.use_base_cg
+        known.in-Some.field-0.meta known.in-Some.field-0.map_bytes) =
+    rw known.in-Some.is at known.prepare_encode-stage.ensures.value in
+  let mapLen : length known.in-Some.field-0.map_bytes
+      ≡ (w / known.args.s) * (h / known.args.s) =
+    rw known.in-Some.is at known.prepare_encode-stage.ensures.unnamed-2 in
+  let m = known.in-Some.field-0.meta in
+  let mapBytes = known.in-Some.field-0.map_bytes in
+  let primary = known.in-Some-encode_color_jpeg.field-0 in
+  let gm = known.in-Some-encode_jpeg_gray_pure.field-0 in
+  let colorRel : ColorEncOut known.args.sdr_rgba.now w h rq (some primary) =
+    rw known.in-Some-encode_color_jpeg.is
+      at known.encode_color_jpeg-primary.ensures.value in
+  let grayRel0 : GrayEncOut known.deref.result.now
+      (w / known.args.s) (h / known.args.s) gq (some gm) =
+    rw (sym known.mw.is, sym known.mh.is)
+      (rw known.in-Some-encode_jpeg_gray_pure.is
+        at known.encode_jpeg_gray_pure-gainmap.ensures.value) in
+  let grayRel : GrayEncOut mapBytes (w / known.args.s) (h / known.args.s) gq (some gm) =
+    rw (sym known.deref.ensures.value) grayRel0 in
+  let fin0 : finalizeOut primary gm m known.finalize_encode.result =
+    rw (sym known.deref-2.ensures.value, sym known.deref-3.ensures.value)
+      known.finalize_encode.ensures.value in
+  elim (option_split known.finalize_encode.result) [
+    | inl isNone ↦
+        rw isNone (rw pre tt)
+    | inr cases ↦
+        let out = cases.0 in
+        let isSome : known.finalize_encode.result ≡ some out = cases.1 in
+        let finSome : finalizeOut primary gm m (some out) =
+          rw isSome at fin0 in
+        rw isSome (rw pre (m, mapBytes, primary, gm, stageRel, mapLen,
+          colorRel, grayRel, finSome))
+  ]
+
+-- ---- Decode composition helpers -----------------------------------------
+
+-- Under a structurally valid in-bounds container, `none` satisfies `purDecOut`.
+pub purDecOut_none :
+    (bs : List ℕ) (tf src dst : ℕ) →
+    decodeHeaderHas bs ≡ true → decodeRunPreOk bs ≡ true →
+    purDecOut bs tf src dst none
+purDecOut_none bs tf src dst hhas pre = rw (hhas, pre) tt
+
+pub purDecOut_of_1 :
+    (bs : List ℕ) (tf src dst w h gw gh : ℕ)
+    (base gm : List ℕ) (m : GainMapMetaReal) (result : Option (List ℕ)) →
+    decodeHeaderHas bs ≡ true → decodeRunPreOk bs ≡ true →
+    colorImageOk w h base ≡ true →
+    grayImageOk gw gh gm ≡ true →
+    DecApplyOut base gm w h gw gh 1 tf src dst m result →
+    purDecOut bs tf src dst result
+purDecOut_of_1 bs tf src dst w h gw gh base gm m result hhas pre cok gok ap =
+    elim (option_split result) [
+      | inl isNone ↦ rw (hhas, pre, isNone) tt
+      | inr cases ↦
+          let out = cases.0 in
+          let isSome : result ≡ some out = cases.1 in
+          let apSome : DecApplyOut base gm w h gw gh 1 tf src dst m (some out) =
+            rw isSome at ap in
+          let eq11 : eqb 1 1 ≡ true = refl in
+          let pair : (grayImageOk gw gh gm ≡ true) ×
+              DecApplyOut base gm w h gw gh 1 tf src dst m (some out) =
+            (gok, apSome) in
+          rw (hhas, pre, isSome)
+            (w, h, gw, gh, 1, base, gm, m, cok, rw eq11 pair)
+    ]
+
+pub purDecOut_of_3 :
+    (bs : List ℕ) (tf src dst w h gw gh : ℕ)
+    (base gm : List ℕ) (m : GainMapMetaReal) (result : Option (List ℕ)) →
+    decodeHeaderHas bs ≡ true → decodeRunPreOk bs ≡ true →
+    colorImageOk w h base ≡ true →
+    (eqb (length gm) (3 * (gw * gh)) ≡ true) →
+    DecApplyOut base gm w h gw gh 3 tf src dst m result →
+    purDecOut bs tf src dst result
+purDecOut_of_3 bs tf src dst w h gw gh base gm m result hhas pre cok lenOk ap =
+    elim (option_split result) [
+      | inl isNone ↦ rw (hhas, pre, isNone) tt
+      | inr cases ↦
+          let out = cases.0 in
+          let isSome : result ≡ some out = cases.1 in
+          let apSome : DecApplyOut base gm w h gw gh 3 tf src dst m (some out) =
+            rw isSome at ap in
+          let yes3 : eqb 3 3 ≡ true = refl in
+          let no31 : eqb 3 1 ≡ false = refl in
+          let triple : (eqb 3 3 ≡ true) ×
+              (eqb (length gm) (3 * (gw * gh)) ≡ true) ×
+              DecApplyOut base gm w h gw gh 3 tf src dst m (some out) =
+            (yes3, lenOk, apSome) in
+          rw (hhas, pre, isSome)
+            (w, h, gw, gh, 3, base, gm, m, cok, rw no31 triple)
+    ]
+
+pub purerun-decode_render_full_pure-returns-else-decode_jpeg_gray_pure {𝓁} :
+    purerun-decode_render_full_pure-returns-else-decode_jpeg_gray_pure-goal {𝓁}
+purerun-decode_render_full_pure-returns-else-decode_jpeg_gray_pure known =
+  let bs = known.args.bytes.now in
+  let r = known.in-Some.field-0 in
+  let hhas : decodeHeaderHas bs ≡ true =
+    rw known.in-Some.is at known.probe_plan-plan.ensures.value in
+  let hrel : elim (decodeHeaderSpec bs) [
+      | some s ↦ r ≡ s.ranges
+      | none ↦ ⊤
+    ] =
+    rw known.in-Some.is at known.probe_plan-plan.ensures.unnamed-2 in
+  let hb : r.primary_begin ≤ length bs =
+    subst (λ n. r.primary_begin ≤ n) known.len.ensures.value
+      known.if-primary_begin-len.is in
+  let hs : r.primary_size ≤ length bs - r.primary_begin =
+    subst (λ n. r.primary_size ≤ n - r.primary_begin) known.len-2.ensures.value
+      known.if-primary_size-len.is in
+  let hb2 : r.secondary_begin ≤ length bs =
+    subst (λ n. r.secondary_begin ≤ n) known.len-3.ensures.value
+      known.if-secondary_begin-len.is in
+  let hs2 : r.secondary_size ≤ length bs - r.secondary_begin =
+    subst (λ n. r.secondary_size ≤ n - r.secondary_begin) known.len-4.ensures.value
+      known.if-secondary_size-len.is in
+  let pre : decodeRunPreOk bs ≡ true =
+    decodeRunPreOk_of_header bs r hhas hrel hb hs hb2 hs2 in
+  let pimg = known.in-Some-decode_color_jpeg.field-0 in
+  let cimg = known.in-Some-decode_color_jpeg-2.field-0 in
+  let w = pimg.width in
+  let h = pimg.height in
+  let gw = cimg.width in
+  let gh = cimg.height in
+  let base = pimg.pixels in
+  let gm = known.repack_rgb-gm.result in
+  let cok : colorImageOk w h base ≡ true =
+    rw known.in-Some-decode_color_jpeg.is
+      at known.decode_color_jpeg-pimg.ensures.value in
+  let lenEq : length gm ≡ 3 * (gw * gh) =
+    known.repack_rgb-gm.ensures.value in
+  let lenOk : eqb (length gm) (3 * (gw * gh)) ≡ true =
+    (eqb-eq-true_iff (length gm) (3 * (gw * gh))).1 lenEq in
+  let ap : DecApplyOut base gm w h gw gh 3 known.args.out_tf
+      known.args.src_gamut known.args.dst_gamut known.in-Some-meta.field-0
+      known.apply_decoded.result =
+    rw (sym known.deref-else-decode_jpeg_gray_pure.ensures.value,
+        sym known.deref-else-decode_jpeg_gray_pure-2.ensures.value)
+      known.apply_decoded.ensures.value in
+  purDecOut_of_3 bs known.args.out_tf known.args.src_gamut known.args.dst_gamut
+    w h gw gh base gm known.in-Some-meta.field-0 known.apply_decoded.result
+    hhas pre cok lenOk ap
+
+pub purerun-decode_render_full_pure-returns {𝓁} :
+    purerun-decode_render_full_pure-returns-goal {𝓁}
+purerun-decode_render_full_pure-returns known =
+  let bs = known.args.bytes.now in
+  let r = known.in-Some.field-0 in
+  let hhas : decodeHeaderHas bs ≡ true =
+    rw known.in-Some.is at known.probe_plan-plan.ensures.value in
+  let hrel : elim (decodeHeaderSpec bs) [
+      | some s ↦ r ≡ s.ranges
+      | none ↦ ⊤
+    ] =
+    rw known.in-Some.is at known.probe_plan-plan.ensures.unnamed-2 in
+  let hb : r.primary_begin ≤ length bs =
+    subst (λ n. r.primary_begin ≤ n) known.len.ensures.value
+      known.if-primary_begin-len.is in
+  let hs : r.primary_size ≤ length bs - r.primary_begin =
+    subst (λ n. r.primary_size ≤ n - r.primary_begin) known.len-2.ensures.value
+      known.if-primary_size-len.is in
+  let hb2 : r.secondary_begin ≤ length bs =
+    subst (λ n. r.secondary_begin ≤ n) known.len-3.ensures.value
+      known.if-secondary_begin-len.is in
+  let hs2 : r.secondary_size ≤ length bs - r.secondary_begin =
+    subst (λ n. r.secondary_size ≤ n - r.secondary_begin) known.len-4.ensures.value
+      known.if-secondary_size-len.is in
+  let pre : decodeRunPreOk bs ≡ true =
+    decodeRunPreOk_of_header bs r hhas hrel hb hs hb2 hs2 in
+  let pimg = known.in-Some-decode_color_jpeg.field-0 in
+  let gimg = known.in-Some-decode_jpeg_gray_pure.field-0 in
+  let w = pimg.width in
+  let h = pimg.height in
+  let gw = gimg.width in
+  let gh = gimg.height in
+  let base = pimg.pixels in
+  let gm = gimg.pixels in
+  let cok : colorImageOk w h base ≡ true =
+    rw known.in-Some-decode_color_jpeg.is
+      at known.decode_color_jpeg-pimg.ensures.value in
+  let gok : grayImageOk gw gh gm ≡ true =
+    rw known.in-Some-decode_jpeg_gray_pure.is
+      at known.decode_jpeg_gray_pure-gimg.ensures.value in
+  let ap : DecApplyOut base gm w h gw gh 1 known.args.out_tf
+      known.args.src_gamut known.args.dst_gamut known.in-Some-meta.field-0
+      known.apply_decoded-2.result =
+    rw (sym known.deref-2.ensures.value, sym known.deref-3.ensures.value)
+      known.apply_decoded-2.ensures.value in
+  purDecOut_of_1 bs known.args.out_tf known.args.src_gamut known.args.dst_gamut
+    w h gw gh base gm known.in-Some-meta.field-0 known.apply_decoded-2.result
+    hhas pre cok gok ap
+
+-- ---- Scalar guard vectors ------------------------------------------------
+
+pub good_pre : purEncPreOk 16 16 85 85 ≡ true
+good_pre = refl
+
+pub zero_width_rejected : purEncPreOk 0 16 85 85 ≡ false
+zero_width_rejected = refl
+
+pub over_height_rejected : purEncPreOk 16 8193 85 85 ≡ false
+over_height_rejected = refl
+
+pub bad_rgb_quality_rejected : purEncPreOk 16 16 101 85 ≡ false
+bad_rgb_quality_rejected = refl
+
+pub bad_gm_quality_rejected : purEncPreOk 16 16 85 101 ≡ false
+bad_gm_quality_rejected = refl
