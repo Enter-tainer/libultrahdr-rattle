@@ -44,9 +44,9 @@ from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2
 from Rattle.uhdr.specs.TransferF use SrgbInvOetfColorOut, SrgbInvOetfOut
 from Rattle.uhdr.specs.GainFlow use ApplyGainPixelOut
 from Rattle.uhdr.specs.GainF use GainFactorOut, applyGainWithFactorF
-from Rattle.uhdr.specs.GainOut use outputLinearPreF
+from Rattle.uhdr.specs.GainOut use outputLinearPreF, gamutConvertF
 from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F, quantScaledF, k255F
-from Rattle.uhdr.specs.ColorF use clampPixelFloatLinearF
+from Rattle.uhdr.specs.ColorF use clampPixelFloatLinearF, rowF
 
 -- ---- Base RGBA8888 pixel at byte offset e as a Color ------------------------
 
@@ -363,3 +363,64 @@ BlockPixelWordOut base gm width height gm_w gm_h x y meta src dst weight words =
   × ApplyPixelWordOut base gm width height gm_w gm_h (x + 5) y meta src dst weight w5
   × ApplyPixelWordOut base gm width height gm_w gm_h (x + 6) y meta src dst weight w6
   × ApplyPixelWordOut base gm width height gm_w gm_h (x + 7) y meta src dst weight w7
+
+
+-- ---- Third-pass 8-lane fusion contracts ------------------------------------
+
+-- Per-lane 3x3 row of a gamut matrix: `a*x + b*y + c*z` left-to-right.
+abbrev pub BlockRowOut :
+    (a b c : Float) → (xs ys zs rs : List Float) → Type 0
+BlockRowOut a b c xs ys zs rs =
+    (i : ℕ) → i < 8 →
+      get_or rs i kZeroF ≡
+        rowF a b c (get_or xs i kZeroF) (get_or ys i kZeroF) (get_or zs i kZeroF)
+
+-- Per-lane gamut conversion outputs (`gamutConvertF src dst`).
+abbrev pub BlockGamutOut :
+    (src dst : ℕ) → (rs gs bs ors ogs obs : List Float) → Type 0
+BlockGamutOut src dst rs gs bs ors ogs obs =
+    (i : ℕ) → i < 8 →
+      let c : Color32 = record {
+        r = get_or rs i kZeroF;
+        g = get_or gs i kZeroF;
+        b = get_or bs i kZeroF
+      } in
+      (get_or ors i kZeroF ≡ (gamutConvertF src dst c).r)
+    × (get_or ogs i kZeroF ≡ (gamutConvertF src dst c).g)
+    × (get_or obs i kZeroF ≡ (gamutConvertF src dst c).b)
+
+-- Per-lane applyGain factor then 255-scale quantisation clip
+-- (`quantScaledF k255F`).
+abbrev pub BlockApplyQuantOut :
+    (ecs fs : List Float) → (offSdr offHdr : Float) → (res : List Float) → Type 0
+BlockApplyQuantOut ecs fs offSdr offHdr res =
+    (i : ℕ) → i < 8 →
+      get_or res i kZeroF ≡
+        quantScaledF k255F
+          (clampPixelFloatLinearF
+            (applyGainWithFactorF (get_or ecs i kZeroF) (get_or fs i kZeroF)
+              offSdr offHdr))
+
+-- Per-lane linear clamp then 255-scale quantisation clip.
+abbrev pub BlockClampQuantOut :
+    (xs res : List Float) → Type 0
+BlockClampQuantOut xs res =
+    (i : ℕ) → i < 8 →
+      get_or res i kZeroF ≡
+        quantScaledF k255F (clampPixelFloatLinearF (get_or xs i kZeroF))
+
+
+-- Eight RGBA8888 words packed from already-quantisation-clipped lanes.
+abbrev pub BlockWordsOut :
+    (qrs qgs qbs : List Float) → (words : List ℕ) → Type 0
+BlockWordsOut qrs qgs qbs words =
+    (w0 w1 w2 w3 w4 w5 w6 w7 : ℕ)
+  × (words ≡ [ w0, w1, w2, w3, w4, w5, w6, w7 ])
+  × (w0 ≡ pack8888F (float_as_unsigned 8 (get_or qrs 0 kZeroF)) (float_as_unsigned 8 (get_or qgs 0 kZeroF)) (float_as_unsigned 8 (get_or qbs 0 kZeroF)))
+  × (w1 ≡ pack8888F (float_as_unsigned 8 (get_or qrs 1 kZeroF)) (float_as_unsigned 8 (get_or qgs 1 kZeroF)) (float_as_unsigned 8 (get_or qbs 1 kZeroF)))
+  × (w2 ≡ pack8888F (float_as_unsigned 8 (get_or qrs 2 kZeroF)) (float_as_unsigned 8 (get_or qgs 2 kZeroF)) (float_as_unsigned 8 (get_or qbs 2 kZeroF)))
+  × (w3 ≡ pack8888F (float_as_unsigned 8 (get_or qrs 3 kZeroF)) (float_as_unsigned 8 (get_or qgs 3 kZeroF)) (float_as_unsigned 8 (get_or qbs 3 kZeroF)))
+  × (w4 ≡ pack8888F (float_as_unsigned 8 (get_or qrs 4 kZeroF)) (float_as_unsigned 8 (get_or qgs 4 kZeroF)) (float_as_unsigned 8 (get_or qbs 4 kZeroF)))
+  × (w5 ≡ pack8888F (float_as_unsigned 8 (get_or qrs 5 kZeroF)) (float_as_unsigned 8 (get_or qgs 5 kZeroF)) (float_as_unsigned 8 (get_or qbs 5 kZeroF)))
+  × (w6 ≡ pack8888F (float_as_unsigned 8 (get_or qrs 6 kZeroF)) (float_as_unsigned 8 (get_or qgs 6 kZeroF)) (float_as_unsigned 8 (get_or qbs 6 kZeroF)))
+  × (w7 ≡ pack8888F (float_as_unsigned 8 (get_or qrs 7 kZeroF)) (float_as_unsigned 8 (get_or qgs 7 kZeroF)) (float_as_unsigned 8 (get_or qbs 7 kZeroF)))
