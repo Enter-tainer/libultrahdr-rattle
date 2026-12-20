@@ -3,6 +3,41 @@
 Locked spec: `SPEC.md` (sha256 in `SPEC.lock.md`, tag `spec-lock-v1`).
 Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, `notes/api-pipeline.md`.
 
+## Current status (2026-12-20, master b131b92)
+
+- **Spec**: `SPEC.md` locked (`SPEC.lock.md`, tag `spec-lock-v1`); later scope only via
+  `amendments/001-codec-ffi-boundary.md`, `002-heif-avif-scope.md`, `003-cmath-precision-semantics.md`.
+- **Code**: 66 `src/*.rt` (~30.5k lines), 76 `specs/*.antt` (~13.5k), 82 `proofs/*.antt` (~43k).
+- **Pure Rattle baseline JPEG codecs (no libjpeg FFI)**: gray/color encoders (4:4:4 + 4:2:0),
+  decoders (4:4:4/4:2:2/4:2:0/4:4:0, fancy upsampling, JDCT_ISLOW integer IDCT/FDCT, 8-bit Huffman
+  decode LUT, canonical encode LUT, RGBA8888 output); **gray and 4:4:4 q90 encoder bytes are
+  byte-identical to libjpeg-turbo 2.1.5 outputs; pure decoders are byte-exact vs libjpeg shim
+  on all verify fixtures (420×7, 444×2, 422, 440).
+- **End-to-end pure pipeline** (`src/purerun.rt`): `encode_jpegr_full_pure_420` (default 4:2:0
+  primary, matching libultrahdr's normal primary), `encode_jpegr_full_pure` (4:4:4 variant),
+  `decode_render_full_pure`; verified pure-vs-shim byte-exact on 16×16/17×13 (1024/1024, 884/884).
+  `verify/purerun`, `verify/jpegcolordec`, `verify/jpeggraydec`, `verify/jpegcolorenc` all exit 0
+  on master b131b92.
+- **Performance** (`notes/perf-plan.md` §16, 512×512 s=8 q90, 15 interleaved pinned-core rounds,
+  median): `enc_pure` 18.884 ns/px = 4.950 ms/img (1.77× faster than C++ libultrahdr 33.411;
+  2.37× slower than libjpeg shim 7.980); `dec_pure` 24.301 ns/px = 6.370 ms/img (2.77× faster than
+  C++ 67.311; 1.43× slower than shim 17.043). Pure stream 213046 B ≈ shim 212694 B; C++ 399974 B
+  (4:4:4); pure 4:4:4 variant 401157 B (enc 30.760 ns/px, dec 36.982). Caveat: C++ baseline is
+  directional (RGBA1010102/HLG pack, HalfFloat/LINEAR/FLT_MAX decode vs RGBA8888/LINEAR/weight 1.0).
+- **Optimization proofs** (`proofs/JpegFast.antt` ~4.5k lines): spec-equality proved for fast
+  range mask, ISLOW quantizer (incl. reciprocal multiply), chunked bit writer / symbol bits
+  composition, encode LUT, sample block/sample row, ZLut tables, `fastRoundU8F ≡ clampRoundU8F`
+  for all finite binary32, unconditional u8 RGB→YCbCr chain, render models for 444/440/422/420,
+  gray quantizer branch.  Open gaps: Huffman decode LUT (`build_huff_table` canonical invariants),
+  Q20 `ycbcr8_row_simd` per-lane proof / `fill_blocks_color_420` block equality, runtime Vec
+  contract lifts for byte-list render models.
+- **Known blockers / deferred**: `fmt_g6` formal ensures blocked by core `rounded_word` None arm
+  (`notes/fmtg6-core-blocker.md`); `fraction_to_float` ExpFinite only conditional on
+  `MetaRangeBound126`; codec shim is the 6-axiom FFI trust boundary; HEIF/AVIF deferred
+  (amendment 002); pure kernel vs libjpeg-turbo SIMD still 1.4–4× slower; color encode/decode
+  and core gen/apply further optimization remain.
+
+
 ## Done (all `bazel build //:uhdr` green)
 
 ### Specs (`specs/`, AnTT, ~750 lines)
