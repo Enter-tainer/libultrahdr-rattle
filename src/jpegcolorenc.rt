@@ -311,6 +311,20 @@ fn store4_levels_i32(dst: &mut [i32], vals: i32x4)
     vals.copy_to_slice(dst);
 }
 
+/// 2x2 box average of two level-shifted chroma rows, returning the 8-lane
+/// vector whose even lanes hold the four cell averages (duplicated pairs).
+/// Used by the combined 4:2:0 band fill so two adjacent quadrants' cells can
+/// be joined and stored as one 8-lane chroma row.
+#[total]
+#[inline(always)]
+fn chroma4_avg_dup_level(a: i32x8, b: i32x8) -> i32x8
+{
+    let ab: i32x8 = a + b;
+    let ab_sw: i32x8 = simd_swizzle!(ab, [1, 0, 3, 2, 5, 4, 7, 6]);
+    let sum: i32x8 = ab + ab_sw + i32x8::splat(2i32);
+    sum >> i32x8::splat(2i32)
+}
+
 /// 2x2 box average of two level-shifted chroma rows: averaging levels and
 /// rounding half up is identical to averaging unshifted bytes and shifting
 /// down by 128 (512/4 is integral), using a signed arithmetic shift so
@@ -423,17 +437,17 @@ fn fill_blocks_color_interior(
     requires { x0 + 8 ≤ width × y0 + 8 ≤ height }
 {
     let mut near_bits: u64 = 0u64;
-    let rb0: usize = (y0 * width + x0) * 4;
     let rstep: usize = width * 4;
+    let mut rb: usize = (y0 * width + x0) * 4;
     let mut y: usize = 0;
     while y < 8 {
-        let rb: usize = rb0 + y * rstep;
         let (yv, cbv, crv, nm) = ycbcr8_row_fast_only(rgba, rb);
         near_bits = near_bits | ((nm & 0xFFu64) << (y as u32 * 8u32));
         let yi: usize = y * 8;
         store_levels8_i32(&mut yb[yi..yi + 8], yv);
         store_levels8_i32(&mut cbb[yi..yi + 8], cbv);
         store_levels8_i32(&mut crb[yi..yi + 8], crv);
+        rb = rb.wrapping_add(rstep);
         y = y + 1;
     }
     if near_bits != 0u64 {
@@ -694,6 +708,73 @@ fn fill_quadrant_color_420_edge(
     }
 }
 
+/// Fill one 8-pixel-high band of a 4:2:0 MCU (one left and one right Y block)
+/// from the interior region at (x0, py0).  Row pairs convert left/right pixel
+/// rows together, store the two Y blocks, and write both chroma components as
+/// full 8-cell chroma rows (combined from the two 4-cell quadrant averages) so
+/// each chroma row is one ymm store instead of two xmm stores.  Near-lane
+/// flags are batched per quadrant and corrected by the cold fix helper.
+#[total]
+#[inline(always)]
+fn fill_band_color_420_interior(
+    rgba: &[u8], width: usize, height: usize,
+    x0: usize, py0: usize,
+    yb_l: &mut JIBlock32, yb_r: &mut JIBlock32,
+    cbb: &mut JIBlock32, crb: &mut JIBlock32,
+    coff_l: usize,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { x0 + 16 ≤ width × py0 + 8 ≤ height }
+    requires { coff_l ≤ 32 }
+{
+    let coff_r: usize = coff_l + 4;
+    let mut near_l: u64 = 0u64;
+    let mut near_r: u64 = 0u64;
+    let mut cy: usize = 0;
+    while cy < 4 {
+        let ya: usize = py0 + cy * 2;
+        let yb: usize = ya + 1;
+        let ra_l: usize = (ya * width + x0) * 4;
+        let ra_r: usize = ra_l + 32;
+        let rb_l: usize = (yb * width + x0) * 4;
+        let rb_r: usize = rb_l + 32;
+        let (y_l0, cb_l0, cr_l0, nm_l0) = ycbcr8_row_fast_only(rgba, ra_l);
+        let (y_r0, cb_r0, cr_r0, nm_r0) = ycbcr8_row_fast_only(rgba, ra_r);
+        let yi: usize = cy * 16;
+        store_levels8_i32(&mut yb_l[yi..yi + 8], y_l0);
+        store_levels8_i32(&mut yb_r[yi..yi + 8], y_r0);
+        let (y_l1, cb_l1, cr_l1, nm_l1) = ycbcr8_row_fast_only(rgba, rb_l);
+        let (y_r1, cb_r1, cr_r1, nm_r1) = ycbcr8_row_fast_only(rgba, rb_r);
+        store_levels8_i32(&mut yb_l[yi + 8..yi + 16], y_l1);
+        store_levels8_i32(&mut yb_r[yi + 8..yi + 16], y_r1);
+        near_l = near_l | ((nm_l0 & 0xFFu64) << (cy as u32 * 16u32));
+        near_l = near_l | ((nm_l1 & 0xFFu64) << (cy as u32 * 16u32 + 8u32));
+        near_r = near_r | ((nm_r0 & 0xFFu64) << (cy as u32 * 16u32));
+        near_r = near_r | ((nm_r1 & 0xFFu64) << (cy as u32 * 16u32 + 8u32));
+        let ci: usize = coff_l + cy * 8;
+        let av_l_cb: i32x8 = chroma4_avg_dup_level(cb_l0, cb_l1);
+        let av_r_cb: i32x8 = chroma4_avg_dup_level(cb_r0, cb_r1);
+        let row_cb: i32x8 = simd_swizzle!(av_l_cb, av_r_cb, [0, 2, 4, 6, 8, 10, 12, 14]);
+        store_levels8_i32(&mut cbb[ci..ci + 8], row_cb);
+        let av_l_cr: i32x8 = chroma4_avg_dup_level(cr_l0, cr_l1);
+        let av_r_cr: i32x8 = chroma4_avg_dup_level(cr_r0, cr_r1);
+        let row_cr: i32x8 = simd_swizzle!(av_l_cr, av_r_cr, [0, 2, 4, 6, 8, 10, 12, 14]);
+        store_levels8_i32(&mut crb[ci..ci + 8], row_cr);
+        cy = cy + 1;
+    }
+    if near_l != 0u64 {
+        fill_quadrant_color_420_fix_rows(
+            rgba, width, height, x0, py0, yb_l, cbb, crb, coff_l, near_l,
+        );
+    }
+    if near_r != 0u64 {
+        fill_quadrant_color_420_fix_rows(
+            rgba, width, height, x0 + 8, py0, yb_r, cbb, crb, coff_r, near_r,
+        );
+    }
+}
+
 /// Fill the four Y blocks and the Cb/Cr chroma blocks of a 4:2:0 MCU from an
 /// interior 16x16 pixel region at (x0, y0), in Y raster order (TL, TR, BL, BR).
 #[total]
@@ -708,17 +789,11 @@ fn fill_blocks_color_420_interior(
     requires { length rgba.now ≡ width * height * 4 }
     requires { x0 + 16 ≤ width × y0 + 16 ≤ height }
 {
-    fill_quadrant_color_420_interior(
-        rgba, width, height, x0, y0, yb0, cbb, crb, 0,
+    fill_band_color_420_interior(
+        rgba, width, height, x0, y0, yb0, yb1, cbb, crb, 0,
     );
-    fill_quadrant_color_420_interior(
-        rgba, width, height, x0 + 8, y0, yb1, cbb, crb, 4,
-    );
-    fill_quadrant_color_420_interior(
-        rgba, width, height, x0, y0 + 8, yb2, cbb, crb, 32,
-    );
-    fill_quadrant_color_420_interior(
-        rgba, width, height, x0 + 8, y0 + 8, yb3, cbb, crb, 36,
+    fill_band_color_420_interior(
+        rgba, width, height, x0, y0 + 8, yb2, yb3, cbb, crb, 32,
     );
 }
 
@@ -2553,8 +2628,10 @@ fn ac_run_terms_bits(
         }
         let nat: usize = zigzag_nat(pos as usize);
         let qc: i32 = qcz[nat];
-        let (cat, amp) = if qc >= -1024i32 && qc <= 1024i32 {
-            ac_info(qc)
+        let off: i32 = qc.wrapping_add(1024i32);
+        let (cat, amp) = if off >= 0i32 && off <= 2048i32 {
+            let pk: u32 = k_ac_info[off as usize];
+            (pk & 15u32, pk >> 4u32)
         } else {
             let c: u32 = dc_category(qc);
             (c, value_bits_fast(qc, c))
