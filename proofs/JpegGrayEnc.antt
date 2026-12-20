@@ -11,7 +11,7 @@ from RattleGenerated.Prelude use
 from Prim.Native.Nat use
     suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and, log2
 from RattleIntegers.Integer use
-    pos, negsuc, ltb_ℤ, leb_ℤ, eqb_ℤ, magnitude, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌, ◌<ℤ◌
+    pos, negsuc, neg_ℤ, ltb_ℤ, leb_ℤ, eqb_ℤ, magnitude, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌, ◌<ℤ◌
 from native.Bool use
     eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
     ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
@@ -22,20 +22,25 @@ from native.List use
 from std.List use append-nil, append_assoc
 from std.Option use some, none, Option
 from std.Logic use inl, inr
-from native.Nat use le_refl
+from native.Nat use le_refl, mul-le-mul_right, mul-le-mul_left, eq-zero-or-pos, zero-mul
 from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff
 from std.Path use refl, sym, ap, subst, ◌∙◌
 from native.Bits use
     lt-log2_self, two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow,
     mul-two-pow-lt-two-pow
-from native.Nat use mod-eq_of_lt, pow-suc
+from native.Nat use mod-eq_of_lt, pow-suc, div-eq_of_lt, div-lt_iff_lt-mul, le-div_iff_mul-le
 from RattleIeee.Float use Float, binary32
 from RattleIeee.Bits use of_bits
 from Rattle.uhdr.specs.JpegGrayEnc use
     dcCategoryF, valueBitsF, extendBitsF, qualityScale, quantEntry,
-    scaledLumFrom, scaledLum,
+    scaledLumFrom, scaledLum, quantMagicF,
     grayHeaderF, grayEncPreOk, GrayEncSomeOut, GrayEncOut,
     soiPrefixOk, eoiTailOk, mcuCountF, graySofComp, graySosComp
+from Rattle.uhdr.specs.JpegIfdct use quantSafeISLOWF, quantISLOWF, clampI16F
+from Rattle.uhdr.crate.proofs.JpegFast use
+    quant_recipidexact, quant_recip_z_lt, quantMagicF_eq,
+    quantISLOWF_pos, quantISLOWF_neg,
+    clamp_pos_le, clamp_pos_gt, clamp_neg_le, clamp_neg_gt
 from Rattle.uhdr.specs.JpegDct use kZeroF
 from Rattle.uhdr.specs.JpegSeg use
     soiBytes, eoiBytes, kStdLumQuant, kStdLumDcBits, kStdLumDcVals,
@@ -56,7 +61,458 @@ from Rattle.uhdr.crate.needs use
     jpeggrayenc-gray_put_bits-overflow_shl-acc-goal,
     jpeggrayenc-build_qtable-returns-goal,
     jpeggrayenc-encode_jpeg_gray_pure-scan_rows-st1-requires-goal,
+    jpeggrayenc-quantize_islow_fast-returns-goal,
+    jpeggrayenc-quantize_islow_fast-cast-result-goal,
     jpeggrayenc-encode_jpeg_gray_pure-returns-goal
+
+
+
+cond_at_false : {S : Type 0} (b : Bool) (x y : S) → b ≡ false
+  → cond b x y ≡ y
+unfolding cond
+cond_at_false b x y nb = subst (λ z. cond z x y ≡ y) (sym nb) refl
+
+cond_at_true : {S : Type 0} (b : Bool) (x y : S) → b ≡ true
+  → cond b x y ≡ x
+unfolding cond
+cond_at_true b x y hb = subst (λ z. cond z x y ≡ x) (sym hb) refl
+
+-- ---- Exact quantizer helpers ------------------------------------------------
+
+pub quant_safe_q0 : (c : ℤ) → quantSafeISLOWF c 0 ≡ pos 0
+unfolding quantSafeISLOWF
+quant_safe_q0 c = refl
+
+pub quant_safe_zero : (c : ℤ) (q : ℕ) → 1 ≤ q → q ≤ 255
+  → magnitude c < 4 * q → quantSafeISLOWF c q ≡ pos 0
+unfolding quantSafeISLOWF quantISLOWF clampI16F magnitude
+quant_safe_zero (pos m) q hq1 hq255 hmag =
+  let hq0 : eqb q 0 ≡ false = (eqb-eq-false_iff q 0).1 (omega only hq1) in
+  let hdiv : (m + 4 * q) / (8 * q) ≡ 0 =
+    div-eq_of_lt (omega only hmag) in
+  let qis = quantISLOWF_pos m q in
+  grind only (hq0, qis, hdiv)
+quant_safe_zero (negsuc m) q hq1 hq255 hmag =
+  let hq0 : eqb q 0 ≡ false = (eqb-eq-false_iff q 0).1 (omega only hq1) in
+  let hdiv : (suc m + 4 * q) / (8 * q) ≡ 0 =
+    div-eq_of_lt (omega only hmag) in
+  let qis = quantISLOWF_neg m q in
+  grind only (hq0, qis, hdiv)
+
+pub quant_safe_floor_le : (c : ℤ) (q z : ℕ) → 1 ≤ q → q ≤ 255
+  → 1 ≤ z → z ≤ 32767
+  → z ≡ (magnitude c + 4 * q) / (8 * q)
+  → quantSafeISLOWF c q
+    ≡ cond (ltb_ℤ c (pos 0)) (pos 0 -ℤ pos z) (pos z)
+unfolding quantSafeISLOWF quantISLOWF clampI16F magnitude ltb_ℤ
+quant_safe_floor_le (pos m) q z hq1 hq255 hz1 hzle hzeq =
+  let hq0 : eqb q 0 ≡ false = (eqb-eq-false_iff q 0).1 (omega only hq1) in
+  let hm : z ≡ (m + 4 * q) / (8 * q) = hzeq in
+  let qis = quantISLOWF_pos m q in
+  grind only (hq0, qis, hm, hzle)
+quant_safe_floor_le (negsuc m) q z hq1 hq255 hz1 hzle hzeq =
+  let hq0 : eqb q 0 ≡ false = (eqb-eq-false_iff q 0).1 (omega only hq1) in
+  let hm : z ≡ (suc m + 4 * q) / (8 * q) = hzeq in
+  let qis = quantISLOWF_neg m q in
+  grind only (hq0, qis, hm, hz1, hzle)
+
+pub quant_safe_sat : (c : ℤ) (q : ℕ) → 1 ≤ q → q ≤ 255
+  → 32768 * (8 * q) ≤ magnitude c + 4 * q
+  → quantSafeISLOWF c q
+    ≡ cond (ltb_ℤ c (pos 0)) (pos 0 -ℤ pos 32768) (pos 32767)
+unfolding quantSafeISLOWF quantISLOWF clampI16F magnitude ltb_ℤ
+quant_safe_sat (pos m) q hq1 hq255 hge =
+  let hq0 : eqb q 0 ≡ false = (eqb-eq-false_iff q 0).1 (omega only hq1) in
+  let hdivge : 32768 ≤ (m + 4 * q) / (8 * q) =
+    (le-div_iff_mul-le {k = 8 * q} {x = 32768} {y = m + 4 * q} (omega only hq1)).1
+      (omega only hge) in
+  let qis = quantISLOWF_pos m q in
+  let hcl = clamp_pos_gt ((m + 4 * q) / (8 * q)) hdivge in
+  grind only (hq0, qis, hcl)
+quant_safe_sat (negsuc m) q hq1 hq255 hge =
+  let hq0 : eqb q 0 ≡ false = (eqb-eq-false_iff q 0).1 (omega only hq1) in
+  let hdivge : 32768 ≤ (suc m + 4 * q) / (8 * q) =
+    (le-div_iff_mul-le {k = 8 * q} {x = 32768} {y = suc m + 4 * q} (omega only hq1)).1
+      (omega only hge) in
+  let qis = quantISLOWF_neg m q in
+  let hcl = clamp_neg_gt ((suc m + 4 * q) / (8 * q)) hdivge in
+  grind only (hq0, qis, hcl)
+
+
+-- ---- Fast reciprocal quantizer equals the ISLOW quantizer spec -------------
+
+pub jpeggrayenc-quantize_islow_fast-cast-result {𝓁} :
+    jpeggrayenc-quantize_islow_fast-cast-result-goal {𝓁}
+jpeggrayenc-quantize_islow_fast-cast-result known =
+  let c = known.args.coeff in
+  let q = known.args.q in
+  let hqlt : q < 256 = known.ranges.q in
+  let hqle : q ≤ 255 = omega only hqlt in
+  let hnq : ¬ (q ≡ 0) = known.if-q-eq0.is in
+  let hq1 : 1 ≤ q = omega only hnq in
+  let hm : known.unsigned_abs-mag.result ≡ magnitude c =
+    known.unsigned_abs-mag.ensures.value in
+  let hq64 : known.q64.result ≡ q = known.q64.is in
+  let hzero : known.zero_lim.result ≡ known.q64.result * 4 =
+    known.zero_lim.is in
+  let hnlt : known.zero_lim.result ≤ known.unsigned_abs-mag.result =
+    known.if-mag-zero_lim.is in
+  let hmagge : 4 * q ≤ magnitude c =
+    omega only (hm, hq64, hzero, hnlt) in
+  let hthresh : known.thresh.result ≡ known.q64.result * 262140 =
+    known.thresh.is in
+  let hltth : known.unsigned_abs-mag.result < known.thresh.result =
+    known.if-mag-thresh.is in
+  let hsumlt : magnitude c + 4 * q < 32768 * (8 * q) =
+    omega only (hm, hq64, hthresh, hltth, hzero, hmagge) in
+  let hfloorlt : (magnitude c + 4 * q) / (8 * q) < 32768 =
+    (div-lt_iff_lt-mul {k = 8 * q} {x = magnitude c + 4 * q}
+      {y = 32768} (omega only hq1)).1 hsumlt in
+  let hsum : known.sum.result ≡ magnitude c + 4 * q =
+    omega only (hm, hq64, known.mag32.is, known.q32.is, known.sum.is) in
+  let hz0eq : known.z0.result
+      ≡ ((magnitude c + 4 * q) * quantMagicF q) / (2 ^ 32) =
+    grind only (known.z0.is, known.prod.is, known.m.is,
+      known.quant_magic.ensures.value, known.sum.is,
+      known.mag32.is, known.q32.is, hm, hq64) in
+  let hdiv : known.div.result ≡ 8 * q =
+    omega only (known.div.is, known.q32.is, hq64) in
+  let hprodwrap : known.z0.result * known.div.result < 2 ^ 32 =
+    let hzlt : known.z0.result < 32769 =
+      subst (λ x. x < 32769) (sym hz0eq)
+        (quant_recip_z_lt (magnitude c + 4 * q) q hq1 hqle hsumlt) in
+    let hzle : known.z0.result ≤ 32768 = omega only hzlt in
+    let hdivle : known.div.result ≤ 2040 = omega only (hdiv, hqle) in
+    let hzleMul : known.z0.result * known.div.result ≤ 32768 * known.div.result =
+      mul-le-mul_right known.div.result hzle in
+    let h328 : 32768 * known.div.result ≤ 32768 * 2040 =
+      mul-le-mul_left 32768 hdivle in
+    omega only (hzleMul, h328) in
+  let hwrapval : known.wrapping_mul-zd.result
+      ≡ known.z0.result * known.div.result =
+    known.wrapping_mul-zd.ensures.value ∙ mod-eq_of_lt hprodwrap in
+  let hrec0 = quant_recipidexact (magnitude c + 4 * q) q hq1 hqle hsumlt in
+  let hrec : cond (ltb known.sum.result (known.z0.result * known.div.result))
+      (known.z0.result - 1) known.z0.result ≡ known.sum.result / known.div.result =
+    grind only (hrec0, hsum, hz0eq, hdiv) in
+  let hrec' : known.sum.result / known.div.result
+      ≡ (magnitude c + 4 * q) / (8 * q) =
+    rw (hsum, hdiv) refl in
+  elim known.if-zd-sum.branch [
+    | inl ws ↦
+        let hcond : known.sum.result < known.z0.result * known.div.result =
+          subst (λ x. known.sum.result < x) hwrapval
+            ws.if-zd-sum.is in
+        let hb : ltb known.sum.result (known.z0.result * known.div.result) ≡ true =
+          (ltb-eq-true_iff _ _).1 hcond in
+        let hcEq : cond (ltb known.sum.result (known.z0.result * known.div.result))
+            (known.z0.result - 1) known.z0.result ≡ known.z0.result - 1 =
+          cond_at_true (ltb known.sum.result (known.z0.result * known.div.result))
+            (known.z0.result - 1) known.z0.result hb in
+        let hrec1 : known.z0.result - 1 ≡ known.sum.result / known.div.result =
+          sym hcEq ∙ hrec in
+        let hpos0 : 0 < known.z0.result =
+          elim (eq-zero-or-pos known.z0.result) [
+            | inl hz0 ↦
+                let hzeroPack : known.z0.result * known.div.result ≡ 0 =
+                  rw hz0 (zero-mul known.div.result) in
+                absurd (omega only (hcond, hzeroPack))
+            | inr hpos ↦ hpos
+          ] in
+        let h1le : 1 ≤ known.z0.result = omega only hpos0 in
+        let hsub : ws.wrapping_sub-z.result ≡ known.z0.result - 1 =
+          ws.wrapping_sub-z.ensures.exact h1le in
+        let hzsum : known.if-zd-sum.z ≡ (magnitude c + 4 * q) / (8 * q) =
+          (ws.z-is ∙ hsub ∙ hrec1) ∙ hrec' in
+        let hzle : known.if-zd-sum.z ≤ 32767 =
+          subst (λ x. x ≤ 32767) (sym hzsum) (omega only hfloorlt) in
+        let hgeq : 8 * q ≤ magnitude c + 4 * q = omega only hmagge in
+        let h1floor : 1 ≤ (magnitude c + 4 * q) / (8 * q) =
+          (le-div_iff_mul-le {k = 8 * q} {x = 1}
+            {y = magnitude c + 4 * q} (omega only hq1)).1
+            (omega only hgeq) in
+        let hz1 : 1 ≤ known.if-zd-sum.z =
+          subst (λ x. 1 ≤ x) (sym hzsum) h1floor in
+        elim known.if-neg-else-mag-thresh.branch [
+          | inl wneg ↦
+              grind_qf only (wneg.signed.is, wneg.signed-is, hz1, hzle,
+                wneg.if-neg-else-mag-thresh.is, known.neg.is)
+          | inr wneg ↦
+              grind_qf only (wneg.signed.is, wneg.signed-is, hz1, hzle,
+                wneg.if-neg-else-mag-thresh.is, known.neg.is)
+        ]
+    | inr ws ↦
+        let hgez : known.z0.result * known.div.result ≤ known.sum.result =
+          subst (λ x. x ≤ known.sum.result) hwrapval ws.if-zd-sum.is in
+        let hb : ltb known.sum.result (known.z0.result * known.div.result) ≡ false =
+          (ltb-eq-false_iff _ _).1 (omega only hgez) in
+        let hcEq : cond (ltb known.sum.result (known.z0.result * known.div.result))
+            (known.z0.result - 1) known.z0.result ≡ known.z0.result =
+          cond_at_false (ltb known.sum.result (known.z0.result * known.div.result))
+            (known.z0.result - 1) known.z0.result hb in
+        let hrec1 : known.z0.result ≡ known.sum.result / known.div.result =
+          sym hcEq ∙ hrec in
+        let hzsum : known.if-zd-sum.z ≡ (magnitude c + 4 * q) / (8 * q) =
+          (ws.z-is ∙ hrec1) ∙ hrec' in
+        let hzle : known.if-zd-sum.z ≤ 32767 =
+          subst (λ x. x ≤ 32767) (sym hzsum) (omega only hfloorlt) in
+        let hgeq : 8 * q ≤ magnitude c + 4 * q = omega only hmagge in
+        let h1floor : 1 ≤ (magnitude c + 4 * q) / (8 * q) =
+          (le-div_iff_mul-le {k = 8 * q} {x = 1}
+            {y = magnitude c + 4 * q} (omega only hq1)).1
+            (omega only hgeq) in
+        let hz1 : 1 ≤ known.if-zd-sum.z =
+          subst (λ x. 1 ≤ x) (sym hzsum) h1floor in
+        elim known.if-neg-else-mag-thresh.branch [
+          | inl wneg ↦
+              grind_qf only (wneg.signed.is, wneg.signed-is, hz1, hzle,
+                wneg.if-neg-else-mag-thresh.is, known.neg.is)
+          | inr wneg ↦
+              grind_qf only (wneg.signed.is, wneg.signed-is, hz1, hzle,
+                wneg.if-neg-else-mag-thresh.is, known.neg.is)
+        ]
+  ]
+
+pub jpeggrayenc-quantize_islow_fast-returns {𝓁} :
+    jpeggrayenc-quantize_islow_fast-returns-goal {𝓁}
+jpeggrayenc-quantize_islow_fast-returns known =
+  let c = known.args.coeff in
+  let q = known.args.q in
+  let hqlt : q < 256 = known.ranges.q in
+  let hqle : q ≤ 255 = omega only hqlt in
+  elim known.if-q-eq0.branch [
+    | inl w ↦
+        let hq0 : q ≡ 0 = w.if-q-eq0.is in
+        let hval : known.if-q-eq0.value ≡ pos 0 = w.value-is in
+        let hsafe : quantSafeISLOWF c q ≡ pos 0 =
+          rw hq0 (quant_safe_q0 c) in
+        hval ∙ sym hsafe
+    | inr w ↦
+        let hqne : ¬ (q ≡ 0) = w.if-q-eq0.is in
+        let hq1 : 1 ≤ q = omega only hqne in
+        elim w.if-mag-zero_lim.branch [
+          | inl w0 ↦
+              let hm : w.unsigned_abs-mag.result ≡ magnitude c =
+                w.unsigned_abs-mag.ensures.value in
+              let hq64 : w.q64.result ≡ q = w.q64.is in
+              let hzero : w.zero_lim.result ≡ w.q64.result * 4 = w.zero_lim.is in
+              let hlt : w.unsigned_abs-mag.result < w.zero_lim.result =
+                w0.if-mag-zero_lim.is in
+              let hmag : magnitude c < 4 * q =
+                omega only (hm, hq64, hzero, hlt) in
+              let hsafe : quantSafeISLOWF c q ≡ pos 0 =
+                quant_safe_zero c q hq1 hqle hmag in
+              let hval : known.if-q-eq0.value ≡ pos 0 =
+                w.value-is ∙ w0.value-is in
+              hval ∙ sym hsafe
+          | inr w0 ↦
+              let hm : w.unsigned_abs-mag.result ≡ magnitude c =
+                w.unsigned_abs-mag.ensures.value in
+              let hq64 : w.q64.result ≡ q = w.q64.is in
+              let hthresh : w0.thresh.result ≡ w.q64.result * 262140 =
+                w0.thresh.is in
+              let hneq : ¬ (q ≡ 0) = w.if-q-eq0.is in
+              elim w0.if-mag-thresh.branch [
+                | inl w1 ↦
+                    let hge : 32768 * (8 * q) ≤ magnitude c + 4 * q =
+                      omega only (hm, hq64, hthresh, w1.if-mag-thresh.is) in
+                    let hsat : quantSafeISLOWF c q
+                        ≡ cond (ltb_ℤ c (pos 0)) (pos 0 -ℤ pos 32768) (pos 32767) =
+                      quant_safe_sat c q hq1 hqle hge in
+                    elim w1.if-neg.branch [
+                      | inl w2 ↦
+                          let hltb : ltb_ℤ c (pos 0) ≡ true =
+                            grind only (w0.neg.is, w2.if-neg.is) in
+                          let hsafe : quantSafeISLOWF c q ≡ neg_ℤ (pos 32768) =
+                            rw (hsat, cond_at_true (ltb_ℤ c (pos 0)) (pos 0 -ℤ pos 32768)
+                                  (pos 32767) hltb) refl in
+                          let hval : known.if-q-eq0.value ≡ neg_ℤ (pos 32768) =
+                            w.value-is ∙ w0.value-is ∙ w1.value-is ∙ w2.value-is in
+                          hval ∙ sym hsafe
+                      | inr w2 ↦
+                          let hltb : ltb_ℤ c (pos 0) ≡ false =
+                            grind only (w0.neg.is, w2.if-neg.is) in
+                          let hsafe : quantSafeISLOWF c q ≡ pos 32767 =
+                            rw (hsat, cond_at_false (ltb_ℤ c (pos 0)) (pos 0 -ℤ pos 32768)
+                                  (pos 32767) hltb) refl in
+                          let hval : known.if-q-eq0.value ≡ pos 32767 =
+                            w.value-is ∙ w0.value-is ∙ w1.value-is ∙ w2.value-is in
+                          hval ∙ sym hsafe
+                    ]
+                | inr w1 ↦
+                    let hzero : w.zero_lim.result ≡ w.q64.result * 4 =
+                      w.zero_lim.is in
+                    let hmagge : 4 * q ≤ magnitude c =
+                      omega only (hm, hq64, hzero, w0.if-mag-zero_lim.is) in
+                    let hsum : w1.sum.result ≡ magnitude c + 4 * q =
+                      omega only (hm, hq64, w1.mag32.is, w1.q32.is, w1.sum.is) in
+                    let hsumlt : magnitude c + 4 * q < 32768 * (8 * q) =
+                      omega only (hm, hq64, hthresh, w1.if-mag-thresh.is) in
+                    let hfloorlt : (magnitude c + 4 * q) / (8 * q) < 32768 =
+                      (div-lt_iff_lt-mul {k = 8 * q} {x = magnitude c + 4 * q}
+                        {y = 32768} (omega only hq1)).1 hsumlt in
+                    let hz0eq : w1.z0.result
+                        ≡ ((magnitude c + 4 * q) * quantMagicF q) / (2 ^ 32) =
+                      grind only (w1.z0.is, w1.prod.is, w1.m.is,
+                        w1.quant_magic.ensures.value, w1.sum.is,
+                        w1.mag32.is, w1.q32.is, hm, hq64) in
+                    let hzlt : w1.z0.result < 32769 =
+                      subst (λ x. x < 32769) (sym hz0eq)
+                        (quant_recip_z_lt (magnitude c + 4 * q) q hq1 hqle hsumlt) in
+                    let hdiv : w1.div.result ≡ 8 * q =
+                      omega only (w1.div.is, w1.q32.is, hq64) in
+                    let hzle : w1.z0.result ≤ 32768 = omega only hzlt in
+                    let hdivle : w1.div.result ≤ 2040 = omega only (hdiv, hqle) in
+                    let hzleMul : w1.z0.result * w1.div.result ≤ 32768 * w1.div.result =
+                      mul-le-mul_right w1.div.result hzle in
+                    let h328 : 32768 * w1.div.result ≤ 32768 * 2040 =
+                      mul-le-mul_left 32768 hdivle in
+                    let hprodwrap : w1.z0.result * w1.div.result < 2 ^ 32 =
+                      omega only (hzleMul, h328) in
+                    let hwrapval : w1.wrapping_mul-zd.result ≡ w1.z0.result * w1.div.result =
+                      w1.wrapping_mul-zd.ensures.value ∙
+                        mod-eq_of_lt hprodwrap in
+                    let hrec0 = quant_recipidexact (magnitude c + 4 * q) q hq1 hqle hsumlt in
+                    let hrec : cond (ltb w1.sum.result (w1.z0.result * w1.div.result))
+                        (w1.z0.result - 1) w1.z0.result ≡ w1.sum.result / w1.div.result =
+                      grind only (hrec0, hsum, hz0eq, hdiv) in
+                    let hrec' : w1.sum.result / w1.div.result
+                        ≡ (magnitude c + 4 * q) / (8 * q) =
+                      rw (hsum, hdiv) refl in
+                    elim w1.if-zd-sum.branch [
+                      | inl ws ↦
+                          let hcond : w1.sum.result < w1.z0.result * w1.div.result =
+                            subst (λ x. w1.sum.result < x) hwrapval
+                              ws.if-zd-sum.is in
+                          let hb : ltb w1.sum.result (w1.z0.result * w1.div.result) ≡ true =
+                            (ltb-eq-true_iff _ _).1 hcond in
+                          let hcEq : cond (ltb w1.sum.result (w1.z0.result * w1.div.result))
+                              (w1.z0.result - 1) w1.z0.result ≡ w1.z0.result - 1 =
+                            cond_at_true (ltb w1.sum.result (w1.z0.result * w1.div.result))
+                              (w1.z0.result - 1) w1.z0.result hb in
+                          let hrec1 : w1.z0.result - 1 ≡ w1.sum.result / w1.div.result =
+                            sym hcEq ∙ hrec in
+                          let hpos0 : 0 < w1.z0.result =
+                            elim (eq-zero-or-pos w1.z0.result) [
+                              | inl hz0 ↦
+                                  let hzeroPack : w1.z0.result * w1.div.result ≡ 0 =
+                                    rw hz0 (zero-mul w1.div.result) in
+                                  absurd (omega only (hcond, hzeroPack))
+                              | inr hpos ↦ hpos
+                            ] in
+                          let h1le : 1 ≤ w1.z0.result = omega only hpos0 in
+                          let hsub : ws.wrapping_sub-z.result ≡ w1.z0.result - 1 =
+                            ws.wrapping_sub-z.ensures.exact h1le in
+                          let hzsum : w1.if-zd-sum.z ≡ (magnitude c + 4 * q) / (8 * q) =
+                            (ws.z-is ∙ hsub ∙ hrec1) ∙ hrec' in
+                          let hzle : w1.if-zd-sum.z ≤ 32767 =
+                            subst (λ x. x ≤ 32767) (sym hzsum)
+                              (omega only hfloorlt) in
+                          let hgeq : 8 * q ≤ magnitude c + 4 * q =
+                            omega only hmagge in
+                          let h1floor : 1 ≤ (magnitude c + 4 * q) / (8 * q) =
+                            (le-div_iff_mul-le {k = 8 * q} {x = 1}
+                              {y = magnitude c + 4 * q} (omega only hq1)).1
+                              (omega only hgeq) in
+                          let hz1 : 1 ≤ w1.if-zd-sum.z =
+                            subst (λ x. 1 ≤ x) (sym hzsum) h1floor in
+                          let hsafe : quantSafeISLOWF c q
+                              ≡ cond (ltb_ℤ c (pos 0))
+                                  (pos 0 -ℤ pos w1.if-zd-sum.z)
+                                  (pos w1.if-zd-sum.z) =
+                            quant_safe_floor_le c q w1.if-zd-sum.z hq1 hqle
+                              hz1 hzle hzsum in
+                          elim w1.if-neg-else-mag-thresh.branch [
+                            | inl wneg ↦
+                                let hltb : ltb_ℤ c (pos 0) ≡ true =
+                                  grind only (w0.neg.is, wneg.if-neg-else-mag-thresh.is) in
+                                let hsafe2 : quantSafeISLOWF c q
+                                    ≡ pos 0 -ℤ pos w1.if-zd-sum.z =
+                                  rw (hsafe, cond_at_true (ltb_ℤ c (pos 0))
+                                        (pos 0 -ℤ pos w1.if-zd-sum.z)
+                                        (pos w1.if-zd-sum.z) hltb) refl in
+                                let hval : known.if-q-eq0.value
+                                    ≡ pos 0 -ℤ pos w1.if-zd-sum.z =
+                                  w.value-is ∙ w0.value-is ∙ w1.value-is ∙
+                                    wneg.signed-is ∙ wneg.signed.is in
+                                hval ∙ sym hsafe2
+                            | inr wneg ↦
+                                let hltb : ltb_ℤ c (pos 0) ≡ false =
+                                  grind only (w0.neg.is, wneg.if-neg-else-mag-thresh.is) in
+                                let hsafe2 : quantSafeISLOWF c q
+                                    ≡ pos w1.if-zd-sum.z =
+                                  rw (hsafe, cond_at_false (ltb_ℤ c (pos 0))
+                                        (pos 0 -ℤ pos w1.if-zd-sum.z)
+                                        (pos w1.if-zd-sum.z) hltb) refl in
+                                let hval : known.if-q-eq0.value
+                                    ≡ pos w1.if-zd-sum.z =
+                                  w.value-is ∙ w0.value-is ∙ w1.value-is ∙
+                                    wneg.signed-is ∙ wneg.signed.is in
+                                hval ∙ sym hsafe2
+                          ]
+                      | inr ws ↦
+                          let hgez : w1.z0.result * w1.div.result ≤ w1.sum.result =
+                            subst (λ x. x ≤ w1.sum.result) hwrapval
+                              ws.if-zd-sum.is in
+                          let hb : ltb w1.sum.result (w1.z0.result * w1.div.result) ≡ false =
+                            (ltb-eq-false_iff _ _).1 (omega only hgez) in
+                          let hcEq : cond (ltb w1.sum.result (w1.z0.result * w1.div.result))
+                              (w1.z0.result - 1) w1.z0.result ≡ w1.z0.result =
+                            cond_at_false (ltb w1.sum.result (w1.z0.result * w1.div.result))
+                              (w1.z0.result - 1) w1.z0.result hb in
+                          let hrec1 : w1.z0.result ≡ w1.sum.result / w1.div.result =
+                            sym hcEq ∙ hrec in
+                          let hzsum : w1.if-zd-sum.z ≡ (magnitude c + 4 * q) / (8 * q) =
+                            (ws.z-is ∙ hrec1) ∙ hrec' in
+                          let hzle : w1.if-zd-sum.z ≤ 32767 =
+                            subst (λ x. x ≤ 32767) (sym hzsum)
+                              (omega only hfloorlt) in
+                          let hgeq : 8 * q ≤ magnitude c + 4 * q =
+                            omega only hmagge in
+                          let h1floor : 1 ≤ (magnitude c + 4 * q) / (8 * q) =
+                            (le-div_iff_mul-le {k = 8 * q} {x = 1}
+                              {y = magnitude c + 4 * q} (omega only hq1)).1
+                              (omega only hgeq) in
+                          let hz1 : 1 ≤ w1.if-zd-sum.z =
+                            subst (λ x. 1 ≤ x) (sym hzsum) h1floor in
+                          let hsafe : quantSafeISLOWF c q
+                              ≡ cond (ltb_ℤ c (pos 0))
+                                  (pos 0 -ℤ pos w1.if-zd-sum.z)
+                                  (pos w1.if-zd-sum.z) =
+                            quant_safe_floor_le c q w1.if-zd-sum.z hq1 hqle
+                              hz1 hzle hzsum in
+                          elim w1.if-neg-else-mag-thresh.branch [
+                            | inl wneg ↦
+                                let hltb : ltb_ℤ c (pos 0) ≡ true =
+                                  grind only (w0.neg.is, wneg.if-neg-else-mag-thresh.is) in
+                                let hsafe2 : quantSafeISLOWF c q
+                                    ≡ pos 0 -ℤ pos w1.if-zd-sum.z =
+                                  rw (hsafe, cond_at_true (ltb_ℤ c (pos 0))
+                                        (pos 0 -ℤ pos w1.if-zd-sum.z)
+                                        (pos w1.if-zd-sum.z) hltb) refl in
+                                let hval : known.if-q-eq0.value
+                                    ≡ pos 0 -ℤ pos w1.if-zd-sum.z =
+                                  w.value-is ∙ w0.value-is ∙ w1.value-is ∙
+                                    wneg.signed-is ∙ wneg.signed.is in
+                                hval ∙ sym hsafe2
+                            | inr wneg ↦
+                                let hltb : ltb_ℤ c (pos 0) ≡ false =
+                                  grind only (w0.neg.is, wneg.if-neg-else-mag-thresh.is) in
+                                let hsafe2 : quantSafeISLOWF c q
+                                    ≡ pos w1.if-zd-sum.z =
+                                  rw (hsafe, cond_at_false (ltb_ℤ c (pos 0))
+                                        (pos 0 -ℤ pos w1.if-zd-sum.z)
+                                        (pos w1.if-zd-sum.z) hltb) refl in
+                                let hval : known.if-q-eq0.value
+                                    ≡ pos w1.if-zd-sum.z =
+                                  w.value-is ∙ w0.value-is ∙ w1.value-is ∙
+                                    wneg.signed-is ∙ wneg.signed.is in
+                                hval ∙ sym hsafe2
+                          ]
+                    ]
+              ]
+        ]
+  ]
 
 -- ---- Safe slice read proofs ------------------------------------------------
 

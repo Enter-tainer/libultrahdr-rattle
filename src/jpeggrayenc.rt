@@ -22,7 +22,7 @@ ghost {
     qualityScale, quantEntry, scaledLum, scaledLumFrom,
     dcCategoryF, valueBitsF, extendBitsF,
     clampX, sampleAtF, levelShiftZ, blockZF, ifdctCoeffsF,
-    quantSafeF, quantAtF, acSymbolF, acTermsFrom, acRunTermsF,
+    quantMagicF, quantSafeF, quantAtF, acSymbolF, acTermsFrom, acRunTermsF,
     graySofComp, graySosComp, grayHeaderF, mcuCountF,
     soiPrefixOk, eoiTailOk, grayEncPreOk, GrayEncSomeOut, GrayEncOut
 };
@@ -117,6 +117,51 @@ pub const k_zigzag_nat: [u8; 64] = [
     35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
 ];
+
+pub const k_quant_magic: [u32; 256] = [
+    0, 536870912, 268435456, 178956971, 134217728, 107374183, 89478486, 76695845,
+    67108864, 59652324, 53687092, 48806447, 44739243, 41297763, 38347923, 35791395,
+    33554432, 31580642, 29826162, 28256364, 26843546, 25565282, 24403224, 23342214,
+    22369622, 21474837, 20648882, 19884108, 19173962, 18512791, 17895698, 17318417,
+    16777216, 16268816, 15790321, 15339169, 14913081, 14510025, 14128182, 13765921,
+    13421773, 13094413, 12782641, 12485371, 12201612, 11930465, 11671107, 11422786,
+    11184811, 10956550, 10737419, 10526881, 10324441, 10129640, 9942054, 9761290,
+    9586981, 9418788, 9256396, 9099507, 8947849, 8801163, 8659209, 8521761,
+    8388608, 8259553, 8134408, 8012999, 7895161, 7780738, 7669585, 7561563,
+    7456541, 7354397, 7255013, 7158279, 7064091, 6972350, 6882961, 6795835,
+    6710887, 6628036, 6547207, 6468325, 6391321, 6316129, 6242686, 6170931,
+    6100806, 6032258, 5965233, 5899681, 5835554, 5772806, 5711393, 5651273,
+    5592406, 5534752, 5478275, 5422939, 5368710, 5315554, 5263441, 5212339,
+    5162221, 5113057, 5064820, 5017486, 4971027, 4925422, 4880645, 4836675,
+    4793491, 4751071, 4709394, 4668443, 4628198, 4588641, 4549754, 4511521,
+    4473925, 4436950, 4400582, 4364805, 4329605, 4294968, 4260881, 4227331,
+    4194304, 4161791, 4129777, 4098252, 4067204, 4036624, 4006500, 3976822,
+    3947581, 3918766, 3890369, 3862381, 3834793, 3807596, 3780782, 3754343,
+    3728271, 3702559, 3677199, 3652184, 3627507, 3603161, 3579140, 3555437,
+    3532046, 3508961, 3486175, 3463684, 3441481, 3419560, 3397918, 3376547,
+    3355444, 3334602, 3314018, 3293687, 3273604, 3253764, 3234163, 3214796,
+    3195661, 3176751, 3158065, 3139596, 3121343, 3103301, 3085466, 3067834,
+    3050403, 3033169, 3016129, 2999279, 2982617, 2966138, 2949841, 2933721,
+    2917777, 2902005, 2886403, 2870968, 2855697, 2840587, 2825637, 2810843,
+    2796203, 2781715, 2767376, 2753185, 2739138, 2725234, 2711470, 2697844,
+    2684355, 2671000, 2657777, 2644685, 2631721, 2618883, 2606170, 2593580,
+    2581111, 2568761, 2556529, 2544412, 2532410, 2520521, 2508743, 2497075,
+    2485514, 2474060, 2462711, 2451466, 2440323, 2429281, 2418338, 2407493,
+    2396746, 2386093, 2375536, 2365071, 2354697, 2344415, 2334222, 2324117,
+    2314099, 2304168, 2294321, 2284558, 2274877, 2265279, 2255761, 2246322,
+    2236963, 2227681, 2218475, 2209346, 2200291, 2191310, 2182403, 2173567,
+    2164803, 2156109, 2147484, 2138928, 2130441, 2122020, 2113666, 2105377,
+];
+
+/// Exact reciprocal multiplier lookup indexed by quantization step `q`.
+#[total]
+#[inline(always)]
+pub fn quant_magic(q: u8) -> u32
+    ensures { result ≡ quantMagicF q }
+{
+    let i: usize = q as usize;
+    k_quant_magic[i]
+}
 
 /// Zigzag position -> natural-order FDCT coefficient index.  The T.81 natural
 /// raster index `n = row*8 + col` has row = vertical frequency and col =
@@ -542,9 +587,12 @@ fn put_symbol_gray_fast(
 /// Fast exact ISLOW quantizer: mathematically identical to
 /// `quantize_islow_safe` (sign-magnitude `(abs(coeff) + 4*q) / (8*q)`,
 /// clamped to i16, q = 0 guarded to 0).  Coefficients below `4*q` quantize to
-/// zero without dividing; large magnitudes clamp without dividing; the
-/// remaining range fits u32, so the floor division uses a 32-bit quotient
-/// instead of the 64-bit checked path.
+/// zero without multiplying; large magnitudes clamp without multiplying; the
+/// remaining range uses the exact reciprocal `ceil(2^32/(8*q))` from
+/// `k_quant_magic` with a one-step `z*8q > sum` correction, avoiding the
+/// hardware integer divide in the coefficient loop.  The quotient bound needed
+/// by the final i16 cast is proved in `proofs/JpegGrayEnc.antt` from the
+/// reciprocal exactness lemmas rather than kept as a runtime clamp.
 #[total]
 #[inline(always)]
 pub fn quantize_islow_fast(coeff: i64, q: u8) -> i16
@@ -571,8 +619,12 @@ pub fn quantize_islow_fast(coeff: i64, q: u8) -> i16
                 let mag32: u32 = mag as u32;
                 let q32: u32 = q as u32;
                 let sum: u32 = mag32 + q32 * 4u32;
+                let m: u64 = quant_magic(q) as u64;
+                let prod: u64 = (sum as u64) * m;
+                let z0: u32 = (prod >> 32u32) as u32;
                 let div: u32 = q32 * 8u32;
-                let z: u32 = sum / div;
+                let zd: u32 = z0.wrapping_mul(div);
+                let z: u32 = if zd > sum { z0.wrapping_sub(1u32) } else { z0 };
                 let signed: i32 = if neg {
                     0i32 - (z as i32)
                 } else {
