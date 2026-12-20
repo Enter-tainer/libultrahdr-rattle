@@ -777,3 +777,58 @@ from `f349952`, final from this branch; same host/load conditions):
   RGB->YCbCr binary32 conversion + 3 blocks/MCU FDCT (fdct_islow still ~95
   ns/block = ~4.5 ns/px), the per-coefficient AC loop (`zigzag_nat`,
   quantize, branches/huff), and 4:2:0 still re-converting per component.
+## 11. Color decoder render/placement overhead pass (branch `optdeccolor`)
+
+Status date 2026-12-20, base HEAD `f349952`.  Sources touched: only
+`src/jpegcolordec.rt`, `specs/JpegColorDec.antt`, `proofs/JpegColorDec.antt`
+and loop-invariant records in `proofs/Invariants.antt`.  All existing public
+ensures remain exact; new table build/lookup helpers carry predicate contracts
+(`ZLutOut`/`ZLutAppendOut`) tying them to the existing `jdcolor.c` terms
+(`rAdjZ`, `bAdjZ`, `gCbZ`, `gCrZ`), with manual `fill_gcb/gcr` and lookup
+returns proofs plus the generic `ZLutOut_at` lemma.  `bazel build //:uhdr`
+(verdict/proofs), `bazel run //:uhdr.dev`, and `verify/jpegcolordec` all pass;
+all 4:2:0/4:4:4/4:2:2/4:4:0 fixtures remain byte-exact (diff_bytes=0).
+
+Changes:
+- `render_rows_420`: hoists Y/chroma row base offsets once per output row,
+  reads through one-guard `flat_sample`/`colsum_rows` helpers (one compare per
+  sample instead of the old per-axis product/overflow/column checks), writes
+  through a single `store_rgba` helper over a pre-sized `vec![0u8; pix_bytes]`
+  output (one guarded 4-byte store instead of four grow-checked `Vec::push`es),
+  and replaces the chroma colsum index multiplications with precomputed bases.
+- Fast row renderers for the other ratios: `render_rows_444` (direct flat
+  planar reads), `render_rows_422` (h2v1 fancy filter with cached
+  prev/current chroma columns), `render_rows_440` (h1v2 vertical fancy filter
+  with hoisted row bases), dispatched once per image; generic `render_rows`
+  remains for the `dw<=2` box-upsample fallback.
+- RGB conversion: per-image 256-entry `i64` term tables built once per decode
+  (`build_r_lut`/`build_b_lut`/`build_gcb_lut`/`build_gcr_lut`) and consumed by
+  `rgb_from_luts`, replacing the four 64-bit multiplies per pixel with four
+  table lookups and one G shift; exact output and proved equal to
+  `yccRInt`/`yccGInt`/`yccBInt`.
+- Block placement: `write_plane_block` fast path writes full in-bounds 8x8
+  blocks as 8 guarded rows via `write_row8` (eight unrolled byte stores per
+  row, one range guard per row instead of five per sample); hoists
+  `mcu_x*h`/`mcu_y*v` out of the per-block loop and replaces the runtime
+  `bi % h`/`bi / h` idivs with literal `/2`/`/` fast paths for h=1,2.
+- Store guard in `store_rgba` simplified to one `len.saturating_sub(3)` compare.
+
+Measured with `bench/purejpeg` O3 whole-program `dec_color_pure` on the same
+512x512 q90 4:2:0 fixture (`color_bytes=86478`, `chk=2615`), 15 interleaved
+rounds of the baseline binary (`f349952`) and this branch's binary, both
+pinned with `taskset -c 5` in the same session (host load ~24-32 from sibling
+worktrees compiling; min/median of per-process ns/px):
+
+| Kernel | Build | min ns/px | med ns/px | med ms/img |
+|---|---|---:|---:|---:|
+| dec_color_pure 4:2:0 | baseline O3 | 13.602 | 14.050 | 3.683 |
+| dec_color_pure 4:2:0 | optdeccolor O3 | **12.310** | **12.727** | **3.336** |
+
+Delta: -1.29 ns/px min (-9.5%), -1.32 ns/px median (-9.4%), ~1.10x.  The
+remaining pure colour decode is dominated by the still-symbol-by-symbol
+canonical Huffman bit decode in `jpegbits`/`fill_ac_fast` (not included in
+this branch; the sibling gray-decoder task's fast Huffman tables are expected
+to merge separately), with `idct_islow` ~0.5 ns/px and the remaining per-sample
+one-guard branches in the row renderers.  Generic fallback paths and the
+table-build loop are unchanged/small; no `jpegbits.rt`, `jpeggraydec.rt` or
+`jpegcolor.rt` edits were made.
