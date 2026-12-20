@@ -1,0 +1,269 @@
+//! libjpeg-turbo JDCT_ISLOW 8x8 integer IDCT (jidctint.c `_jpeg_idct_islow`).
+//!
+//! Mirrors the libjpeg-turbo 2.1.5 8-bit islow path exactly: CONST_BITS=13,
+//! PASS1_BITS=2, the 12 precomputed FIX_* constants, dequantisation
+//! `coefficient * quant`, the Loeffler-Ligtenberg-Moschytz 1-D butterfly on
+//! columns then rows, `DESCALE` shifts of 11 and 18, and the post-IDCT
+//! `range_limit[(int)value & 1023]` table (add 128, clamp 0..255 with the
+//! 10-bit mask wraparound).  Inputs are T.81 natural-order coefficients and
+//! quant table (`F(v,u)` / `Q(v,u)` at `v*8+u`); output is row-major `y*8+x`
+//! bytes.
+//!
+//! All JLONG arithmetic is 64-bit wrapping (`wrapping_add/sub/mul/shl/shr`),
+//! matching the LP64 `long` arithmetic of the x86_64 libjpeg-turbo build and
+//! keeping the kernel total for every coefficient/table entry; on legal JPEG
+//! blocks no 64-bit wrap ever occurs.  The C zero-column/zero-row shortcuts
+//! are omitted because they compute the same values as the general butterfly.
+//! `specs/JpegIslow.antt` is the exact operation-chain spec.
+
+ghost {
+    from Rattle.uhdr.specs.JpegIslow use
+        add64, sub64, mul64, shl64, shr64, descale11, descale18, deqZ,
+        rangeMaskF, islowKernelF, islowColTupleF, islowRowTupleF, islowIdctF
+};
+
+// ---- Total 64-bit wrapping helpers -----------------------------------------
+
+/// `add64 a b` on any pair of 64-bit values (two's-complement wrap).
+#[total]
+fn add_i64(x: i64, y: i64) -> i64
+    ensures { result ≡ add64 x y }
+{
+    x.wrapping_add(y)
+}
+
+/// `sub64 a b` on any pair of 64-bit values.
+#[total]
+fn sub_i64(x: i64, y: i64) -> i64
+    ensures { result ≡ sub64 x y }
+{
+    x.wrapping_sub(y)
+}
+
+/// `mul64 a b` on any pair of 64-bit values.
+#[total]
+fn mul_i64(x: i64, y: i64) -> i64
+    ensures { result ≡ mul64 x y }
+{
+    x.wrapping_mul(y)
+}
+
+/// `shl64 a n` (amount taken modulo 64 by the machine).
+#[total]
+fn shl_i64(x: i64, n: u32) -> i64
+    ensures { result ≡ shl64 x n }
+{
+    x.wrapping_shl(n)
+}
+
+/// `shr64 a n` (arithmetic floor shift by n modulo 64).
+#[total]
+fn shr_i64(x: i64, n: u32) -> i64
+    ensures { result ≡ shr64 x n }
+{
+    x.wrapping_shr(n)
+}
+
+/// `DESCALE(x, 11)` = `(x + 1024) >> 11`.
+#[total]
+fn descale11_i64(x: i64) -> i64
+    ensures { result ≡ descale11 x }
+{
+    shr_i64(add_i64(x, 1024), 11)
+}
+
+/// `DESCALE(x, 18)` = `(x + 131072) >> 18`.
+#[total]
+fn descale18_i64(x: i64) -> i64
+    ensures { result ≡ descale18 x }
+{
+    shr_i64(add_i64(x, 131072), 18)
+}
+
+// ---- Dequantisation --------------------------------------------------------
+
+/// `DEQUANTIZE(coef, quantval)` = `(JLONG)coef * quantval`.
+#[total]
+fn deq_i64(coeff: i16, q: u8) -> i64
+    ensures { result ≡ deqZ coeff q }
+{
+    mul_i64(i64::from(coeff), i64::from(q))
+}
+
+// ---- Post-IDCT range limit table -------------------------------------------
+
+/// `range_limit[(int)value & 1023]` for 8-bit samples: index
+/// `m = value mod 1024`; 0..127 -> 128..255, 128..511 -> 255,
+/// 512..895 -> 0, 896..1023 -> 0..127.
+#[total]
+fn range_mask_i64(x: i64) -> u8
+    ensures { result ≡ rangeMaskF x }
+{
+    let m: i64 = x.rem_euclid(1024);
+    if m < 128 {
+        (m + 128) as u8
+    } else if m < 512 {
+        255u8
+    } else if m < 896 {
+        0u8
+    } else {
+        (m - 896) as u8
+    }
+}
+
+// ---- Loeffler-Ligtenberg-Moschytz 1-D butterfly ----------------------------
+
+/// Shared 1-D kernel: result tuple
+/// `(tmp10, tmp11, tmp12, tmp13, tmp0, tmp1, tmp2, tmp3)` before DESCALE.
+#[total]
+fn islow_kernel(
+    d0: i64, d1: i64, d2: i64, d3: i64,
+    d4: i64, d5: i64, d6: i64, d7: i64,
+) -> (i64, i64, i64, i64, i64, i64, i64, i64)
+    ensures { result ≡ islowKernelF d0 d1 d2 d3 d4 d5 d6 d7 }
+{
+    let z2a = d2;
+    let z3a = d6;
+    let z1a = mul_i64(add_i64(z2a, z3a), 4433);
+    let tmp2 = add_i64(z1a, mul_i64(z3a, -15137));
+    let tmp3 = add_i64(z1a, mul_i64(z2a, 6270));
+    let z2b = d0;
+    let z3b = d4;
+    let tmp0e = shl_i64(add_i64(z2b, z3b), 13);
+    let tmp1e = shl_i64(sub_i64(z2b, z3b), 13);
+    let tmp10 = add_i64(tmp0e, tmp3);
+    let tmp13 = sub_i64(tmp0e, tmp3);
+    let tmp11 = add_i64(tmp1e, tmp2);
+    let tmp12 = sub_i64(tmp1e, tmp2);
+    let o0 = d7;
+    let o1 = d5;
+    let o2 = d3;
+    let o3 = d1;
+    let z1o = add_i64(o0, o3);
+    let z2o = add_i64(o1, o2);
+    let z3o = add_i64(o0, o2);
+    let z4o = add_i64(o1, o3);
+    let z5 = mul_i64(add_i64(z3o, z4o), 9633);
+    let t0a = mul_i64(o0, 2446);
+    let t1a = mul_i64(o1, 16819);
+    let t2a = mul_i64(o2, 25172);
+    let t3a = mul_i64(o3, 12299);
+    let z1m = mul_i64(z1o, -7373);
+    let z2m = mul_i64(z2o, -20995);
+    let z3m = add_i64(mul_i64(z3o, -16069), z5);
+    let z4m = add_i64(mul_i64(z4o, -3196), z5);
+    let t0f = add_i64(t0a, add_i64(z1m, z3m));
+    let t1f = add_i64(t1a, add_i64(z2m, z4m));
+    let t2f = add_i64(t2a, add_i64(z2m, z3m));
+    let t3f = add_i64(t3a, add_i64(z1m, z4m));
+    (tmp10, tmp11, tmp12, tmp13, t0f, t1f, t2f, t3f)
+}
+
+// ---- Pass 1: columns -------------------------------------------------------
+
+/// One IDCT column `u`: dequantise the eight vertical frequencies `v=0..7`,
+/// run the kernel, and descale by 11 into the eight outputs `y=0..7`.
+#[total]
+fn islow_col(coeff: &[i16; 64], quant: &[u8], u: usize)
+    -> (i64, i64, i64, i64, i64, i64, i64, i64)
+    requires { u < 8 × length quant.now ≡ 64 }
+    ensures { result ≡ islowColTupleF coeff.now quant.now u }
+{
+    let d0 = deq_i64(coeff[8 * 0 + u], quant[8 * 0 + u]);
+    let d1 = deq_i64(coeff[8 * 1 + u], quant[8 * 1 + u]);
+    let d2 = deq_i64(coeff[8 * 2 + u], quant[8 * 2 + u]);
+    let d3 = deq_i64(coeff[8 * 3 + u], quant[8 * 3 + u]);
+    let d4 = deq_i64(coeff[8 * 4 + u], quant[8 * 4 + u]);
+    let d5 = deq_i64(coeff[8 * 5 + u], quant[8 * 5 + u]);
+    let d6 = deq_i64(coeff[8 * 6 + u], quant[8 * 6 + u]);
+    let d7 = deq_i64(coeff[8 * 7 + u], quant[8 * 7 + u]);
+    let k = islow_kernel(d0, d1, d2, d3, d4, d5, d6, d7);
+    let y0 = descale11_i64(add_i64(k.0, k.7));
+    let y7 = descale11_i64(sub_i64(k.0, k.7));
+    let y1 = descale11_i64(add_i64(k.1, k.6));
+    let y6 = descale11_i64(sub_i64(k.1, k.6));
+    let y2 = descale11_i64(add_i64(k.2, k.5));
+    let y5 = descale11_i64(sub_i64(k.2, k.5));
+    let y3 = descale11_i64(add_i64(k.3, k.4));
+    let y4 = descale11_i64(sub_i64(k.3, k.4));
+    (y0, y1, y2, y3, y4, y5, y6, y7)
+}
+
+// ---- Pass 2: rows ----------------------------------------------------------
+
+/// One IDCT row `y`: read `tmp[y*8+0..7]`, run the kernel, descale by 18 and
+/// apply the range-limit mask to produce the eight output bytes `x=0..7`.
+#[total]
+fn islow_row(tmp: &[i64; 64], y: usize)
+    -> (u8, u8, u8, u8, u8, u8, u8, u8)
+    requires { y < 8 }
+    ensures { result ≡ islowRowTupleF tmp.now y }
+{
+    let d0 = tmp[8 * y + 0];
+    let d1 = tmp[8 * y + 1];
+    let d2 = tmp[8 * y + 2];
+    let d3 = tmp[8 * y + 3];
+    let d4 = tmp[8 * y + 4];
+    let d5 = tmp[8 * y + 5];
+    let d6 = tmp[8 * y + 6];
+    let d7 = tmp[8 * y + 7];
+    let k = islow_kernel(d0, d1, d2, d3, d4, d5, d6, d7);
+    let x0 = range_mask_i64(descale18_i64(add_i64(k.0, k.7)));
+    let x7 = range_mask_i64(descale18_i64(sub_i64(k.0, k.7)));
+    let x1 = range_mask_i64(descale18_i64(add_i64(k.1, k.6)));
+    let x6 = range_mask_i64(descale18_i64(sub_i64(k.1, k.6)));
+    let x2 = range_mask_i64(descale18_i64(add_i64(k.2, k.5)));
+    let x5 = range_mask_i64(descale18_i64(sub_i64(k.2, k.5)));
+    let x3 = range_mask_i64(descale18_i64(add_i64(k.3, k.4)));
+    let x4 = range_mask_i64(descale18_i64(sub_i64(k.3, k.4)));
+    (x0, x1, x2, x3, x4, x5, x6, x7)
+}
+
+// ---- Public 8x8 integer IDCT ------------------------------------------------
+
+/// libjpeg-turbo `JDCT_ISLOW` 8x8 IDCT with during-call dequantisation:
+/// `coeff` and `quant` are T.81 natural-order 64-entry blocks (`F(v,u)` and
+/// `Q(v,u)` at `v*8+u`); result is the row-major spatial byte block
+/// (`y*8+x`), including the inverse level shift and range clamp.
+#[total]
+pub fn idct_islow(coeff: &[i16; 64], quant: &[u8]) -> [u8; 64]
+    requires { length quant.now ≡ 64 }
+    ensures { result ≡ islowIdctF coeff.now quant.now }
+{
+    let c0 = islow_col(coeff, quant, 0);
+    let c1 = islow_col(coeff, quant, 1);
+    let c2 = islow_col(coeff, quant, 2);
+    let c3 = islow_col(coeff, quant, 3);
+    let c4 = islow_col(coeff, quant, 4);
+    let c5 = islow_col(coeff, quant, 5);
+    let c6 = islow_col(coeff, quant, 6);
+    let c7 = islow_col(coeff, quant, 7);
+    let tmp: [i64; 64] = [
+        c0.0, c1.0, c2.0, c3.0, c4.0, c5.0, c6.0, c7.0,
+        c0.1, c1.1, c2.1, c3.1, c4.1, c5.1, c6.1, c7.1,
+        c0.2, c1.2, c2.2, c3.2, c4.2, c5.2, c6.2, c7.2,
+        c0.3, c1.3, c2.3, c3.3, c4.3, c5.3, c6.3, c7.3,
+        c0.4, c1.4, c2.4, c3.4, c4.4, c5.4, c6.4, c7.4,
+        c0.5, c1.5, c2.5, c3.5, c4.5, c5.5, c6.5, c7.5,
+        c0.6, c1.6, c2.6, c3.6, c4.6, c5.6, c6.6, c7.6,
+        c0.7, c1.7, c2.7, c3.7, c4.7, c5.7, c6.7, c7.7,
+    ];
+    let r0 = islow_row(&tmp, 0);
+    let r1 = islow_row(&tmp, 1);
+    let r2 = islow_row(&tmp, 2);
+    let r3 = islow_row(&tmp, 3);
+    let r4 = islow_row(&tmp, 4);
+    let r5 = islow_row(&tmp, 5);
+    let r6 = islow_row(&tmp, 6);
+    let r7 = islow_row(&tmp, 7);
+    [
+        r0.0, r0.1, r0.2, r0.3, r0.4, r0.5, r0.6, r0.7,
+        r1.0, r1.1, r1.2, r1.3, r1.4, r1.5, r1.6, r1.7,
+        r2.0, r2.1, r2.2, r2.3, r2.4, r2.5, r2.6, r2.7,
+        r3.0, r3.1, r3.2, r3.3, r3.4, r3.5, r3.6, r3.7,
+        r4.0, r4.1, r4.2, r4.3, r4.4, r4.5, r4.6, r4.7,
+        r5.0, r5.1, r5.2, r5.3, r5.4, r5.5, r5.6, r5.7,
+        r6.0, r6.1, r6.2, r6.3, r6.4, r6.5, r6.6, r6.7,
+        r7.0, r7.1, r7.2, r7.3, r7.4, r7.5, r7.6, r7.7,
+    ]
+}

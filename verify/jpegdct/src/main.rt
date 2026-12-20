@@ -6,7 +6,9 @@
 
 #![dialect(Rust)]
 
-use uhdr::jpegdct::{fdct, idct};
+use uhdr::jpegdct::{JBlock, fdct, idct};
+use uhdr::jpegislow::idct_islow;
+use uhdr::jpegcolor::unlevel_shift;
 
 struct Rng {
     s: u32,
@@ -82,6 +84,55 @@ fn main() -> u8 {
         krt[0].to_bits(), krt[0]);
     println!("JPEGDCT dc128_out_first_bits={} value={}",
         dc_out[0].to_bits(), dc_out[0]);
+
+    // Integer JDCT_ISLOW versus the binary32 separable IDCT on the same
+    // quantised block (quant table all 1).  Natural-order coefficients map to
+    // the float JBlock layout by transposing F(u,v) to u*8+v.
+    let mut islow_rng = Rng::new(0x49534C4F);
+    let mut islow_float_diff: u32 = 0;
+    let mut islow_float_max: u32 = 0;
+    let mut islow_float_trials_diff: u32 = 0;
+    let mut islow_out: [u8; 64] = [0u8; 64];
+    let mut fout: JBlock = [0.0f32; 64];
+    for trial in 0..256usize {
+        let mut cnat: [i16; 64] = [0i16; 64];
+        let mut qnat: [u8; 64] = [1u8; 64];
+        cnat[0] = ((islow_rng.next() % 65) as i32 - 32) as i16;
+        for i in 1..64usize {
+            cnat[i] = ((islow_rng.next() % 65) as i32 - 32) as i16;
+            qnat[i] = (islow_rng.next() % 4 + 1) as u8;
+        }
+        islow_out = idct_islow(&cnat, &qnat);
+        let mut jb: JBlock = [0.0f32; 64];
+        for u in 0..8usize {
+            for v in 0..8usize {
+                jb[u * 8 + v] = (cnat[v * 8 + u] as f32) * (qnat[v * 8 + u] as f32);
+            }
+        }
+        fout = idct(&jb);
+        let mut tdiff: u32 = 0;
+        for i in 0..64usize {
+            let fb = unlevel_shift(fout[i]) as i32;
+            let ib = islow_out[i] as i32;
+            let d = (fb - ib).abs() as u32;
+            if d != 0 {
+                islow_float_diff += 1;
+                tdiff += 1;
+                if d > islow_float_max {
+                    islow_float_max = d;
+                }
+            }
+        }
+        if tdiff != 0 {
+            islow_float_trials_diff += 1;
+        }
+    }
+    println!("JPEGISLOW vs float (256 random blocks): diff_pixels={} diff_trials={} max_diff={}",
+        islow_float_diff, islow_float_trials_diff, islow_float_max);
+    for i in 0..8usize {
+        println!("JPEGISLOW last sample {} islow={} float={}", i, islow_out[i],
+            unlevel_shift(fout[i]));
+    }
 
     if max_abs < 0.001 {
         0

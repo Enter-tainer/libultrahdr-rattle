@@ -10,7 +10,8 @@
 
 #![dialect(Rust)]
 
-use uhdr::codecshim::{jpeg_encode_gray, jpeg_encode_rgba};
+use uhdr::codecshim::{jpeg_decode_gray, jpeg_encode_gray, jpeg_encode_rgba};
+use uhdr::codeciface::JpegDecodeDims;
 use uhdr::jpeggraydec::decode_jpeg_gray_pure;
 
 fn check_fixture(gray: &[u8], w: u32, h: u32, q: u32, label: &str) -> (bool, f32, u32) {
@@ -64,7 +65,51 @@ fn check_fixture(gray: &[u8], w: u32, h: u32, q: u32, label: &str) -> (bool, f32
     );
     let corners = (out.pixels[0], out.pixels[exp - 1]);
     println!("{}: corners {} {}", label, corners.0, corners.1);
-    (mean < 15.0, mean, maxd)
+
+    // Bit-exact comparison against libjpeg-turbo's own JDCT_ISLOW grayscale
+    // decode of the same stream (the shim decoder is the C reference).
+    let mut dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut libbuf = [0u8; 8192];
+    let mut written: u32 = 0;
+    let lib_code = jpeg_decode_gray(jpeg, &mut dims, &mut libbuf, &mut written);
+    let mut lib_ok = lib_code == 0
+        && dims.width == w
+        && dims.height == h
+        && written == exp as u32;
+    let mut lib_diff_pixels: u32 = 0;
+    let mut lib_max_diff: u32 = 0;
+    if lib_ok {
+        for i in 0..exp {
+            let a = libbuf[i] as i32;
+            let b = out.pixels[i] as i32;
+            let d = (a - b).abs() as u32;
+            if d != 0 {
+                lib_diff_pixels += 1;
+                if d > lib_max_diff {
+                    lib_max_diff = d;
+                }
+                if lib_diff_pixels <= 4 {
+                    println!("{}: libjpeg mismatch i={} ({},{}) lib={} pure={} d={}",
+                        label, i, i % (w as usize), i / (w as usize),
+                        libbuf[i], out.pixels[i], d);
+                }
+            }
+        }
+        lib_ok = lib_diff_pixels == 0;
+    } else {
+        println!("{}: libjpeg decode failed code={} dims={}x{} written={} want={}",
+            label, lib_code, dims.width, dims.height, written, exp);
+    }
+    println!(
+        "{}: libjpeg_islow_exact={} diff_pixels={} max_diff={}",
+        label, lib_ok, lib_diff_pixels, lib_max_diff
+    );
+    (mean < 15.0 && lib_ok, mean, maxd)
 }
 
 fn main() -> u8 {
@@ -85,6 +130,14 @@ fn main() -> u8 {
 
     let (ok8, mean8, max8) = check_fixture(&g8, 8, 8, 90, "gray8x8");
     let (ok17, mean17, max17) = check_fixture(&g17, 17, 13, 90, "gray17x13");
+    // 23x19 high-frequency pattern (exercises AC coefficients and edge crop).
+    let mut g23 = [0u8; 437];
+    for y in 0..19usize {
+        for x in 0..23usize {
+            g23[y * 23 + x] = ((x * 37 + y * 91 + x * y * 5) % 256) as u8;
+        }
+    }
+    let (ok23, mean23, max23) = check_fixture(&g23, 23, 19, 75, "gray23x19");
 
     // Bad inputs must return None.
     let empty: &[u8] = &[];
@@ -159,10 +212,10 @@ fn main() -> u8 {
 
     println!("bad_ok={}", bad_ok);
     println!(
-        "summary: gray8x8 mean={} max={} ok={}; gray17x13 mean={} max={} ok={}",
-        mean8, max8, ok8, mean17, max17, ok17
+        "summary: gray8x8 mean={} max={} ok={}; gray17x13 mean={} max={} ok={}; gray23x19 mean={} max={} ok={}",
+        mean8, max8, ok8, mean17, max17, ok17, mean23, max23, ok23
     );
-    if ok8 && ok17 && bad_ok {
+    if ok8 && ok17 && ok23 && bad_ok {
         0
     } else {
         1

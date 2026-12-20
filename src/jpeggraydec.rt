@@ -3,17 +3,15 @@
 //! Supports the ITU-T T.81 baseline sequential grayscale profile: SOF0
 //! precision 8, one component with 1x1 sampling and quantization table 0,
 //! 8-bit DQT table 0, DC (class 0, id 0) and AC (class 1, id 0) DHT tables,
-//! standard Huffman scan decode, dequantisation (zigzag to jpegdct F(u,v)
-//! u*8+v order, transposing the T.81 natural raster index), 8x8 IDCT
-//! (`src/jpegdct.rt`),
-//! inverse level shift and clamp (`src/jpegcolor.rt`), raster cropping to the
-//! frame size.  Unsupported streams (multi-component, other SOF markers,
+//! standard Huffman scan decode, dequantisation + JDCT_ISLOW integer IDCT
+//! (`src/jpegislow.rt`, the y*8+x natural-order workspace orientation),
+//! inverse level shift and range clamp built into the IDCT range mask, raster
+//! cropping to the frame size.  Unsupported streams (multi-component, other SOF markers,
 //! DRI/restart markers, non-baseline scan parameters, APP-only or truncated
 //! headers) return None.  All reads are bounds-guarded and every helper is
 //! total; malformed/truncated input returns None.
 
-use crate::jpegcolor::{dequantize_coeff, unlevel_shift};
-use crate::jpegdct::{JBlock, idct};
+use crate::jpegislow::idct_islow;
 use crate::jpegseg::{
     parse_dht_at, parse_dqt_at, parse_sof0_at, parse_sos_at, zigzag_to_natural,
 };
@@ -511,13 +509,8 @@ fn fill_ac(
     if nat >= 64 {
         return None;
     }
-    // jpegdct JBlock stores F(u,v) at u*8+v (horizontal freq u major),
-    // while T.81 / jpegseg zigzag natural order is row-major v*8+u; transpose.
-    let jidx: usize = (nat % 8) * 8 + nat / 8;
-    if jidx >= 64 {
-        return None;
-    }
-    coeff[jidx] = ext.diff;
+    // libjpeg natural order (row-major v*8+u) is the islow input layout.
+    coeff[nat] = ext.diff;
     fill_ac(k2 + 1, bytes, ext.rest, ac, coeff)
 }
 
@@ -529,7 +522,7 @@ fn fill_ac(
 struct BlockOut {
     pub dc: i16,
     pub rest: BitReader,
-    pub block: JBlock,
+    pub block: [u8; 64],
 }
 
 /// Decode one baseline grayscale 8x8 block: Huffman DC difference + category
@@ -598,73 +591,7 @@ fn decode_block(
     let Some(st_ac) = fill_ac(1, bytes, dcstep.rest, ac, &mut coeff) else {
         return None;
     };
-    let freq: JBlock = [
-    dequantize_coeff(coeff[0], quant[0]),
-    dequantize_coeff(coeff[1], quant[8]),
-    dequantize_coeff(coeff[2], quant[16]),
-    dequantize_coeff(coeff[3], quant[24]),
-    dequantize_coeff(coeff[4], quant[32]),
-    dequantize_coeff(coeff[5], quant[40]),
-    dequantize_coeff(coeff[6], quant[48]),
-    dequantize_coeff(coeff[7], quant[56]),
-    dequantize_coeff(coeff[8], quant[1]),
-    dequantize_coeff(coeff[9], quant[9]),
-    dequantize_coeff(coeff[10], quant[17]),
-    dequantize_coeff(coeff[11], quant[25]),
-    dequantize_coeff(coeff[12], quant[33]),
-    dequantize_coeff(coeff[13], quant[41]),
-    dequantize_coeff(coeff[14], quant[49]),
-    dequantize_coeff(coeff[15], quant[57]),
-    dequantize_coeff(coeff[16], quant[2]),
-    dequantize_coeff(coeff[17], quant[10]),
-    dequantize_coeff(coeff[18], quant[18]),
-    dequantize_coeff(coeff[19], quant[26]),
-    dequantize_coeff(coeff[20], quant[34]),
-    dequantize_coeff(coeff[21], quant[42]),
-    dequantize_coeff(coeff[22], quant[50]),
-    dequantize_coeff(coeff[23], quant[58]),
-    dequantize_coeff(coeff[24], quant[3]),
-    dequantize_coeff(coeff[25], quant[11]),
-    dequantize_coeff(coeff[26], quant[19]),
-    dequantize_coeff(coeff[27], quant[27]),
-    dequantize_coeff(coeff[28], quant[35]),
-    dequantize_coeff(coeff[29], quant[43]),
-    dequantize_coeff(coeff[30], quant[51]),
-    dequantize_coeff(coeff[31], quant[59]),
-    dequantize_coeff(coeff[32], quant[4]),
-    dequantize_coeff(coeff[33], quant[12]),
-    dequantize_coeff(coeff[34], quant[20]),
-    dequantize_coeff(coeff[35], quant[28]),
-    dequantize_coeff(coeff[36], quant[36]),
-    dequantize_coeff(coeff[37], quant[44]),
-    dequantize_coeff(coeff[38], quant[52]),
-    dequantize_coeff(coeff[39], quant[60]),
-    dequantize_coeff(coeff[40], quant[5]),
-    dequantize_coeff(coeff[41], quant[13]),
-    dequantize_coeff(coeff[42], quant[21]),
-    dequantize_coeff(coeff[43], quant[29]),
-    dequantize_coeff(coeff[44], quant[37]),
-    dequantize_coeff(coeff[45], quant[45]),
-    dequantize_coeff(coeff[46], quant[53]),
-    dequantize_coeff(coeff[47], quant[61]),
-    dequantize_coeff(coeff[48], quant[6]),
-    dequantize_coeff(coeff[49], quant[14]),
-    dequantize_coeff(coeff[50], quant[22]),
-    dequantize_coeff(coeff[51], quant[30]),
-    dequantize_coeff(coeff[52], quant[38]),
-    dequantize_coeff(coeff[53], quant[46]),
-    dequantize_coeff(coeff[54], quant[54]),
-    dequantize_coeff(coeff[55], quant[62]),
-    dequantize_coeff(coeff[56], quant[7]),
-    dequantize_coeff(coeff[57], quant[15]),
-    dequantize_coeff(coeff[58], quant[23]),
-    dequantize_coeff(coeff[59], quant[31]),
-    dequantize_coeff(coeff[60], quant[39]),
-    dequantize_coeff(coeff[61], quant[47]),
-    dequantize_coeff(coeff[62], quant[55]),
-    dequantize_coeff(coeff[63], quant[63]),
-    ];
-    let spatial = idct(&freq);
+    let spatial = idct_islow(&coeff, quant);
     Some(BlockOut {
         dc: dc_val,
         rest: st_ac,
@@ -687,7 +614,7 @@ fn put_pixel(out: &mut Vec<u8>, idx: usize, value: u8)
 #[total]
 fn write_block(
     k: usize,
-    samples: &JBlock,
+    samples: &[u8; 64],
     out: &mut Vec<u8>,
     width: usize,
     height: usize,
@@ -721,7 +648,7 @@ fn write_block(
             return;
         };
         if idx < out.len() {
-            let v = unlevel_shift(samples[k]);
+            let v = samples[k];
             put_pixel(out, idx, v);
         }
     }
