@@ -22,7 +22,7 @@ from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌
 from RattleIeee.Float use Float, binary32
 from RattleIeee.Bits use of_bits
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
-from std.Bool use Bool, cond
+from std.Bool use Bool, cond, false
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Path use ◌≡◌
 from Rattle.uhdr.types use color-Color as Color32
@@ -119,3 +119,85 @@ GenMapAppendOut sdr hdr width s mw y rem useLuma minB maxB gamma hdrFactor old n
     (rows : List ℕ)
   × (new ≡ old ++ rows)
   × GenMapOut sdr hdr width s mw y rem useLuma minB maxB gamma hdrFactor rows
+
+-- ---- Multi-channel (RGB) one-pass gain-map relations -----------------------
+
+-- A colour with all three components equal to `v`: used to express the
+-- per-channel C++ `encodeGain(sdr_rgb_nits.c, hdr_rgb_nits.c, ...)` as the
+-- existing scalar `GenerateGainEncodedOut` flow with the max-channel luma
+-- selector (`useLuma = false`), whose `maxChannelF v v v = v`.
+abbrev pub monoColorF : Float → Color32
+monoColorF v = record { r = v; g = v; b = v }
+
+-- One channel of the one-pass multi-channel loop: encodeGain on the single
+-- channel nits (as a monochrome colour with useLuma = false) and the
+-- `(uint8_t)` truncation.
+abbrev pub GenMultiChannelByteOut :
+    (sdrCh : Float) → (hdrCh : Float)
+    → (minB maxB gamma hdrFactor : Float) → (byte : ℕ) → Type 0
+GenMultiChannelByteOut sdrCh hdrCh minB maxB gamma hdrFactor byte =
+    (f : Float)
+  × GenerateGainEncodedOut (monoColorF sdrCh) (monoColorF hdrCh) false
+      minB maxB gamma hdrFactor f
+  × (byte ≡ quantByteF f)
+
+-- One map pixel of the RGB multi-channel loop: three channel bytes in
+-- R,G,B order (jpegr.cpp:889-901).
+abbrev pub GenMultiPixelByteOut :
+    (sdr : Color32) → (hdr : Color32)
+    → (minB maxB gamma hdrFactor : Float)
+    → (br bg bb : ℕ) → Type 0
+GenMultiPixelByteOut sdr hdr minB maxB gamma hdrFactor br bg bb =
+    GenMultiChannelByteOut sdr.r hdr.r minB maxB gamma hdrFactor br
+  × GenMultiChannelByteOut sdr.g hdr.g minB maxB gamma hdrFactor bg
+  × GenMultiChannelByteOut sdr.b hdr.b minB maxB gamma hdrFactor bb
+
+-- Row of `rem` RGB map pixels of row `y` starting at column `x`, interleaved
+-- as `r ∷ g ∷ b ∷ rest` in increasing x order.
+abbrev pub GenMultiRowOut :
+    (sdr hdr : List ℕ) → (width s y x rem : ℕ)
+    → (minB maxB gamma hdrFactor : Float)
+    → (out : List ℕ) → Type 0
+GenMultiRowOut sdr hdr width s y x zero minB maxB gamma hdrFactor out =
+    out ≡ []
+GenMultiRowOut sdr hdr width s y x (suc n) minB maxB gamma hdrFactor out =
+    (br : ℕ) × (bg : ℕ) × (bb : ℕ) × (rest : List ℕ)
+  × (out ≡ br ∷ bg ∷ bb ∷ rest)
+  × GenMultiPixelByteOut
+      (sampleRgba8888ColorF sdr width s x y)
+      (sampleRgba8888ColorF hdr width s x y)
+      minB maxB gamma hdrFactor br bg bb
+  × GenMultiRowOut sdr hdr width s y (x + 1) n minB maxB gamma hdrFactor rest
+
+-- Whole multi-channel map: `rem` rows starting at row `y`, row-major, each
+-- pixel contributing three bytes.
+abbrev pub GenMultiMapOut :
+    (sdr hdr : List ℕ) → (width s mw y rem : ℕ)
+    → (minB maxB gamma hdrFactor : Float)
+    → (out : List ℕ) → Type 0
+GenMultiMapOut sdr hdr width s mw y zero minB maxB gamma hdrFactor out =
+    out ≡ []
+GenMultiMapOut sdr hdr width s mw y (suc n) minB maxB gamma hdrFactor out =
+    (row : List ℕ) × (rest : List ℕ)
+  × (out ≡ row ++ rest)
+  × GenMultiRowOut sdr hdr width s y 0 mw minB maxB gamma hdrFactor row
+  × GenMultiMapOut sdr hdr width s mw (y + 1) n minB maxB gamma hdrFactor rest
+
+-- In-place Vec append forms for the multi-channel row/map builders.
+abbrev pub GenMultiRowAppendOut :
+    (sdr hdr : List ℕ) → (width s y x rem : ℕ)
+    → (minB maxB gamma hdrFactor : Float)
+    → (old new : List ℕ) → Type 0
+GenMultiRowAppendOut sdr hdr width s y x rem minB maxB gamma hdrFactor old new =
+    (row : List ℕ)
+  × (new ≡ old ++ row)
+  × GenMultiRowOut sdr hdr width s y x rem minB maxB gamma hdrFactor row
+
+abbrev pub GenMultiMapAppendOut :
+    (sdr hdr : List ℕ) → (width s mw y rem : ℕ)
+    → (minB maxB gamma hdrFactor : Float)
+    → (old new : List ℕ) → Type 0
+GenMultiMapAppendOut sdr hdr width s mw y rem minB maxB gamma hdrFactor old new =
+    (rows : List ℕ)
+  × (new ≡ old ++ rows)
+  × GenMultiMapOut sdr hdr width s mw y rem minB maxB gamma hdrFactor rows

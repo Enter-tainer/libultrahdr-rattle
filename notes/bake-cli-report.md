@@ -289,3 +289,109 @@ JPEG color decode twice (~326ms each), primary `encode_color_jpeg_420` (~380ms),
 gray entropy encode (~307ms), and ~270ms for bilinear HDR apply in bake; the
 parallel `coldec420x` / `colenc420x` tasks own those decoders/encoders.  The
 bake-local prep stage is now ~9.3ns/pixel and apply ~9ns/pixel.
+
+## 9. RGB multichannel gain-map addendum (branch `bake3ch`, base `d57aba9`)
+
+### 9.1 Pure-Rattle multichannel core (proved total)
+
+- `specs/ImgGen.antt`: added multi-channel one-pass relations `monoColorF`,
+  `GenMultiChannelByteOut`, `GenMultiPixelByteOut`, `GenMultiRowOut`,
+  `GenMultiMapOut`, and append forms.  Each RGB channel is expressed through
+  the existing scalar `GenerateGainEncodedOut` on a monochrome colour
+  (`monoColorF v`, `useLuma = false`), mirroring the C++
+  `generateGainMapOnePass` RGB888 branch (`jpegr.cpp:889-901`).
+- `src/imggen.rt`: added proved-total `gen_multi_channel`, `gen_multi_pixel`,
+  `gen_multi_row`, `gen_multi_rows`, and public
+  `gen_gainmap_rgba8888_multi(sdr, hdr, w, h, s, min_boost, max_boost, gamma,
+  hdr_sample_nits)`.  It emits interleaved R,G,B row-major map bytes with
+  `ensures GenMultiMapOut ... result` and length
+  `(w / s) * (h / s) * 3`; no axioms or contract weakening were added.
+- `proofs/ImgGen.antt`: proved length lemmas (`GenMultiRowOut_length`,
+  `GenMultiMapOut_length`), the row-return, channel-return, caller require
+  goals, and the capacity overflow bound; `proofs/Invariants.antt` carries the
+  termination measures `imggen-gen_multi_row-size` / `gen_multi_rows-size`
+  (`rem`).
+- `finalize_encode`/ISO metadata: one-pass metadata (`meta_one_pass`) has
+  identical channels, so `real_to_frac`/`frac_valid`/`encode_layout_a` already
+  keep ISO flags bit7 clear (`0x40`, use_base_cg), while the gain-map JPEG is
+  3-component.  This matches the reference XMP-enabled BestQuality output,
+  which merges channels for XMP and also writes flags `0x40`; no
+  `finalize_encode` change was required.
+
+### 9.2 Bake CLI wiring and bake-local fast mirror
+
+- `--multichannel=true` is now the working default (same as reference):
+  generation uses `prepare_one_pass_fast_multi`, the bake-local bit-identical
+  mirror of the proved `gen_gainmap_rgba8888_multi` (per-channel nits/gain,
+  shared adaptive exact encodeGain bit-bucket table, no linearized SDR copy).
+  The generated 3-byte-per-pixel map is expanded to RGBA8888 and encoded with
+  the pure 3-component 4:4:4 `encode_color_jpeg` (matching the reference
+  RGB888 gain-map SOF: all components 1x1), then the unchanged
+  `finalize_encode`.
+- `--multichannel=false` keeps `prepare_one_pass_fast` and
+  `encode_jpeg_gray_fast`; all pre-existing scalar hashes are preserved.
+- Fast-vs-core exactness was verified by full-output hashes (core path
+  exercised directly, then CLI switched to fast mirror): 512 default
+  `c05c57ca...`, 512 `--scale 4 --base-q 90 --gm-q 90 --target-peak 1600`
+  `481a56c7...`, 512 `--target-peak 3000` `dfb2540d...`, 30MP derived
+  `1faea4e0...`, gallery `5ff2fc0b...` — all identical between core and fast.
+- Scalar preservation hashes: 512 default
+  `006997c6c6ad8c54d64628b5029dede780b7b532d82e902e89ee7d2167cbd6e3`
+  (417,277 B); 30MP default
+  `78ea38e57d3769b3cd330af4cc79be698f6e807cc204323fcbeac1cdefd77d86`
+  (31,322,149 B); 512 flags `--scale 4 --base-q 90 --gm-q 90
+  --multichannel=false --target-peak 1600`
+  `c3801090d9895997c5eb24a9621a5fa709075e8810551d8d273d4a5143322f7d`
+  (203,802 B).  Positional auto-detect multi output hash equals explicit mode
+  (`c05c57ca...`).
+
+### 9.3 Validity and output sizes (default multichannel)
+
+| pair | ours bytes | ref bytes | ours/ref | ours check | reference rebake of ours |
+|---|---:|---:|---:|---|---|
+| 512 synthetic | 884,467 | 822,840 | 1.075x | stage 0, primary/secondary 512x512, decode_ok checksum 110,258,027 | exit 0 (808,324 B) |
+| 30MP derived | 89,100,083 | 45,931,682 | 1.940x | stage 0, 4472x6708, decode_ok checksum 10,945,727,619 | exit 0 (50,347,571 B) |
+| real gallery | 83,092,557 | 59,442,582 | 1.398x | stage 0, 4472x6708, decode_ok checksum 8,652,835,387 | exit 0 (52,369,658 B) |
+
+Scalar outputs unchanged (512 417,277 B, 30MP 31,322,149 B); `bake_cli check`
+on scalar 512 remains checksum 110,256,652.  Reference 512/30MP output sizes
+match report §6 (822,840 B; 45,931,682 B).  Output growth vs old scalar is from
+3-component 4:4:4 gain-map JPEG and per-channel bytes; growth vs reference on
+30MP/gallery is mainly the one-pass fixed log2 range (next gap).
+
+### 9.4 Benchmarks (pinned core 5, interleaved, same session; load ~12-28 due
+concurrent proof builds)
+
+| case | ours min / med ms | ref min / med ms | ref/ours med |
+|---|---:|---:|---:|
+| 512 synthetic, 15 rounds | 65.52 / 67.22 | 112.24 / 113.67 | **1.691x** |
+| 30MP derived, 5 rounds | 3068.36 / 3186.40 | 5941.72 / 6053.21 | **1.900x** |
+| real gallery, 3 rounds | 3116.24 / 3193.84 | 5877.41 / 7002.45 | **2.192x** |
+
+Single-run direct core (slow recursive path) timings before the fast mirror:
+512 0.114 s, 30MP 8.49 s, gallery 9.82 s; fast mirror: 512 ~0.066 s, 30MP
+~5.82 s single (3.19 s pinned-interleaved median), gallery ~6.02 s single.
+Reference 512 is 113 ms in this loaded session vs 57 ms clean in report §8, so
+the 512 ratio understates relative overhead of our 3-component 4:4:4 JPEG
+encoder; on 512 the clean reference is likely faster than our ~66 ms, whereas
+30MP/gallery still show ~1.9-2.2x same-session margin (the reference does
+BestQuality two-pass).  Outputs in `bench*/` were produced by the committed
+`bake/bench.py`.
+
+### 9.5 Remaining parity gaps
+
+- Metadata preset is still one-pass realtime fixed range (`min=1`,
+  `max=target_peak/203`) rather than BestQuality two-pass observed-extrema
+  scan.  This makes the 30MP/gallery RGB map much larger than reference
+  (89.1 MB vs 45.9 MB; 83.1 MB vs 59.4 MB) even with matched 4:4:4 JPEG
+  structure; XMP hdrgm values also differ.
+- Multichannel metadata is identical-channel (ISO bit7 clear, 1 channel
+  record) like reference XMP builds; per-channel distinct metadata with XMP off
+  is not emitted because `finalize_encode`/XMP requires identical channels.
+- 8-bit linear RGBA8888 raw intent vs reference 10-bit PQ RGBA1010102;
+  no ICC gamut detection/output ICC; input EXIF/XMP/APP13 not preserved.
+- RGB gain-map JPEG omits the reference's APP0 JFIF and COM marker but is a
+  valid 3-component 4:4:4 baseline JPEG (both our check and reference accept).
+- Fast multi mirror lives in the unproved CLI binary; exactness is empirical
+  hash equality to the proved core, not a separate refinement proof (same
+  arrangement as the scalar `prepare_one_pass_fast`).

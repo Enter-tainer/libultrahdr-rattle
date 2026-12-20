@@ -35,7 +35,10 @@ use core::num::casts::FloatCast;
 
 ghost {
     from Rattle.uhdr.specs.ImgGen use
-        GenPixelByteOut, GenRowAppendOut, GenMapAppendOut, GenMapOut
+        GenPixelByteOut, GenRowAppendOut, GenMapAppendOut, GenMapOut,
+        monoColorF,
+        GenMultiChannelByteOut, GenMultiPixelByteOut,
+        GenMultiRowOut, GenMultiRowAppendOut, GenMultiMapOut, GenMultiMapAppendOut
 };
 
 ghost { from Rattle.uhdr.specs.GainF use EncodeGainPreF };
@@ -203,6 +206,189 @@ pub fn gen_gainmap_rgba8888(
     gen_rows(
         mh, 0, sdr, hdr, width, height, s, mw, mh,
         use_luminance, min_content_boost, max_content_boost, gamma,
+        hdr_sample_nits, &pre, &nlut, &mut out,
+    );
+    out
+}
+
+// ---- Multi-channel (RGB) one-pass generation -------------------------------
+
+/// Monochrome colour with all three components equal to `v`, used to route a
+/// single RGB channel through the scalar `encodeGain` flow with the
+/// max-channel luma selector (`use_luminance = false`).
+#[total]
+fn mono_color(v: f32) -> Color
+    ensures { result ≡ monoColorF v }
+{
+    Color { r: v, g: v, b: v }
+}
+
+/// One channel of the one-pass multi-channel loop: `encodeGain` on the channel
+/// samples (as monochrome colours, max-channel luma = the channel value) and
+/// the `static_cast<uint8_t>` truncation (jpegr.cpp:889-901).
+#[total]
+fn gen_multi_channel(
+    sdr_ch: f32, hdr_ch: f32,
+    min_b: f32, max_b: f32, gamma: f32, hdr_nits: f32,
+    pre: &EncodeGainPre,
+) -> u8
+    requires {
+        EncodeGainPreF min_b max_b pre.now.log_min pre.now.log_max pre.now.span
+    }
+    ensures { GenMultiChannelByteOut sdr_ch hdr_ch min_b max_b gamma hdr_nits result }
+{
+    let scaled = generate_gain_encoded_scalar_pre(
+        mono_color(sdr_ch), mono_color(hdr_ch), false, min_b, max_b, gamma, hdr_nits, pre,
+    );
+    cast_u8(scaled)
+}
+
+/// One RGB map pixel: the three channel bytes in R,G,B order
+/// (jpegr.cpp:889-901 with identical one-pass channel metadata).
+#[total]
+fn gen_multi_pixel(
+    sdr: Color, hdr: Color,
+    min_b: f32, max_b: f32, gamma: f32, hdr_nits: f32,
+    pre: &EncodeGainPre,
+) -> (u8, u8, u8)
+    requires {
+        EncodeGainPreF min_b max_b pre.now.log_min pre.now.log_max pre.now.span
+    }
+    ensures {
+        GenMultiPixelByteOut sdr hdr min_b max_b gamma hdr_nits
+            result.0 result.1 result.2
+    }
+{
+    let br = gen_multi_channel(sdr.r, hdr.r, min_b, max_b, gamma, hdr_nits, pre);
+    let bg = gen_multi_channel(sdr.g, hdr.g, min_b, max_b, gamma, hdr_nits, pre);
+    let bb = gen_multi_channel(sdr.b, hdr.b, min_b, max_b, gamma, hdr_nits, pre);
+    (br, bg, bb)
+}
+
+/// Append `rem` RGB map pixels of row `y` starting at column `x`, interleaving
+/// each pixel as three bytes (jpegr.cpp:892-901, dest stride w*3).
+#[total]
+fn gen_multi_row(
+    rem: usize, x: usize, y: usize,
+    sdr: &[u8], hdr: &[u8],
+    width: usize, height: usize, s: usize, mw: usize,
+    min_b: f32, max_b: f32, gamma: f32, hdr_nits: f32,
+    pre: &EncodeGainPre,
+    nlut: &[f32],
+    out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { EncodeGainPreF min_b max_b pre.now.log_min pre.now.log_max pre.now.span }
+    requires { (x + rem) * s ≤ width }
+    requires { (y + 1) * s ≤ height }
+    requires { (y * s) * (width * 4) + s * (width * 4) ≤ length sdr.now }
+    requires { (y * s) * (width * 4) + s * (width * 4) ≤ length hdr.now }
+    requires { 256 ≤ length nlut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    ensures {
+        GenMultiRowAppendOut sdr.now hdr.now width s y x rem
+            min_b max_b gamma hdr_nits out.old out.new
+    }
+{
+    if rem == 0 {
+        return;
+    }
+    let sdr_px = sample_rgba8888_lut(sdr, width, height, s, x, y, nlut);
+    let hdr_px = sample_rgba8888_lut(hdr, width, height, s, x, y, nlut);
+    let (br, bg, bb) = gen_multi_pixel(
+        sdr_px, hdr_px, min_b, max_b, gamma, hdr_nits, pre,
+    );
+    out.push(br);
+    out.push(bg);
+    out.push(bb);
+    gen_multi_row(
+        rem - 1, x + 1, y, sdr, hdr, width, height, s, mw,
+        min_b, max_b, gamma, hdr_nits, pre, nlut, out,
+    );
+}
+
+/// Append `rem` full RGB rows starting at row `y`, row-major.
+#[total]
+fn gen_multi_rows(
+    rem: usize, y: usize,
+    sdr: &[u8], hdr: &[u8],
+    width: usize, height: usize, s: usize, mw: usize, mh: usize,
+    min_b: f32, max_b: f32, gamma: f32, hdr_nits: f32,
+    pre: &EncodeGainPre,
+    nlut: &[f32],
+    out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { EncodeGainPreF min_b max_b pre.now.log_min pre.now.log_max pre.now.span }
+    requires { y + rem ≡ mh }
+    requires { mh * s ≤ height }
+    requires { mw * s ≤ width }
+    requires { width * height * 4 ≤ length sdr.now }
+    requires { width * height * 4 ≤ length hdr.now }
+    requires { 256 ≤ length nlut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    ensures {
+        GenMultiMapAppendOut sdr.now hdr.now width s mw y rem
+            min_b max_b gamma hdr_nits out.old out.new
+    }
+{
+    if rem == 0 {
+        return;
+    }
+    gen_multi_row(
+        mw, 0, y, sdr, hdr, width, height, s, mw,
+        min_b, max_b, gamma, hdr_nits, pre, nlut, out,
+    );
+    gen_multi_rows(
+        rem - 1, y + 1, sdr, hdr, width, height, s, mw, mh,
+        min_b, max_b, gamma, hdr_nits, pre, nlut, out,
+    );
+}
+
+/// Generate a `map_width x map_height` RGB multi-channel gain map from two
+/// RGBA8888 byte planes (`width x height`) and box scale factor `s`, in
+/// interleaved R,G,B row-major order (length `3 * map_width * map_height`).
+///
+/// This is the one-pass `generateGainMap` multi-channel branch of
+/// jpegr.cpp:889-901: each sampled channel is multiplied by 203.0f / the HDR
+/// sample-to-nits factor and passed to `encodeGain` with the same one-pass
+/// channel metadata (min_content_boost / max_content_boost / gamma).  The
+/// per-channel encode is expressed as the existing scalar
+/// `generate_gain_encoded_scalar_pre` flow on monochrome colours with
+/// `use_luminance = false`.
+#[total]
+pub fn gen_gainmap_rgba8888_multi(
+    sdr: &[u8], hdr: &[u8],
+    width: usize, height: usize, s: usize,
+    min_content_boost: f32, max_content_boost: f32, gamma: f32,
+    hdr_sample_nits: f32,
+) -> Vec<u8>
+    requires { 0 < s }
+    requires { s * s < 16777216 }
+    requires { s ≤ width }
+    requires { s ≤ height }
+    requires { width * height * 4 < 2 ^ 32 }
+    requires { width * height * 4 ≤ length sdr.now }
+    requires { width * height * 4 ≤ length hdr.now }
+    ensures {
+        GenMultiMapOut sdr.now hdr.now width s (width / s) 0 (height / s)
+            min_content_boost max_content_boost gamma
+            hdr_sample_nits result
+    }
+    ensures len {
+        length result ≡ (width / s) * (height / s) * 3
+    }
+{
+    let mw = width / s;
+    let mh = height / s;
+    let pre = make_encode_gain_pre(min_content_boost, max_content_boost);
+    let nlut = build_norm_lut();
+    let mut out = Vec::with_capacity(mw * mh * 3);
+    gen_multi_rows(
+        mh, 0, sdr, hdr, width, height, s, mw, mh,
+        min_content_boost, max_content_boost, gamma,
         hdr_sample_nits, &pre, &nlut, &mut out,
     );
     out

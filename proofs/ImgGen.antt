@@ -17,10 +17,20 @@ from Rattle.uhdr.crate.needs use
     imggen-gen_rows-gen_row-requires-clause-unnamed-6-goal,
     imggen-gen_rows-gen_row-requires-clause-unnamed-7-goal,
     imggen-gen_gainmap_rgba8888-returns-clause-len-goal,
-    imggen-gen_gainmap_rgba8888-overflow_mul-out-goal
+    imggen-gen_gainmap_rgba8888-overflow_mul-out-goal,
+    imggen-gen_multi_channel-returns-goal,
+    imggen-gen_multi_row-returns-goal,
+    imggen-gen_multi_rows-gen_multi_row-requires-clause-unnamed-6-goal,
+    imggen-gen_multi_rows-gen_multi_row-requires-clause-unnamed-7-goal,
+    imggen-gen_gainmap_rgba8888_multi-overflow_mul-out-goal,
+    imggen-gen_gainmap_rgba8888_multi-returns-clause-len-goal
 from Rattle.uhdr.specs.ImgGen use
     GenPixelByteOut, GenRowOut, GenRowAppendOut, GenMapOut, GenMapAppendOut,
+    monoColorF,
+    GenMultiChannelByteOut, GenMultiPixelByteOut,
+    GenMultiRowOut, GenMultiRowAppendOut, GenMultiMapOut, GenMultiMapAppendOut,
     sampleRgba8888ColorF, mapWidthF, mapHeightF, mapCountF, quantByteF
+from Rattle.uhdr.specs.GainFlow use GenerateGainEncodedOut
 from Rattle.uhdr.types use color-Color as Color32
 from RattleIeee.Float use Float, binary32, inf
 from RattleIeee.Bits use of_bits
@@ -113,6 +123,227 @@ GenMapOut_length sdr hdr width s mw y (suc n) useLuma minB maxB gamma hdrFactor 
   rw outEq eLen
 
 -- ---- Goal answers ---------------------------------------------------------
+
+pub GenMultiRowOut_length :
+    (sdr hdr : List ℕ) (width s y x n : ℕ)
+    → (minB maxB gamma hdrFactor : Float)
+    → (out : List ℕ)
+    → GenMultiRowOut sdr hdr width s y x n minB maxB gamma hdrFactor out
+    → length out ≡ n * 3
+GenMultiRowOut_length sdr hdr width s y x zero minB maxB gamma hdrFactor out h =
+  rw h refl
+GenMultiRowOut_length sdr hdr width s y x (suc n) minB maxB gamma hdrFactor out h =
+  let outEq : out ≡ h.0 ∷ h.1 ∷ h.2 ∷ h.3 = h.4 in
+  let restH : GenMultiRowOut sdr hdr width s y (x + 1) n minB maxB gamma
+      hdrFactor h.3 = h.6 in
+  let rec : length h.3 ≡ n * 3 =
+    GenMultiRowOut_length sdr hdr width s y (x + 1) n minB maxB gamma
+      hdrFactor h.3 restH in
+  let add3 : suc (suc (suc (n * 3))) ≡ n * 3 + 3 = omega in
+  let su : n * 3 + 3 ≡ suc n * 3 = sym (suc-mul n 3) in
+  rw outEq (ap (λ a. suc (suc (suc a))) rec ∙ add3 ∙ su)
+
+pub GenMultiMapOut_length :
+    (sdr hdr : List ℕ) (width s mw y n : ℕ)
+    → (minB maxB gamma hdrFactor : Float)
+    → (out : List ℕ)
+    → GenMultiMapOut sdr hdr width s mw y n minB maxB gamma hdrFactor out
+    → length out ≡ mw * n * 3
+GenMultiMapOut_length sdr hdr width s mw y zero minB maxB gamma hdrFactor out h =
+  rw h (sym (ap (λ a. a * 3) (mul-zero mw)))
+GenMultiMapOut_length sdr hdr width s mw y (suc n) minB maxB gamma hdrFactor out h =
+  let outEq : out ≡ h.0 ++ h.1 = h.2 in
+  let rowH : GenMultiRowOut sdr hdr width s y 0 mw minB maxB gamma hdrFactor h.0 =
+    h.3 in
+  let restH : GenMultiMapOut sdr hdr width s mw (y + 1) n minB maxB gamma
+      hdrFactor h.1 = h.4 in
+  let lrow : length h.0 ≡ mw * 3 =
+    GenMultiRowOut_length sdr hdr width s y 0 mw minB maxB gamma hdrFactor h.0 rowH in
+  let lrest : length h.1 ≡ mw * n * 3 =
+    GenMultiMapOut_length sdr hdr width s mw (y + 1) n minB maxB gamma
+      hdrFactor h.1 restH in
+  let eLen : length (h.0 ++ h.1) ≡ mw * suc n * 3 =
+    length-append h.0 h.1
+    ∙ ap (λ a. a + length h.1) lrow
+    ∙ ap (λ b. mw * 3 + b) lrest
+    ∙ sym (add-mul mw (mw * n) 3)
+    ∙ ap (λ a. a * 3) (add_comm mw (mw * n) ∙ sym (mul-suc mw n)) in
+  rw outEq eLen
+
+pub imggen-gen_multi_channel-returns {𝓁} :
+    imggen-gen_multi_channel-returns-goal {𝓁}
+imggen-gen_multi_channel-returns known =
+  let s : Float = known.generate_gain_encoded_scalar_pre-scaled.result in
+  let c1 : known.mono_color.result ≡ monoColorF known.args.sdr_ch =
+    known.mono_color.ensures.value in
+  let c2 : known.mono_color-2.result ≡ monoColorF known.args.hdr_ch =
+    known.mono_color-2.ensures.value in
+  let g0 : GenerateGainEncodedOut known.mono_color.result
+      known.mono_color-2.result false known.args.min_b known.args.max_b
+      known.args.gamma known.args.hdr_nits s =
+    known.generate_gain_encoded_scalar_pre-scaled.ensures.value in
+  let g1 : GenerateGainEncodedOut (monoColorF known.args.sdr_ch)
+      known.mono_color-2.result false known.args.min_b known.args.max_b
+      known.args.gamma known.args.hdr_nits s =
+    subst (λ c. GenerateGainEncodedOut c known.mono_color-2.result false
+        known.args.min_b known.args.max_b known.args.gamma known.args.hdr_nits s) c1 g0 in
+  let g2 : GenerateGainEncodedOut (monoColorF known.args.sdr_ch)
+      (monoColorF known.args.hdr_ch) false known.args.min_b known.args.max_b
+      known.args.gamma known.args.hdr_nits s =
+    subst (λ c. GenerateGainEncodedOut (monoColorF known.args.sdr_ch) c false
+        known.args.min_b known.args.max_b known.args.gamma known.args.hdr_nits s) c2 g1 in
+  (s, g2, known.cast_u8.ensures.value)
+
+pub imggen-gen_multi_row-returns {𝓁} :
+    imggen-gen_multi_row-returns-goal {𝓁}
+imggen-gen_multi_row-returns known =
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
+  let r0 : ℕ = known.gen_multi_pixel-br.result.0 in
+  let r1 : ℕ = known.gen_multi_pixel-br.result.1 in
+  let r2 : ℕ = known.gen_multi_pixel-br.result.2 in
+  let rows = known.gen_multi_row.ensures.value.0 in
+  let newEq : known.args.out.new ≡ known.borrow-push-3.new ++ rows =
+    known.gen_multi_row.ensures.value.1 in
+  let restG : GenMultiRowOut known.args.sdr.now known.args.hdr.now known.args.width
+      known.args.s known.args.y (known.args.x + 1) (known.args.rem - 1)
+      known.args.min_b known.args.max_b known.args.gamma known.args.hdr_nits rows =
+    known.gen_multi_row.ensures.value.2 in
+  let p1 : known.borrow-push.new ≡ known.args.out.old ++ [ r0 ] =
+    known.push.ensures.value in
+  let p2 : known.borrow-push-2.new ≡ known.borrow-push.new ++ [ r1 ] =
+    known.push-2.ensures.value in
+  let p3 : known.borrow-push-3.new ≡ known.borrow-push-2.new ++ [ r2 ] =
+    known.push-3.ensures.value in
+  let outEq : known.args.out.new ≡ known.args.out.old ++ (r0 ∷ r1 ∷ r2 ∷ rows) =
+    newEq
+    ∙ ap (λ l. l ++ rows) p3
+    ∙ append_assoc known.borrow-push-2.new [ r2 ] rows
+    ∙ ap (λ l. l ++ ([ r2 ] ++ rows)) p2
+    ∙ append_assoc known.borrow-push.new [ r1 ] ([ r2 ] ++ rows)
+    ∙ ap (λ l. l ++ ([ r1 ] ++ ([ r2 ] ++ rows))) p1
+    ∙ append_assoc known.args.out.old [ r0 ] ([ r1 ] ++ ([ r2 ] ++ rows)) in
+  let sdrEq : known.sample_rgba8888_lut-sdr_px.result
+      ≡ sampleRgba8888ColorF known.args.sdr.now known.args.width known.args.s
+          known.args.x known.args.y =
+    color-box known.sample_rgba8888_lut-sdr_px.result
+      (sampleRgba8888F known.args.sdr.now known.args.width known.args.s known.args.x known.args.y).0
+      (sampleRgba8888F known.args.sdr.now known.args.width known.args.s known.args.x known.args.y).1
+      (sampleRgba8888F known.args.sdr.now known.args.width known.args.s known.args.x known.args.y).2
+      known.sample_rgba8888_lut-sdr_px.ensures.value.0
+      known.sample_rgba8888_lut-sdr_px.ensures.value.1
+      known.sample_rgba8888_lut-sdr_px.ensures.value.2 in
+  let hdrEq : known.sample_rgba8888_lut-hdr_px.result
+      ≡ sampleRgba8888ColorF known.args.hdr.now known.args.width known.args.s
+          known.args.x known.args.y =
+    color-box known.sample_rgba8888_lut-hdr_px.result
+      (sampleRgba8888F known.args.hdr.now known.args.width known.args.s known.args.x known.args.y).0
+      (sampleRgba8888F known.args.hdr.now known.args.width known.args.s known.args.x known.args.y).1
+      (sampleRgba8888F known.args.hdr.now known.args.width known.args.s known.args.x known.args.y).2
+      known.sample_rgba8888_lut-hdr_px.ensures.value.0
+      known.sample_rgba8888_lut-hdr_px.ensures.value.1
+      known.sample_rgba8888_lut-hdr_px.ensures.value.2 in
+  let pix0 : GenMultiPixelByteOut known.sample_rgba8888_lut-sdr_px.result
+      known.sample_rgba8888_lut-hdr_px.result known.args.min_b known.args.max_b
+      known.args.gamma known.args.hdr_nits r0 r1 r2 =
+    known.gen_multi_pixel-br.ensures.value in
+  let pix1 : GenMultiPixelByteOut
+      (sampleRgba8888ColorF known.args.sdr.now known.args.width known.args.s known.args.x known.args.y)
+      known.sample_rgba8888_lut-hdr_px.result known.args.min_b known.args.max_b
+      known.args.gamma known.args.hdr_nits r0 r1 r2 =
+    subst (λ c. GenMultiPixelByteOut c known.sample_rgba8888_lut-hdr_px.result
+        known.args.min_b known.args.max_b known.args.gamma known.args.hdr_nits r0 r1 r2) sdrEq pix0 in
+  let pix : GenMultiPixelByteOut
+      (sampleRgba8888ColorF known.args.sdr.now known.args.width known.args.s known.args.x known.args.y)
+      (sampleRgba8888ColorF known.args.hdr.now known.args.width known.args.s known.args.x known.args.y)
+      known.args.min_b known.args.max_b known.args.gamma known.args.hdr_nits r0 r1 r2 =
+    subst (λ c. GenMultiPixelByteOut
+        (sampleRgba8888ColorF known.args.sdr.now known.args.width known.args.s known.args.x known.args.y)
+        c known.args.min_b known.args.max_b known.args.gamma known.args.hdr_nits r0 r1 r2) hdrEq pix1 in
+  let rowProof : GenMultiRowOut known.args.sdr.now known.args.hdr.now known.args.width
+      known.args.s known.args.y known.args.x (suc (rem - 1))
+      known.args.min_b known.args.max_b known.args.gamma known.args.hdr_nits
+      (r0 ∷ r1 ∷ r2 ∷ rows) =
+    (r0, r1, r2, rows, refl, pix, restG) in
+  let rowProof' : GenMultiRowOut known.args.sdr.now known.args.hdr.now known.args.width
+      known.args.s known.args.y known.args.x rem
+      known.args.min_b known.args.max_b known.args.gamma known.args.hdr_nits
+      (r0 ∷ r1 ∷ r2 ∷ rows) =
+    subst (λ n. GenMultiRowOut known.args.sdr.now known.args.hdr.now known.args.width
+        known.args.s known.args.y known.args.x n known.args.min_b
+        known.args.max_b known.args.gamma known.args.hdr_nits
+        (r0 ∷ r1 ∷ r2 ∷ rows)) (sym rs) rowProof in
+  (r0 ∷ r1 ∷ r2 ∷ rows, outEq, rowProof')
+
+pub imggen-gen_multi_rows-gen_multi_row-requires-clause-unnamed-6 {𝓁} :
+    imggen-gen_multi_rows-gen_multi_row-requires-clause-unnamed-6-goal {𝓁}
+imggen-gen_multi_rows-gen_multi_row-requires-clause-unnamed-6 known =
+  let mh = known.args.mh in
+  let y = known.args.y in
+  let s = known.args.s in
+  let rem = known.args.rem in
+  let hrem : 0 < rem = pos_of_ne-zero known.if-rem-eq0.is in
+  let hy : y + 1 ≤ mh = omega only (known.requires.unnamed-4, hrem) in
+  le_trans
+    (row_len_le y s known.args.width known.args.height mh hy known.requires.unnamed-5)
+    known.requires.unnamed-7
+
+pub imggen-gen_multi_rows-gen_multi_row-requires-clause-unnamed-7 {𝓁} :
+    imggen-gen_multi_rows-gen_multi_row-requires-clause-unnamed-7-goal {𝓁}
+imggen-gen_multi_rows-gen_multi_row-requires-clause-unnamed-7 known =
+  let mh = known.args.mh in
+  let y = known.args.y in
+  let s = known.args.s in
+  let rem = known.args.rem in
+  let hrem : 0 < rem = pos_of_ne-zero known.if-rem-eq0.is in
+  let hy : y + 1 ≤ mh = omega only (known.requires.unnamed-4, hrem) in
+  le_trans
+    (row_len_le y s known.args.width known.args.height mh hy known.requires.unnamed-5)
+    known.requires.unnamed-8
+
+pub imggen-gen_gainmap_rgba8888_multi-overflow_mul-out {𝓁} :
+    imggen-gen_gainmap_rgba8888_multi-overflow_mul-out-goal {𝓁}
+imggen-gen_gainmap_rgba8888_multi-overflow_mul-out known =
+  let s = known.args.s in
+  let w = known.args.width in
+  let h = known.args.height in
+  let mwle : known.mw.result ≤ w =
+    subst (λ a. a ≤ w) (sym known.mw.is) (div-le_self w s) in
+  let mhle : known.mh.result ≤ h =
+    subst (λ a. a ≤ h) (sym known.mh.is) (div-le_self h s) in
+  let h1 : known.mw.result * known.mh.result ≤ w * h =
+    le_trans (mul-le-mul_right known.mh.result mwle) (mul-le-mul_left w mhle) in
+  let h2 : w * h < 2 ^ 32 = omega only known.requires.unnamed-5 in
+  let h3 : 2 ^ 32 < address_space known.target =
+    subst (λ a. 2 ^ 32 < a) (sym known.wide_words.address_space)
+      (two-pow-lt-two-pow 32 64 (omega only)) in
+  omega only (h1, h2, h3)
+
+pub imggen-gen_gainmap_rgba8888_multi-returns-clause-len {𝓁} :
+    imggen-gen_gainmap_rgba8888_multi-returns-clause-len-goal {𝓁}
+imggen-gen_gainmap_rgba8888_multi-returns-clause-len known =
+  let rows = known.gen_multi_rows.ensures.value.0 in
+  let newEq : known.borrow-gen_multi_rows.new ≡ known.with_capacity-out.result ++ rows =
+    known.gen_multi_rows.ensures.value.1 in
+  let mapOut : GenMultiMapOut known.args.sdr.now known.args.hdr.now known.args.width
+      known.args.s known.mw.result 0 known.mh.result
+      known.args.min_content_boost known.args.max_content_boost known.args.gamma
+      known.args.hdr_sample_nits rows =
+    known.gen_multi_rows.ensures.value.2 in
+  let nilEq : [] ++ rows ≡ rows = refl in
+  let outEq : known.borrow-gen_multi_rows.new ≡ rows =
+    newEq ∙ ap (λ l. l ++ rows) known.with_capacity-out.ensures.value ∙ nilEq in
+  let lenRows : length rows ≡ known.mw.result * known.mh.result * 3 =
+    GenMultiMapOut_length known.args.sdr.now known.args.hdr.now known.args.width
+      known.args.s known.mw.result 0 known.mh.result known.args.min_content_boost
+      known.args.max_content_boost known.args.gamma known.args.hdr_sample_nits rows mapOut in
+  let lenRes : length known.borrow-gen_multi_rows.new ≡ known.mw.result * known.mh.result * 3 =
+    ap length outEq ∙ lenRows in
+  let rhsEq : known.mw.result * known.mh.result * 3
+      ≡ (known.args.width / known.args.s) * (known.args.height / known.args.s) * 3 =
+    ap (λ a. a * known.mh.result * 3) known.mw.is
+    ∙ ap (λ b. (known.args.width / known.args.s) * b * 3) known.mh.is in
+  lenRes ∙ rhsEq
 
 pub imggen-gen_row-returns {𝓁} : imggen-gen_row-returns-goal {𝓁}
 imggen-gen_row-returns known =
