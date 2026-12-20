@@ -23,7 +23,11 @@
 //! side condition on transcendental results).  Every slice read is proved in
 //! bounds; output length is `width * height * 4`.
 
-use crate::color::{Color, clamp_pixel_float_linear_color};
+use crate::color::{
+    Color, clamp_pixel_float_linear_color,
+    k_bt709_to_p3, k_bt709_to_bt2100, k_p3_to_bt709, k_p3_to_bt2100,
+    k_bt2100_to_bt709, k_bt2100_to_p3,
+};
 use crate::floats::{nat_div_f32, u32_to_f32};
 use crate::gain::{exp2_f32, log2_f32, powf_f32};
 use crate::gainflow::apply_gain_pixel;
@@ -54,6 +58,7 @@ ghost {
         GainPreMetaOut, GainFactorArgs,
         BlockCanonOut, BlockBilinearOut, BlockGainFactorOut,
         BlockApplyFactorOut, BlockClampLinearOut, BlockQuantScaleOut,
+        BlockRowOut, BlockGamutOut, BlockApplyQuantOut, BlockClampQuantOut, BlockWordsOut,
         RowTapsOut, BlockXGeomOut, BlockPixelWordOut
 };
 ghost { from Rattle.uhdr.specs.GainF use GainFactorOut, applyGainWithFactorF };
@@ -327,6 +332,23 @@ fn gain_factor8(
     scaled.exp2()
 }
 
+/// Eight `(ec + off_sdr) * f - off_hdr` values at once, raw-bit form
+/// (model-exact; no NaN canonicalisation of the intermediate).
+#[total]
+#[inline(always)]
+fn apply_factor8_raw(
+    ec: f32x8, f: f32x8, off_sdr: f32, off_hdr: f32,
+) -> f32x8
+    ensures {
+        BlockApplyFactorOut (floats ec) (floats f) off_sdr off_hdr (floats result)
+    }
+{
+    let shifted = ec + f32x8::splat(off_sdr);
+    let scaled = shifted * f;
+    let out = scaled - f32x8::splat(off_hdr);
+    out
+}
+
 /// Eight `(ec + off_sdr) * f - off_hdr` values at once.
 #[total]
 #[inline(always)]
@@ -338,10 +360,7 @@ fn apply_factor8(
     }
     ensures { floats result ≡ result }
 {
-    let shifted = ec + f32x8::splat(off_sdr);
-    let scaled = shifted * f;
-    let out = scaled - f32x8::splat(off_hdr);
-    canon8(out)
+    canon8(apply_factor8_raw(ec, f, off_sdr, off_hdr))
 }
 
 /// Eight linear-output clamps at once (gamut-identity canonicalisation then
@@ -354,12 +373,11 @@ fn clamp_linear8(x: f32x8) -> f32x8
     }
     ensures { floats result ≡ result }
 {
-    let xc = canon8(x);
     let zero = f32x8::splat(f32::from_bits(0));
     let top = f32x8::splat(f32::from_bits(1111821146));
-    let is_neg = xc.simd_lt(zero);
-    let is_big = xc.simd_gt(top);
-    let clipped = is_big.select(top, xc);
+    let is_neg = x.simd_lt(zero);
+    let is_big = x.simd_gt(top);
+    let clipped = is_big.select(top, x);
     let out = is_neg.select(zero, clipped);
     canon8(out)
 }
@@ -382,10 +400,189 @@ fn quant_scale8(x: f32x8) -> f32x8
     canon8(clipped)
 }
 
+/// Eight 3x3 row blends `a*x + b*y + c*z` (left-to-right order as `rowF`).
+#[total]
+#[inline(always)]
+fn row8(
+    a: f32, b: f32, c: f32, xs: f32x8, ys: f32x8, zs: f32x8,
+) -> f32x8
+    ensures {
+        BlockRowOut (forget_nan_bits a) (forget_nan_bits b) (forget_nan_bits c)
+            (floats xs) (floats ys) (floats zs) (floats result)
+    }
+{
+    let ax = f32x8::splat(a) * xs;
+    let by = f32x8::splat(b) * ys;
+    let sum = ax + by;
+    sum + f32x8::splat(c) * zs
+}
+
+/// Eight output-gamut conversions at once, branching once for the whole
+/// 8-lane block with the same operation order as `gamut_convert`.
+#[total]
+#[inline(always)]
+fn gamut_convert8(
+    r: f32x8, g: f32x8, b: f32x8, src_cg: u32, dst_cg: u32,
+) -> (f32x8, f32x8, f32x8)
+    requires { src_cg < 3 }
+    requires { dst_cg < 3 }
+    ensures {
+        BlockGamutOut src_cg dst_cg
+            (floats r) (floats g) (floats b)
+            (floats result.0) (floats result.1) (floats result.2)
+    }
+{
+    if src_cg == 0 {
+        if dst_cg == 0 {
+            (r, g, b)
+        } else if dst_cg == 1 {
+            (
+                row8(k_bt709_to_p3.m0, k_bt709_to_p3.m1, k_bt709_to_p3.m2, r, g, b),
+                row8(k_bt709_to_p3.m3, k_bt709_to_p3.m4, k_bt709_to_p3.m5, r, g, b),
+                row8(k_bt709_to_p3.m6, k_bt709_to_p3.m7, k_bt709_to_p3.m8, r, g, b),
+            )
+        } else {
+            (
+                row8(k_bt709_to_bt2100.m0, k_bt709_to_bt2100.m1, k_bt709_to_bt2100.m2, r, g, b),
+                row8(k_bt709_to_bt2100.m3, k_bt709_to_bt2100.m4, k_bt709_to_bt2100.m5, r, g, b),
+                row8(k_bt709_to_bt2100.m6, k_bt709_to_bt2100.m7, k_bt709_to_bt2100.m8, r, g, b),
+            )
+        }
+    } else if src_cg == 1 {
+        if dst_cg == 0 {
+            (
+                row8(k_p3_to_bt709.m0, k_p3_to_bt709.m1, k_p3_to_bt709.m2, r, g, b),
+                row8(k_p3_to_bt709.m3, k_p3_to_bt709.m4, k_p3_to_bt709.m5, r, g, b),
+                row8(k_p3_to_bt709.m6, k_p3_to_bt709.m7, k_p3_to_bt709.m8, r, g, b),
+            )
+        } else if dst_cg == 1 {
+            (r, g, b)
+        } else {
+            (
+                row8(k_p3_to_bt2100.m0, k_p3_to_bt2100.m1, k_p3_to_bt2100.m2, r, g, b),
+                row8(k_p3_to_bt2100.m3, k_p3_to_bt2100.m4, k_p3_to_bt2100.m5, r, g, b),
+                row8(k_p3_to_bt2100.m6, k_p3_to_bt2100.m7, k_p3_to_bt2100.m8, r, g, b),
+            )
+        }
+    } else {
+        if dst_cg == 0 {
+            (
+                row8(k_bt2100_to_bt709.m0, k_bt2100_to_bt709.m1, k_bt2100_to_bt709.m2, r, g, b),
+                row8(k_bt2100_to_bt709.m3, k_bt2100_to_bt709.m4, k_bt2100_to_bt709.m5, r, g, b),
+                row8(k_bt2100_to_bt709.m6, k_bt2100_to_bt709.m7, k_bt2100_to_bt709.m8, r, g, b),
+            )
+        } else if dst_cg == 1 {
+            (
+                row8(k_bt2100_to_p3.m0, k_bt2100_to_p3.m1, k_bt2100_to_p3.m2, r, g, b),
+                row8(k_bt2100_to_p3.m3, k_bt2100_to_p3.m4, k_bt2100_to_p3.m5, r, g, b),
+                row8(k_bt2100_to_p3.m6, k_bt2100_to_p3.m7, k_bt2100_to_p3.m8, r, g, b),
+            )
+        } else {
+            (r, g, b)
+        }
+    }
+}
+
+/// Eight fused apply-factor + 255-scale quantisation clips at once:
+/// `clip((((ec + off_sdr) * f) - off_hdr) * 255 + 0.5, 0, 255)`.
+#[total]
+#[inline(always)]
+fn apply_quant8(
+    ec: f32x8, f: f32x8, off_sdr: f32, off_hdr: f32,
+) -> f32x8
+    ensures {
+        BlockApplyQuantOut (floats ec) (floats f) off_sdr off_hdr (floats result)
+    }
+{
+    let out = apply_factor8_raw(ec, f, off_sdr, off_hdr);
+    let zero = f32x8::splat(f32::from_bits(0));
+    let top = f32x8::splat(f32::from_bits(1111821146));
+    let is_neg = out.simd_lt(zero);
+    let is_hi = out.simd_gt(top);
+    let clipped = is_hi.select(top, out);
+    let cl = is_neg.select(zero, clipped);
+    let scaled = cl * f32x8::splat(f32::from_bits(1132396544));
+    let biased = scaled + f32x8::splat(f32::from_bits(1056964608));
+    let hi = f32x8::splat(f32::from_bits(1132396544));
+    let lo = f32x8::splat(f32::from_bits(0));
+    let is_big = biased.simd_lt(hi);
+    let least = is_big.select(biased, hi);
+    let is_pos = least.simd_gt(lo);
+    is_pos.select(least, lo)
+}
+
+/// Eight linear clamps then 255-scale quantisation clips at once.
+#[total]
+#[inline(always)]
+fn clamp_quant8(x: f32x8) -> f32x8
+    ensures { BlockClampQuantOut (floats x) (floats result) }
+{
+    let zero = f32x8::splat(f32::from_bits(0));
+    let top = f32x8::splat(f32::from_bits(1111821146));
+    let is_neg = x.simd_lt(zero);
+    let is_hi = x.simd_gt(top);
+    let clipped = is_hi.select(top, x);
+    let cl = is_neg.select(zero, clipped);
+    let scaled = cl * f32x8::splat(f32::from_bits(1132396544));
+    let biased = scaled + f32x8::splat(f32::from_bits(1056964608));
+    let hi = f32x8::splat(f32::from_bits(1132396544));
+    let lo = f32x8::splat(f32::from_bits(0));
+    let is_big = biased.simd_lt(hi);
+    let least = is_big.select(biased, hi);
+    let is_pos = least.simd_gt(lo);
+    is_pos.select(least, lo)
+}
+
+/// Pack eight already-quantisation-clipped channel vectors as RGBA8888 words.
+#[total]
+#[inline(always)]
+fn cast_words8(qr: f32x8, qg: f32x8, qb: f32x8) -> [u32; 8]
+    ensures { BlockWordsOut (floats qr) (floats qg) (floats qb) result }
+{
+    let qra = f32x8::to_array(qr);
+    let qga = f32x8::to_array(qg);
+    let qba = f32x8::to_array(qb);
+    let cr0: u8 = FloatCast::cast(qra[0]);
+    let cg0: u8 = FloatCast::cast(qga[0]);
+    let cb0: u8 = FloatCast::cast(qba[0]);
+    let cr1: u8 = FloatCast::cast(qra[1]);
+    let cg1: u8 = FloatCast::cast(qga[1]);
+    let cb1: u8 = FloatCast::cast(qba[1]);
+    let cr2: u8 = FloatCast::cast(qra[2]);
+    let cg2: u8 = FloatCast::cast(qga[2]);
+    let cb2: u8 = FloatCast::cast(qba[2]);
+    let cr3: u8 = FloatCast::cast(qra[3]);
+    let cg3: u8 = FloatCast::cast(qga[3]);
+    let cb3: u8 = FloatCast::cast(qba[3]);
+    let cr4: u8 = FloatCast::cast(qra[4]);
+    let cg4: u8 = FloatCast::cast(qga[4]);
+    let cb4: u8 = FloatCast::cast(qba[4]);
+    let cr5: u8 = FloatCast::cast(qra[5]);
+    let cg5: u8 = FloatCast::cast(qga[5]);
+    let cb5: u8 = FloatCast::cast(qba[5]);
+    let cr6: u8 = FloatCast::cast(qra[6]);
+    let cg6: u8 = FloatCast::cast(qga[6]);
+    let cb6: u8 = FloatCast::cast(qba[6]);
+    let cr7: u8 = FloatCast::cast(qra[7]);
+    let cg7: u8 = FloatCast::cast(qga[7]);
+    let cb7: u8 = FloatCast::cast(qba[7]);
+    [
+        pack_rgba8888(cr0, cg0, cb0),
+        pack_rgba8888(cr1, cg1, cb1),
+        pack_rgba8888(cr2, cg2, cb2),
+        pack_rgba8888(cr3, cg3, cb3),
+        pack_rgba8888(cr4, cg4, cb4),
+        pack_rgba8888(cr5, cg5, cb5),
+        pack_rgba8888(cr6, cg6, cb6),
+        pack_rgba8888(cr7, cg7, cb7),
+    ]
+}
+
 // ---- Little-endian word append ---------------------------------------------
 
 /// Append the four little-endian bytes of a u32 word.
 #[total]
+#[inline(always)]
 fn push_le32(out: &mut Vec<u8>, w: u32)
     ensures { out.new ≡ out.old ++ le32BytesF w }
 {
@@ -1100,66 +1297,18 @@ fn apply_block8(
     let v_lr = f32x8::from_array(a_lr);
     let v_lg = f32x8::from_array(a_lg);
     let v_lb = f32x8::from_array(a_lb);
-    let rv = apply_factor8(v_lr, fv, pre.off_sdr, pre.off_hdr);
-    let gcv = apply_factor8(v_lg, fv, pre.off_sdr, pre.off_hdr);
-    let bv = apply_factor8(v_lb, fv, pre.off_sdr, pre.off_hdr);
-    let arr_r = f32x8::to_array(rv);
-    let arr_gc = f32x8::to_array(gcv);
-    let arr_b = f32x8::to_array(bv);
     let out_words: [u32; 8] = if src_cg == dst_cg {
-        let qrv = clamp_linear8(rv);
-        let qgv = clamp_linear8(gcv);
-        let qbve = clamp_linear8(bv);
-        let qrqv = quant_scale8(qrv);
-        let qgqv = quant_scale8(qgv);
-        let qbqv = quant_scale8(qbve);
-        let qra = f32x8::to_array(qrqv);
-        let qga = f32x8::to_array(qgqv);
-        let qba = f32x8::to_array(qbqv);
-        let cr0: u8 = FloatCast::cast(qra[0]);
-        let cg0: u8 = FloatCast::cast(qga[0]);
-        let cb0: u8 = FloatCast::cast(qba[0]);
-        let cr1: u8 = FloatCast::cast(qra[1]);
-        let cg1: u8 = FloatCast::cast(qga[1]);
-        let cb1: u8 = FloatCast::cast(qba[1]);
-        let cr2: u8 = FloatCast::cast(qra[2]);
-        let cg2: u8 = FloatCast::cast(qga[2]);
-        let cb2: u8 = FloatCast::cast(qba[2]);
-        let cr3: u8 = FloatCast::cast(qra[3]);
-        let cg3: u8 = FloatCast::cast(qga[3]);
-        let cb3: u8 = FloatCast::cast(qba[3]);
-        let cr4: u8 = FloatCast::cast(qra[4]);
-        let cg4: u8 = FloatCast::cast(qga[4]);
-        let cb4: u8 = FloatCast::cast(qba[4]);
-        let cr5: u8 = FloatCast::cast(qra[5]);
-        let cg5: u8 = FloatCast::cast(qga[5]);
-        let cb5: u8 = FloatCast::cast(qba[5]);
-        let cr6: u8 = FloatCast::cast(qra[6]);
-        let cg6: u8 = FloatCast::cast(qga[6]);
-        let cb6: u8 = FloatCast::cast(qba[6]);
-        let cr7: u8 = FloatCast::cast(qra[7]);
-        let cg7: u8 = FloatCast::cast(qga[7]);
-        let cb7: u8 = FloatCast::cast(qba[7]);
-        [pack_rgba8888(cr0, cg0, cb0), pack_rgba8888(cr1, cg1, cb1), pack_rgba8888(cr2, cg2, cb2), pack_rgba8888(cr3, cg3, cb3), pack_rgba8888(cr4, cg4, cb4), pack_rgba8888(cr5, cg5, cb5), pack_rgba8888(cr6, cg6, cb6), pack_rgba8888(cr7, cg7, cb7)]
+        cast_words8(
+            apply_quant8(v_lr, fv, pre.off_sdr, pre.off_hdr),
+            apply_quant8(v_lg, fv, pre.off_sdr, pre.off_hdr),
+            apply_quant8(v_lb, fv, pre.off_sdr, pre.off_hdr),
+        )
     } else {
-        let qe0 = output_linear_pre(Color { r: arr_r[0], g: arr_gc[0], b: arr_b[0] }, src_cg, dst_cg);
-        let qe1 = output_linear_pre(Color { r: arr_r[1], g: arr_gc[1], b: arr_b[1] }, src_cg, dst_cg);
-        let qe2 = output_linear_pre(Color { r: arr_r[2], g: arr_gc[2], b: arr_b[2] }, src_cg, dst_cg);
-        let qe3 = output_linear_pre(Color { r: arr_r[3], g: arr_gc[3], b: arr_b[3] }, src_cg, dst_cg);
-        let qe4 = output_linear_pre(Color { r: arr_r[4], g: arr_gc[4], b: arr_b[4] }, src_cg, dst_cg);
-        let qe5 = output_linear_pre(Color { r: arr_r[5], g: arr_gc[5], b: arr_b[5] }, src_cg, dst_cg);
-        let qe6 = output_linear_pre(Color { r: arr_r[6], g: arr_gc[6], b: arr_b[6] }, src_cg, dst_cg);
-        let qe7 = output_linear_pre(Color { r: arr_r[7], g: arr_gc[7], b: arr_b[7] }, src_cg, dst_cg);
-        [
-            pack_rgba8888(quant_u8_pre(qe0.r), quant_u8_pre(qe0.g), quant_u8_pre(qe0.b)),
-            pack_rgba8888(quant_u8_pre(qe1.r), quant_u8_pre(qe1.g), quant_u8_pre(qe1.b)),
-            pack_rgba8888(quant_u8_pre(qe2.r), quant_u8_pre(qe2.g), quant_u8_pre(qe2.b)),
-            pack_rgba8888(quant_u8_pre(qe3.r), quant_u8_pre(qe3.g), quant_u8_pre(qe3.b)),
-            pack_rgba8888(quant_u8_pre(qe4.r), quant_u8_pre(qe4.g), quant_u8_pre(qe4.b)),
-            pack_rgba8888(quant_u8_pre(qe5.r), quant_u8_pre(qe5.g), quant_u8_pre(qe5.b)),
-            pack_rgba8888(quant_u8_pre(qe6.r), quant_u8_pre(qe6.g), quant_u8_pre(qe6.b)),
-            pack_rgba8888(quant_u8_pre(qe7.r), quant_u8_pre(qe7.g), quant_u8_pre(qe7.b)),
-        ]
+        let rv = apply_factor8_raw(v_lr, fv, pre.off_sdr, pre.off_hdr);
+        let gcv = apply_factor8_raw(v_lg, fv, pre.off_sdr, pre.off_hdr);
+        let bv = apply_factor8_raw(v_lb, fv, pre.off_sdr, pre.off_hdr);
+        let (gr, gg, gb) = gamut_convert8(rv, gcv, bv, src_cg, dst_cg);
+        cast_words8(clamp_quant8(gr), clamp_quant8(gg), clamp_quant8(gb))
     };
     push_le32(out, out_words[0]);
     push_le32(out, out_words[1]);
