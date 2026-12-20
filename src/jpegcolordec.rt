@@ -261,62 +261,100 @@ fn rgb_pack8(yv: u8x8, cbv: u8x8, crv: u8x8) -> u8x32 {
     packed.to_le_bytes()
 }
 
+/// Build the padded per-row vertical 3:1 colsum array (`3*row_a + row_b`
+/// for each of `cm` chroma columns) with both horizontal boundary columns
+/// clamped (pad[0] = first, pad[cm+1] = last), so the fancy h2v2 horizontal
+/// filter is uniform for every output pair including x=0 and the last pixel.
+#[total]
+fn build_colsum_pad(
+    plane: &[u8],
+    base_a: usize,
+    base_b: usize,
+    cm: usize,
+    pad: &mut Vec<u16>,
+) -> ()
+    requires {
+        cm + 2 ≤ length pad.old
+        × 1 ≤ cm
+        × base_a + cm ≤ length plane.now
+        × base_b + cm ≤ length plane.now
+    }
+    ensures { length pad.new ≡ length pad.old }
+{
+    let first_a = plane[base_a] as u16;
+    let first_b = plane[base_b] as u16;
+    pad[0] = first_a.wrapping_mul(3).wrapping_add(first_b);
+    let last: usize = cm - 1;
+    let last_a = plane[base_a + last] as u16;
+    let last_b = plane[base_b + last] as u16;
+    pad[cm + 1] = last_a.wrapping_mul(3).wrapping_add(last_b);
+    let three16 = u16x16::splat(3u16);
+    let mut j: usize = 0;
+    while j + 16 <= cm {
+        let a: u16x16 = Simd::from_slice(&plane[base_a + j..base_a + j + 16]).cast::<u16>();
+        let b: u16x16 = Simd::from_slice(&plane[base_b + j..base_b + j + 16]).cast::<u16>();
+        let cs: u16x16 = a * three16 + b;
+        cs.copy_to_slice(&mut pad[j + 1..j + 17]);
+        j = j + 16;
+    }
+    let three8 = u16x8::splat(3u16);
+    while j + 8 <= cm {
+        let a: u16x8 = Simd::from_slice(&plane[base_a + j..base_a + j + 8]).cast::<u16>();
+        let b: u16x8 = Simd::from_slice(&plane[base_b + j..base_b + j + 8]).cast::<u16>();
+        let cs: u16x8 = a * three8 + b;
+        cs.copy_to_slice(&mut pad[j + 1..j + 9]);
+        j = j + 8;
+    }
+    let mut k: usize = j;
+    while k < cm {
+        let a = plane[base_a + k] as u16;
+        let b = plane[base_b + k] as u16;
+        pad[k + 1] = a.wrapping_mul(3).wrapping_add(b);
+        k = k + 1;
+    }
+}
+
 /// Fused h2v2 fancy-upsample + RGB->RGBA store for 16 output pixels (8 chroma
-/// pairs): vertical 3:1 colsums on both chroma component row pairs, horizontal
-/// 3:1 with ordered-dither biases +8/+7 >>4, vector RGB conversion and two
-/// 32-byte packed RGBA writes.  Byte-identical to the old cbrow/crrow blend
-/// plus per-pixel RGB loop, with no intermediate chroma row buffers.
+/// pairs) from precomputed padded vertical colsum rows: horizontal 3:1 blend
+/// with first/last-column clamping, vector RGB conversion and two 32-byte
+/// packed RGBA writes.  Byte-identical to `upsample_at` and `render_row`.
 #[total]
 #[inline(always)]
 fn render_420_block16(
     plane0: &[u8],
     ybase: usize,
-    plane1: &[u8],
-    base1a: usize,
-    base1b: usize,
-    plane2: &[u8],
-    base2a: usize,
-    base2b: usize,
+    cs1: &[u16],
+    base1: usize,
+    cs2: &[u16],
+    base2: usize,
     out: &mut Vec<u8>,
     obase: usize,
 ) -> ()
     requires {
         ybase + 16 ≤ length plane0.now
-        × base1a + 10 ≤ length plane1.now
-        × base1b + 10 ≤ length plane1.now
-        × base2a + 10 ≤ length plane2.now
-        × base2b + 10 ≤ length plane2.now
+        × base1 + 10 ≤ length cs1.now
+        × base2 + 10 ≤ length cs2.now
         × obase + 64 ≤ length out.old
     }
     ensures { length out.new ≡ length out.old }
 {
-    let a1a: u16x8 = Simd::from_slice(&plane1[base1a..base1a + 8]).cast::<u16>();
-    let a1p: u16x8 = Simd::from_slice(&plane1[base1a + 1..base1a + 9]).cast::<u16>();
-    let a1n: u16x8 = Simd::from_slice(&plane1[base1a + 2..base1a + 10]).cast::<u16>();
-    let b1a: u16x8 = Simd::from_slice(&plane1[base1b..base1b + 8]).cast::<u16>();
-    let b1p: u16x8 = Simd::from_slice(&plane1[base1b + 1..base1b + 9]).cast::<u16>();
-    let b1n: u16x8 = Simd::from_slice(&plane1[base1b + 2..base1b + 10]).cast::<u16>();
-    let a2a: u16x8 = Simd::from_slice(&plane2[base2a..base2a + 8]).cast::<u16>();
-    let a2p: u16x8 = Simd::from_slice(&plane2[base2a + 1..base2a + 9]).cast::<u16>();
-    let a2n: u16x8 = Simd::from_slice(&plane2[base2a + 2..base2a + 10]).cast::<u16>();
-    let b2a: u16x8 = Simd::from_slice(&plane2[base2b..base2b + 8]).cast::<u16>();
-    let b2p: u16x8 = Simd::from_slice(&plane2[base2b + 1..base2b + 9]).cast::<u16>();
-    let b2n: u16x8 = Simd::from_slice(&plane2[base2b + 2..base2b + 10]).cast::<u16>();
     let three = u16x8::splat(3u16);
     let seven = u16x8::splat(7u16);
     let eight = u16x8::splat(8u16);
     let sh = u16x8::splat(4u16);
-    let c1m: u16x8 = a1a * three + b1a;
-    let c1p: u16x8 = a1p * three + b1p;
-    let c1n: u16x8 = a1n * three + b1n;
-    let c2m: u16x8 = a2a * three + b2a;
-    let c2p: u16x8 = a2p * three + b2p;
-    let c2n: u16x8 = a2n * three + b2n;
-    let e1: u8x8 = ((c1p * three + c1m + eight) >> sh).cast::<u8>();
-    let o1: u8x8 = ((c1p * three + c1n + seven) >> sh).cast::<u8>();
-    let e2: u8x8 = ((c2p * three + c2m + eight) >> sh).cast::<u8>();
-    let o2: u8x8 = ((c2p * three + c2n + seven) >> sh).cast::<u8>();
+    let c1m: u16x8 = Simd::from_slice(&cs1[base1..base1 + 8]);
+    let c1p: u16x8 = Simd::from_slice(&cs1[base1 + 1..base1 + 9]);
+    let c1n: u16x8 = Simd::from_slice(&cs1[base1 + 2..base1 + 10]);
+    let c1p3: u16x8 = c1p * three;
+    let e1: u8x8 = ((c1p3 + c1m + eight) >> sh).cast::<u8>();
+    let o1: u8x8 = ((c1p3 + c1n + seven) >> sh).cast::<u8>();
     let (cb_lo, cb_hi) = e1.interleave(o1);
+    let c2m: u16x8 = Simd::from_slice(&cs2[base2..base2 + 8]);
+    let c2p: u16x8 = Simd::from_slice(&cs2[base2 + 1..base2 + 9]);
+    let c2n: u16x8 = Simd::from_slice(&cs2[base2 + 2..base2 + 10]);
+    let c2p3: u16x8 = c2p * three;
+    let e2: u8x8 = ((c2p3 + c2m + eight) >> sh).cast::<u8>();
+    let o2: u8x8 = ((c2p3 + c2n + seven) >> sh).cast::<u8>();
     let (cr_lo, cr_hi) = e2.interleave(o2);
     let y_lo: u8x8 = Simd::from_slice(&plane0[ybase..ybase + 8]);
     let y_hi: u8x8 = Simd::from_slice(&plane0[ybase + 8..ybase + 16]);
@@ -324,6 +362,78 @@ fn render_420_block16(
     let p_hi = rgb_pack8(y_hi, cb_hi, cr_hi);
     p_lo.copy_to_slice(&mut out[obase..obase + 32]);
     p_hi.copy_to_slice(&mut out[obase + 32..obase + 64]);
+}
+
+/// Low eight bytes of a u8x16 vector as u8x8.
+#[total]
+#[inline(always)]
+fn low_half_u8x16(v: u8x16) -> u8x8 {
+    let idx: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    v.swizzle(idx)
+}
+
+/// High eight bytes of a u8x16 vector as u8x8.
+#[total]
+#[inline(always)]
+fn high_half_u8x16(v: u8x16) -> u8x8 {
+    let idx: [usize; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+    v.swizzle(idx)
+}
+
+/// Fused h2v2 fancy-upsample + RGB->RGBA store for 32 output pixels (16
+/// chroma pairs) from precomputed padded vertical colsum rows: 16-lane u16
+/// horizontal blend, four 8-lane RGB packs and 32-byte stores.
+/// Byte-identical to two `render_420_block16` calls.
+#[total]
+#[inline(always)]
+fn render_420_block32(
+    plane0: &[u8],
+    ybase: usize,
+    cs1: &[u16],
+    base1: usize,
+    cs2: &[u16],
+    base2: usize,
+    out: &mut Vec<u8>,
+    obase: usize,
+) -> ()
+    requires {
+        ybase + 32 ≤ length plane0.now
+        × base1 + 18 ≤ length cs1.now
+        × base2 + 18 ≤ length cs2.now
+        × obase + 128 ≤ length out.old
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let three = u16x16::splat(3u16);
+    let seven = u16x16::splat(7u16);
+    let eight = u16x16::splat(8u16);
+    let sh = u16x16::splat(4u16);
+    let c1m: u16x16 = Simd::from_slice(&cs1[base1..base1 + 16]);
+    let c1p: u16x16 = Simd::from_slice(&cs1[base1 + 1..base1 + 17]);
+    let c1n: u16x16 = Simd::from_slice(&cs1[base1 + 2..base1 + 18]);
+    let c1p3: u16x16 = c1p * three;
+    let e1: u8x16 = ((c1p3 + c1m + eight) >> sh).cast::<u8>();
+    let o1: u8x16 = ((c1p3 + c1n + seven) >> sh).cast::<u8>();
+    let (cb_lo, cb_hi) = e1.interleave(o1);
+    let c2m: u16x16 = Simd::from_slice(&cs2[base2..base2 + 16]);
+    let c2p: u16x16 = Simd::from_slice(&cs2[base2 + 1..base2 + 17]);
+    let c2n: u16x16 = Simd::from_slice(&cs2[base2 + 2..base2 + 18]);
+    let c2p3: u16x16 = c2p * three;
+    let e2: u8x16 = ((c2p3 + c2m + eight) >> sh).cast::<u8>();
+    let o2: u8x16 = ((c2p3 + c2n + seven) >> sh).cast::<u8>();
+    let (cr_lo, cr_hi) = e2.interleave(o2);
+    let y0: u8x8 = Simd::from_slice(&plane0[ybase..ybase + 8]);
+    let y1: u8x8 = Simd::from_slice(&plane0[ybase + 8..ybase + 16]);
+    let y2: u8x8 = Simd::from_slice(&plane0[ybase + 16..ybase + 24]);
+    let y3: u8x8 = Simd::from_slice(&plane0[ybase + 24..ybase + 32]);
+    let p0 = rgb_pack8(y0, low_half_u8x16(cb_lo), low_half_u8x16(cr_lo));
+    let p1 = rgb_pack8(y1, high_half_u8x16(cb_lo), high_half_u8x16(cr_lo));
+    let p2 = rgb_pack8(y2, low_half_u8x16(cb_hi), low_half_u8x16(cr_hi));
+    let p3 = rgb_pack8(y3, high_half_u8x16(cb_hi), high_half_u8x16(cr_hi));
+    p0.copy_to_slice(&mut out[obase..obase + 32]);
+    p1.copy_to_slice(&mut out[obase + 32..obase + 64]);
+    p2.copy_to_slice(&mut out[obase + 64..obase + 96]);
+    p3.copy_to_slice(&mut out[obase + 96..obase + 128]);
 }
 
 // ---- Quantisation table selection -----------------------------------------
@@ -972,8 +1082,70 @@ fn decode_comp_blocks(
 
 // ---- Fast decoder path (wider bit buffer, same bit semantics) -------------
 
+/// Fast local refill to 24 pending bits (exactly equivalent to
+/// `fb_fill_up_to(bytes, fb, 24)`): when the needed next one to three bytes
+/// are present and unstuffed (none is 0xFF), load them in one shift/OR step;
+/// otherwise delegate to the proved exact refill, preserving marker/end and
+/// byte-stuffing behaviour.
+#[total]
+#[inline(always)]
+fn refill24(bytes: &[u8], fb: FastBits) -> FastBits
+    requires {
+        fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+    }
+    ensures {
+        result.pos ≤ length bytes.now
+        × result.nbits ≤ 32
+        × result.buf < 2 ^ result.nbits
+    }
+{
+    if fb.nbits >= 24u32 {
+        return fb;
+    }
+    let pos = fb.pos;
+    let nbits = fb.nbits;
+    let buf = fb.buf;
+    if nbits <= 7u32 {
+        if pos + 3 <= bytes.len() {
+            let b0 = bytes[pos];
+            let b1 = bytes[pos + 1];
+            let b2 = bytes[pos + 2];
+            if b0 != 0xFF && b1 != 0xFF && b2 != 0xFF {
+                let buf2 = buf.wrapping_shl(24)
+                    | ((b0 as u32) << 16)
+                    | ((b1 as u32) << 8)
+                    | (b2 as u32);
+                return FastBits { pos: pos + 3, buf: buf2, nbits: nbits + 24 };
+            }
+        }
+    } else if nbits <= 15u32 {
+        if pos + 2 <= bytes.len() {
+            let b0 = bytes[pos];
+            let b1 = bytes[pos + 1];
+            if b0 != 0xFF && b1 != 0xFF {
+                let buf2 = buf.wrapping_shl(16)
+                    | ((b0 as u32) << 8)
+                    | (b1 as u32);
+                return FastBits { pos: pos + 2, buf: buf2, nbits: nbits + 16 };
+            }
+        }
+    } else {
+        if pos + 1 <= bytes.len() {
+            let b0 = bytes[pos];
+            if b0 != 0xFF {
+                let buf2 = buf.wrapping_shl(8) | (b0 as u32);
+                return FastBits { pos: pos + 1, buf: buf2, nbits: nbits + 8 };
+            }
+        }
+    }
+    fb_fill_up_to(bytes, fb, 24u32)
+}
+
 /// Read `size` bits and sign-extend, matching `read_ext` over the wider bit
-/// state; None on marker/end-of-data or out-of-range magnitude.
+/// state; None on marker/end-of-data or out-of-range magnitude.  Consumes
+/// straight from the pending buffer when enough bits are already present.
 #[total]
 #[inline(always)]
 fn read_ext_fb(bytes: &[u8], fb: FastBits, size: u32) -> Option<(i16, FastBits)>
@@ -997,9 +1169,24 @@ fn read_ext_fb(bytes: &[u8], fb: FastBits, size: u32) -> Option<(i16, FastBits)>
         let z: i16 = 0;
         return Some((z, fb));
     }
-    let Some((val, fb1)) = fb_read_bits(bytes, fb, size) else {
+    let val: u32;
+    let fb1: FastBits;
+    if fb.nbits >= size {
+        let sh: u32 = fb.nbits - size;
+        val = fb.buf >> sh;
+        let buf2: u32 = fb.buf & ((1u32 << sh).wrapping_sub(1u32));
+        fb1 = FastBits { pos: fb.pos, buf: buf2, nbits: sh };
+    } else {
+        let Some((v, st)) = fb_read_bits(bytes, fb, size) else {
+            return None;
+        };
+        val = v;
+        fb1 = st;
+    }
+    let lim: u32 = 1u32 << size;
+    if val >= lim {
         return None;
-    };
+    }
     if val > 32767 {
         return None;
     }
@@ -1007,23 +1194,102 @@ fn read_ext_fb(bytes: &[u8], fb: FastBits, size: u32) -> Option<(i16, FastBits)>
     Some((diff, fb1))
 }
 
-/// Local wide-window fast Huffman decode: 8-bit LUT hit first (identical to
-/// `huff_decode_fb_fast`), otherwise peek 16 bits when available and check
-/// canonical code lengths 9..16 unrolled (same first/valptr walk starting from
-/// `dec_first9`/`dec_valptr8`), consuming exactly the matched length.  If 16
-/// bits are not available (marker/end/restart boundary) it delegates to the
-/// exact `huff_decode_fb_fast` fallback, preserving its semantics.
+/// Fill `rem` consecutive 16-bit prefixes from `p` with decoded symbol `sym`
+/// and code length `l` (9..=16) in a local second-level LUT.
 #[total]
 #[inline(always)]
-fn huff_decode_fb_wide(
+fn fill_wide_run(
+    sym: u8,
+    l: u32,
+    p: usize,
+    rem: usize,
+    out: &mut Vec<u16>,
+)
+    requires { l ≤ 16 }
+    ensures { length out.new ≡ length out.old }
+{
+    if rem == 0 {
+        return;
+    }
+    if p >= out.len() {
+        return;
+    }
+    let entry: u16 = ((l as u16).wrapping_shl(8)).wrapping_add(sym as u16);
+    out[p] = entry;
+    fill_wide_run(sym, l, p + 1, rem - 1, out)
+}
+
+/// Populate the 16-bit long-code decode LUT from canonical codes `k..k+rem-1`:
+/// codes of length 9..=16 own the `2^(16-l)` prefixes below their 16-bit
+/// extension; shorter/longer codes leave zero.
+#[total]
+#[inline(always)]
+fn fill_wide_lut_k(
+    codes: &[u32],
+    lens: &[u8],
+    symbols: &[u8],
+    k: usize,
+    rem: usize,
+    out: &mut Vec<u16>,
+)
+    ensures { length out.new ≡ length out.old }
+{
+    if rem == 0 {
+        return;
+    }
+    if k >= codes.len() || k >= lens.len() || k >= symbols.len() {
+        return;
+    }
+    let l: u32 = lens[k] as u32;
+    if l >= 9 && l <= 16 {
+        let c: u32 = codes[k];
+        let lim: u32 = 1u32 << l;
+        if c < lim {
+            let base32: u32 = c << (16 - l);
+            let count: usize = 1usize << (16 - l);
+            if base32 < 65536 {
+                let base: usize = base32 as usize;
+                if base + count <= 65536 {
+                    fill_wide_run(symbols[k], l, base, count, out);
+                }
+            }
+        }
+    }
+    fill_wide_lut_k(codes, lens, symbols, k + 1, rem - 1, out)
+}
+
+/// Build the 65536-entry 16-bit second-level decode lookup for `table`.
+#[total]
+fn build_wide_lut(table: &HuffTable) -> Vec<u16>
+    ensures { length result ≡ 65536 }
+{
+    let mut out: Vec<u16> = vec![0u16; 65536];
+    fill_wide_lut_k(
+        &table.codes,
+        &table.lens,
+        &table.symbols,
+        0,
+        table.symbols.len(),
+        &mut out,
+    );
+    out
+}
+
+/// Exact canonical long-code walk (lengths 9..=16) used only when the
+/// 8-bit prefix LUT and 16-bit second-level table do not match (malformed or
+/// incomplete tables); kept out of line so the hot function is compact.
+#[total]
+#[inline(never)]
+fn huff_decode_long_walk(
     table: &HuffTable,
     bytes: &[u8],
-    fb: FastBits,
+    f16: FastBits,
 ) -> Option<(u32, FastBits)>
     requires {
-        fb.pos ≤ length bytes.now
-        × fb.nbits ≤ 32
-        × fb.buf < 2 ^ fb.nbits
+        f16.pos ≤ length bytes.now
+        × 16 ≤ f16.nbits
+        × f16.nbits ≤ 32
+        × f16.buf < 2 ^ f16.nbits
         × length table.now.counts ≡ 16
         × length table.now.symbols ≤ 256
         × sumCounts table.now.counts ≡ length table.now.symbols
@@ -1039,28 +1305,6 @@ fn huff_decode_fb_wide(
         ]
     }
 {
-    let f8 = fb_fill_up_to(bytes, fb, 8u32);
-    if f8.nbits >= 8 {
-        let shift8: u32 = f8.nbits - 8;
-        let pfx32: u32 = (f8.buf >> shift8) & 0xFFu32;
-        let pfx: usize = pfx32 as usize;
-        let entry: u32 = table.lut_dec[pfx] as u32;
-        let l: u32 = entry >> 8;
-        if l >= 1 && l <= 8 && l <= f8.nbits {
-            let s: u32 = entry & 0xFFu32;
-            let sh: u32 = f8.nbits - l;
-            let buf2: u32 = if sh == 0 {
-                0u32
-            } else {
-                f8.buf & ((1u32 << sh).wrapping_sub(1u32))
-            };
-            return Some((s, FastBits { pos: f8.pos, buf: buf2, nbits: sh }));
-        }
-    }
-    let f16 = fb_fill_up_to(bytes, f8, 16u32);
-    if f16.nbits < 16 {
-        return huff_decode_fb_fast(table, bytes, fb);
-    }
     let nbits: u32 = f16.nbits;
     let mut first_l: u32 = table.dec_first9;
     let mut valptr_l: u32 = table.dec_valptr8;
@@ -1184,17 +1428,83 @@ fn huff_decode_fb_wide(
         let i = idx as usize;
         if i < table.symbols.len() {
             let sh: u32 = nbits - 16;
-            let buf2: u32 = if sh == 0 {
-                0u32
-            } else {
-                f16.buf & ((1u32 << sh).wrapping_sub(1u32))
-            };
+            let buf2: u32 = f16.buf & ((1u32 << sh).wrapping_sub(1u32));
             let s = table.symbols[i] as u32;
             return Some((s, FastBits { pos: f16.pos, buf: buf2, nbits: sh }));
         }
         return None;
     }
     None
+}
+
+/// Local wide-window fast Huffman decode: 8-bit LUT hit first (identical to
+/// `huff_decode_fb_fast`); otherwise when the pending buffer has 16 bits and
+/// the 16-bit second-level table matches, consume that matched length (9..16)
+/// in one lookup; otherwise peek 16 bits when available and check canonical
+/// code lengths 9..16 unrolled (same first/valptr walk starting from
+/// `dec_first9`/`dec_valptr8`), consuming exactly the matched length.  If 16
+/// bits are not available (marker/end/restart boundary) it delegates to the
+/// exact `huff_decode_fb_fast` fallback, preserving its semantics.
+#[total]
+#[inline(always)]
+fn huff_decode_fb_wide(
+    table: &HuffTable,
+    wide: &[u16],
+    bytes: &[u8],
+    fb: FastBits,
+) -> Option<(u32, FastBits)>
+    requires {
+        fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × length table.now.counts ≡ 16
+        × length table.now.symbols ≤ 256
+        × sumCounts table.now.counts ≡ length table.now.symbols
+        × length wide.now ≡ 65536
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.0 ≤ 255)
+              × (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 32)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let f8 = refill24(bytes, fb);
+    if f8.nbits >= 8 {
+        let shift8: u32 = f8.nbits - 8;
+        let pfx32: u32 = (f8.buf >> shift8) & 0xFFu32;
+        let pfx: usize = pfx32 as usize;
+        let entry: u32 = table.lut_dec[pfx] as u32;
+        let l: u32 = entry >> 8;
+        if l >= 1 && l <= 8 {
+            let s: u32 = entry & 0xFFu32;
+            let sh: u32 = f8.nbits - l;
+            let buf2: u32 = f8.buf & ((1u32 << sh).wrapping_sub(1u32));
+            return Some((s, FastBits { pos: f8.pos, buf: buf2, nbits: sh }));
+        }
+    }
+    let f16 = f8;
+    if f16.nbits < 16 {
+        return huff_decode_fb_fast(table, bytes, fb);
+    }
+    let nbits: u32 = f16.nbits;
+    let pfx16u: u32 = f16.buf >> (nbits - 16);
+    let pfx16: usize = pfx16u as usize;
+    if pfx16 < wide.len() {
+        let ent: u32 = wide[pfx16] as u32;
+        let wl: u32 = ent >> 8;
+        if wl >= 9 && wl <= 16 {
+            let ws: u32 = ent & 0xFFu32;
+            let sh: u32 = nbits - wl;
+            let buf2: u32 = f16.buf & ((1u32 << sh).wrapping_sub(1u32));
+            return Some((ws, FastBits { pos: f16.pos, buf: buf2, nbits: sh }));
+        }
+    }
+    huff_decode_long_walk(table, bytes, f16)
 }
 
 /// Decode AC coefficients over the wider bit state, matching `fill_ac`.
@@ -1205,6 +1515,7 @@ fn fill_ac_fast(
     bytes: &[u8],
     fb: FastBits,
     ac: &HuffTable,
+    wide: &[u16],
     coeff: &mut [i16; 64],
 ) -> Option<FastBits>
     requires {
@@ -1215,6 +1526,7 @@ fn fill_ac_fast(
         × length ac.now.counts ≡ 16
         × length ac.now.symbols ≤ 256
         × sumCounts ac.now.counts ≡ length ac.now.symbols
+        × length wide.now ≡ 65536
     }
     ensures {
         elim result [
@@ -1229,7 +1541,7 @@ fn fill_ac_fast(
     let mut kk: usize = k;
     let mut fb_l: FastBits = fb;
     while kk < 64 {
-        let Some((sym, fb1)) = huff_decode_fb_wide(ac, bytes, fb_l) else {
+        let Some((sym, fb1)) = huff_decode_fb_wide(ac, wide, bytes, fb_l) else {
             return None;
         };
         fb_l = fb1;
@@ -1580,6 +1892,7 @@ fn decode_block_fast(
     quant: &[u8],
     dc: &HuffTable,
     ac: &HuffTable,
+    wide: &[u16],
     blk: &mut [u8; 64],
 ) -> Option<(i16, FastBits)>
     requires {
@@ -1593,6 +1906,7 @@ fn decode_block_fast(
         × length ac.now.counts ≡ 16
         × length ac.now.symbols ≤ 256
         × sumCounts ac.now.counts ≡ length ac.now.symbols
+        × length wide.now ≡ 65536
     }
     ensures {
         elim result [
@@ -1632,7 +1946,7 @@ fn decode_block_fast(
         0, 0, 0, 0, 0, 0, 0, 0,
     ];
     coeff[0] = dc_val;
-    let Some(fb3) = fill_ac_fast(1, bytes, fb2, ac, &mut coeff) else {
+    let Some(fb3) = fill_ac_fast(1, bytes, fb2, ac, wide, &mut coeff) else {
         return None;
     };
     idct_fast_into(&coeff, quant, blk);
@@ -1654,6 +1968,7 @@ fn decode_comp_blocks_fast(
     quant: &[u8],
     dc: &HuffTable,
     ac: &HuffTable,
+    wide: &[u16],
     geom: CompGeom,
     plane: &mut Vec<u8>,
 ) -> Option<(FastBits, i16)>
@@ -1668,6 +1983,7 @@ fn decode_comp_blocks_fast(
         × length ac.now.counts ≡ 16
         × length ac.now.symbols ≤ 256
         × sumCounts ac.now.counts ≡ length ac.now.symbols
+        × length wide.now ≡ 65536
     }
     ensures {
         elim result [
@@ -1680,6 +1996,9 @@ fn decode_comp_blocks_fast(
     }
 {
     if geom.h == 0 || geom.v == 0 {
+        return None;
+    }
+    if geom.h > 2 || geom.v > 2 {
         return None;
     }
     let Some(mx_h) = mcu_x.checked_mul(geom.h) else {
@@ -1700,7 +2019,7 @@ fn decode_comp_blocks_fast(
     let mut dc_l: i16 = prev_dc;
     let mut blk: [u8; 64] = [0u8; 64];
     while rem_l > 0 {
-        let Some((d, fb1)) = decode_block_fast(bytes, fb_l, dc_l, quant, dc, ac, &mut blk) else {
+        let Some((d, fb1)) = decode_block_fast(bytes, fb_l, dc_l, quant, dc, ac, wide, &mut blk) else {
             return None;
         };
         let bx: usize;
@@ -1708,12 +2027,9 @@ fn decode_comp_blocks_fast(
         if geom.h == 1 {
             bx = 0;
             by = bi_l;
-        } else if geom.h == 2 {
+        } else {
             bx = bi_l % 2;
             by = bi_l / 2;
-        } else {
-            bx = bi_l % geom.h;
-            by = bi_l / geom.h;
         }
         let Some(bx8) = bx.checked_mul(8) else {
             return None;
@@ -1759,6 +2075,9 @@ fn decode_mcus_fast(
     ac1: &HuffTable,
     dc2: &HuffTable,
     ac2: &HuffTable,
+    wide0: &[u16],
+    wide1: &[u16],
+    wide2: &[u16],
     g0: CompGeom,
     g1: CompGeom,
     g2: CompGeom,
@@ -1794,6 +2113,9 @@ fn decode_mcus_fast(
         × length ac2.now.counts ≡ 16
         × length ac2.now.symbols ≤ 256
         × sumCounts ac2.now.counts ≡ length ac2.now.symbols
+        × length wide0.now ≡ 65536
+        × length wide1.now ≡ 65536
+        × length wide2.now ≡ 65536
     }
     ensures {
         elim result [
@@ -1805,8 +2127,13 @@ fn decode_mcus_fast(
         ]
     }
 {
+    if nx == 0 {
+        return None;
+    }
     let mut rem_l: usize = rem;
     let mut mcu_l: usize = mcu_idx;
+    let mut mx_l: usize = mcu_idx % nx;
+    let mut my_l: usize = mcu_idx / nx;
     let mut fb_l: FastBits = fb;
     let mut dc0_l: i16 = dc0p;
     let mut dc1_l: i16 = dc1p;
@@ -1818,16 +2145,13 @@ fn decode_mcus_fast(
     };
     let mut rst_num: u32 = 0;
     while rem_l > 0 {
-        if nx == 0 {
-            return None;
-        }
-        let mx: usize = mcu_l % nx;
-        let my: usize = mcu_l / nx;
+        let mx: usize = mx_l;
+        let my: usize = my_l;
         let Some(c0n) = g0.h.checked_mul(g0.v) else {
             return None;
         };
         let Some((fb1, d0)) = decode_comp_blocks_fast(
-            0 + c0n, 0, mx, my, bytes, fb_l, dc0_l, q0, dc0, ac0, g0, plane0,
+            0 + c0n, 0, mx, my, bytes, fb_l, dc0_l, q0, dc0, ac0, wide0, g0, plane0,
         ) else {
             return None;
         };
@@ -1835,7 +2159,7 @@ fn decode_mcus_fast(
             return None;
         };
         let Some((fb2, d1)) = decode_comp_blocks_fast(
-            0 + c1n, 0, mx, my, bytes, fb1, dc1_l, q1, dc1, ac1, g1, plane1,
+            0 + c1n, 0, mx, my, bytes, fb1, dc1_l, q1, dc1, ac1, wide1, g1, plane1,
         ) else {
             return None;
         };
@@ -1843,7 +2167,7 @@ fn decode_mcus_fast(
             return None;
         };
         let Some((fb3, d2)) = decode_comp_blocks_fast(
-            0 + c2n, 0, mx, my, bytes, fb2, dc2_l, q2, dc2, ac2, g2, plane2,
+            0 + c2n, 0, mx, my, bytes, fb2, dc2_l, q2, dc2, ac2, wide2, g2, plane2,
         ) else {
             return None;
         };
@@ -1852,6 +2176,15 @@ fn decode_mcus_fast(
         };
         mcu_l = nidx;
         rem_l = rem_l - 1;
+        if mx_l + 1 >= nx {
+            mx_l = 0;
+            let Some(nmy) = my_l.checked_add(1) else {
+                return None;
+            };
+            my_l = nmy;
+        } else {
+            mx_l = mx_l + 1;
+        }
         let mut fb_next: FastBits = fb3;
         let mut dc0_next: i16 = d0;
         let mut dc1_next: i16 = d1;
@@ -2870,11 +3203,12 @@ fn render_rows_440(
 // ---- Fast 4:2:0 row renderer ----------------------------------------------
 
 /// Fast row renderer for the common 4:2:0 case (Y 1x1, both chroma 2x2 with
-/// dw > 2): fused h2v2 fancy-blend + 8-lane RGB->RGBA packing into direct
-/// 32-byte RGBA stores in 8-pair SIMD blocks (plus direct scalar
-/// tail/boundaries) with no intermediate cbrow/crrow row buffers; all
-/// byte-identical to `upsample_at` and `render_row` behind hoisted row-range
-/// guards.
+/// dw > 2): per output row, precompute padded vertical 3:1 colsum rows
+/// (clamped first/last column) with 16-lane SIMD, then run 16-pair (32-pixel)
+/// and 8-pair (16-pixel) fused horizontal fancy-blend + 8-lane RGB->RGBA
+/// packing into direct 32-byte stores, with a uniform scalar tail for the
+/// remaining pairs.  All output is byte-identical to `upsample_at` and
+/// `render_row` behind hoisted row-range guards.
 #[total]
 fn render_rows_420(
     width: usize,
@@ -2888,9 +3222,13 @@ fn render_rows_420(
     out: &mut Vec<u8>,
 ) -> ()
 {
-    if width > 8192 || height > 8192 {
+    if width > 8192 || height > 8192 || width == 0 || height == 0 {
         return;
     }
+    let nw: usize = (width - 1) / 2;
+    let cmw: usize = nw + 1;
+    let mut pad1: Vec<u16> = vec![0u16; cmw + 2];
+    let mut pad2: Vec<u16> = vec![0u16; cmw + 2];
     let mut y: usize = 0;
     let mut oi: usize = 0;
     let w4 = width * 4;
@@ -2928,14 +3266,13 @@ fn render_rows_420(
         let Some(row2b) = other2.checked_mul(g2.pw) else {
             return;
         };
-        if width > 0
-            && width <= plane0.len()
+        if width <= plane0.len()
             && row0 <= plane0.len() - width
             && w4 <= out.len()
             && oi <= out.len() - w4
         {
-            let n = (width - 1) / 2;
-            let cm = n + 1;
+            let n = nw;
+            let cm = cmw;
             if cm <= plane1.len()
                 && row1a <= plane1.len() - cm
                 && row1b <= plane1.len() - cm
@@ -2943,124 +3280,76 @@ fn render_rows_420(
                 && row2a <= plane2.len() - cm
                 && row2b <= plane2.len() - cm
             {
-                let s10 = colsum_rows(plane1, row1a, row1b, 0);
-                let s20 = colsum_rows(plane2, row2a, row2b, 0);
-                let cb0 = narrow_u32(s10.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
-                let cr0 = narrow_u32(s20.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
-                let (r0, g0v, b0) = rgb_fast_i32(plane0[row0], cb0, cr0);
-                store_rgba(out, oi, r0, g0v, b0);
-                if n >= 1 && cm >= 2 && width > 1 {
-                    let s11 = colsum_rows(plane1, row1a, row1b, 1);
-                    let s21 = colsum_rows(plane2, row2a, row2b, 1);
-                    let cb1 = narrow_u32(
-                        s10.wrapping_mul(3).wrapping_add(s11).wrapping_add(7).wrapping_shr(4),
+                build_colsum_pad(plane1, row1a, row1b, cm, &mut pad1);
+                build_colsum_pad(plane2, row2a, row2b, cm, &mut pad2);
+                let mut bi: usize = 0;
+                while bi + 16 <= cm
+                    && 2 * bi + 32 <= width
+                    && row0 + 2 * bi + 32 <= plane0.len()
+                    && oi + 8 * bi + 128 <= out.len()
+                    && bi + 18 <= pad1.len()
+                    && bi + 18 <= pad2.len()
+                {
+                    render_420_block32(
+                        plane0,
+                        row0 + 2 * bi,
+                        &pad1,
+                        bi,
+                        &pad2,
+                        bi,
+                        out,
+                        oi + 8 * bi,
                     );
-                    let cr1 = narrow_u32(
-                        s20.wrapping_mul(3).wrapping_add(s21).wrapping_add(7).wrapping_shr(4),
-                    );
-                    let (r1v, g1v, b1v) = rgb_fast_i32(plane0[row0 + 1], cb1, cr1);
-                    store_rgba(out, oi.wrapping_add(4), r1v, g1v, b1v);
-                    let mut bi: usize = 1;
-                while bi + 9 <= cm
+                    bi = bi + 16;
+                }
+                while bi + 8 <= cm
                     && 2 * bi + 16 <= width
                     && row0 + 2 * bi + 16 <= plane0.len()
                     && oi + 8 * bi + 64 <= out.len()
-                    && row1a + bi + 9 <= plane1.len()
-                    && row1b + bi + 9 <= plane1.len()
-                    && row2a + bi + 9 <= plane2.len()
-                    && row2b + bi + 9 <= plane2.len()
+                    && bi + 10 <= pad1.len()
+                    && bi + 10 <= pad2.len()
                 {
                     render_420_block16(
                         plane0,
                         row0 + 2 * bi,
-                        plane1,
-                        row1a + bi - 1,
-                        row1b + bi - 1,
-                        plane2,
-                        row2a + bi - 1,
-                        row2b + bi - 1,
+                        &pad1,
+                        bi,
+                        &pad2,
+                        bi,
                         out,
                         oi + 8 * bi,
                     );
                     bi = bi + 8;
                 }
                 let mut i: usize = bi;
-                while i < n && 2 * i + 1 < width {
-                    let c = i;
-                    let cm1 = i - 1;
-                    let cp = i + 1;
-                    let s1m = (plane1[row1a + cm1] as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(plane1[row1b + cm1] as u32);
-                    let s1c = (plane1[row1a + c] as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(plane1[row1b + c] as u32);
-                    let s1p = (plane1[row1a + cp] as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(plane1[row1b + cp] as u32);
-                    let s2m = (plane2[row2a + cm1] as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(plane2[row2b + cm1] as u32);
-                    let s2c = (plane2[row2a + c] as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(plane2[row2b + c] as u32);
-                    let s2p = (plane2[row2a + cp] as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(plane2[row2b + cp] as u32);
+                while i < cm && 2 * i < width {
+                    let s1m = pad1[i] as u32;
+                    let s1c = pad1[i + 1] as u32;
+                    let s1p = pad1[i + 2] as u32;
+                    let s2m = pad2[i] as u32;
+                    let s2c = pad2[i + 1] as u32;
+                    let s2p = pad2[i + 2] as u32;
                     let cbe = narrow_u32(
                         s1c.wrapping_mul(3).wrapping_add(s1m).wrapping_add(8).wrapping_shr(4),
                     );
                     let cre = narrow_u32(
                         s2c.wrapping_mul(3).wrapping_add(s2m).wrapping_add(8).wrapping_shr(4),
-                    );
-                    let cbo = narrow_u32(
-                        s1c.wrapping_mul(3).wrapping_add(s1p).wrapping_add(7).wrapping_shr(4),
-                    );
-                    let cro = narrow_u32(
-                        s2c.wrapping_mul(3).wrapping_add(s2p).wrapping_add(7).wrapping_shr(4),
                     );
                     let o = oi + 8 * i;
                     let (re, ge, be) = rgb_fast_i32(plane0[row0 + 2 * i], cbe, cre);
                     store_rgba(out, o, re, ge, be);
-                    let (ro, go, bo) = rgb_fast_i32(plane0[row0 + 2 * i + 1], cbo, cro);
-                    store_rgba(out, o.wrapping_add(4), ro, go, bo);
-                    i = i + 1;
-                }
-                if n < cm && 2 * n < width {
-                    let c = n;
-                    let cm1 = n - 1;
-                    let s1m = (plane1[row1a + cm1] as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(plane1[row1b + cm1] as u32);
-                    let s1c = (plane1[row1a + c] as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(plane1[row1b + c] as u32);
-                    let s2m = (plane2[row2a + cm1] as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(plane2[row2b + cm1] as u32);
-                    let s2c = (plane2[row2a + c] as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(plane2[row2b + c] as u32);
-                    let cbe = narrow_u32(
-                        s1c.wrapping_mul(3).wrapping_add(s1m).wrapping_add(8).wrapping_shr(4),
-                    );
-                    let cre = narrow_u32(
-                        s2c.wrapping_mul(3).wrapping_add(s2m).wrapping_add(8).wrapping_shr(4),
-                    );
-                    let o = oi + 8 * n;
-                    let (re, ge, be) = rgb_fast_i32(plane0[row0 + 2 * n], cbe, cre);
-                    store_rgba(out, o, re, ge, be);
-                    if width % 2 == 0 && 2 * n + 1 < width {
+                    if 2 * i + 1 < width {
                         let cbo = narrow_u32(
-                            s1c.wrapping_mul(4).wrapping_add(7).wrapping_shr(4),
+                            s1c.wrapping_mul(3).wrapping_add(s1p).wrapping_add(7).wrapping_shr(4),
                         );
                         let cro = narrow_u32(
-                            s2c.wrapping_mul(4).wrapping_add(7).wrapping_shr(4),
+                            s2c.wrapping_mul(3).wrapping_add(s2p).wrapping_add(7).wrapping_shr(4),
                         );
-                        let (ro, go, bo) = rgb_fast_i32(plane0[row0 + 2 * n + 1], cbo, cro);
+                        let (ro, go, bo) =
+                            rgb_fast_i32(plane0[row0 + 2 * i + 1], cbo, cro);
                         store_rgba(out, o.wrapping_add(4), ro, go, bo);
                     }
-                }
+                    i = i + 1;
                 }
             }
         }
@@ -3244,6 +3533,25 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
     let Some(ac2) = select_dht(&basic.dht, 1, s2.ta, 0, ndht) else {
         return None;
     };
+    let wac0: Vec<u16> = build_wide_lut(&ac0);
+    let wac1_buf: Vec<u16> = if s1.ta == s0.ta {
+        Vec::new()
+    } else {
+        build_wide_lut(&ac1)
+    };
+    let wac2_buf: Vec<u16> = if s2.ta == s0.ta || s2.ta == s1.ta {
+        Vec::new()
+    } else {
+        build_wide_lut(&ac2)
+    };
+    let wide1_slice: &[u16] = if s1.ta == s0.ta { &wac0 } else { &wac1_buf };
+    let wide2_slice: &[u16] = if s2.ta == s0.ta {
+        &wac0
+    } else if s2.ta == s1.ta {
+        if s1.ta == s0.ta { &wac0 } else { &wac1_buf }
+    } else {
+        &wac2_buf
+    };
     let Some(mcu_w) = max_h.checked_mul(8) else {
         return None;
     };
@@ -3307,6 +3615,9 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
         &ac1,
         &dc2,
         &ac2,
+        &wac0,
+        wide1_slice,
+        wide2_slice,
         g0,
         g1,
         g2,
