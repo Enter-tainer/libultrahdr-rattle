@@ -1,0 +1,104 @@
+-- Proofs and concrete vectors for the high-level decode+render driver
+-- (specs/DecApi.antt, src/decapi.rt): structural bad-input None vectors and a
+-- good synthetic JPEGR container vector carrying the 1x1 linear mono apply
+-- output relation.  The exact JPEG primary-header parse is a trusted FFI shim
+-- boundary (specs/CodecShim.antt); the good vector exercises the composite
+-- spec at valid probed dimensions (1x1, 1 component) and the apply relation.
+
+from RattleGenerated.Prelude use ThisTarget
+mod DecApi ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌*◌, ◌-◌, ◌≡◌, length, true, false, ⊤
+from Prim.Native.Nat use ◌≤◌
+from native.Bool use ltb, ltb-eq-false_iff
+from std.Bool use false≢true
+from std.Option use none, some
+from std.Path use refl
+from Rattle.uhdr.types use GainMapMetaReal
+from Rattle.uhdr.types use extract-ImageRanges as ImageRanges
+from Rattle.uhdr.specs.DecApi use
+    DecApiOut, DecApiSomeOut, decodeApiPreOk, primarySliceOk
+from Rattle.uhdr.specs.DecApply use DecApplyOut
+from Rattle.uhdr.specs.DecodeDrv use decodeHeaderHas, decodeHeaderSpec
+from Rattle.uhdr.specs.CodecShim use jpegProbeDimsOk
+from Rattle.uhdr.crate.proofs.DecodeDrv use fullIso
+from Rattle.uhdr.crate.proofs.ApplyFull use vecBase, vecGm
+from Rattle.uhdr.crate.proofs.DecApply use decMeta, dec_vec_out
+
+-- ---- Guard helper lemmas ---------------------------------------------------
+
+-- Primary-slice bounds from the two order facts produced by the explicit
+-- range guards (`primary_begin ≤ len`, `primary_size ≤ len - begin`).
+pub primarySliceOk_of_le :
+    (bs : List ℕ) (r : ImageRanges) →
+    r.primary_begin ≤ length bs →
+    r.primary_size ≤ length bs - r.primary_begin →
+    primarySliceOk bs r ≡ true
+primarySliceOk_of_le bs r h1 h2 =
+    let e1 : ltb (length bs) r.primary_begin ≡ false =
+      (ltb-eq-false_iff (length bs) r.primary_begin).1 h1 in
+    let e2 : ltb (length bs - r.primary_begin) r.primary_size ≡ false =
+      (ltb-eq-false_iff (length bs - r.primary_begin) r.primary_size).1 h2 in
+    rw (e1, e2) refl
+
+-- A successful header stage whose ranges select the primary slice passes the
+-- composite pre-guard `decodeApiPreOk`.
+pub decodeApiPreOk_of_header :
+    (bs : List ℕ) (r : ImageRanges) →
+    (hhas : decodeHeaderHas bs ≡ true) →
+    (hrel : elim (decodeHeaderSpec bs) [
+      | some s ↦ r ≡ s.ranges
+      | none ↦ ⊤
+    ]) →
+    r.primary_begin ≤ length bs →
+    r.primary_size ≤ length bs - r.primary_begin →
+    decodeApiPreOk bs ≡ true
+decodeApiPreOk_of_header bs r hhas hrel hb hs =
+    let ps : primarySliceOk bs r ≡ true = primarySliceOk_of_le bs r hb hs in
+    grind only (hhas, hrel, ps, false≢true)
+
+-- ---- Structural bad inputs force none -------------------------------------
+
+pub decapi_empty_none :
+    DecApiOut [] [] [] 1 1 1 0 0 0 none
+decapi_empty_none = refl
+
+pub decapi_soi_only_none :
+    DecApiOut [ 0xFF, 0xD8 ] [] [] 1 1 1 0 0 0 none
+decapi_soi_only_none = refl
+
+pub decapi_bad_soi_none :
+    DecApiOut [ 0x00, 0xD8 ] [] [] 1 1 1 0 0 0 none
+decapi_bad_soi_none = refl
+
+pub decapi_pre_empty : decodeApiPreOk [] ≡ false
+decapi_pre_empty = refl
+
+pub decapi_pre_soi_only : decodeApiPreOk [ 0xFF, 0xD8 ] ≡ false
+decapi_pre_soi_only = refl
+
+-- ---- Good synthetic JPEGR container ---------------------------------------
+-- `fullIso` is the SOI + well-formed MPF APP2 segment + ISO-metadata secondary
+-- gain-map image container from DecodeDrv/DecPlan proofs (267 bytes, primary
+-- range [0, 92), secondary range [92, 267)).
+
+pub decapi_pre_fullIso : decodeApiPreOk fullIso ≡ true
+decapi_pre_fullIso = refl
+
+-- The composite spec allows `none` under a structurally valid container
+-- (failed primary JPEG header probe or failed apply guard).
+pub decapi_fullIso_none :
+    DecApiOut fullIso vecBase vecGm 1 1 1 0 0 0 none
+decapi_fullIso_none = tt
+
+-- Valid apply input (base vecBase, mono gain-map vecGm, 1x1, channels 1,
+-- output transfer 0, gamut 0/0) with valid metadata `decMeta` and the 1x1
+-- linear mono output [0,0,0,255].  Witnessed at probed header dims
+-- (w=1, h=1, num_components=1) accepted by `jpegProbeDimsOk`.
+pub decapi_fullIso_some :
+    DecApiOut fullIso vecBase vecGm 1 1 1 0 0 0 (some [ 0, 0, 0, 255 ])
+decapi_fullIso_some = (1, 1, 1, decMeta, refl, dec_vec_out)
+
+-- The same some output carries the apply dispatcher output length 1*1*4.
+pub decapi_vec_len :
+    1 * 1 * 4 ≡ 4
+decapi_vec_len = refl

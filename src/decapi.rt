@@ -1,0 +1,70 @@
+//! High-level decode+render composition over complete JPEGR bytes.
+//!
+//! Flow: `probe_plan` (`src/decplan.rt`) classifies the probe stage and returns
+//! the primary/secondary image ranges plus the selected gain-map metadata; a
+//! successful probe (`stage == 0`) requires both `ranges` and `meta` present.
+//! The primary range `[primary_begin, primary_begin + primary_size)` is sliced
+//! out of the container bytes and its JPEG header is probed with
+//! `codecshim::jpeg_probe` (`src/codecshim.rt`) to obtain the primary frame
+//! dimensions.  Those dimensions, the decoded RGBA8888 base and gain-map
+//! buffers, the metadata, and the requested channel / transfer / gamut codes
+//! are dispatched through `apply_decoded` (`src/decapply.rt`).
+//!
+//! Returns `None` when the probe stage is not OK, ranges or metadata are
+//! absent, the primary range fails explicit bounds guards, the JPEG header
+//! probe rejects the primary slice, or the apply dispatcher rejects its input
+//! guards.  Total and bounds-safe on arbitrary byte slices: every slice index
+//! is guarded and `jpeg_probe` handles slices shorter than two bytes.  On
+//! success the output has `width * height * 4` bytes where `width`/`height` are
+//! the probed primary dimensions (through `DecApplyOut`).
+
+ghost { from Rattle.uhdr.specs.DecApi use DecApiOut };
+
+use crate::codecshim::jpeg_probe;
+use crate::decapply::apply_decoded;
+use crate::decplan::probe_plan;
+
+/// Probe the JPEGR container, derive primary dimensions from the primary JPEG
+/// header, then decode-force apply the base and gain-map buffers to a rendered
+/// output (`width * height * 4` bytes) or `None` when any guard fails.
+#[total]
+pub fn decode_and_apply(
+    bytes: &[u8],
+    base_rgba: &[u8],
+    gainmap: &[u8],
+    gm_w: usize, gm_h: usize,
+    channels: u8, out_tf: u8,
+    src_gamut: u8, dst_gamut: u8,
+) -> Option<Vec<u8>>
+    ensures {
+        DecApiOut bytes.now base_rgba.now gainmap.now gm_w gm_h
+            channels out_tf src_gamut dst_gamut result
+    }
+{
+    let plan = probe_plan(bytes);
+    if plan.stage != 0 {
+        return None;
+    }
+    let Some(ranges) = plan.ranges else {
+        return None;
+    };
+    let Some(meta) = plan.meta else {
+        return None;
+    };
+    if ranges.primary_begin > bytes.len() {
+        return None;
+    }
+    if ranges.primary_size > bytes.len() - ranges.primary_begin {
+        return None;
+    }
+    let primary = &bytes[ranges.primary_begin..ranges.primary_begin + ranges.primary_size];
+    let Some(info) = jpeg_probe(primary) else {
+        return None;
+    };
+    let width = info.width as usize;
+    let height = info.height as usize;
+    apply_decoded(
+        base_rgba, gainmap, width, height, gm_w, gm_h,
+        &meta, channels, out_tf, src_gamut, dst_gamut,
+    )
+}
