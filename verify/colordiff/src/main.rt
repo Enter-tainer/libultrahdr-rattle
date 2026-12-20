@@ -1,0 +1,891 @@
+//! Differential test driver: pure-Rattle colour baseline JPEG encoder and
+//! decoder vs the real libjpeg-turbo shim, over deterministic synthetic RGBA
+//! colour images.
+//!
+//! Unproved Rust-dialect binary (`proved = False`), observations only.
+//! For every (size, pattern, quality) case:
+//!   A420: libjpeg shim 4:2:0 RGBA encode -> bytes -> pure decoder vs shim
+//!         libjpeg RGBA decode of the same bytes (expect byte-exact).
+//!   A444: libjpeg shim 4:4:4 YCbCr encode -> bytes -> pure decoder vs shim
+//!         libjpeg RGBA decode of the same bytes (expect byte-exact).
+//!   B:    pure encoder (4:4:4) -> bytes -> libjpeg shim decode and pure
+//!         decode; validity (status/dims/components/format/written), pixel
+//!         metrics vs original, vs libjpeg 4:4:4 encode, and vs libjpeg
+//!         4:2:0 encode; encoder length comparisons.
+//!   C:    pure encoder -> pure decoder self-consistency vs libjpeg shim
+//!         decode of the same bytes (expect byte-exact), and pure parser
+//!         (`parse_basic_jpeg`) field checks on pure, shim 4:2:0 and shim
+//!         4:4:4 byte streams.
+//! Emits one `CASE ...` line per case plus `SUMMARY ...` aggregates.  Exit 0
+//! iff every case executed, all shim encodes succeed, all parser checks pass,
+//! and both A paths and C path are byte-exact.
+
+#![dialect(Rust)]
+
+use uhdr::codeciface::JpegDecodeDims;
+use uhdr::codecshim::{jpeg_decode_rgba, jpeg_encode_rgba, jpeg_encode_ycbcr444};
+use uhdr::jpegcolordec::decode_color_jpeg;
+use uhdr::jpegcolor::rgb_to_ycbcr;
+use uhdr::jpegcolorenc::encode_color_jpeg;
+use uhdr::jpegmulti::parse_basic_jpeg;
+
+struct Totals {
+    total: u64,
+    unchecked_cases: u64,
+    enc_pure_ok: u64,
+    enc_shim420_ok: u64,
+    enc_shim444_ok: u64,
+    s420_dec_ok: u64,
+    s444_dec_ok: u64,
+    a420_pure_ok: u64,
+    a420_cmp: u64,
+    a420_exact: u64,
+    a420_sum: u64,
+    a420_max: u64,
+    a420_diffbytes: u64,
+    a444_pure_ok: u64,
+    a444_cmp: u64,
+    a444_exact: u64,
+    a444_sum: u64,
+    a444_max: u64,
+    a444_diffbytes: u64,
+    ps_ok: u64,
+    pp_ok: u64,
+    pp_cmp: u64,
+    pp_exact: u64,
+    pp_pixels: u64,
+    pp_sum: u64,
+    pp_max: u64,
+    pp_diffbytes: u64,
+    pp_orig_sum: u64,
+    pp_orig_max: u64,
+    pp_orig_diffpix: u64,
+    b444_cmp: u64,
+    b444_exact: u64,
+    b444_sum: u64,
+    b444_max: u64,
+    b444_diffpix: u64,
+    b420_cmp: u64,
+    b420_sum: u64,
+    b420_max: u64,
+    b420_diffpix: u64,
+    borig_sum: u64,
+    borig_max: u64,
+    borig_diffpix: u64,
+    plen_sum: u64,
+    plen_min: u64,
+    plen_max: u64,
+    lj444_sum: u64,
+    lj444_min: u64,
+    lj444_max: u64,
+    lj420_sum: u64,
+    lj420_min: u64,
+    lj420_max: u64,
+    eq444: u64,
+    short444: u64,
+    long444: u64,
+    same_bytes444: u64,
+    parse_pure_ok: u64,
+    parse_s420_ok: u64,
+    parse_s444_ok: u64,
+    tolerance_bad: u64,
+}
+
+fn empty_totals() -> Totals {
+    Totals {
+        total: 0,
+        unchecked_cases: 0,
+        enc_pure_ok: 0,
+        enc_shim420_ok: 0,
+        enc_shim444_ok: 0,
+        s420_dec_ok: 0,
+        s444_dec_ok: 0,
+        a420_pure_ok: 0,
+        a420_cmp: 0,
+        a420_exact: 0,
+        a420_sum: 0,
+        a420_max: 0,
+        a420_diffbytes: 0,
+        a444_pure_ok: 0,
+        a444_cmp: 0,
+        a444_exact: 0,
+        a444_sum: 0,
+        a444_max: 0,
+        a444_diffbytes: 0,
+        ps_ok: 0,
+        pp_ok: 0,
+        pp_cmp: 0,
+        pp_exact: 0,
+        pp_pixels: 0,
+        pp_sum: 0,
+        pp_max: 0,
+        pp_diffbytes: 0,
+        pp_orig_sum: 0,
+        pp_orig_max: 0,
+        pp_orig_diffpix: 0,
+        b444_cmp: 0,
+        b444_exact: 0,
+        b444_sum: 0,
+        b444_max: 0,
+        b444_diffpix: 0,
+        b420_cmp: 0,
+        b420_sum: 0,
+        b420_max: 0,
+        b420_diffpix: 0,
+        borig_sum: 0,
+        borig_max: 0,
+        borig_diffpix: 0,
+        plen_sum: 0,
+        plen_min: 1000000,
+        plen_max: 0,
+        lj444_sum: 0,
+        lj444_min: 1000000,
+        lj444_max: 0,
+        lj420_sum: 0,
+        lj420_min: 1000000,
+        lj420_max: 0,
+        eq444: 0,
+        short444: 0,
+        long444: 0,
+        same_bytes444: 0,
+        parse_pure_ok: 0,
+        parse_s420_ok: 0,
+        parse_s444_ok: 0,
+        tolerance_bad: 0,
+    }
+}
+
+fn pat_name(p: usize) -> &'static str {
+    if p == 0 {
+        "gradient"
+    } else if p == 1 {
+        "checker"
+    } else if p == 2 {
+        "noise"
+    } else {
+        "colorbars"
+    }
+}
+
+// Deterministic RGBA colour image generator: 4 patterns, alpha = 255.
+fn make_rgba(pat: usize, w: usize, h: usize) -> Vec<u8> {
+    let mut rgba: Vec<u8> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let mut r: usize = 0;
+            let mut g: usize = 0;
+            let mut b: usize = 0;
+            if pat == 0 {
+                let gx = if w > 1 { (x * 255) / (w - 1) } else { 0 };
+                let gy = if h > 1 { (y * 255) / (h - 1) } else { 0 };
+                let gs = if (w + h) > 2 { ((x + y) * 255) / (w + h - 2) } else { 0 };
+                r = gx;
+                g = gy;
+                b = gs;
+            } else if pat == 1 {
+                let k = ((x / 4) + (y / 4)) % 4;
+                if k == 0 {
+                    r = 255;
+                    g = 0;
+                    b = 0;
+                } else if k == 1 {
+                    r = 0;
+                    g = 255;
+                    b = 0;
+                } else if k == 2 {
+                    r = 0;
+                    g = 0;
+                    b = 255;
+                } else {
+                    r = 255;
+                    g = 255;
+                    b = 255;
+                }
+            } else if pat == 2 {
+                r = (x * 73 + y * 151 + x * y * 17 + 91) % 256;
+                g = (x * 41 + y * 97 + x * y * 13 + 37) % 256;
+                b = (x * 29 + y * 193 + x * y * 7 + 203) % 256;
+            } else {
+                let band = if w > 0 { (x * 8) / w } else { 0 };
+                if band == 0 {
+                    r = 255;
+                    g = 255;
+                    b = 255;
+                } else if band == 1 {
+                    r = 255;
+                    g = 255;
+                    b = 0;
+                } else if band == 2 {
+                    r = 0;
+                    g = 255;
+                    b = 255;
+                } else if band == 3 {
+                    r = 0;
+                    g = 255;
+                    b = 0;
+                } else if band == 4 {
+                    r = 255;
+                    g = 0;
+                    b = 255;
+                } else if band == 5 {
+                    r = 255;
+                    g = 0;
+                    b = 0;
+                } else if band == 6 {
+                    r = 0;
+                    g = 0;
+                    b = 255;
+                } else {
+                    r = 0;
+                    g = 0;
+                    b = 0;
+                }
+            }
+            rgba.push(r as u8);
+            rgba.push(g as u8);
+            rgba.push(b as u8);
+            rgba.push(255);
+        }
+    }
+    rgba
+}
+
+// (sum abs diff over all bytes, max abs diff, count of differing bytes)
+fn diff_all(a: &[u8], b: &[u8], nbytes: usize) -> (u64, u64, u64) {
+    let mut sum: u64 = 0;
+    let mut maxd: u64 = 0;
+    let mut cnt: u64 = 0;
+    for i in 0..nbytes {
+        let d: u64 = if a[i] >= b[i] {
+            (a[i] - b[i]) as u64
+        } else {
+            (b[i] - a[i]) as u64
+        };
+        sum += d;
+        if d != 0 {
+            cnt += 1;
+        }
+        if d > maxd {
+            maxd = d;
+        }
+    }
+    (sum, maxd, cnt)
+}
+
+// (sum abs diff over RGB channels, max abs RGB diff, count of pixels with any
+// RGB difference).  Alpha is ignored here; decoder exactness checks include it.
+fn diff_rgb(a: &[u8], b: &[u8], npix: usize) -> (u64, u64, u64) {
+    let mut sum: u64 = 0;
+    let mut maxd: u64 = 0;
+    let mut cnt: u64 = 0;
+    for p in 0..npix {
+        let mut any = false;
+        for c in 0..3usize {
+            let i = p * 4 + c;
+            let d: u64 = if a[i] >= b[i] {
+                (a[i] - b[i]) as u64
+            } else {
+                (b[i] - a[i]) as u64
+            };
+            sum += d;
+            if d != 0 {
+                any = true;
+            }
+            if d > maxd {
+                maxd = d;
+            }
+        }
+        if any {
+            cnt += 1;
+        }
+    }
+    (sum, maxd, cnt)
+}
+
+// Pure-Rattle parser field validation on a baseline 3-component colour JPEG.
+fn parse_check_color(jpeg: &[u8], w: usize, h: usize, samp420: bool) -> bool {
+    let out = match parse_basic_jpeg(jpeg) {
+        Some(v) => v,
+        None => return false,
+    };
+    let p = out.frame.as_ref();
+    let s = out.scan.as_ref();
+    let yh: u8 = if samp420 { 2 } else { 1 };
+    let yv: u8 = if samp420 { 2 } else { 1 };
+    let ok_frame = match p {
+        Some(f) => {
+            f.width == (w as u16)
+                && f.height == (h as u16)
+                && f.precision == 8
+                && f.num_comps == 3
+                && f.comps.len() == 3
+                && f.comps[0].id == 1
+                && f.comps[0].h == yh
+                && f.comps[0].v == yv
+                && f.comps[0].tq == 0
+                && f.comps[1].id == 2
+                && f.comps[1].h == 1
+                && f.comps[1].v == 1
+                && f.comps[1].tq == 1
+                && f.comps[2].id == 3
+                && f.comps[2].h == 1
+                && f.comps[2].v == 1
+                && f.comps[2].tq == 1
+        }
+        None => false,
+    };
+    let ok_scan = match s {
+        Some(sc) => {
+            sc.num_comps == 3
+                && sc.ss == 0
+                && sc.se == 63
+                && sc.ah == 0
+                && sc.al == 0
+                && sc.comps.len() == 3
+                && sc.comps[0].cs == 1
+                && sc.comps[0].td == 0
+                && sc.comps[0].ta == 0
+                && sc.comps[1].cs == 2
+                && sc.comps[1].td == 1
+                && sc.comps[1].ta == 1
+                && sc.comps[2].cs == 3
+                && sc.comps[2].td == 1
+                && sc.comps[2].ta == 1
+        }
+        None => false,
+    };
+    let mut dqt_ok = out.dqt.len() >= 2;
+    for t in out.dqt.iter() {
+        if t.values.len() != 64 {
+            dqt_ok = false;
+        }
+    }
+    let mut dht_ok = out.dht.len() >= 4;
+    for ht in out.dht.iter() {
+        if ht.counts.len() != 16 || ht.symbols.len() == 0 {
+            dht_ok = false;
+        }
+    }
+    let bounds_ok = out.dri == 0
+        && out.has_eoi
+        && out.entropy_start < jpeg.len()
+        && out.entropy_start <= out.entropy_end
+        && out.entropy_end <= jpeg.len();
+    ok_frame && ok_scan && dqt_ok && dht_ok && bounds_ok
+}
+
+// Shim decode returning (status, width, height, num_components, out_fmt, written).
+fn shim_decode(jpeg: &[u8], out: &mut [u8]) -> (u32, u32, u32, u32, u32, u32) {
+    let mut dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut written: u32 = 0;
+    let code = jpeg_decode_rgba(jpeg, &mut dims, out, &mut written);
+    (code, dims.width, dims.height, dims.num_components, dims.out_fmt, written)
+}
+
+fn check_case(
+    t: &mut Totals,
+    id: usize,
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    pat: usize,
+    q: u32,
+) {
+    let n = w * h;
+    let nb = n * 4;
+    t.total += 1;
+
+    // ---- Pure encoder (4:4:4) ---------------------------------------------
+    let pure_jpeg = match encode_color_jpeg(rgba, w, h, q) {
+        Some(v) => v,
+        None => {
+            println!(
+                "CASE {} {}x{} pat={} q={} pure_encode=NONE",
+                id, w, h, pat_name(pat), q
+            );
+            t.unchecked_cases += 1;
+            return;
+        }
+    };
+    let plen = pure_jpeg.len();
+    t.enc_pure_ok += 1;
+    t.plen_sum += plen as u64;
+    if (plen as u64) < t.plen_min {
+        t.plen_min = plen as u64;
+    }
+    if (plen as u64) > t.plen_max {
+        t.plen_max = plen as u64;
+    }
+
+    // ---- Shim libjpeg 4:2:0 RGBA encode -----------------------------------
+    let mut buf420 = [0u8; 65536];
+    let mut slen420: usize = 0;
+    let shim420_code = jpeg_encode_rgba(rgba, w as u32, h as u32, q, &mut buf420, &mut slen420);
+    let shim420_ok = shim420_code == 0 && slen420 >= 4 && slen420 <= 65536;
+    if shim420_ok {
+        t.enc_shim420_ok += 1;
+        t.lj420_sum += slen420 as u64;
+        if (slen420 as u64) < t.lj420_min {
+            t.lj420_min = slen420 as u64;
+        }
+        if (slen420 as u64) > t.lj420_max {
+            t.lj420_max = slen420 as u64;
+        }
+    }
+
+    // ---- Shim libjpeg 4:4:4 YCbCr encode via RGB->YCbCr planes ------------
+    let mut yp: Vec<u8> = Vec::new();
+    let mut up: Vec<u8> = Vec::new();
+    let mut vp: Vec<u8> = Vec::new();
+    for p in 0..n {
+        let (yy, cb, cr) = rgb_to_ycbcr(rgba[p * 4], rgba[p * 4 + 1], rgba[p * 4 + 2]);
+        yp.push(yy);
+        up.push(cb);
+        vp.push(cr);
+    }
+    let mut buf444 = [0u8; 65536];
+    let mut slen444: usize = 0;
+    let shim444_code =
+        jpeg_encode_ycbcr444(&yp, &up, &vp, w as u32, h as u32, q, &mut buf444, &mut slen444);
+    let shim444_ok = shim444_code == 0 && slen444 >= 4 && slen444 <= 65536;
+    if shim444_ok {
+        t.enc_shim444_ok += 1;
+        t.lj444_sum += slen444 as u64;
+        if (slen444 as u64) < t.lj444_min {
+            t.lj444_min = slen444 as u64;
+        }
+        if (slen444 as u64) > t.lj444_max {
+            t.lj444_max = slen444 as u64;
+        }
+        if plen == slen444 {
+            t.eq444 += 1;
+            let mut same = true;
+            for i in 0..plen {
+                if pure_jpeg[i] != buf444[i] {
+                    same = false;
+                }
+            }
+            if same {
+                t.same_bytes444 += 1;
+            }
+        } else if plen < slen444 {
+            t.short444 += 1;
+        } else {
+            t.long444 += 1;
+        }
+    }
+
+    // ---- Shim decode of shim 4:2:0 bytes ----------------------------------
+    let mut out_s420 = [0u8; 16384];
+    let (s420_code, s420_w, s420_h, s420_nc, s420_fmt, s420_wr) = if shim420_ok {
+        shim_decode(&buf420[..slen420], &mut out_s420)
+    } else {
+        (1u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    };
+    let s420_dec_ok = s420_code == 0
+        && s420_w == (w as u32)
+        && s420_h == (h as u32)
+        && s420_nc == 3
+        && s420_fmt == 3
+        && s420_wr == (nb as u32);
+    if s420_dec_ok {
+        t.s420_dec_ok += 1;
+    }
+
+    // ---- Shim decode of shim 4:4:4 bytes ----------------------------------
+    let mut out_s444 = [0u8; 16384];
+    let (s444_code, s444_w, s444_h, s444_nc, s444_fmt, s444_wr) = if shim444_ok {
+        shim_decode(&buf444[..slen444], &mut out_s444)
+    } else {
+        (1u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    };
+    let s444_dec_ok = s444_code == 0
+        && s444_w == (w as u32)
+        && s444_h == (h as u32)
+        && s444_nc == 3
+        && s444_fmt == 3
+        && s444_wr == (nb as u32);
+    if s444_dec_ok {
+        t.s444_dec_ok += 1;
+    }
+
+    // ---- A420: pure decoder on shim 4:2:0 bytes vs shim decode ------------
+    let mut a420_pure_ok = false;
+    let mut a420_cmp = false;
+    let mut a420_exact = false;
+    let mut a420_sum: u64 = 0;
+    let mut a420_max: u64 = 0;
+    let mut a420_diffbytes: u64 = 0;
+    let mut a420_alpha_ok = false;
+    if shim420_ok {
+        match decode_color_jpeg(&buf420[..slen420]) {
+            Some(img) => {
+                if img.width == w && img.height == h && img.pixels.len() == nb {
+                    a420_pure_ok = true;
+                    let mut alpha_ok = true;
+                    for p in 0..n {
+                        if img.pixels[p * 4 + 3] != 255 {
+                            alpha_ok = false;
+                        }
+                    }
+                    a420_alpha_ok = alpha_ok;
+                    if s420_dec_ok {
+                        a420_cmp = true;
+                        let (s, m, cnt) = diff_all(&img.pixels, &out_s420[..nb], nb);
+                        a420_sum = s;
+                        a420_max = m;
+                        a420_diffbytes = cnt;
+                        a420_exact = m == 0;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if a420_pure_ok {
+        t.a420_pure_ok += 1;
+    }
+    if a420_cmp {
+        t.a420_cmp += 1;
+        t.a420_sum += a420_sum;
+        t.a420_diffbytes += a420_diffbytes;
+        if a420_max > t.a420_max {
+            t.a420_max = a420_max;
+        }
+        if a420_exact {
+            t.a420_exact += 1;
+        }
+    }
+
+    // ---- A444: pure decoder on shim 4:4:4 bytes vs shim decode ------------
+    let mut a444_pure_ok = false;
+    let mut a444_cmp = false;
+    let mut a444_exact = false;
+    let mut a444_sum: u64 = 0;
+    let mut a444_max: u64 = 0;
+    let mut a444_diffbytes: u64 = 0;
+    if shim444_ok {
+        match decode_color_jpeg(&buf444[..slen444]) {
+            Some(img) => {
+                if img.width == w && img.height == h && img.pixels.len() == nb {
+                    a444_pure_ok = true;
+                    if s444_dec_ok {
+                        a444_cmp = true;
+                        let (s, m, cnt) = diff_all(&img.pixels, &out_s444[..nb], nb);
+                        a444_sum = s;
+                        a444_max = m;
+                        a444_diffbytes = cnt;
+                        a444_exact = m == 0;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if a444_pure_ok {
+        t.a444_pure_ok += 1;
+    }
+    if a444_cmp {
+        t.a444_cmp += 1;
+        t.a444_sum += a444_sum;
+        t.a444_diffbytes += a444_diffbytes;
+        if a444_max > t.a444_max {
+            t.a444_max = a444_max;
+        }
+        if a444_exact {
+            t.a444_exact += 1;
+        }
+    }
+
+    // ---- B: pure encode bytes -> shim decode + pure decode -----------------
+    let mut out_pure_s = [0u8; 16384];
+    let (ps_code, ps_w, ps_h, ps_nc, ps_fmt, ps_wr) =
+        shim_decode(&pure_jpeg[..], &mut out_pure_s);
+    let ps_ok = ps_code == 0
+        && ps_w == (w as u32)
+        && ps_h == (h as u32)
+        && ps_nc == 3
+        && ps_fmt == 3
+        && ps_wr == (nb as u32);
+    if ps_ok {
+        t.ps_ok += 1;
+    }
+
+    let mut borig_sum: u64 = 0;
+    let mut borig_max: u64 = 0;
+    let mut borig_diffpix: u64 = 0;
+    if ps_ok {
+        let (s, m, cnt) = diff_rgb(&out_pure_s[..nb], rgba, n);
+        borig_sum = s;
+        borig_max = m;
+        borig_diffpix = cnt;
+        t.borig_sum += s;
+        t.borig_diffpix += cnt;
+        if m > t.borig_max {
+            t.borig_max = m;
+        }
+        if m > 128 {
+            t.tolerance_bad += 1;
+        }
+    }
+
+    let mut b444_cmp = false;
+    let mut b444_exact = false;
+    let mut b444_sum: u64 = 0;
+    let mut b444_max: u64 = 0;
+    let mut b444_diffpix: u64 = 0;
+    if ps_ok && s444_dec_ok {
+        b444_cmp = true;
+        let (s, m, cnt) = diff_rgb(&out_pure_s[..nb], &out_s444[..nb], n);
+        b444_sum = s;
+        b444_max = m;
+        b444_diffpix = cnt;
+        b444_exact = cnt == 0;
+        if (m as u64) > 64 {
+            t.tolerance_bad += 1;
+        }
+    }
+    if b444_cmp {
+        t.b444_cmp += 1;
+        t.b444_sum += b444_sum;
+        t.b444_diffpix += b444_diffpix;
+        if b444_max > t.b444_max {
+            t.b444_max = b444_max;
+        }
+        if b444_exact {
+            t.b444_exact += 1;
+        }
+    }
+
+    let mut b420_cmp = false;
+    let mut b420_sum: u64 = 0;
+    let mut b420_max: u64 = 0;
+    let mut b420_diffpix: u64 = 0;
+    if ps_ok && s420_dec_ok {
+        b420_cmp = true;
+        let (s, m, cnt) = diff_rgb(&out_pure_s[..nb], &out_s420[..nb], n);
+        b420_sum = s;
+        b420_max = m;
+        b420_diffpix = cnt;
+    }
+    if b420_cmp {
+        t.b420_cmp += 1;
+        t.b420_sum += b420_sum;
+        t.b420_diffpix += b420_diffpix;
+        if b420_max > t.b420_max {
+            t.b420_max = b420_max;
+        }
+    }
+
+    // ---- C: pure encode -> pure decode vs shim decode of same bytes --------
+    let mut pp_ok = false;
+    let mut pp_cmp = false;
+    let mut pp_exact = false;
+    let mut pp_sum: u64 = 0;
+    let mut pp_max: u64 = 0;
+    let mut pp_diffbytes: u64 = 0;
+    let mut pp_orig_sum: u64 = 0;
+    let mut pp_orig_max: u64 = 0;
+    let mut pp_orig_diffpix: u64 = 0;
+    match decode_color_jpeg(&pure_jpeg[..]) {
+        Some(img) => {
+            if img.width == w && img.height == h && img.pixels.len() == nb {
+                pp_ok = true;
+                if ps_ok {
+                    pp_cmp = true;
+                    let (s, m, cnt) = diff_all(&img.pixels, &out_pure_s[..nb], nb);
+                    pp_sum = s;
+                    pp_max = m;
+                    pp_diffbytes = cnt;
+                    pp_exact = m == 0;
+                }
+                let (s2, m2, c2) = diff_rgb(&img.pixels, rgba, n);
+                pp_orig_sum = s2;
+                pp_orig_max = m2;
+                pp_orig_diffpix = c2;
+            }
+        }
+        None => {}
+    }
+    if pp_ok {
+        t.pp_ok += 1;
+        t.pp_pixels += n as u64;
+        t.pp_orig_sum += pp_orig_sum;
+        t.pp_orig_diffpix += pp_orig_diffpix;
+        if pp_orig_max > t.pp_orig_max {
+            t.pp_orig_max = pp_orig_max;
+        }
+    }
+    if pp_cmp {
+        t.pp_cmp += 1;
+        t.pp_sum += pp_sum;
+        t.pp_diffbytes += pp_diffbytes;
+        if pp_max > t.pp_max {
+            t.pp_max = pp_max;
+        }
+        if pp_exact {
+            t.pp_exact += 1;
+        }
+    }
+
+    // ---- Pure parser fields on all three byte streams ---------------------
+    let parse_p_ok = parse_check_color(&pure_jpeg[..], w, h, false);
+    if parse_p_ok {
+        t.parse_pure_ok += 1;
+    }
+    let parse_s420 = if shim420_ok {
+        parse_check_color(&buf420[..slen420], w, h, true)
+    } else {
+        false
+    };
+    if parse_s420 {
+        t.parse_s420_ok += 1;
+    }
+    let parse_s444 = if shim444_ok {
+        parse_check_color(&buf444[..slen444], w, h, false)
+    } else {
+        false
+    };
+    if parse_s444 {
+        t.parse_s444_ok += 1;
+    }
+
+    let mut eq444_case = false;
+    let mut short444_case = false;
+    let mut long444_case = false;
+    let mut same444_case = false;
+    if shim444_ok {
+        if plen == slen444 {
+            eq444_case = true;
+            let mut same = true;
+            for i in 0..plen {
+                if pure_jpeg[i] != buf444[i] {
+                    same = false;
+                }
+            }
+            same444_case = same;
+        } else if plen < slen444 {
+            short444_case = true;
+        } else {
+            long444_case = true;
+        }
+    }
+    println!(
+        "CASE {} {}x{} pat={} q={} pure_len={} shim420_code={} lj420_len={} shim444_code={} lj444_len={} eq444={} short444={} long444={} same_bytes444={} ps_code={} ps_ok={} s420_dec_ok={} s444_dec_ok={} a420_pure_ok={} a420_cmp={} a420_exact={} a420_sum={} a420_max={} a420_diffbytes={} a444_pure_ok={} a444_cmp={} a444_exact={} a444_sum={} a444_max={} a444_diffbytes={} borig_sum={} borig_max={} borig_diffpix={} b444_cmp={} b444_exact={} b444_sum={} b444_max={} b444_diffpix={} b420_cmp={} b420_sum={} b420_max={} b420_diffpix={} pp_ok={} pp_cmp={} pp_exact={} pp_sum={} pp_max={} pp_diffbytes={} pp_orig_sum={} pp_orig_max={} pp_orig_diffpix={} parse_pure_ok={} parse_s420_ok={} parse_s444_ok={}",
+        id, w, h, pat_name(pat), q,
+        plen, shim420_code, slen420, shim444_code, slen444,
+        if eq444_case { 1 } else { 0 },
+        if short444_case { 1 } else { 0 },
+        if long444_case { 1 } else { 0 },
+        if same444_case { 1 } else { 0 },
+        ps_code, if ps_ok { 1 } else { 0 },
+        if s420_dec_ok { 1 } else { 0 }, if s444_dec_ok { 1 } else { 0 },
+        if a420_pure_ok { 1 } else { 0 }, if a420_cmp { 1 } else { 0 },
+        if a420_exact { 1 } else { 0 }, a420_sum, a420_max, a420_diffbytes,
+        if a444_pure_ok { 1 } else { 0 }, if a444_cmp { 1 } else { 0 },
+        if a444_exact { 1 } else { 0 }, a444_sum, a444_max, a444_diffbytes,
+        borig_sum, borig_max, borig_diffpix,
+        if b444_cmp { 1 } else { 0 }, if b444_exact { 1 } else { 0 },
+        b444_sum, b444_max, b444_diffpix,
+        if b420_cmp { 1 } else { 0 }, b420_sum, b420_max, b420_diffpix,
+        if pp_ok { 1 } else { 0 }, if pp_cmp { 1 } else { 0 },
+        if pp_exact { 1 } else { 0 }, pp_sum, pp_max, pp_diffbytes,
+        pp_orig_sum, pp_orig_max, pp_orig_diffpix,
+        if parse_p_ok { 1 } else { 0 }, if parse_s420 { 1 } else { 0 },
+        if parse_s444 { 1 } else { 0 }
+    );
+    let _ = (a420_alpha_ok, s420_code, s420_w, s420_h, s420_nc, s420_fmt, s420_wr,
+             s444_code, s444_w, s444_h, s444_nc, s444_fmt, s444_wr,
+             ps_w, ps_h, ps_nc, ps_fmt, ps_wr);
+}
+
+fn main() -> u8 {
+    let ws = [8usize, 16usize, 17usize, 23usize, 32usize, 64usize];
+    let hs = [8usize, 16usize, 13usize, 19usize, 8usize, 48usize];
+    let qs = [75u32, 85u32, 90u32, 95u32];
+    let mut t = empty_totals();
+    let mut id: usize = 0;
+    for si in 0..6usize {
+        let w = ws[si];
+        let h = hs[si];
+        for pat in 0..4usize {
+            let rgba = make_rgba(pat, w, h);
+            for qi in 0..4usize {
+                check_case(&mut t, id, &rgba[..], w, h, pat, qs[qi]);
+                id += 1;
+            }
+        }
+    }
+
+    println!(
+        "SUMMARY cases={} enc_pure_ok={} enc_shim420_ok={} enc_shim444_ok={} unchecked={} tolerance_bad={}",
+        t.total, t.enc_pure_ok, t.enc_shim420_ok, t.enc_shim444_ok, t.unchecked_cases,
+        t.tolerance_bad
+    );
+    println!(
+        "SUMMARY A420 shim_dec_ok={} pure_ok={} cmp={} exact={} sum={} max={} diffbytes={}",
+        t.s420_dec_ok, t.a420_pure_ok, t.a420_cmp, t.a420_exact,
+        t.a420_sum, t.a420_max, t.a420_diffbytes
+    );
+    println!(
+        "SUMMARY A444 shim_dec_ok={} pure_ok={} cmp={} exact={} sum={} max={} diffbytes={}",
+        t.s444_dec_ok, t.a444_pure_ok, t.a444_cmp, t.a444_exact,
+        t.a444_sum, t.a444_max, t.a444_diffbytes
+    );
+    println!(
+        "SUMMARY B pure_shim_dec_ok={} pure_dec_ok={} orig_sum={} orig_max={} orig_diffpix={} lj444_cmp={} lj444_exact={} lj444_sum={} lj444_max={} lj444_diffpix={} lj420_cmp={} lj420_sum={} lj420_max={} lj420_diffpix={}",
+        t.ps_ok, t.pp_ok, t.borig_sum, t.borig_max, t.borig_diffpix,
+        t.b444_cmp, t.b444_exact, t.b444_sum, t.b444_max, t.b444_diffpix,
+        t.b420_cmp, t.b420_sum, t.b420_max, t.b420_diffpix
+    );
+    println!(
+        "SUMMARY enc_len pure min={} max={} sum={} mean_x1000={} | lj444 min={} max={} sum={} mean_x1000={} | lj420 min={} max={} sum={} mean_x1000={} | eq444={} shorter444={} longer444={} same_bytes444={}",
+        t.plen_min, t.plen_max, t.plen_sum,
+        (t.plen_sum * 1000) / t.enc_pure_ok,
+        t.lj444_min, t.lj444_max, t.lj444_sum,
+        (t.lj444_sum * 1000) / t.enc_shim444_ok,
+        t.lj420_min, t.lj420_max, t.lj420_sum,
+        (t.lj420_sum * 1000) / t.enc_shim420_ok,
+        t.eq444, t.short444, t.long444, t.same_bytes444
+    );
+    println!(
+        "SUMMARY C puredec_ok={} cmp={} exact_cases={} sum={} max={} diffbytes={} orig_sum={} orig_max={} orig_diffpix={} parse_pure_ok={} parse_shim420_ok={} parse_shim444_ok={}",
+        t.pp_ok, t.pp_cmp, t.pp_exact, t.pp_sum, t.pp_max, t.pp_diffbytes,
+        t.pp_orig_sum, t.pp_orig_max, t.pp_orig_diffpix,
+        t.parse_pure_ok, t.parse_s420_ok, t.parse_s444_ok
+    );
+
+    let ok = t.total > 0
+        && t.unchecked_cases == 0
+        && t.enc_pure_ok == t.total
+        && t.enc_shim420_ok == t.total
+        && t.enc_shim444_ok == t.total
+        && t.s420_dec_ok == t.total
+        && t.s444_dec_ok == t.total
+        && t.a420_pure_ok == t.total
+        && t.a420_cmp == t.total
+        && t.a420_exact == t.total
+        && t.a444_pure_ok == t.total
+        && t.a444_cmp == t.total
+        && t.a444_exact == t.total
+        && t.ps_ok == t.total
+        && t.pp_ok == t.total
+        && t.pp_cmp == t.total
+        && t.pp_exact == t.total
+        && t.b444_cmp == t.total
+        && t.b420_cmp == t.total
+        && t.parse_pure_ok == t.total
+        && t.parse_s420_ok == t.total
+        && t.parse_s444_ok == t.total
+        && t.tolerance_bad == 0;
+    if ok {
+        0
+    } else {
+        1
+    }
+}
