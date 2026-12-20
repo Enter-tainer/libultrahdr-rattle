@@ -16,6 +16,18 @@
 //!     lossy pixels in tolerance; encode/decode capacity probes return 4;
 //!   - a 3-component JPEG decoded to gray reports source components=3,
 //!     out_fmt=2, written=64 and converted luminance;
+//!   - libjpeg's own header probe agrees with the pure-C marker walker on
+//!     RGBA/gray/YCbCr-encoded fixtures, and rejects the header-only SOF
+//!     fixture (no SOS) the marker walker accepts;
+//!   - 8x8 planar YCbCr 4:4:4 gradient planes encode via libjpeg to a JPEG
+//!     with 1x1 sampling on all three components (probe reports
+//!     max_h=max_v=1, planes 8x8, color_space=3), decode back to three planes
+//!     with dims 8x8/3/out_fmt=6, written=64 and lossy values in tolerance,
+//!     with encode/decode capacity probes returning status 4;
+//!   - RGBA encode with supplied ICC profile and COM payload embeds both
+//!     markers; readback returns the exact ICC/COM bytes, capacity-failure
+//!     probes return status 4 with required sizes, streams without markers
+//!     return status 1, and the metadata-bearing JPEG still decodes as RGBA;
 //! otherwise exit 1.  The proved contract only says the result is 0 or 1 and
 //! that the foreign calls total under their listed axioms.
 
@@ -23,8 +35,9 @@
 
 use uhdr::codeciface::{JpegDecodeDims, JpegHeaderInfo, jpeg_envelope_ok};
 use uhdr::codecshim::{
-    jpeg_decode_gray, jpeg_decode_rgba, jpeg_encode_gray, jpeg_encode_rgba, jpeg_parse,
-    jpeg_probe, jpeg_soi_ok,
+    jpeg_decode_gray, jpeg_decode_rgba, jpeg_decode_ycbcr444, jpeg_encode_gray,
+    jpeg_encode_rgba, jpeg_encode_rgba_meta, jpeg_encode_ycbcr444, jpeg_parse, jpeg_probe,
+    jpeg_probe_libjpeg, jpeg_read_com, jpeg_read_icc, jpeg_soi_ok,
 };
 
 fn main() -> u8
@@ -324,7 +337,417 @@ fn main() -> u8
         && conv_decoded[0] <= 60
         && conv_decoded[63] >= 150;
 
-    if probe_ok && roundtrip_ok && gray_rt_ok && gray_cap_ok && conv_ok {
+    // ---- libjpeg-backed header probe vs pure-C marker parser ---------------
+
+    // Recorded RGBA fixture: libjpeg reports 8x8/3, YCbCr 4:2:0 (max samp 2x2,
+    // chroma planes 4x4), color_space=3, out_fmt=0 and agrees with enc_info.
+    let Some(lib_rgba) = jpeg_probe_libjpeg(jpeg_bytes) else {
+        return 1;
+    };
+    let lib_rgba_ok = lib_rgba.width == enc_info.width
+        && lib_rgba.height == enc_info.height
+        && lib_rgba.num_components == enc_info.num_components
+        && lib_rgba.max_h_samp == enc_info.max_h_samp
+        && lib_rgba.max_v_samp == enc_info.max_v_samp
+        && lib_rgba.h_samp[0] == enc_info.h_samp[0]
+        && lib_rgba.h_samp[1] == enc_info.h_samp[1]
+        && lib_rgba.h_samp[2] == enc_info.h_samp[2]
+        && lib_rgba.v_samp[0] == enc_info.v_samp[0]
+        && lib_rgba.v_samp[1] == enc_info.v_samp[1]
+        && lib_rgba.v_samp[2] == enc_info.v_samp[2]
+        && lib_rgba.plane_width[0] == enc_info.plane_width[0]
+        && lib_rgba.plane_width[1] == enc_info.plane_width[1]
+        && lib_rgba.plane_width[2] == enc_info.plane_width[2]
+        && lib_rgba.plane_height[0] == enc_info.plane_height[0]
+        && lib_rgba.plane_height[1] == enc_info.plane_height[1]
+        && lib_rgba.plane_height[2] == enc_info.plane_height[2]
+        && lib_rgba.color_space == enc_info.color_space
+        && lib_rgba.color_space == 3
+        && lib_rgba.out_fmt == 0
+        && lib_rgba.width == 8
+        && lib_rgba.height == 8
+        && lib_rgba.num_components == 3
+        && lib_rgba.max_h_samp == 2
+        && lib_rgba.max_v_samp == 2
+        && lib_rgba.h_samp[0] == 2
+        && lib_rgba.v_samp[0] == 2
+        && lib_rgba.h_samp[1] == 1
+        && lib_rgba.v_samp[1] == 1
+        && lib_rgba.plane_width[1] == 4
+        && lib_rgba.plane_height[1] == 4;
+
+    // Gray fixture: libjpeg reports 8x8/1, 1x1 sampling, plane 8x8, color=1.
+    let Some(lib_gray) = jpeg_probe_libjpeg(gray_jpeg_bytes) else {
+        return 1;
+    };
+    let lib_gray_ok = lib_gray.width == gray_info.width
+        && lib_gray.height == gray_info.height
+        && lib_gray.num_components == gray_info.num_components
+        && lib_gray.max_h_samp == gray_info.max_h_samp
+        && lib_gray.max_v_samp == gray_info.max_v_samp
+        && lib_gray.h_samp[0] == gray_info.h_samp[0]
+        && lib_gray.v_samp[0] == gray_info.v_samp[0]
+        && lib_gray.plane_width[0] == gray_info.plane_width[0]
+        && lib_gray.plane_height[0] == gray_info.plane_height[0]
+        && lib_gray.color_space == gray_info.color_space
+        && lib_gray.color_space == 1
+        && lib_gray.out_fmt == 0
+        && lib_gray.width == 8
+        && lib_gray.height == 8
+        && lib_gray.num_components == 1
+        && lib_gray.max_h_samp == 1
+        && lib_gray.max_v_samp == 1;
+
+    // Header-only fixture (no SOS) is rejected by libjpeg's header read.
+    let lib_hdr_only_ok = jpeg_probe_libjpeg(hdr).is_none();
+
+    // ---- YCbCr 4:4:4 planar encode/decode roundtrip ------------------------
+
+    // U = 140 + 2*x (row-invariant), V = 80 + 2*y (column-invariant).
+    let u_plane: [u8; 64] = [
+        140, 142, 144, 146, 148, 150, 152, 154,
+        140, 142, 144, 146, 148, 150, 152, 154,
+        140, 142, 144, 146, 148, 150, 152, 154,
+        140, 142, 144, 146, 148, 150, 152, 154,
+        140, 142, 144, 146, 148, 150, 152, 154,
+        140, 142, 144, 146, 148, 150, 152, 154,
+        140, 142, 144, 146, 148, 150, 152, 154,
+        140, 142, 144, 146, 148, 150, 152, 154,
+    ];
+    let v_plane: [u8; 64] = [
+        80, 80, 80, 80, 80, 80, 80, 80,
+        82, 82, 82, 82, 82, 82, 82, 82,
+        84, 84, 84, 84, 84, 84, 84, 84,
+        86, 86, 86, 86, 86, 86, 86, 86,
+        88, 88, 88, 88, 88, 88, 88, 88,
+        90, 90, 90, 90, 90, 90, 90, 90,
+        92, 92, 92, 92, 92, 92, 92, 92,
+        94, 94, 94, 94, 94, 94, 94, 94,
+    ];
+
+    let mut yuv_buf = [0u8; 4096];
+    let mut yuv_len: usize = 0;
+    let yuv_enc_code = jpeg_encode_ycbcr444(
+        &gray, &u_plane, &v_plane, 8, 8, 85, &mut yuv_buf, &mut yuv_len,
+    );
+    if yuv_enc_code != 0 {
+        return 1;
+    }
+    if yuv_len < 4 || yuv_len > 4096 {
+        return 1;
+    }
+    let yuv_n = yuv_len;
+    let yuv_bytes = &yuv_buf[..yuv_n];
+
+    let mut yuv_info = JpegHeaderInfo {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        max_h_samp: 0,
+        max_v_samp: 0,
+        h_samp: [0, 0, 0],
+        v_samp: [0, 0, 0],
+        plane_width: [0, 0, 0],
+        plane_height: [0, 0, 0],
+        color_space: 0,
+        out_fmt: 0,
+    };
+    let yuv_parse_code = jpeg_parse(yuv_bytes, &mut yuv_info);
+    let Some(yuv_lib) = jpeg_probe_libjpeg(yuv_bytes) else {
+        return 1;
+    };
+    let yuv_header_ok = jpeg_envelope_ok(yuv_bytes)
+        && yuv_parse_code == 0
+        && yuv_info.width == 8
+        && yuv_info.height == 8
+        && yuv_info.num_components == 3
+        && yuv_info.max_h_samp == 1
+        && yuv_info.max_v_samp == 1
+        && yuv_info.h_samp[0] == 1
+        && yuv_info.h_samp[1] == 1
+        && yuv_info.h_samp[2] == 1
+        && yuv_info.v_samp[0] == 1
+        && yuv_info.v_samp[1] == 1
+        && yuv_info.v_samp[2] == 1
+        && yuv_info.plane_width[0] == 8
+        && yuv_info.plane_width[1] == 8
+        && yuv_info.plane_width[2] == 8
+        && yuv_info.plane_height[0] == 8
+        && yuv_info.plane_height[1] == 8
+        && yuv_info.plane_height[2] == 8
+        && yuv_info.color_space == 3
+        && yuv_lib.width == 8
+        && yuv_lib.height == 8
+        && yuv_lib.num_components == 3
+        && yuv_lib.max_h_samp == 1
+        && yuv_lib.max_v_samp == 1
+        && yuv_lib.h_samp[0] == 1
+        && yuv_lib.h_samp[1] == 1
+        && yuv_lib.h_samp[2] == 1
+        && yuv_lib.v_samp[0] == 1
+        && yuv_lib.v_samp[1] == 1
+        && yuv_lib.v_samp[2] == 1
+        && yuv_lib.plane_width[0] == 8
+        && yuv_lib.plane_width[1] == 8
+        && yuv_lib.plane_width[2] == 8
+        && yuv_lib.plane_height[0] == 8
+        && yuv_lib.plane_height[1] == 8
+        && yuv_lib.plane_height[2] == 8
+        && yuv_lib.color_space == yuv_info.color_space
+        && yuv_lib.color_space == 3;
+
+    // YCbCr encode capacity probe: 8-byte destination -> status 4, needed > 8.
+    let mut yuv_tiny_buf = [0u8; 8];
+    let mut yuv_tiny_len: usize = 0;
+    let yuv_tiny_enc_code = jpeg_encode_ycbcr444(
+        &gray, &u_plane, &v_plane, 8, 8, 85, &mut yuv_tiny_buf, &mut yuv_tiny_len,
+    );
+
+    // Decode YCbCr 4:4:4 JPEG back to three full-resolution planes.
+    let mut yuv_dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut yuv_y = [0u8; 64];
+    let mut yuv_u = [0u8; 64];
+    let mut yuv_v = [0u8; 64];
+    let mut yuv_written: u32 = 0;
+    let yuv_dec_code = jpeg_decode_ycbcr444(
+        yuv_bytes,
+        &mut yuv_dims,
+        &mut yuv_y,
+        &mut yuv_u,
+        &mut yuv_v,
+        &mut yuv_written,
+    );
+
+    // Y corners/centre (0, 224, 128 input) and U/V x/y gradients; thresholds
+    // leave >= 25 of lossy slack and still distinguish swapped U/V planes.
+    let yuv_pixels_ok = yuv_y[0] <= 35
+        && yuv_y[63] >= 185
+        && yuv_y[36] >= 90
+        && yuv_y[36] <= 170
+        && yuv_u[0] >= 120
+        && yuv_u[7] >= 130
+        && yuv_u[56] >= 120
+        && yuv_u[56] <= 170
+        && yuv_v[0] <= 105
+        && yuv_v[7] <= 105
+        && yuv_v[56] >= 80
+        && yuv_v[56] <= 115;
+
+    // YCbCr decode capacity probe: U plane 16 bytes short -> status 4 with
+    // required per-plane size 64, no plane written.
+    let mut yuv_cap_dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut yuv_cap_y = [0u8; 64];
+    let mut yuv_cap_u = [0u8; 16];
+    let mut yuv_cap_v = [0u8; 64];
+    let mut yuv_cap_written: u32 = 0;
+    let yuv_cap_code = jpeg_decode_ycbcr444(
+        yuv_bytes,
+        &mut yuv_cap_dims,
+        &mut yuv_cap_y,
+        &mut yuv_cap_u,
+        &mut yuv_cap_v,
+        &mut yuv_cap_written,
+    );
+
+    let yuv_ok = yuv_header_ok
+        && yuv_tiny_enc_code == 4
+        && yuv_tiny_len > 8
+        && yuv_dec_code == 0
+        && yuv_dims.width == 8
+        && yuv_dims.height == 8
+        && yuv_dims.num_components == 3
+        && yuv_dims.out_fmt == 6
+        && yuv_written == 64
+        && yuv_pixels_ok
+        && yuv_cap_code == 4
+        && yuv_cap_dims.out_fmt == 6
+        && yuv_cap_written == 64
+        && yuv_cap_y[0] == 0
+        && yuv_cap_v[0] == 0;
+
+    // ---- ICC / COM marker encode + readback roundtrip ----------------------
+
+    let icc: [u8; 24] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+    ];
+    let com: [u8; 5] = [0x68, 0x65, 0x6c, 0x6c, 0x6f];
+
+    let mut meta_buf = [0u8; 4096];
+    let mut meta_len: usize = 0;
+    let meta_enc_code = jpeg_encode_rgba_meta(
+        &pixels, 8, 8, 85, &icc, &com, &mut meta_buf, &mut meta_len,
+    );
+    if meta_enc_code != 0 {
+        return 1;
+    }
+    if meta_len < 4 || meta_len > 4096 {
+        return 1;
+    }
+    let meta_n = meta_len;
+    let meta_bytes = &meta_buf[..meta_n];
+
+    let mut meta_info = JpegHeaderInfo {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        max_h_samp: 0,
+        max_v_samp: 0,
+        h_samp: [0, 0, 0],
+        v_samp: [0, 0, 0],
+        plane_width: [0, 0, 0],
+        plane_height: [0, 0, 0],
+        color_space: 0,
+        out_fmt: 0,
+    };
+    let meta_parse_code = jpeg_parse(meta_bytes, &mut meta_info);
+    let Some(meta_lib) = jpeg_probe_libjpeg(meta_bytes) else {
+        return 1;
+    };
+
+    // Metadata-bearing JPEG still decodes as packed RGBA8888.
+    let mut meta_dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut meta_decoded = [0u8; 256];
+    let mut meta_written: u32 = 0;
+    let meta_dec_code = jpeg_decode_rgba(
+        meta_bytes,
+        &mut meta_dims,
+        &mut meta_decoded,
+        &mut meta_written,
+    );
+
+    // Capacity probe for meta encode: 8 bytes -> status 4, needed > 8.
+    let mut meta_tiny_buf = [0u8; 8];
+    let mut meta_tiny_len: usize = 0;
+    let meta_tiny_enc_code = jpeg_encode_rgba_meta(
+        &pixels, 8, 8, 85, &icc, &com, &mut meta_tiny_buf, &mut meta_tiny_len,
+    );
+
+    // ICC readback: exact 24-byte payload, status 0.
+    let mut icc_out = [0u8; 128];
+    let mut icc_out_len: u32 = 0;
+    let icc_code = jpeg_read_icc(meta_bytes, &mut icc_out, &mut icc_out_len);
+    let icc_match = icc_out[0] == 1
+        && icc_out[1] == 2
+        && icc_out[2] == 3
+        && icc_out[3] == 4
+        && icc_out[4] == 5
+        && icc_out[5] == 6
+        && icc_out[6] == 7
+        && icc_out[7] == 8
+        && icc_out[8] == 9
+        && icc_out[9] == 10
+        && icc_out[10] == 11
+        && icc_out[11] == 12
+        && icc_out[12] == 13
+        && icc_out[13] == 14
+        && icc_out[14] == 15
+        && icc_out[15] == 16
+        && icc_out[16] == 17
+        && icc_out[17] == 18
+        && icc_out[18] == 19
+        && icc_out[19] == 20
+        && icc_out[20] == 21
+        && icc_out[21] == 22
+        && icc_out[22] == 23
+        && icc_out[23] == 24;
+
+    // ICC capacity probe: 8-byte output -> status 4, required=24.
+    let mut icc_tiny = [0u8; 8];
+    let mut icc_tiny_len: u32 = 0;
+    let icc_tiny_code = jpeg_read_icc(meta_bytes, &mut icc_tiny, &mut icc_tiny_len);
+
+    // Plain RGBA JPEG without ICC/COM: readback status 1, len 0.
+    if jpeg_bytes.len() < 2 {
+        return 1;
+    }
+    let mut noicc_out = [0u8; 128];
+    let mut noicc_len: u32 = 0;
+    let noicc_code = jpeg_read_icc(jpeg_bytes, &mut noicc_out, &mut noicc_len);
+    if jpeg_bytes.len() < 2 {
+        return 1;
+    }
+    let mut nocom_out = [0u8; 64];
+    let mut nocom_len: u32 = 0;
+    let nocom_code = jpeg_read_com(jpeg_bytes, &mut nocom_out, &mut nocom_len);
+
+    // COM readback: exact 5-byte payload, status 0.
+    let mut com_out = [0u8; 64];
+    let mut com_out_len: u32 = 0;
+    let com_code = jpeg_read_com(meta_bytes, &mut com_out, &mut com_out_len);
+    let com_match = com_out[0] == 0x68
+        && com_out[1] == 0x65
+        && com_out[2] == 0x6c
+        && com_out[3] == 0x6c
+        && com_out[4] == 0x6f;
+
+    // COM capacity probe: 2-byte output -> status 4, required=5.
+    let mut com_tiny = [0u8; 2];
+    let mut com_tiny_len: u32 = 0;
+    let com_tiny_code = jpeg_read_com(meta_bytes, &mut com_tiny, &mut com_tiny_len);
+
+    let meta_ok = jpeg_envelope_ok(meta_bytes)
+        && meta_parse_code == 0
+        && meta_info.width == 8
+        && meta_info.height == 8
+        && meta_info.num_components == 3
+        && meta_info.color_space == 3
+        && meta_lib.width == 8
+        && meta_lib.height == 8
+        && meta_lib.num_components == 3
+        && meta_lib.color_space == 3
+        && meta_tiny_enc_code == 4
+        && meta_tiny_len > 8
+        && meta_dec_code == 0
+        && meta_dims.width == 8
+        && meta_dims.height == 8
+        && meta_dims.num_components == 3
+        && meta_dims.out_fmt == 3
+        && meta_written == 256
+        && meta_decoded[3] == 255
+        && icc_code == 0
+        && icc_out_len == 24
+        && icc_match
+        && icc_tiny_code == 4
+        && icc_tiny_len == 24
+        && icc_tiny[0] == 0
+        && noicc_code == 1
+        && noicc_len == 0
+        && nocom_code == 1
+        && nocom_len == 0
+        && com_code == 0
+        && com_out_len == 5
+        && com_match
+        && com_tiny_code == 4
+        && com_tiny_len == 5
+        && com_tiny[0] == 0;
+
+    if probe_ok
+        && roundtrip_ok
+        && gray_rt_ok
+        && gray_cap_ok
+        && conv_ok
+        && lib_rgba_ok
+        && lib_gray_ok
+        && lib_hdr_only_ok
+        && yuv_ok
+        && meta_ok
+    {
         0
     } else {
         1

@@ -21,6 +21,22 @@
 //!   uhdr::codecshim::shim_jpeg_encode_gray8    — status ∈ {0,1,3,4}, requires valid
 //!                                                dims/q≤100/gray slice covers w*h;
 //!                                                on 0 4 ≤ out_len ≤ cap; on 4 out_len > cap.
+//!   uhdr::codecshim::shim_jpeg_probe_libjpeg    — status ∈ {0,1,3}, requires len ≥ 2;
+//!                                                raw libjpeg header fields in `info.new`.
+//!   uhdr::codecshim::shim_jpeg_encode_ycbcr444  — status ∈ {0,1,3,4}, requires valid
+//!                                                dims/q≤100/three planar YCbCr slices
+//!                                                cover w*h; on 0 4 ≤ out_len ≤ cap; on 4 out_len > cap.
+//!   uhdr::codecshim::shim_jpeg_decode_ycbcr444  — status ∈ {0,1,3,4}, requires len ≥ 2;
+//!                                                on 0 written ≤ each plane, dims valid,
+//!                                                num_components=3/out_fmt=6; on 4 a plane
+//!                                                is short of written, out_fmt=6.
+//!   uhdr::codecshim::shim_jpeg_encode_rgba8888_meta — status ∈ {0,1,3,4}, requires valid
+//!                                                dims/q≤100/RGBA slice covers 4*w*h;
+//!                                                on 0 4 ≤ out_len ≤ cap; on 4 out_len > cap.
+//!   uhdr::codecshim::shim_jpeg_read_icc         — status ∈ {0,1,3,4}, requires len ≥ 2;
+//!                                                on 0 out_len ≤ out.len; on 4 out.len < out_len.
+//!   uhdr::codecshim::shim_jpeg_read_com         — status ∈ {0,1,3,4}, requires len ≥ 2;
+//!                                                on 0 out_len ≤ out.len; on 4 out.len < out_len.
 //! Every other proof remains pure Rattle (conditional on these axioms); header
 //! field validation is proved by `jpeg_header_ok`/`jpegProbeDimsOk` over the
 //! raw values the shim returns.
@@ -148,6 +164,143 @@ unsafe extern "C" {
         ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
         ensures ok {
             result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+        }
+        ensures need {
+            result ≡ 4 → length out.old < out_len.new
+        };
+
+    /// libjpeg-backed header probe (jpeg_read_header) into `info`; returns
+    /// 0 on success, 1 on malformed/incomplete streams or libjpeg errors, 3
+    /// on rejected call.  Raw header fields in `info.new` are trusted outputs
+    /// validated downstream by pure Rattle.
+    #[total]
+    pub safe fn shim_jpeg_probe_libjpeg(
+        input: &[u8],
+        info: &mut JpegHeaderInfo,
+    ) -> u32
+        requires { 2 ≤ length input.now }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 };
+
+    /// Real libjpeg-turbo planar YCbCr 4:4:4 (three full-resolution planes) ->
+    /// baseline JPEG encode with 1x1 sampling on all three components.
+    /// `out_len` receives bytes written (status 0) or required capacity > out
+    /// cap (status 4); writes never leave `out.old`.
+    #[total]
+    pub safe fn shim_jpeg_encode_ycbcr444(
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        width: u32,
+        height: u32,
+        quality: u32,
+        out: &mut [u8],
+        out_len: &mut usize,
+    ) -> u32
+        requires {
+            1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+            × quality ≤ 100
+            × width * height ≤ length y.now
+            × width * height ≤ length u.now
+            × width * height ≤ length v.now
+        }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+        }
+        ensures need {
+            result ≡ 4 → length out.old < out_len.new
+        };
+
+    /// Real libjpeg-turbo 3-component JPEG decode to three full-resolution
+    /// planar YCbCr buffers.  `dims` receives {width, height, 3, out_fmt=6};
+    /// `out_written` receives bytes required/written per plane (on status 4
+    /// at least one plane slice is shorter than this value).  No byte outside
+    /// the three `old` slices is written and no pointer escapes.
+    #[total]
+    pub safe fn shim_jpeg_decode_ycbcr444(
+        input: &[u8],
+        dims: &mut JpegDecodeDims,
+        y: &mut [u8],
+        u: &mut [u8],
+        v: &mut [u8],
+        out_written: &mut u32,
+    ) -> u32
+        requires { 2 ≤ length input.now }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 →
+                (out_written.new ≤ length y.old)
+                × (out_written.new ≤ length u.old)
+                × (out_written.new ≤ length v.old)
+                × (dims.new.width ≥ 1)
+                × (dims.new.width ≤ 8192)
+                × (dims.new.height ≥ 1)
+                × (dims.new.height ≤ 8192)
+                × (dims.new.num_components ≡ 3)
+                × (dims.new.out_fmt ≡ 6)
+        }
+        ensures need {
+            result ≡ 4 →
+                ((length y.old < out_written.new)
+                 ⊎ (length u.old < out_written.new)
+                 ⊎ (length v.old < out_written.new))
+                × (dims.new.out_fmt ≡ 6)
+        };
+
+    /// Real libjpeg-turbo RGBA8888 encode with optional ICC APP2 ICC_PROFILE
+    /// and JPEG_COM metadata markers supplied as slices.
+    #[total]
+    pub safe fn shim_jpeg_encode_rgba8888_meta(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        quality: u32,
+        icc: &[u8],
+        com: &[u8],
+        out: &mut [u8],
+        out_len: &mut usize,
+    ) -> u32
+        requires {
+            1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+            × quality ≤ 100 × 4 * width * height ≤ length rgba.now
+        }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+        }
+        ensures need {
+            result ≡ 4 → length out.old < out_len.new
+        };
+
+    /// Extract an embedded ICC profile from a JPEG stream into `out`;
+    /// `out_len` receives its size (required capacity on status 4).
+    #[total]
+    pub safe fn shim_jpeg_read_icc(
+        input: &[u8],
+        out: &mut [u8],
+        out_len: &mut u32,
+    ) -> u32
+        requires { 2 ≤ length input.now }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 → (out_len.new ≤ length out.old)
+        }
+        ensures need {
+            result ≡ 4 → length out.old < out_len.new
+        };
+
+    /// Extract one COM marker payload from a JPEG stream into `out`;
+    /// `out_len` receives its size (required capacity on status 4).
+    #[total]
+    pub safe fn shim_jpeg_read_com(
+        input: &[u8],
+        out: &mut [u8],
+        out_len: &mut u32,
+    ) -> u32
+        requires { 2 ≤ length input.now }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 → (out_len.new ≤ length out.old)
         }
         ensures need {
             result ≡ 4 → length out.old < out_len.new
@@ -360,4 +513,199 @@ pub fn jpeg_encode_gray(
     }
 {
     shim_jpeg_encode_gray8(gray, width, height, quality, out, out_len)
+}
+
+/// Proved wrapper around the libjpeg-backed header probe.  Mirrors
+/// `jpeg_probe`: returns `Some(info)` only on status 0 and when the pure
+/// validation predicates accept the raw libjpeg header fields.  The probe
+/// requires a complete stream (libjpeg reads through SOS); header-only
+/// fixtures without SOS are rejected (status 1) by the libjpeg path while the
+/// pure-C `jpeg_parse` still accepts them.
+#[total]
+pub fn jpeg_probe_libjpeg(input: &[u8]) -> Option<JpegHeaderInfo>
+    ensures {
+        elim result [
+            | Some f ↦ jpegProbeDimsOk f.width f.height f.num_components ≡ true
+            | None ↦ ⊤
+        ]
+    }
+{
+    if input.len() < 2 {
+        return None;
+    }
+    let mut info = JpegHeaderInfo {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        max_h_samp: 0,
+        max_v_samp: 0,
+        h_samp: [0, 0, 0],
+        v_samp: [0, 0, 0],
+        plane_width: [0, 0, 0],
+        plane_height: [0, 0, 0],
+        color_space: 0,
+        out_fmt: 0,
+    };
+    let code = shim_jpeg_probe_libjpeg(input, &mut info);
+    if code != 0 {
+        return None;
+    }
+    if jpeg_header_ok(
+        info.width,
+        info.height,
+        info.num_components,
+        info.h_samp[0],
+        info.v_samp[0],
+        info.h_samp[1],
+        info.v_samp[1],
+        info.h_samp[2],
+        info.v_samp[2],
+        info.plane_width[0],
+        info.plane_height[0],
+        info.plane_width[1],
+        info.plane_height[1],
+        info.plane_width[2],
+        info.plane_height[2],
+    ) && jpeg_probe_dims_ok(info.width, info.height, info.num_components) {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+/// Proved wrapper around the libjpeg-turbo planar YCbCr 4:4:4 encoder.
+/// On status 0, `out_len` is in 4..=out.len() and the first `out_len` bytes
+/// are the encoded JPEG; on status 4 `out_len` is the required capacity.
+/// Bounds/status facts are conditional on the foreign
+/// `shim_jpeg_encode_ycbcr444` axiom.
+#[total]
+pub fn jpeg_encode_ycbcr444(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    width: u32,
+    height: u32,
+    quality: u32,
+    out: &mut [u8],
+    out_len: &mut usize,
+) -> u32
+    requires {
+        1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+        × quality ≤ 100
+        × width * height ≤ length y.now
+        × width * height ≤ length u.now
+        × width * height ≤ length v.now
+    }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+    }
+    ensures need {
+        result ≡ 4 → length out.old < out_len.new
+    }
+{
+    shim_jpeg_encode_ycbcr444(y, u, v, width, height, quality, out, out_len)
+}
+
+/// Proved wrapper around the libjpeg-turbo YCbCr 4:4:4 decoder.  The status
+/// set, per-plane capacity relation and dims validity are conditional on the
+/// foreign `shim_jpeg_decode_ycbcr444` axiom; `out_written` reports the
+/// per-plane required capacity on status 4.  `out_fmt=6` is 24bppYCbCr444.
+#[total]
+pub fn jpeg_decode_ycbcr444(
+    input: &[u8],
+    dims: &mut JpegDecodeDims,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    out_written: &mut u32,
+) -> u32
+    requires { 2 ≤ length input.now }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 →
+            (out_written.new ≤ length y.old)
+            × (out_written.new ≤ length u.old)
+            × (out_written.new ≤ length v.old)
+            × (dims.new.width ≥ 1)
+            × (dims.new.width ≤ 8192)
+            × (dims.new.height ≥ 1)
+            × (dims.new.height ≤ 8192)
+            × (dims.new.num_components ≡ 3)
+            × (dims.new.out_fmt ≡ 6)
+    }
+    ensures need {
+        result ≡ 4 →
+            ((length y.old < out_written.new)
+             ⊎ (length u.old < out_written.new)
+             ⊎ (length v.old < out_written.new))
+            × (dims.new.out_fmt ≡ 6)
+    }
+{
+    shim_jpeg_decode_ycbcr444(input, dims, y, u, v, out_written)
+}
+
+/// Proved wrapper around the libjpeg-turbo RGBA8888 encoder with optional ICC
+/// (APP2 ICC_PROFILE) and COM marker slices.  Bounds/status facts are
+/// conditional on the foreign `shim_jpeg_encode_rgba8888_meta` axiom.
+#[total]
+pub fn jpeg_encode_rgba_meta(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: u32,
+    icc: &[u8],
+    com: &[u8],
+    out: &mut [u8],
+    out_len: &mut usize,
+) -> u32
+    requires {
+        1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+        × quality ≤ 100 × 4 * width * height ≤ length rgba.now
+    }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+    }
+    ensures need {
+        result ≡ 4 → length out.old < out_len.new
+    }
+{
+    shim_jpeg_encode_rgba8888_meta(rgba, width, height, quality, icc, com, out, out_len)
+}
+
+/// Proved wrapper around the ICC profile extractor.  Status 0 means an ICC
+/// profile was found and copied with `out_len <= out.len()`; status 4 means
+/// `out.len() < out_len` (required capacity); status 1 means no profile or
+/// malformed stream.  Conditional on the foreign `shim_jpeg_read_icc` axiom.
+#[total]
+pub fn jpeg_read_icc(input: &[u8], out: &mut [u8], out_len: &mut u32) -> u32
+    requires { 2 ≤ length input.now }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 → (out_len.new ≤ length out.old)
+    }
+    ensures need {
+        result ≡ 4 → length out.old < out_len.new
+    }
+{
+    shim_jpeg_read_icc(input, out, out_len)
+}
+
+/// Proved wrapper around the COM marker extractor.  Status 0 means a COM
+/// payload was found and copied with `out_len <= out.len()`; status 4 means
+/// `out.len() < out_len` (required capacity); status 1 means no COM marker or
+/// malformed stream.  Conditional on the foreign `shim_jpeg_read_com` axiom.
+#[total]
+pub fn jpeg_read_com(input: &[u8], out: &mut [u8], out_len: &mut u32) -> u32
+    requires { 2 ≤ length input.now }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 → (out_len.new ≤ length out.old)
+    }
+    ensures need {
+        result ≡ 4 → length out.old < out_len.new
+    }
+{
+    shim_jpeg_read_com(input, out, out_len)
 }
