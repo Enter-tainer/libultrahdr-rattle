@@ -145,7 +145,7 @@ fn rgb_to_ycbcr_fast(r: u8, g: u8, b: u8) -> (u8, u8, u8)
 /// the fallback uses the same finite scalar path as the edge sampler.
 #[total]
 #[inline(always)]
-fn ycbcr8_row_simd(rgba: &[u8], base: usize) -> (u8x8, u8x8, u8x8)
+fn ycbcr8_row_simd(rgba: &[u8], base: usize) -> (u32x8, u32x8, u32x8)
     requires { base + 32 ≤ length rgba.now }
 {
     let raw: u8x32 = Simd::from_slice(&rgba[base..base + 32]);
@@ -158,37 +158,48 @@ fn ycbcr8_row_simd(rgba: &[u8], base: usize) -> (u8x8, u8x8, u8x8)
     // Q20 coefficients: round(binary32_constant * 2^20), negative terms kept
     // in two's complement so `wrapping_mul`/`wrapping_add` sums are exact
     // modulo 2^32 (final sums are all in [0, 2^28), see the C range check).
+    // The three coefficient rows each sum to exactly 2^20 (Y) or 0 (Cb/Cr),
+    // so rewriting the affine chains around the green channel
+    //   Y  = g*2^20 + (r-g)*313524 + (b-g)*119538
+    //   Cb = off + (r-g)*(-176933) + (b-g)*2^19
+    //   Cr = off + (r-g)*2^19      + (b-g)*(-85262)
+    // is algebraically identical modulo 2^32 and uses four multiplies plus
+    // two shifts instead of nine multiplies.
     let q: u32 = 1048576u32;
     let half: u32 = 524288u32;
     let off: u32 = 134217728u32;
-    let sy: u32x8 = r * u32x8::splat(313524u32)
-        + g * u32x8::splat(615514u32)
-        + b * u32x8::splat(119538u32);
+    let tol: u32 = 96u32;
+    let d_rg: u32x8 = r - g;
+    let d_bg: u32x8 = b - g;
+    let sy: u32x8 = (g << u32x8::splat(20u32))
+        + d_rg * u32x8::splat(313524u32)
+        + d_bg * u32x8::splat(119538u32);
     let scb: u32x8 = u32x8::splat(off)
-        + r * u32x8::splat(0xFFFD4CDBu32)
-        + g * u32x8::splat(0xFFFAB325u32)
-        + b * u32x8::splat(0x00080000u32);
+        + d_rg * u32x8::splat(0xFFFD4CDBu32)
+        + (d_bg << u32x8::splat(19u32));
     let scr: u32x8 = u32x8::splat(off)
-        + r * u32x8::splat(0x00080000u32)
-        + g * u32x8::splat(0xFFF94D0Eu32)
-        + b * u32x8::splat(0xFFFEB2F2u32);
+        + (d_rg << u32x8::splat(19u32))
+        + d_bg * u32x8::splat(0xFFFEB2F2u32);
     let mask: u32x8 = u32x8::splat(q - 1u32);
     let hv: u32x8 = u32x8::splat(half);
-    let tol: u32x8 = u32x8::splat(96u32);
-    let near_y = (sy & mask).abs_diff(hv).simd_le(tol);
-    let near_cb = (scb & mask).abs_diff(hv).simd_le(tol);
-    let near_cr = (scr & mask).abs_diff(hv).simd_le(tol);
+    let tol_v: u32x8 = u32x8::splat(tol);
+    let span: u32x8 = u32x8::splat(192u32);
+    // |frac - 2^19| <= 96 iff (frac + 96 - 2^19) mod 2^32 <= 192 (unsigned),
+    // with |frac - 2^19| computed without abs_diff's min/max pair.
+    let near_y = ((sy & mask) + tol_v - hv).simd_le(span);
+    let near_cb = ((scb & mask) + tol_v - hv).simd_le(span);
+    let near_cr = ((scr & mask) + tol_v - hv).simd_le(span);
     if (near_y | near_cb | near_cr).any() {
-        let mut ya: [u8; 8] = [0u8; 8];
-        let mut cba: [u8; 8] = [0u8; 8];
-        let mut cra: [u8; 8] = [0u8; 8];
+        let mut ya: [u32; 8] = [0u32; 8];
+        let mut cba: [u32; 8] = [0u32; 8];
+        let mut cra: [u32; 8] = [0u32; 8];
         let mut i: usize = 0;
         while i < 8 {
             let p: usize = base + i * 4;
             let (yy, cc, rr) = rgb_to_ycbcr_fast(rgba[p], rgba[p + 1], rgba[p + 2]);
-            ya[i] = yy;
-            cba[i] = cc;
-            cra[i] = rr;
+            ya[i] = yy as u32;
+            cba[i] = cc as u32;
+            cra[i] = rr as u32;
             i = i + 1;
         }
         return (Simd::from_array(ya), Simd::from_array(cba), Simd::from_array(cra));
@@ -199,7 +210,7 @@ fn ycbcr8_row_simd(rgba: &[u8], base: usize) -> (u8x8, u8x8, u8x8)
         .simd_min(u32x8::splat(255u32)).simd_max(u32x8::splat(0u32));
     let cr32: u32x8 = ((scr + hv) >> u32x8::splat(20u32))
         .simd_min(u32x8::splat(255u32)).simd_max(u32x8::splat(0u32));
-    (y32.cast::<u8>(), cb32.cast::<u8>(), cr32.cast::<u8>())
+    (y32, cb32, cr32)
 }
 
 /// Verification entry point: run the same 8-pixel integer SIMD RGB->YCbCr
@@ -213,14 +224,16 @@ pub fn rgb8_row_ycbcr(rgba: &[u8]) -> ([u8; 8], [u8; 8], [u8; 8])
     requires { 32 ≤ length rgba.now }
 {
     let (yv, cbv, crv) = ycbcr8_row_simd(rgba, 0);
-    (yv.to_array(), cbv.to_array(), crv.to_array())
+    (yv.cast::<u8>().to_array(), cbv.cast::<u8>().to_array(), crv.cast::<u8>().to_array())
 }
 
 /// Store one 8-lane row of Y/Cb/Cr bytes into an i64 sample-block row,
-/// level-shifted by -128 (same values as `i64::from(byte) - 128`).
+/// level-shifted by -128 (same values as `i64::from(byte) - 128`).  The
+/// clamped bytes stay in 32-bit lanes through the conversion (no scalar
+/// byte packing/extraction): `u32x8 -> i64x8` widens with `vpmovzxdq`.
 #[total]
 #[inline(always)]
-fn store_row8_i64(dst: &mut [i64], vals: u8x8)
+fn store_row8_i64(dst: &mut [i64], vals: u32x8)
     requires { 8 ≤ length dst.old }
 {
     let levels: i64x8 = vals.cast::<i64>() - i64x8::splat(128i64);
@@ -231,7 +244,7 @@ fn store_row8_i64(dst: &mut [i64], vals: u8x8)
 /// -128.
 #[total]
 #[inline(always)]
-fn store4_i64(dst: &mut [i64], vals: u16x4)
+fn store4_i64(dst: &mut [i64], vals: u32x4)
     requires { 4 ≤ length dst.old }
 {
     let levels: i64x4 = vals.cast::<i64>() - i64x4::splat(128i64);
@@ -242,16 +255,13 @@ fn store4_i64(dst: &mut [i64], vals: u16x4)
 /// chroma cells are `(a[2i]+a[2i+1]+b[2i]+b[2i+1]+2)/4` on unshifted bytes.
 #[total]
 #[inline(always)]
-fn chroma4_avg(a: u8x8, b: u8x8) -> u16x4
+fn chroma4_avg(a: u32x8, b: u32x8) -> u32x4
 {
-    let au: u16x8 = a.cast::<u16>();
-    let bu: u16x8 = b.cast::<u16>();
-    let a0: u16x4 = simd_swizzle!(au, [0, 2, 4, 6]);
-    let a1: u16x4 = simd_swizzle!(au, [1, 3, 5, 7]);
-    let b0: u16x4 = simd_swizzle!(bu, [0, 2, 4, 6]);
-    let b1: u16x4 = simd_swizzle!(bu, [1, 3, 5, 7]);
-    let sum: u16x4 = a0 + a1 + b0 + b1 + u16x4::splat(2u16);
-    sum >> u16x4::splat(2u16)
+    let a_sw: u32x8 = simd_swizzle!(a, [1, 0, 3, 2, 5, 4, 7, 6]);
+    let b_sw: u32x8 = simd_swizzle!(b, [1, 0, 3, 2, 5, 4, 7, 6]);
+    let sum: u32x8 = a + a_sw + b + b_sw + u32x8::splat(2u32);
+    let avg: u32x8 = sum >> u32x8::splat(2u32);
+    simd_swizzle!(avg, [0, 2, 4, 6])
 }
 
 // ---- RGBA pixel sampling ---------------------------------------------------
@@ -477,8 +487,8 @@ fn fill_quadrant_color_420_interior(
         let yi: usize = cy * 16;
         store_row8_i64(&mut yb[yi..yi + 8], y00);
         store_row8_i64(&mut yb[yi + 8..yi + 16], y10);
-        let avgcb: u16x4 = chroma4_avg(cb00, cb10);
-        let avgcr: u16x4 = chroma4_avg(cr00, cr10);
+        let avgcb: u32x4 = chroma4_avg(cb00, cb10);
+        let avgcr: u32x4 = chroma4_avg(cr00, cr10);
         let ci: usize = coff + cy * 8;
         store4_i64(&mut cbb[ci..ci + 4], avgcb);
         store4_i64(&mut crb[ci..ci + 4], avgcr);
@@ -995,6 +1005,15 @@ const k_cat_mask: [u32; 32] = [
     16777215, 33554431, 67108863, 134217727, 268435455, 536870911, 1073741823, 2147483647,
 ];
 
+/// Inverse zigzag map: zigzag position of each natural-order coefficient
+/// (`k_zigzag_rank[n] = k` with `zigzag_nat(k) = n`).
+const k_zigzag_rank: [u8; 64] = [
+    0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42,
+    3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31, 40, 44, 53,
+    10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63,
+];
+
 /// Precomputed low-`n`-bit masks for `n = 0..32` (writer packing).  Keeps the
 /// hot symbol append to one table load instead of a variable shift/subtract.
 const k_bit_mask64: [u64; 33] = [
@@ -1241,6 +1260,83 @@ fn ac_run_terms_fast(
 #[total]
 #[inline(always)]
 
+/// Bitmask AC emission variant: compute the natural-order nonzero mask of the
+/// quantized block in 8-lane chunks, map set bits to zigzag positions, then
+/// iterate only nonzero symbols with zero-run gaps and ZRL/EOB tail handling.
+#[total]
+#[inline(always)]
+fn ac_run_terms_bits(
+    qcz: &[i32; 64],
+    table: &CombHuff,
+    state: (Vec<u8>, u32, u32),
+) -> (Vec<u8>, u32, u32)
+    requires { length qcz.now ≡ 64 }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length table.now.base.codes ≡ length table.now.base.symbols }
+    requires { length table.now.base.lens ≡ length table.now.base.symbols }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    let (b0, buf0, nb0) = state;
+    let mut bytes = b0;
+    let mut acc: u64 = buf0 as u64;
+    let mut nacc: u32 = nb0;
+    let mut zmask: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < 64 {
+        let v: i32x8 = Simd::from_slice(&qcz[i..i + 8]);
+        let nz: u64 = v.simd_ne(i32x8::splat(0i32)).to_bitmask();
+        let mut bits: u8 = nz as u8;
+        while bits != 0u8 {
+            let bit: u32 = bits.trailing_zeros();
+            bits = bits & (bits - 1u8);
+            let nat: usize = i + (bit as usize);
+            let rank: u32 = k_zigzag_rank[nat] as u32;
+            if rank != 0u32 {
+                zmask = zmask | (1u64 << rank);
+            }
+        }
+        i = i + 8;
+    }
+    let mut prev: u32 = 0u32;
+    while zmask != 0u64 {
+        let pos: u32 = zmask.trailing_zeros();
+        zmask = zmask & (zmask - 1u64);
+        let mut gap: u32 = pos.wrapping_sub(prev).wrapping_sub(1u32);
+        while gap >= 16u32 {
+            let r = put_symbol_acc(bytes, acc, nacc, table, 0xF0u8, 0i32, 0u32);
+            bytes = r.0;
+            acc = r.1;
+            nacc = r.2;
+            gap = gap - 16u32;
+        }
+        let nat: usize = zigzag_nat(pos as usize);
+        let qc: i32 = qcz[nat];
+        let cat: u32 = dc_category(qc);
+        let sy: u32 = ((gap << 4) | cat) & 0xFFu32;
+        let sym: u8 = sy as u8;
+        let r = put_symbol_acc(bytes, acc, nacc, table, sym, qc, cat);
+        bytes = r.0;
+        acc = r.1;
+        nacc = r.2;
+        prev = pos;
+    }
+    let mut tail: u32 = 63u32 - prev;
+    while tail >= 16u32 {
+        let r = put_symbol_acc(bytes, acc, nacc, table, 0xF0u8, 0i32, 0u32);
+        bytes = r.0;
+        acc = r.1;
+        nacc = r.2;
+        tail = tail - 16u32;
+    }
+    if tail > 0u32 {
+        let r = put_symbol_acc(bytes, acc, nacc, table, 0u8, 0i32, 0u32);
+        bytes = r.0;
+        acc = r.1;
+        nacc = r.2;
+    }
+    flush_acc(bytes, acc, nacc)
+}
+
 /// Encode one 8x8 block for component `comp` at pixel origin (x0, y0): FDCT,
 /// component quantization table, DC differential from `prev_dc` (per
 /// component predictor), AC run terms with the component AC table.
@@ -1276,7 +1372,7 @@ fn encode_block_comp(
 /// integer FDCT, component quantization, DC differential from `prev_dc`,
 /// and AC run terms with the component AC table.
 #[total]
-#[inline(always)]
+#[inline(never)]
 fn encode_block_blk(
     blk: &JIBlock,
     qt: &[u32],
@@ -1302,7 +1398,7 @@ fn encode_block_blk(
     let sy: u32 = cat & 0xFF;
     let sym: u8 = sy as u8;
     let st2 = put_symbol_bits_fast(state, dc_table, sym, diff, cat);
-    let st3 = ac_run_terms_fast(&qcz, ac_table, st2);
+    let st3 = ac_run_terms_bits(&qcz, ac_table, st2);
     (st3, dc32)
 }
 
@@ -1878,4 +1974,3 @@ pub fn encode_color_jpeg_420(
     write_eoi(&mut out);
     Some(out)
 }
-
