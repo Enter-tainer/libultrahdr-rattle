@@ -107,8 +107,12 @@ deriv = {
     "quantize_safe": 1.0,
     "rgb_to_ycbcr": 1.0,
     "ycbcr_to_rgb": 1.0,
+    "huff_encode_symbol": 1.0,
+    "huff_put": 1.0,
+    "put_bits": 1.0,
+    "level_shift": 1.0,
 }
-for name in ["fdct", "ifdct_islow", "idct_islow", "quantize_safe", "rgb_to_ycbcr", "ycbcr_to_rgb"]:
+for name in ["fdct", "ifdct_islow", "idct_islow", "quantize_safe", "rgb_to_ycbcr", "ycbcr_to_rgb", "huff_encode_symbol", "huff_put", "put_bits", "level_shift"]:
     for tag, build in [("o3", "Rattle O3"), ("dev", "Rattle dev")]:
         vals = micro.get((tag, name))
         if not vals:

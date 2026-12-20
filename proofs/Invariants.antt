@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌, ◌≤◌, ◌<◌, ◌^◌, ◌*◌
+from native.List use length
 from std.Bool use Bool
 from RattleIntegers.Integer use ℤ
 from Rattle.core.crate.declarations use slice-RefSlice-Value
@@ -9,7 +10,9 @@ from Rattle.uhdr.specs.PixLoop use rgba8888RowF, rgba8888RowsF
 from std.Path use ◌≡◌
 use Rattle.uhdr.crate.given as given
 from Rattle.uhdr.crate.given use
-    pixloop-rgba8888_row_lut-given, pixloop-rgba8888_rows_lut-given
+    pixloop-rgba8888_row_lut-given, pixloop-rgba8888_rows_lut-given,
+    jpegbits-put_bits-given
+from Rattle.uhdr.specs.JpegBits use bwPutBits
 
 -- Termination measure for the RGBA8888 -> RGB888 gain-map repack: the number
 -- of pixels still to repack, which decreases by one on each recursive call.
@@ -365,18 +368,36 @@ jpegseg-append_sos_comps-size out comps i rem = rem
 abbrev pub jpegseg-read_sos_comps-size {𝓁} :
     given.jpegseg-read_sos_comps-size-type {𝓁}
 jpegseg-read_sos_comps-size out bytes off i rem = rem
--- Termination measures for the JPEG entropy bitstream and canonical Huffman:
+-- Loop invariant for the iterative JPEG bit writer.  The remaining count `k`
+-- drops by one per bit; the pending-bit state stays within writer bounds and
+-- the total spec `bwPutBits` result equals appending the remaining low `k`
+-- bits to the current state.
+abbrev pub jpegbits-put_bits {𝓁} : jpegbits-put_bits-given {𝓁, _}
+jpegbits-put_bits = record {
+  loop-k = λ now.
+    let s = now.args.state in
+    let bits = now.args.bits in
+    let n = now.args.n in
+    let f = bwPutBits s.0 s.1 s.2 bits n in
+    let g = bwPutBits now.cur.0 now.cur.1 now.cur.2 bits now.k in
+    (now.cur.2 ≤ 7) × (now.cur.1 < 2 ^ now.cur.2) × (now.cur.1 ≤ 127)
+    × (now.k ≤ n) × (length now.cur.0 ≤ length s.0 + 2 * (n - now.k))
+    × (f.0 ≡ g.0) × (f.1 ≡ g.1) × (f.2 ≡ g.2);
+  loop-k-measure = λ now. now.k;
+}
+
+-- Loop invariants for the JPEG entropy bitstream and canonical Huffman:
 -- bit writes/reads count down `n`; canonical lookup walks the 16 length slots;
 -- the builder counts down `rem`; symbol search counts down `fuel`; the decode
 -- loop counts down remaining length levels `fuel`.
-abbrev pub jpegbits-put_bits-size {𝓁} : given.jpegbits-put_bits-size-type {𝓁}
-jpegbits-put_bits-size state bits n = n
 abbrev pub jpegbits-get_bits-size {𝓁} : given.jpegbits-get_bits-size-type {𝓁}
 jpegbits-get_bits-size bytes st n = n
 abbrev pub jpegbits-canonical_at-size {𝓁} : given.jpegbits-canonical_at-size-type {𝓁}
 jpegbits-canonical_at-size counts idx lvl k code = 16 - idx
 abbrev pub jpegbits-build_codes_loop-size {𝓁} : given.jpegbits-build_codes_loop-size-type {𝓁}
 jpegbits-build_codes_loop-size counts symbols_len k rem out_code out_len = rem
+abbrev pub jpegbits-build_lookup_loop-size {𝓁} : given.jpegbits-build_lookup_loop-size-type {𝓁}
+jpegbits-build_lookup_loop-size symbols codes lens k rem out_code out_len out_has = rem
 abbrev pub jpegbits-encode_scan-size {𝓁} : given.jpegbits-encode_scan-size-type {𝓁}
 jpegbits-encode_scan-size symbols codes lens fuel pos sym = fuel
 abbrev pub jpegbits-decode_loop-size {𝓁} : given.jpegbits-decode_loop-size-type {𝓁}
