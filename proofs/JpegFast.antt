@@ -18,23 +18,38 @@
 --    yccRGB adj terms and every index of a ZLutOut table equals its f i.
 --  * sampleAtF_interior / sample_row_fast_eq: in-bounds fast block row reads
 --    equal sampleAtF and levelShiftZ of it.
+--  * bwPutBits_low_eq / bwPutBits_concat / bwPutBits_state: a write depends
+--    only on the low n bits; two sequential writes equal one packed
+--    concatenated write; valid 32-bit writes preserve the writer invariant.
+--  * packed_low / put_symbol_bits_fast_eq: the low len+cat bits of
+--    (code << cat) | amp equal the concatenated fields, and the packed
+--    put_symbol_bits_fast model equals the sequential huff_put + emit_value
+--    bwPutBits model across absent-symbol, combined and >32-bit fallbacks.
+--  * huff_encode_lut_eq / huff_encode_lut_option_eq: under EncLutOk
+--    (lut_has/lut_code/lut_len equal the three 256-entry lookup lists), the
+--    indexed LUT projections and Option lookup equal huffEncodeSymbol.
+--  * block_row_from_eq / rowList_fast_eq / blockZFrom_append /
+--    block_from_rows / blockRows_fast_eq / sample_block_fast_eq: the full
+--    row-major 64-entry fast sample block list equals blockZFrom (blockZF);
+--    base_add_w_eq connects the repeated +w row-base chain to the formula.
 --
 -- Remaining exact goals (honest partial):
 --  * rgb_to_ycbcr_fast chain equals rgbToYcbcrF once fast saturating float->u8
---    cast equals clampRoundU8F: need Float lemma for finite in-range x,
+--    cast equals clampRoundU8F: need Float lemma for finite x,
 --    cast(round(x+0.5)) = clampRoundU8F x; chain grouping/constants are
 --    definitional.
 --  * huff_decode_fb_fast 8-bit LUT vs old recursive decode: need
 --    build_huff_table invariants (lut_dec/dec_first9/dec_valptr8 are canonical
 --    exact length/value pointer), then LUT lookup equals huffDecodeStepF and
 --    bulk refill equals bit loop.
---  * huff_encode_symbol lut_has/lut_code/lut_len vs canonical encode spec.
 --  * render_rows_420/444/440 fast loops/flat_sample/store_rgba vs old render
 --    specs: need old render list maps/placement predicates per subsample.
---  * sample_block whole 64-entry fast list vs blockZFrom: row lemma is proved;
---    full list needs blockZFrom index lemma (or unrolled 64 entries).
---  * put_symbol_bits_fast / huff_put_value combined write vs two sequential
---    bwPutBits calls: need bwPutBits bit-concatenation composition lemma.
+--  * fill_blocks_color_420 fast quadrant fill vs old per-component block spec
+--    (#94).
+--  * jpeggrayenc huff_put_value source helper (combined guard cat<32) is not
+--    separately modeled; it has the same packed-vs-sequential structure and
+--    follows from packed_low / bwPutBits_concat once its branch guard is
+--    instantiated.
 
 from RattleGenerated.Prelude use ThisTarget
 mod JpegFast ⦃this_target : ThisTarget⦄ where
@@ -62,9 +77,13 @@ from Rattle.uhdr.specs.JpegBits use bwPutBits, bwPushBit
 from Rattle.uhdr.specs.JpegIslow use
     add64, sub64, shl64, shr64, rangeMaskF
 from Rattle.uhdr.specs.JpegIfdct use quantISLOWF, quantSafeISLOWF, clampI16F
-from Rattle.uhdr.specs.JpegGrayEnc use sampleAtF, clampX, blockZF, blockZFrom, levelShiftZ
+from Rattle.uhdr.specs.JpegGrayEnc use sampleAtF, clampX, blockZF, blockZFrom, levelShiftZ, dcCategoryF, valueBitsF
 from Rattle.uhdr.specs.JpegColorDec use
     yccRZ, yccGZ, yccBZ, rAdjZ, bAdjZ, gCbZ, gCrZ, ZLutOut
+from std.Option use Option, some, none
+from Rattle.uhdr.specs.JpegBits use
+    huffEncodeSymbol, optCode, optLen, optHas, lookupCodeList, lookupLenList,
+    lookupHasList, buildCodeList, buildLensList, canonicalAt
 from Rattle.core.specs.Numbers.Int use wrapped, signed, unsigned, Fits, least, greatest
 
 -- ---- Post-IDCT range mask (src/jpegislow.rt::range_mask_i64) ---------------
@@ -591,6 +610,402 @@ put_bits_fast_eq bs buf nb bits (suc m) hn hnb hbuf =
   let hq0 : eqb (suc m) 0 ≡ false = (eqb-eq-false_iff (suc m) 0).1 (omega only) in
   rw hq0 (sym (bwPutBits_chunk_eq bs buf nb bits (suc m) hn hnb hbuf))
 
+-- ---- Bit-write composition ------------------------------------------------
+-- A write only depends on the low `n` bits of its argument.
+
+bwPutBits_low_eq : (bs : List ℕ) (buf nb bits n : ℕ)
+  → bwPutBits bs buf nb (bits % 2 ^ n) n ≡ bwPutBits bs buf nb bits n
+unfolding bwPutBits
+bwPutBits_low_eq bs buf nb bits zero = refl
+bwPutBits_low_eq bs buf nb bits (suc m) =
+  let q = bits % 2 ^ suc m in
+  let bit = bit_and (bits / 2 ^ m) 1 in
+  let r = bits % 2 ^ m in
+  let rlt : r < 2 ^ m = mod-lt bits (two-pow-pos m) in
+  let hbitlt : bit < 2 = bit_le_one (bits / 2 ^ m) in
+  let hsplit0 : bit * 2 ^ m + r ≡ bits % 2 ^ (m + 1) =
+    lowSplit bits m (div-add-mod bits (2 ^ m)) in
+  let hsplit : bit * 2 ^ m + r ≡ q =
+    hsplit0 ∙ ap (λ e. bits % 2 ^ e) (omega only) in
+  let qlt : q < 2 ^ suc m = mod-lt bits (two-pow-pos (suc m)) in
+  let lo : bit * 2 ^ m ≤ bit * 2 ^ m + r = omega in
+  let hi : bit * 2 ^ m + r < (bit + 1) * 2 ^ m = grind only (rlt) in
+  let hdivRaw : (bit * 2 ^ m + r) / 2 ^ m ≡ bit =
+    div-eq_of_lt-le {k = bit} (2 ^ m) {m = bit * 2 ^ m + r} lo hi in
+  let hdiv : q / 2 ^ m ≡ bit = ap (λ z. z / 2 ^ m) (sym hsplit) ∙ hdivRaw in
+  let hbitand : bit_and bit 1 ≡ bit =
+    bit_and-two-pow-sub-one 1 bit ∙ mod-eq_of_lt hbitlt in
+  let hqbit : bit_and (q / 2 ^ m) 1 ≡ bit =
+    ap (λ z. bit_and z 1) hdiv ∙ hbitand in
+  let hqmodRaw : (bit * 2 ^ m + r) % 2 ^ m ≡ r =
+    low_mod bit r m rlt in
+  let hqmod : q % 2 ^ m ≡ r = ap (λ z. z % 2 ^ m) (sym hsplit) ∙ hqmodRaw in
+  let s = bwPushBit bs buf nb bit in
+  let ih = bwPutBits_low_eq s.0 s.1 s.2 bits m in
+  let dropQ = bwPutBits_low_eq s.0 s.1 s.2 q m in
+  let qEqR : q % 2 ^ m ≡ bits % 2 ^ m = hqmod in
+  rw (hqbit, sym dropQ, qEqR, ih) refl
+
+-- Writing `n1` bits of `bits1` and then `n2` bits of `bits2` is one write of
+-- the concatenated low bits `(bits1 % 2^n1) * 2^n2 + (bits2 % 2^n2)`.
+bwPutBits_concat : (bs : List ℕ) (buf nb bits1 n1 bits2 n2 : ℕ)
+  → bwPutBits (bwPutBits bs buf nb bits1 n1).0
+        (bwPutBits bs buf nb bits1 n1).1
+        (bwPutBits bs buf nb bits1 n1).2 bits2 n2
+    ≡ bwPutBits bs buf nb
+        ((bits1 % 2 ^ n1) * 2 ^ n2 + bits2 % 2 ^ n2) (n1 + n2)
+unfolding bwPutBits
+bwPutBits_concat bs buf nb bits1 zero bits2 n2 =
+  let hlow = bwPutBits_low_eq bs buf nb bits2 n2 in
+  let combEq : ((bits1 % 2 ^ zero) * 2 ^ n2 + bits2 % 2 ^ n2)
+      ≡ bits2 % 2 ^ n2 = grind only (mod-one bits1) in
+  let nEq : zero + n2 ≡ n2 = omega in
+  rw (combEq, nEq) (sym hlow)
+bwPutBits_concat bs buf nb bits1 (suc m) bits2 n2 =
+  let bit = bit_and (bits1 / 2 ^ m) 1 in
+  let r = bits1 % 2 ^ m in
+  let rlt : r < 2 ^ m = mod-lt bits1 (two-pow-pos m) in
+  let hbitlt : bit < 2 = bit_le_one (bits1 / 2 ^ m) in
+  let hsplit0 : bit * 2 ^ m + r ≡ bits1 % 2 ^ (m + 1) =
+    lowSplit bits1 m (div-add-mod bits1 (2 ^ m)) in
+  let hsplit : bit * 2 ^ m + r ≡ bits1 % 2 ^ suc m =
+    hsplit0 ∙ ap (λ e. bits1 % 2 ^ e) (omega only) in
+  let low2 = bits2 % 2 ^ n2 in
+  let tiny2 : low2 < 2 ^ n2 = mod-lt bits2 (two-pow-pos n2) in
+  let C = (bits1 % 2 ^ (suc m)) * 2 ^ n2 + low2 in
+  let C' = r * 2 ^ n2 + low2 in
+  let K = 2 ^ (m + n2) in
+  let s = bwPushBit bs buf nb bit in
+  let hC'lt : C' < K = combined_lt r m bits2 n2 rlt in
+  let hCeq : C ≡ bit * K + C' =
+    let hpow2 : 2 ^ (m + n2) ≡ 2 ^ m * 2 ^ n2 = pow-add 2 m n2 in
+    let h1 : C ≡ (bit * 2 ^ m + r) * 2 ^ n2 + low2 =
+      ap (λ z. z * 2 ^ n2 + low2) (sym hsplit) in
+    let h2 : (bit * 2 ^ m + r) * 2 ^ n2 + low2 ≡ bit * K + C' =
+      grind only (hpow2, mul-add, mul_assoc, mul_comm, add_assoc, add_comm) in
+    h1 ∙ h2 in
+  let lo : bit * K ≤ bit * K + C' = omega in
+  let hi : bit * K + C' < (bit + 1) * K = grind only (hC'lt) in
+  let hdivRaw : (bit * K + C') / K ≡ bit =
+    div-eq_of_lt-le {k = bit} K {m = bit * K + C'} lo hi in
+  let hdiv : C / K ≡ bit = ap (λ z. z / K) hCeq ∙ hdivRaw in
+  let hbitand : bit_and bit 1 ≡ bit =
+    bit_and-two-pow-sub-one 1 bit ∙ mod-eq_of_lt hbitlt in
+  let hCbit : bit_and (C / K) 1 ≡ bit = ap (λ z. bit_and z 1) hdiv ∙ hbitand in
+  let hCmodRaw : (bit * K + C') % K ≡ C' = low_mod bit C' (m + n2) hC'lt in
+  let hCmod : C % K ≡ C' = ap (λ z. z % K) hCeq ∙ hCmodRaw in
+  let ih = bwPutBits_concat s.0 s.1 s.2 bits1 m bits2 n2 in
+  let hTot : suc m + n2 ≡ suc (m + n2) = omega in
+  let lowDrop = bwPutBits_low_eq s.0 s.1 s.2 C (m + n2) in
+  rw (hTot, hCbit, sym lowDrop, hCmod) ih
+
+-- A valid 32-bit write preserves the writer state invariant.
+pub bwPutBits_state : (bs : List ℕ) (buf nb bits n : ℕ)
+  → n ≤ 32 → nb ≤ 7 → buf < 2 ^ nb
+  → (bwPutBits bs buf nb bits n).2 ≤ 7
+    × (bwPutBits bs buf nb bits n).1 < 2 ^ (bwPutBits bs buf nb bits n).2
+bwPutBits_state bs buf nb bits n hn hnb hbuf =
+  let comb = buf * 2 ^ n + bits % 2 ^ n in
+  let newnb = (nb + n) % 8 in
+  let hlt8 : newnb < 8 = omega only (mod-lt (nb + n) (two-pow-pos 3)) in
+  let hle7 : newnb ≤ 7 = omega only hlt8 in
+  let hbuf2 : cond (eqb newnb 0) 0 (comb % 2 ^ newnb) < 2 ^ newnb =
+    (elim (eqb newnb 0) as (λ k. (eqb newnb 0 ≡ k)
+        → cond k 0 (comb % 2 ^ newnb) < 2 ^ newnb) [
+      | true ↦ λ hk.
+          let h0 : newnb ≡ 0 = (eqb-eq-true_iff newnb 0).0 hk in
+          let hpos : 0 < 2 ^ 0 = two-pow-pos 0 in
+          subst (λ z. 0 < 2 ^ z) (sym h0) hpos
+      | false ↦ λ hk.
+          mod-lt comb (two-pow-pos newnb)
+    ]) refl in
+  let e = bwPutBits_chunk_eq bs buf nb bits n hn hnb hbuf in
+  rw e (hle7, hbuf2)
+
+pub putFastF_state : (bs : List ℕ) (buf nb bits n : ℕ)
+  → n ≤ 32 → nb ≤ 7 → buf < 2 ^ nb
+  → (putFastF bs buf nb bits n).2 ≤ 7
+    × (putFastF bs buf nb bits n).1 < 2 ^ (putFastF bs buf nb bits n).2
+putFastF_state bs buf nb bits n hn hnb hbuf =
+  rw (put_bits_fast_eq bs buf nb bits n hn hnb hbuf)
+    (bwPutBits_state bs buf nb bits n hn hnb hbuf)
+
+-- ---- Packed symbol + amplitude bit write composition -----------------------
+
+abbrev putSymFastF : (bs : List ℕ) (buf nb has code len amp cat : ℕ)
+    → List ℕ × ℕ × ℕ
+putSymFastF bs buf nb has code len amp cat =
+  let state : List ℕ × ℕ × ℕ = (bs, buf, nb) in
+  cond (eqb has 0)
+    (cond (leb cat 32) (putFastF bs buf nb amp cat) state)
+    (cond (leb (len + cat) 32)
+      (putFastF bs buf nb (code * 2 ^ cat + amp) (len + cat))
+      (cond (leb len 32)
+        (let st1 = putFastF bs buf nb code len in
+         cond (leb cat 32) (putFastF st1.0 st1.1 st1.2 amp cat) st1)
+        (cond (leb cat 32) (putFastF bs buf nb amp cat) state)))
+
+abbrev putSymSeqF : (bs : List ℕ) (buf nb has code len amp cat : ℕ)
+    → List ℕ × ℕ × ℕ
+putSymSeqF bs buf nb has code len amp cat =
+  let state : List ℕ × ℕ × ℕ = (bs, buf, nb) in
+  let s1 : List ℕ × ℕ × ℕ =
+    cond (eqb has 0) state
+      (cond (leb len 32) (bwPutBits bs buf nb code len) state) in
+  cond (leb cat 32) (bwPutBits s1.0 s1.1 s1.2 amp cat) s1
+
+-- Low bits of a packed `(code << cat) | amp` as one concatenated bit field.
+packed_low : (code len amp cat : ℕ) → amp < 2 ^ cat
+  → (code * 2 ^ cat + amp) % 2 ^ (len + cat)
+    ≡ (code % 2 ^ len) * 2 ^ cat + amp % 2 ^ cat
+packed_low code len amp cat hamp =
+  let r = code % 2 ^ len in
+  let q = code / 2 ^ len in
+  let lo = r * 2 ^ cat + amp % 2 ^ cat in
+  let rlt : r < 2 ^ len = mod-lt code (two-pow-pos len) in
+  let hllt : lo < 2 ^ (len + cat) = combined_lt r len amp cat rlt in
+  let ampEq : amp % 2 ^ cat ≡ amp = mod-eq_of_lt hamp in
+  let hbase : code ≡ q * 2 ^ len + r = sym (div-add-mod' code (2 ^ len)) in
+  let hstep1 : code * 2 ^ cat + amp ≡ (q * 2 ^ len + r) * 2 ^ cat + amp =
+    ap (λ z. z * 2 ^ cat + amp) hbase in
+  let hstep2 : (q * 2 ^ len + r) * 2 ^ cat + amp
+      ≡ q * 2 ^ (len + cat) + lo =
+    let hpow : 2 ^ (len + cat) ≡ 2 ^ len * 2 ^ cat = pow-add 2 len cat in
+    let h1 : (q * 2 ^ len + r) * 2 ^ cat + amp
+        ≡ q * 2 ^ len * 2 ^ cat + r * 2 ^ cat + amp =
+      grind only (mul-add, mul_assoc, add_assoc) in
+    let h2 : q * 2 ^ len * 2 ^ cat + r * 2 ^ cat + amp
+        ≡ q * 2 ^ (len + cat) + (r * 2 ^ cat + amp) =
+      grind only (hpow) in
+    let h3 : q * 2 ^ (len + cat) + (r * 2 ^ cat + amp)
+        ≡ q * 2 ^ (len + cat) + (r * 2 ^ cat + amp % 2 ^ cat) =
+      ap (λ z. q * 2 ^ (len + cat) + (r * 2 ^ cat + z)) (sym ampEq) in
+    h1 ∙ h2 ∙ h3 in
+  let htotal : code * 2 ^ cat + amp ≡ q * 2 ^ (len + cat) + lo =
+    hstep1 ∙ hstep2 in
+  let hmod : (code * 2 ^ cat + amp) % 2 ^ (len + cat) ≡ lo =
+    ap (λ z. z % 2 ^ (len + cat)) htotal
+      ∙ low_mod q lo (len + cat) hllt in
+  hmod
+
+pub put_symbol_bits_fast_eq :
+    (bs : List ℕ) (buf nb has code len amp cat : ℕ)
+  → nb ≤ 7 → buf < 2 ^ nb → amp < 2 ^ cat
+  → putSymFastF bs buf nb has code len amp cat
+    ≡ putSymSeqF bs buf nb has code len amp cat
+put_symbol_bits_fast_eq bs buf nb has code len amp cat hnb hbuf hamp =
+  (elim (eqb has 0) as (λ kh. (eqb has 0 ≡ kh)
+      → putSymFastF bs buf nb has code len amp cat
+        ≡ putSymSeqF bs buf nb has code len amp cat) [
+    | true ↦ λ hk.
+        (elim (leb cat 32) as (λ kc. (leb cat 32 ≡ kc)
+            → putSymFastF bs buf nb has code len amp cat
+              ≡ putSymSeqF bs buf nb has code len amp cat) [
+          | true ↦ λ hc.
+              let hcat : cat ≤ 32 = (leb-eq-true_iff cat 32).0 hc in
+              rw (hk, hc)
+                (put_bits_fast_eq bs buf nb amp cat hcat hnb hbuf)
+          | false ↦ λ hc. rw (hk, hc) refl
+        ]) refl
+    | false ↦ λ hk.
+        let hnz : has ≢ 0 = (eqb-eq-false_iff has 0).0 hk in
+        (elim (leb (len + cat) 32) as (λ ks. (leb (len + cat) 32 ≡ ks)
+            → putSymFastF bs buf nb has code len amp cat
+              ≡ putSymSeqF bs buf nb has code len amp cat) [
+          | true ↦ λ hs.
+              let hsum : len + cat ≤ 32 = (leb-eq-true_iff (len + cat) 32).0 hs in
+              let hlen : len ≤ 32 = omega only hsum in
+              let hcat : cat ≤ 32 = omega only hsum in
+              let hlt : leb len 32 ≡ true = (leb-eq-true_iff len 32).1 hlen in
+              let hct : leb cat 32 ≡ true = (leb-eq-true_iff cat 32).1 hcat in
+              let target = (code % 2 ^ len) * 2 ^ cat + amp % 2 ^ cat in
+              let packed = code * 2 ^ cat + amp in
+              let fastW = put_bits_fast_eq bs buf nb packed (len + cat)
+                  hsum hnb hbuf in
+              let lowStep : bwPutBits bs buf nb packed (len + cat)
+                  ≡ bwPutBits bs buf nb (packed % 2 ^ (len + cat)) (len + cat) =
+                sym (bwPutBits_low_eq bs buf nb packed (len + cat)) in
+              let lowTo : bwPutBits bs buf nb (packed % 2 ^ (len + cat)) (len + cat)
+                  ≡ bwPutBits bs buf nb target (len + cat) =
+                ap (λ z. bwPutBits bs buf nb z (len + cat))
+                  (packed_low code len amp cat hamp) in
+              let concat = bwPutBits_concat bs buf nb code len amp cat in
+              rw (hk, hs, hlt, hct) (fastW ∙ lowStep ∙ lowTo ∙ sym concat)
+          | false ↦ λ hs.
+              let hsumGt : 32 < len + cat = omega only
+                ((leb-eq-false_iff (len + cat) 32).0 hs) in
+              (elim (leb len 32) as (λ kl. (leb len 32 ≡ kl)
+                  → putSymFastF bs buf nb has code len amp cat
+                    ≡ putSymSeqF bs buf nb has code len amp cat) [
+                | true ↦ λ hl.
+                    let hlen : len ≤ 32 = (leb-eq-true_iff len 32).0 hl in
+                    (elim (leb cat 32) as (λ kc. (leb cat 32 ≡ kc)
+                        → putSymFastF bs buf nb has code len amp cat
+                          ≡ putSymSeqF bs buf nb has code len amp cat) [
+                      | true ↦ λ hc.
+                          let hcat : cat ≤ 32 = (leb-eq-true_iff cat 32).0 hc in
+                          let st1Eq = put_bits_fast_eq bs buf nb code len
+                              hlen hnb hbuf in
+                          let st1Inv = putFastF_state bs buf nb code len
+                              hlen hnb hbuf in
+                          let inner = put_bits_fast_eq
+                              (putFastF bs buf nb code len).0
+                              (putFastF bs buf nb code len).1
+                              (putFastF bs buf nb code len).2
+                              amp cat hcat st1Inv.0 st1Inv.1 in
+                          let move = ap (λ t. bwPutBits t.0 t.1 t.2 amp cat) st1Eq in
+                          rw (hk, hs, hl, hc) (inner ∙ move)
+                      | false ↦ λ hc.
+                          let st1Eq = put_bits_fast_eq bs buf nb code len
+                              hlen hnb hbuf in
+                          rw (hk, hs, hl, hc) st1Eq
+                    ]) refl
+                | false ↦ λ hl.
+                    (elim (leb cat 32) as (λ kc. (leb cat 32 ≡ kc)
+                        → putSymFastF bs buf nb has code len amp cat
+                          ≡ putSymSeqF bs buf nb has code len amp cat) [
+                      | true ↦ λ hc.
+                          let hcat : cat ≤ 32 = (leb-eq-true_iff cat 32).0 hc in
+                          rw (hk, hs, hl, hc)
+                            (put_bits_fast_eq bs buf nb amp cat hcat hnb hbuf)
+                      | false ↦ λ hc. rw (hk, hs, hl, hc) refl
+                    ]) refl
+              ]) refl
+        ]) refl
+  ]) refl
+
+-- ---- Canonical encode lookup table correctness ----------------------------
+-- A 256-entry flat encode lookup (presence, code, length) built from the
+-- canonical symbol/code/length lists returns the canonical first-match lookup.
+
+abbrev EncLutOk : (syms codes lens hasL codeL lenL : List ℕ) → Type 0
+EncLutOk syms codes lens hasL codeL lenL =
+    (hasL ≡ lookupHasList syms codes lens 0 256)
+  × (codeL ≡ lookupCodeList syms codes lens 0 256)
+  × (lenL ≡ lookupLenList syms codes lens 0 256)
+
+encode_lookupHas_at : (syms codes lens : List ℕ) (k n idx : ℕ) → idx < n
+  → get_or (lookupHasList syms codes lens k n) idx 0
+    ≡ optHas (huffEncodeSymbol syms codes lens (k + idx))
+unfolding lookupHasList get_or
+encode_lookupHas_at syms codes lens k zero idx h = absurd (omega only h)
+encode_lookupHas_at syms codes lens k (suc n) zero h =
+  let e : k + zero ≡ k = omega in
+  rw e refl
+encode_lookupHas_at syms codes lens k (suc n) (suc idx) h =
+  let ih = encode_lookupHas_at syms codes lens (k + 1) n idx (omega only h) in
+  let e : k + suc idx ≡ (k + 1) + idx = omega in
+  ih ∙ ap (λ z. optHas (huffEncodeSymbol syms codes lens z)) (sym e)
+
+encode_lookupCode_at : (syms codes lens : List ℕ) (k n idx : ℕ) → idx < n
+  → get_or (lookupCodeList syms codes lens k n) idx 0
+    ≡ optCode (huffEncodeSymbol syms codes lens (k + idx))
+unfolding lookupCodeList get_or
+encode_lookupCode_at syms codes lens k zero idx h = absurd (omega only h)
+encode_lookupCode_at syms codes lens k (suc n) zero h =
+  let e : k + zero ≡ k = omega in
+  rw e refl
+encode_lookupCode_at syms codes lens k (suc n) (suc idx) h =
+  let ih = encode_lookupCode_at syms codes lens (k + 1) n idx (omega only h) in
+  let e : k + suc idx ≡ (k + 1) + idx = omega in
+  ih ∙ ap (λ z. optCode (huffEncodeSymbol syms codes lens z)) (sym e)
+
+encode_lookupLen_at : (syms codes lens : List ℕ) (k n idx : ℕ) → idx < n
+  → get_or (lookupLenList syms codes lens k n) idx 0
+    ≡ optLen (huffEncodeSymbol syms codes lens (k + idx))
+unfolding lookupLenList get_or
+encode_lookupLen_at syms codes lens k zero idx h = absurd (omega only h)
+encode_lookupLen_at syms codes lens k (suc n) zero h =
+  let e : k + zero ≡ k = omega in
+  rw e refl
+encode_lookupLen_at syms codes lens k (suc n) (suc idx) h =
+  let ih = encode_lookupLen_at syms codes lens (k + 1) n idx (omega only h) in
+  let e : k + suc idx ≡ (k + 1) + idx = omega in
+  ih ∙ ap (λ z. optLen (huffEncodeSymbol syms codes lens z)) (sym e)
+
+pub huff_encode_lut_eq :
+    (syms codes lens hasL codeL lenL : List ℕ) (sym : ℕ)
+  → EncLutOk syms codes lens hasL codeL lenL → sym < 256
+  → (get_or hasL sym 0 ≡ optHas (huffEncodeSymbol syms codes lens sym))
+  × (get_or codeL sym 0 ≡ optCode (huffEncodeSymbol syms codes lens sym))
+  × (get_or lenL sym 0 ≡ optLen (huffEncodeSymbol syms codes lens sym))
+huff_encode_lut_eq syms codes lens hasL codeL lenL sym h hsym =
+  let (eqH, eqC, eqL) = h in
+  let h0 : 0 + sym ≡ sym = omega in
+  let ihH : get_or hasL sym 0
+      ≡ optHas (huffEncodeSymbol syms codes lens (0 + sym)) =
+    ap (λ l. get_or l sym 0) eqH
+      ∙ encode_lookupHas_at syms codes lens 0 256 sym hsym in
+  let ihC : get_or codeL sym 0
+      ≡ optCode (huffEncodeSymbol syms codes lens (0 + sym)) =
+    ap (λ l. get_or l sym 0) eqC
+      ∙ encode_lookupCode_at syms codes lens 0 256 sym hsym in
+  let ihL : get_or lenL sym 0
+      ≡ optLen (huffEncodeSymbol syms codes lens (0 + sym)) =
+    ap (λ l. get_or l sym 0) eqL
+      ∙ encode_lookupLen_at syms codes lens 0 256 sym hsym in
+  (ihH ∙ ap (λ z. optHas (huffEncodeSymbol syms codes lens z)) h0,
+   ihC ∙ ap (λ z. optCode (huffEncodeSymbol syms codes lens z)) h0,
+   ihL ∙ ap (λ z. optLen (huffEncodeSymbol syms codes lens z)) h0)
+
+optHas_zero_none : (o : Option (ℕ × ℕ)) → optHas o ≡ 0 → o ≡ none
+unfolding optHas
+optHas_zero_none none h = refl
+optHas_zero_none (some p) h = absurd (omega only h)
+
+optHas_one_some : (o : Option (ℕ × ℕ)) → optHas o ≡ 1
+  → o ≡ some (optCode o, optLen o)
+unfolding optHas optCode optLen
+optHas_one_some none h = absurd (omega only h)
+optHas_one_some (some p) h = refl
+
+optHas_nonzero_one : (o : Option (ℕ × ℕ)) → ¬ (optHas o ≡ 0) → optHas o ≡ 1
+unfolding optHas
+optHas_nonzero_one none h = absurd (h refl)
+optHas_nonzero_one (some p) h = refl
+
+-- The 256-entry LUT lookup used by `huff_encode_symbol` returns exactly the
+-- canonical first-match `huffEncodeSymbol` Option.
+pub huff_encode_lut_option_eq :
+    (syms codes lens hasL codeL lenL : List ℕ) (k : ℕ)
+  → EncLutOk syms codes lens hasL codeL lenL → k < 256
+  → cond (eqb (get_or hasL k 0) 0) none
+      (some (get_or codeL k 0, get_or lenL k 0))
+    ≡ huffEncodeSymbol syms codes lens k
+huff_encode_lut_option_eq syms codes lens hasL codeL lenL k hok hk256 =
+  let (eH, eC, eL) = huff_encode_lut_eq syms codes lens hasL codeL lenL k hok hk256 in
+  let has = get_or hasL k 0 in
+  let code = get_or codeL k 0 in
+  let len = get_or lenL k 0 in
+  let o = huffEncodeSymbol syms codes lens k in
+  let hH : has ≡ optHas o = eH in
+  let hC : code ≡ optCode o = eC in
+  let hL : len ≡ optLen o = eL in
+  (elim (eqb has 0) as (λ kk. (eqb has 0 ≡ kk)
+      → cond kk none (some (code, len)) ≡ o) [
+    | true ↦ λ hk.
+        let h0 : has ≡ 0 = (eqb-eq-true_iff has 0).0 hk in
+        let ho0 : optHas o ≡ 0 = grind only (hH, h0) in
+        let hnone : o ≡ none = optHas_zero_none o ho0 in
+        sym hnone
+    | false ↦ λ hk.
+        let hnz : has ≢ 0 = (eqb-eq-false_iff has 0).0 hk in
+        let hnzopt : ¬ (optHas o ≡ 0) = λ h0. hnz (hH ∙ h0) in
+        let hone : optHas o ≡ 1 = optHas_nonzero_one o hnzopt in
+        let hsome : o ≡ some (optCode o, optLen o) =
+          optHas_one_some o hone in
+        let hpair : (code, len) ≡ (optCode o, optLen o) = rw (hC, hL) refl in
+        ap some hpair ∙ sym hsome
+  ]) refl
+
+
+
+
+
+
+
+
+
 -- ---- RGB term table (ZLut) correctness -------------------------------------
 
 -- Each precomputed table entry is the matching libjpeg fixed-point term.
@@ -653,3 +1068,187 @@ sample_row_fast_eq gray w h x0 y0 ry b r hx07 hy07 hry hr hb =
     ap (λ i. get_or gray i 0) hb2
       ∙ sym (sampleAtF_interior gray w h (x0 + r) (y0 + ry) hx hy) in
   ap levelShiftZ geq
+
+-- ---- Full 64-entry sample block vs blockZFrom ------------------------------
+
+div_mul8_add_lt : (ry k : ℕ) → k < 8
+  → ((ry * 8 + k) / 8 ≡ ry) × ((ry * 8 + k) % 8 ≡ k)
+div_mul8_add_lt ry k hk =
+  let lo : ry * 8 ≤ ry * 8 + k = omega in
+  let hi : ry * 8 + k < (ry + 1) * 8 = grind only (hk) in
+  let hdiv : (ry * 8 + k) / 8 ≡ ry =
+    div-eq_of_lt-le {k = ry} 8 {m = ry * 8 + k} lo hi in
+  let h8 : 2 ^ 3 ≡ 8 = omega in
+  let hlow : (ry * 2 ^ 3 + k) % 2 ^ 3 ≡ k =
+    low_mod ry k 3 (omega only hk) in
+  let hmod : (ry * 8 + k) % 8 ≡ k = rw (sym h8) hlow in
+  (hdiv, hmod)
+
+abbrev rowListFrom : (gray : List ℕ) (w h x0 y0 ry r : ℕ) → ℕ → List ℤ
+rowListFrom gray w h x0 y0 ry r zero = []
+rowListFrom gray w h x0 y0 ry r (suc n) =
+  levelShiftZ (sampleAtF gray w h (x0 + r) (y0 + ry))
+    ∷ rowListFrom gray w h x0 y0 ry (r + 1) n
+
+abbrev fastRowFrom : (gray : List ℕ) (b r : ℕ) → ℕ → List ℤ
+fastRowFrom gray b r zero = []
+fastRowFrom gray b r (suc n) =
+  levelShiftZ (get_or gray (b + r) 0)
+    ∷ fastRowFrom gray b (r + 1) n
+
+mod _ where
+  unfolding blockZFrom rowListFrom
+  pub block_row_from_eq : (gray : List ℕ) (w h x0 y0 ry r n : ℕ)
+    → r + n ≡ 8
+    → blockZFrom gray w h x0 y0 (ry * 8 + r) n
+      ≡ rowListFrom gray w h x0 y0 ry r n
+  block_row_from_eq gray w h x0 y0 ry r zero hrn = refl
+  block_row_from_eq gray w h x0 y0 ry r (suc m) hrn =
+    let hrlt : r < 8 = omega only hrn in
+    let (hdiv, hmod) = div_mul8_add_lt ry r hrlt in
+    let hidx : (ry * 8 + r) + 1 ≡ ry * 8 + (r + 1) = omega in
+    let htail : (r + 1) + m ≡ 8 = omega only hrn in
+    let ih = block_row_from_eq gray w h x0 y0 ry (r + 1) m htail in
+    rw (hmod, hdiv, hidx, ih) refl
+
+mod _ where
+  unfolding rowListFrom fastRowFrom
+  rowList_fast_eq : (gray : List ℕ) (w h x0 y0 ry b r n : ℕ)
+    → r + n ≡ 8
+    → x0 + 7 < w → y0 + 7 < h → ry < 8
+    → b ≡ (y0 + ry) * w + x0
+    → rowListFrom gray w h x0 y0 ry r n ≡ fastRowFrom gray b r n
+  rowList_fast_eq gray w h x0 y0 ry b r zero hrn hx hy hry hb = refl
+  rowList_fast_eq gray w h x0 y0 ry b r (suc m) hrn hx hy hry hb =
+    let hrlt : r < 8 = omega only hrn in
+    let hhead : levelShiftZ (sampleAtF gray w h (x0 + r) (y0 + ry))
+        ≡ levelShiftZ (get_or gray (b + r) 0) =
+      sym (sample_row_fast_eq gray w h x0 y0 ry b r hx hy hry hrlt hb) in
+    let htail : (r + 1) + m ≡ 8 = omega only hrn in
+    let ih = rowList_fast_eq gray w h x0 y0 ry b (r + 1) m htail hx hy hry hb in
+    rw (hhead, ih) refl
+
+pub blockZFrom_append : (gray : List ℕ) (w h x0 y0 i a b : ℕ)
+  → blockZFrom gray w h x0 y0 i (a + b)
+    ≡ blockZFrom gray w h x0 y0 i a
+      ++ blockZFrom gray w h x0 y0 (i + a) b
+unfolding blockZFrom
+blockZFrom_append gray w h x0 y0 i zero b =
+  let h0 : zero + b ≡ b = omega in
+  let hi : i + zero ≡ i = omega in
+  rw (h0, hi) refl
+blockZFrom_append gray w h x0 y0 i (suc m) b =
+  let hsum : suc m + b ≡ suc (m + b) = omega in
+  let hi : i + suc m ≡ (i + 1) + m = omega in
+  let ih = blockZFrom_append gray w h x0 y0 (i + 1) m b in
+  let htail : blockZFrom gray w h x0 y0 (i + suc m) b
+      ≡ blockZFrom gray w h x0 y0 ((i + 1) + m) b =
+    ap (λ k. blockZFrom gray w h x0 y0 k b) hi in
+  let hcons : blockZFrom gray w h x0 y0 i (suc m)
+      ≡ levelShiftZ (sampleAtF gray w h (x0 + i % 8) (y0 + i / 8))
+        ∷ blockZFrom gray w h x0 y0 (i + 1) m = refl in
+  let RHShead : blockZFrom gray w h x0 y0 i (suc m)
+        ++ blockZFrom gray w h x0 y0 (i + suc m) b
+      ≡ (levelShiftZ (sampleAtF gray w h (x0 + i % 8) (y0 + i / 8))
+          ∷ blockZFrom gray w h x0 y0 (i + 1) m)
+        ++ blockZFrom gray w h x0 y0 (i + suc m) b =
+    ap (λ l. l ++ blockZFrom gray w h x0 y0 (i + suc m) b) hcons in
+  let RHShead2 : blockZFrom gray w h x0 y0 i (suc m)
+        ++ blockZFrom gray w h x0 y0 ((i + 1) + m) b
+      ≡ (levelShiftZ (sampleAtF gray w h (x0 + i % 8) (y0 + i / 8))
+          ∷ blockZFrom gray w h x0 y0 (i + 1) m)
+        ++ blockZFrom gray w h x0 y0 ((i + 1) + m) b =
+    subst (λ l. blockZFrom gray w h x0 y0 i (suc m) ++ l
+        ≡ (levelShiftZ (sampleAtF gray w h (x0 + i % 8) (y0 + i / 8))
+            ∷ blockZFrom gray w h x0 y0 (i + 1) m) ++ l)
+      htail RHShead in
+  let assoc : (levelShiftZ (sampleAtF gray w h (x0 + i % 8) (y0 + i / 8))
+          ∷ blockZFrom gray w h x0 y0 (i + 1) m)
+        ++ blockZFrom gray w h x0 y0 ((i + 1) + m) b
+      ≡ levelShiftZ (sampleAtF gray w h (x0 + i % 8) (y0 + i / 8))
+          ∷ (blockZFrom gray w h x0 y0 (i + 1) m
+              ++ blockZFrom gray w h x0 y0 ((i + 1) + m) b) =
+    append_assoc
+      [ levelShiftZ (sampleAtF gray w h (x0 + i % 8) (y0 + i / 8)) ]
+      (blockZFrom gray w h x0 y0 (i + 1) m)
+      (blockZFrom gray w h x0 y0 ((i + 1) + m) b) in
+  rw (hsum, htail, ih) (sym (RHShead2 ∙ assoc))
+
+abbrev blockRowsFrom : (gray : List ℕ) (w h x0 y0 ry : ℕ) → ℕ → List ℤ
+blockRowsFrom gray w h x0 y0 ry zero = []
+blockRowsFrom gray w h x0 y0 ry (suc n) =
+  blockZFrom gray w h x0 y0 (ry * 8) 8
+    ++ blockRowsFrom gray w h x0 y0 (ry + 1) n
+
+mod _ where
+  unfolding blockZFrom blockRowsFrom
+  block_from_rows : (gray : List ℕ) (w h x0 y0 ry n : ℕ)
+    → blockZFrom gray w h x0 y0 (ry * 8) (n * 8)
+      ≡ blockRowsFrom gray w h x0 y0 ry n
+  block_from_rows gray w h x0 y0 ry zero = refl
+  block_from_rows gray w h x0 y0 ry (suc n) =
+    let hmul : suc n * 8 ≡ 8 + n * 8 = omega in
+    let app = blockZFrom_append gray w h x0 y0 (ry * 8) 8 (n * 8) in
+    let hi : ry * 8 + 8 ≡ (ry + 1) * 8 = grind only in
+    let ih = block_from_rows gray w h x0 y0 (ry + 1) n in
+    rw (hmul, app, hi, ih) refl
+
+block_row_fast_eq : (gray : List ℕ) (w h x0 y0 ry : ℕ)
+  → x0 + 7 < w → y0 + 7 < h → ry < 8
+  → blockZFrom gray w h x0 y0 (ry * 8) 8
+    ≡ fastRowFrom gray ((y0 + ry) * w + x0) 0 8
+block_row_fast_eq gray w h x0 y0 ry hx hy hry =
+  let hz : ry * 8 + 0 ≡ ry * 8 = omega in
+  let hr = block_row_from_eq gray w h x0 y0 ry 0 8 (omega only) in
+  let hr0 : blockZFrom gray w h x0 y0 (ry * 8) 8
+      ≡ rowListFrom gray w h x0 y0 ry 0 8 =
+    sym (ap (λ i. blockZFrom gray w h x0 y0 i 8) hz) ∙ hr in
+  let hrow = rowList_fast_eq gray w h x0 y0 ry ((y0 + ry) * w + x0)
+      0 8 (omega only) hx hy hry refl in
+  hr0 ∙ hrow
+
+abbrev fastBlockRowsFrom : (gray : List ℕ) (w x0 y0 ry : ℕ) → ℕ → List ℤ
+fastBlockRowsFrom gray w x0 y0 ry zero = []
+fastBlockRowsFrom gray w x0 y0 ry (suc n) =
+  fastRowFrom gray ((y0 + ry) * w + x0) 0 8
+    ++ fastBlockRowsFrom gray w x0 y0 (ry + 1) n
+
+mod _ where
+  unfolding blockRowsFrom fastBlockRowsFrom
+  blockRows_fast_eq : (gray : List ℕ) (w h x0 y0 ry n : ℕ)
+    → x0 + 7 < w → y0 + 7 < h → ry + n ≤ 8
+    → blockRowsFrom gray w h x0 y0 ry n
+      ≡ fastBlockRowsFrom gray w x0 y0 ry n
+  blockRows_fast_eq gray w h x0 y0 ry zero hx hy hle = refl
+  blockRows_fast_eq gray w h x0 y0 ry (suc m) hx hy hle =
+    let hry : ry < 8 = omega only hle in
+    let hrow = block_row_fast_eq gray w h x0 y0 ry hx hy hry in
+    let hm : (ry + 1) + m ≤ 8 = omega only hle in
+    let ih = blockRows_fast_eq gray w h x0 y0 (ry + 1) m hx hy hm in
+    let hrw : blockRowsFrom gray w h x0 y0 ry (suc m)
+        ≡ blockZFrom gray w h x0 y0 (ry * 8) 8
+          ++ blockRowsFrom gray w h x0 y0 (ry + 1) m = refl in
+    let hfw : fastBlockRowsFrom gray w x0 y0 ry (suc m)
+        ≡ fastRowFrom gray ((y0 + ry) * w + x0) 0 8
+          ++ fastBlockRowsFrom gray w x0 y0 (ry + 1) m = refl in
+    let p1 = ap (λ l. l ++ blockRowsFrom gray w h x0 y0 (ry + 1) m) hrow in
+    let p2 = ap (λ l. fastRowFrom gray ((y0 + ry) * w + x0) 0 8 ++ l) ih in
+    rw (hrw, hfw) (p1 ∙ p2)
+
+pub sample_block_fast_eq : (gray : List ℕ) (w h x0 y0 : ℕ)
+  → x0 + 7 < w → y0 + 7 < h
+  → blockZF gray w h x0 y0
+    ≡ fastBlockRowsFrom gray w x0 y0 0 8
+sample_block_fast_eq gray w h x0 y0 hx hy =
+  let hrows = block_from_rows gray w h x0 y0 0 8 in
+  let hfast = blockRows_fast_eq gray w h x0 y0 0 8 hx hy (omega only) in
+  hrows ∙ hfast
+
+-- Each repeated `+ w` row base equals the `(y0 + ry) * w + x0` formula.
+base_add_w_eq : (b y0 w x0 k : ℕ)
+  → b ≡ y0 * w + x0
+  → b + k * w ≡ (y0 + k) * w + x0
+base_add_w_eq b y0 w x0 k hb =
+  grind only (hb, mul-add, mul_comm, add_assoc, add_comm)
+
+
