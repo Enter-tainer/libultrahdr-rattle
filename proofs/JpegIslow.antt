@@ -8,14 +8,24 @@ from Rattle.uhdr.specs.JpegIslow use
     rangeMaskF, islowColTupleF, islowRowTupleF, islowIdctF, islowColListF,
     islowRowBytesF, atZ, atN, islowColOutF, islowColIn, islowKernelF,
     passSumF, deqZ, islowRowOutTmpF
-from std.Path use refl
+from std.Path use refl, ◌∙◌
 from std.List use replicate
 from std.Option use some
 from native.List use get_elem?, get_elem?-eq-get_or, get_or
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.uhdr.crate.needs use
+    jpegislow-range_mask_i64-returns-goal,
     jpegislow-islow_col-returns-goal,
     jpegislow-islow_row-returns-goal
+from RattleLanguage.Operators use bitwise
+from RattleLanguage.Syntax use i64, bit_and as op_and
+from RattleLanguage.Value use to_bits, from_bits, fits, width, min_value, max_value, is_signed
+from RattleTyping.Scalars {0} use arithmetic, on_integers, int_sort, simply
+from Prim.Native.Nat use bit_and, ◌%◌, ◌*◌, ◌^◌, ◌∣◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use modulo, pos, ℤ, floor_div, positive_part, negative_part
+from RattleIntegers.Proofs.Modulo use modulo_of_congruent, floor_div-modulo, modulo-lt
+from native.Bits use bit_and-two-pow-sub-one, bit_and-le_right
+from native.Nat use mod-mod_of_dvd, dvd-mul_right, mod-eq_of_lt
 
 -- Element read bridge: `atZ`/`atN` (= get_or) return a known get_elem? value.
 pub atZ_of_get : (l : List ℤ) (i : ℕ) {v : ℤ} → get_elem? l i ≡ some v → atZ l i ≡ v
@@ -27,6 +37,36 @@ pub atN_of_get : (l : List ℕ) (i : ℕ) {v : ℕ} → get_elem? l i ≡ some v
 atN_of_get l i {v} found =
     let bound = at_bound l i found in
     grind only (atN, get_elem?-eq-get_or l 0 bound, found)
+
+pub op_and_eq : (x : ℤ)
+    → (arithmetic op_and (int_sort i64) x (pos 1023)).result
+      ≡ bitwise bit_and i64 x (pos 1023)
+unfolding arithmetic on_integers simply
+op_and_eq x = refl
+
+-- ---- Signed bitwise AND with 1023 is modulo 1024 ---------------------------
+
+pub op_and_1023_mod : (x : ℤ) → bitwise bit_and i64 x (pos 1023) ≡ pos (modulo x 1024)
+unfolding bitwise to_bits from_bits fits width min_value max_value is_signed
+op_and_1023_mod x =
+    let low : bit_and (modulo x (2 ^ 64)) 1023 ≡ (modulo x (2 ^ 64)) % 1024 =
+        bit_and-two-pow-sub-one 10 (modulo x (2 ^ 64)) ∙ omega in
+    let fd = floor_div x (2 ^ 64) in
+    let up : ℕ = positive_part fd * 2 ^ 54 in
+    let down : ℕ = negative_part fd * 2 ^ 54 in
+    let split : (modulo x (2 ^ 64)) + negative_part x + up * 1024
+        ≡ positive_part x + down * 1024 =
+        grind only (floor_div-modulo (2 ^ 64) omega x) in
+    let back : modulo x 1024 ≡ (modulo x (2 ^ 64)) % 1024 =
+        modulo_of_congruent 1024 omega x (modulo x (2 ^ 64)) up down split in
+    grind only (low, back, bit_and-le_right (modulo x (2 ^ 64)) 1023)
+
+pub jpegislow-range_mask_i64-returns {𝓁} : jpegislow-range_mask_i64-returns-goal {𝓁}
+unfolding rangeMaskF
+jpegislow-range_mask_i64-returns known =
+    let mEq : known.m.result ≡ pos (modulo known.args.x 1024) =
+        known.m.is ∙ (op_and_eq known.args.x ∙ op_and_1023_mod known.args.x) in
+    grind (mEq, known.m.is)
 
 pub jpegislow-islow_col-returns {𝓁} : jpegislow-islow_col-returns-goal {𝓁}
 unfolding islowColTupleF islowColOutF islowColIn islowKernelF passSumF deqZ
