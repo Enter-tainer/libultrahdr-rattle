@@ -238,3 +238,41 @@ helpers gained `#[inline(always)]` (`level_shift`, `clamp_round_mn`,
 inlined them, while dev builds benefit substantially.  No extra MaybeNan
 removal was attempted because the finite arithmetic is already lowered to
 plain scalar SSE operations under O3 (micro numbers unchanged).
+
+## Counted-loop FDCT vectorization (branch `vecfdct`)
+
+`jpegifdct::fdct_islow` now runs the row pass as a counted `for y in 0..8`
+loop (`fwd_rows`) and the column pass as a counted `for u in 0..8` loop
+(`fwd_cols`), with loop invariants and init/preserved/returns proofs in
+`proofs/Invariants.antt` and `proofs/JpegIfdct.antt`; the exact
+`fwdTmpListF` / `fwdColsFromTmpF` / `ifdctF` relation and all fixed fixtures
+are unchanged.  The 64-bit wrapping helpers and `fwd_kernel` are now
+`#[inline(always)]`.
+
+Before/after on the same 512x512 q90 synthetic fixtures, two O3
+whole-program binaries (baseline `60967ca` vs candidate), 15 interleaved
+rounds each with alternating order, pinned with `taskset -c 5` (host load
+average ~5-6 during the runs; medians in ns):
+
+| Kernel | Before min / med | After min / med | Change (med) |
+|---|---:|---:|---:|
+| `fdct_islow` micro (ns/block) | 72.87 / 73.19 | 73.34 / 74.90 | +2.3% |
+| `enc_gray_pure` O3 (ns/px) | 3.317 / 3.350 | 3.255 / 3.289 | -1.8% |
+| `enc_color_pure` O3 (ns/px) | 12.803 / 12.863 | 12.897 / 13.017 | +1.2% |
+| `enc_color420_pure` O3 (ns/px) | 8.026 / 8.114 | 8.083 / 8.122 | +0.1% |
+
+Disassembly of the O3 binary (`objdump -d`): `fwd_cols` is a 580-insn
+function with 231 `ymm` instructions (vector `vpaddq`/`vpsubq`/`vpsrlq`/
+`vpsllq`/`vpmuludq`, `vinserti128`, 8 branches); `fdct_islow` is 786 insns
+with 25 `ymm` (array zero-fills) and calls `fwd_cols`.  The row pass loop
+strides 64 bytes per turn, outside the loop vectorizer's 1/2/4/8-byte
+address scales, so it stays scalar (fully unrolled); only the column pass
+gets lanes.  `fwd_cols` is `#[inline(never)]` so its input is a far slice
+pointer instead of the inlined caller's local array (a local array load
+makes the vectorizer decline).  Honest caveat: the net effect is within
+host-noise / ~1-2%: AVX2 lacks a native 64-bit multiply (lanes are built
+from three 32-bit products) and the non-inlined call copies the 512-byte
+`tmp` block, offsetting most of the vectorized column pass.  Bit-exactness
+is unchanged: `verify/jpegifdct` reports 0 C-vector diff, gray 2551/2551 and
+4:4:4 5862/5862 bytes identical to libjpeg-turbo, 4:2:0 unchanged; all
+`verify/jpeggrayenc` / `verify/jpegcolorenc` fixture hashes are unchanged.

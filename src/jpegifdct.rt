@@ -25,7 +25,7 @@ ghost {
     from Rattle.uhdr.specs.JpegIfdct use
         add64, sub64, mul64, shl64, shr64,
         descale2, descale11, descale15,
-        fwdKernelF, fwdRowTupleF, fwdColTupleF, ifdctF,
+        fwdKernelF, fwdRowTupleF, fwdColTupleF, fwdTmpListF, fwdColsFromTmpF, ifdctF,
         quantISLOWF, quantSafeISLOWF, clampI16F
 };
 
@@ -36,6 +36,7 @@ pub type JIBlock = [i64; 64];
 
 /// `add64 a b` on any pair of 64-bit values (two's-complement wrap).
 #[total]
+#[inline(always)]
 fn add_i64(x: i64, y: i64) -> i64
     ensures { result ≡ add64 x y }
 {
@@ -44,6 +45,7 @@ fn add_i64(x: i64, y: i64) -> i64
 
 /// `sub64 a b` on any pair of 64-bit values.
 #[total]
+#[inline(always)]
 fn sub_i64(x: i64, y: i64) -> i64
     ensures { result ≡ sub64 x y }
 {
@@ -52,6 +54,7 @@ fn sub_i64(x: i64, y: i64) -> i64
 
 /// `mul64 a b` on any pair of 64-bit values.
 #[total]
+#[inline(always)]
 fn mul_i64(x: i64, y: i64) -> i64
     ensures { result ≡ mul64 x y }
 {
@@ -60,6 +63,7 @@ fn mul_i64(x: i64, y: i64) -> i64
 
 /// `shl64 a n` (amount taken modulo 64 by the machine).
 #[total]
+#[inline(always)]
 fn shl_i64(x: i64, n: u32) -> i64
     ensures { result ≡ shl64 x n }
 {
@@ -68,6 +72,7 @@ fn shl_i64(x: i64, n: u32) -> i64
 
 /// `shr64 a n` (arithmetic floor shift by n modulo 64).
 #[total]
+#[inline(always)]
 fn shr_i64(x: i64, n: u32) -> i64
     ensures { result ≡ shr64 x n }
 {
@@ -76,6 +81,7 @@ fn shr_i64(x: i64, n: u32) -> i64
 
 /// `DESCALE(x, 2)` = `(x + 2) >> 2` (pass-2 frequencies 0 and 4).
 #[total]
+#[inline(always)]
 fn descale2_i64(x: i64) -> i64
     ensures { result ≡ descale2 x }
 {
@@ -84,6 +90,7 @@ fn descale2_i64(x: i64) -> i64
 
 /// `DESCALE(x, 11)` = `(x + 1024) >> 11` (`CONST_BITS - PASS1_BITS`).
 #[total]
+#[inline(always)]
 fn descale11_i64(x: i64) -> i64
     ensures { result ≡ descale11 x }
 {
@@ -92,6 +99,7 @@ fn descale11_i64(x: i64) -> i64
 
 /// `DESCALE(x, 15)` = `(x + 16384) >> 15` (`CONST_BITS + PASS1_BITS`).
 #[total]
+#[inline(always)]
 fn descale15_i64(x: i64) -> i64
     ensures { result ≡ descale15 x }
 {
@@ -104,6 +112,7 @@ fn descale15_i64(x: i64) -> i64
 /// by output frequency j = 0..7:
 /// `(tmp10+tmp11, out1, out2, out3, tmp10-tmp11, out5, out6, out7)`.
 #[total]
+#[inline(always)]
 fn fwd_kernel(
     d0: i64, d1: i64, d2: i64, d3: i64,
     d4: i64, d5: i64, d6: i64, d7: i64,
@@ -160,64 +169,85 @@ fn fwd_kernel(
 
 // ---- Pass 1: rows ----------------------------------------------------------
 
-/// One FDCT row `y`: read the eight spatial samples `f(x,y) = block[y*8+x]`,
-/// run the kernel, then left-shift frequencies 0/4 by 2 and descale the rest
-/// by 11 into the eight horizontal-frequency outputs `u=0..7`.
+/// Pass 1 over counted rows `y=0..8`: read the eight spatial samples
+/// `f(x,y) = block[y*8+x]`, run the kernel, then left-shift frequencies 0/4
+/// by 2 and descale the rest by 11 into the eight horizontal-frequency
+/// outputs `u=0..7`, stored at `tmp[y*8+u]` (row-major).
 #[total]
 #[inline(always)]
-fn fwd_row(block: &JIBlock, y: usize) -> (i64, i64, i64, i64, i64, i64, i64, i64)
-    requires { y < 8 }
-    ensures { result ≡ fwdRowTupleF block.now y }
+fn fwd_rows(block: &JIBlock) -> [i64; 64]
+    ensures { result ≡ fwdTmpListF block.now }
 {
-    let d0 = block[8 * y + 0];
-    let d1 = block[8 * y + 1];
-    let d2 = block[8 * y + 2];
-    let d3 = block[8 * y + 3];
-    let d4 = block[8 * y + 4];
-    let d5 = block[8 * y + 5];
-    let d6 = block[8 * y + 6];
-    let d7 = block[8 * y + 7];
-    let k = fwd_kernel(d0, d1, d2, d3, d4, d5, d6, d7);
-    let o0 = shl_i64(k.0, 2);
-    let o1 = descale11_i64(k.1);
-    let o2 = descale11_i64(k.2);
-    let o3 = descale11_i64(k.3);
-    let o4 = shl_i64(k.4, 2);
-    let o5 = descale11_i64(k.5);
-    let o6 = descale11_i64(k.6);
-    let o7 = descale11_i64(k.7);
-    (o0, o1, o2, o3, o4, o5, o6, o7)
+    let mut tmp: [i64; 64] = [0i64; 64];
+    for y in 0..8usize {
+        let d0 = block[8 * y + 0];
+        let d1 = block[8 * y + 1];
+        let d2 = block[8 * y + 2];
+        let d3 = block[8 * y + 3];
+        let d4 = block[8 * y + 4];
+        let d5 = block[8 * y + 5];
+        let d6 = block[8 * y + 6];
+        let d7 = block[8 * y + 7];
+        let k = fwd_kernel(d0, d1, d2, d3, d4, d5, d6, d7);
+        let o0 = shl_i64(k.0, 2);
+        let o1 = descale11_i64(k.1);
+        let o2 = descale11_i64(k.2);
+        let o3 = descale11_i64(k.3);
+        let o4 = shl_i64(k.4, 2);
+        let o5 = descale11_i64(k.5);
+        let o6 = descale11_i64(k.6);
+        let o7 = descale11_i64(k.7);
+        tmp[8 * y + 0] = o0;
+        tmp[8 * y + 1] = o1;
+        tmp[8 * y + 2] = o2;
+        tmp[8 * y + 3] = o3;
+        tmp[8 * y + 4] = o4;
+        tmp[8 * y + 5] = o5;
+        tmp[8 * y + 6] = o6;
+        tmp[8 * y + 7] = o7;
+    }
+    tmp
 }
 
 // ---- Pass 2: columns -------------------------------------------------------
 
-/// One FDCT column `u`: read `tmp[y*8+u]` for y=0..7, run the kernel, then
-/// descale frequencies 0/4 by 2 and the rest by 15 into the eight
-/// vertical-frequency outputs `v=0..7`.
+/// Pass 2 over counted columns `u=0..8`: read `tmp[y*8+u]` for y=0..7, run
+/// the kernel, then descale frequencies 0/4 by 2 and the rest by 15 into the
+/// eight vertical-frequency outputs `v=0..7`, stored at `out[v*8+u]`.
 #[total]
-fn fwd_col(tmp: &[i64; 64], u: usize)
-    -> (i64, i64, i64, i64, i64, i64, i64, i64)
-    requires { u < 8 }
-    ensures { result ≡ fwdColTupleF tmp.now u }
+#[inline(never)]
+fn fwd_cols(tmp: &[i64; 64]) -> [i64; 64]
+    ensures { result ≡ fwdColsFromTmpF tmp.now }
 {
-    let d0 = tmp[8 * 0 + u];
-    let d1 = tmp[8 * 1 + u];
-    let d2 = tmp[8 * 2 + u];
-    let d3 = tmp[8 * 3 + u];
-    let d4 = tmp[8 * 4 + u];
-    let d5 = tmp[8 * 5 + u];
-    let d6 = tmp[8 * 6 + u];
-    let d7 = tmp[8 * 7 + u];
-    let k = fwd_kernel(d0, d1, d2, d3, d4, d5, d6, d7);
-    let o0 = descale2_i64(k.0);
-    let o1 = descale15_i64(k.1);
-    let o2 = descale15_i64(k.2);
-    let o3 = descale15_i64(k.3);
-    let o4 = descale2_i64(k.4);
-    let o5 = descale15_i64(k.5);
-    let o6 = descale15_i64(k.6);
-    let o7 = descale15_i64(k.7);
-    (o0, o1, o2, o3, o4, o5, o6, o7)
+    let mut out: [i64; 64] = [0i64; 64];
+    for u in 0..8usize {
+        let d0 = tmp[8 * 0 + u];
+        let d1 = tmp[8 * 1 + u];
+        let d2 = tmp[8 * 2 + u];
+        let d3 = tmp[8 * 3 + u];
+        let d4 = tmp[8 * 4 + u];
+        let d5 = tmp[8 * 5 + u];
+        let d6 = tmp[8 * 6 + u];
+        let d7 = tmp[8 * 7 + u];
+        let k = fwd_kernel(d0, d1, d2, d3, d4, d5, d6, d7);
+        let o0 = descale2_i64(k.0);
+        let o1 = descale15_i64(k.1);
+        let o2 = descale15_i64(k.2);
+        let o3 = descale15_i64(k.3);
+        let o4 = descale2_i64(k.4);
+        let o5 = descale15_i64(k.5);
+        let o6 = descale15_i64(k.6);
+        let o7 = descale15_i64(k.7);
+        out[8 * 0 + u] = o0;
+        out[8 * 1 + u] = o1;
+        out[8 * 2 + u] = o2;
+        out[8 * 3 + u] = o3;
+        out[8 * 4 + u] = o4;
+        out[8 * 5 + u] = o5;
+        out[8 * 6 + u] = o6;
+        out[8 * 7 + u] = o7;
+    }
+    out
 }
 
 // ---- Public 8x8 integer FDCT ------------------------------------------------
@@ -229,42 +259,8 @@ fn fwd_col(tmp: &[i64; 64], u: usize)
 pub fn fdct_islow(block: &JIBlock) -> [i64; 64]
     ensures { result ≡ ifdctF block.now }
 {
-    let r0 = fwd_row(block, 0);
-    let r1 = fwd_row(block, 1);
-    let r2 = fwd_row(block, 2);
-    let r3 = fwd_row(block, 3);
-    let r4 = fwd_row(block, 4);
-    let r5 = fwd_row(block, 5);
-    let r6 = fwd_row(block, 6);
-    let r7 = fwd_row(block, 7);
-    let tmp: [i64; 64] = [
-        r0.0, r0.1, r0.2, r0.3, r0.4, r0.5, r0.6, r0.7,
-        r1.0, r1.1, r1.2, r1.3, r1.4, r1.5, r1.6, r1.7,
-        r2.0, r2.1, r2.2, r2.3, r2.4, r2.5, r2.6, r2.7,
-        r3.0, r3.1, r3.2, r3.3, r3.4, r3.5, r3.6, r3.7,
-        r4.0, r4.1, r4.2, r4.3, r4.4, r4.5, r4.6, r4.7,
-        r5.0, r5.1, r5.2, r5.3, r5.4, r5.5, r5.6, r5.7,
-        r6.0, r6.1, r6.2, r6.3, r6.4, r6.5, r6.6, r6.7,
-        r7.0, r7.1, r7.2, r7.3, r7.4, r7.5, r7.6, r7.7,
-    ];
-    let c0 = fwd_col(&tmp, 0);
-    let c1 = fwd_col(&tmp, 1);
-    let c2 = fwd_col(&tmp, 2);
-    let c3 = fwd_col(&tmp, 3);
-    let c4 = fwd_col(&tmp, 4);
-    let c5 = fwd_col(&tmp, 5);
-    let c6 = fwd_col(&tmp, 6);
-    let c7 = fwd_col(&tmp, 7);
-    [
-        c0.0, c1.0, c2.0, c3.0, c4.0, c5.0, c6.0, c7.0,
-        c0.1, c1.1, c2.1, c3.1, c4.1, c5.1, c6.1, c7.1,
-        c0.2, c1.2, c2.2, c3.2, c4.2, c5.2, c6.2, c7.2,
-        c0.3, c1.3, c2.3, c3.3, c4.3, c5.3, c6.3, c7.3,
-        c0.4, c1.4, c2.4, c3.4, c4.4, c5.4, c6.4, c7.4,
-        c0.5, c1.5, c2.5, c3.5, c4.5, c5.5, c6.5, c7.5,
-        c0.6, c1.6, c2.6, c3.6, c4.6, c5.6, c6.6, c7.6,
-        c0.7, c1.7, c2.7, c3.7, c4.7, c5.7, c6.7, c7.7,
-    ]
+    let tmp = fwd_rows(block);
+    fwd_cols(&tmp)
 }
 
 // ---- Forward quantization (jcdctmgr.c ISLOW divisor q << 3) ----------------

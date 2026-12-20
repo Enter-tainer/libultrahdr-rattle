@@ -2,19 +2,35 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod JpegIfdct ⦃this_target : ThisTarget⦄ where
-from RattleGenerated.Prelude use ℕ, ℤ, List, ◌≡◌, ◌∷◌, []
+from RattleGenerated.Prelude use ℕ, ℤ, List, ◌≡◌, ◌∷◌, [], Bool, true, false, cond, ◌&&◌, ◌⊎◌, ◌++◌, ◌≢◌, inl, inr
 from RattleIntegers.Integer use pos, negsuc, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌
 from Rattle.uhdr.specs.JpegIfdct use
     fwdRowTupleF, fwdColTupleF, ifdctF, fwdRowOutF, fwdColOutF,
     fwdRowOutCellF, fwdColOutCellF, fwdKernelF, fwdRowIn, atZ,
+    fwdTmpListF, fwdColsFromTmpF, buildZ,
+    shl64, descale2, descale11, descale15,
     quantISLOWF, quantSafeISLOWF, clampI16F
-from std.Path use refl
-from native.List use get_or, get_elem?, get_elem?-eq-get_or
-from std.Option use some
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from std.Path use refl, ◌∙◌, sym, ap, subst
+from std.List use replicate
+from std.Option use some, none
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-replicate,
+    set, length, length-set, length-replicate, get_elem?-eq-none
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_elements,
+    at_set_same, at_set_other, at_set, same_or_not
 from Rattle.uhdr.crate.needs use
-    jpegifdct-fwd_row-returns-goal,
-    jpegifdct-fwd_col-returns-goal
+    jpegifdct-fwd_rows-loop-y-init-goal,
+    jpegifdct-fwd_rows-loop-y-preserved-goal,
+    jpegifdct-fwd_rows-returns-goal,
+    jpegifdct-fwd_cols-loop-u-init-goal,
+    jpegifdct-fwd_cols-loop-u-preserved-goal,
+    jpegifdct-fwd_cols-returns-goal
+from RattleLanguage.Target use address_space
+from Prim.Native.Nat use zero, suc, zero-le, ◌%◌, ◌/◌, ◌*◌, ◌^◌, ◌∣◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Nat use mod-eq_of_lt, add-mul-mod_self_left, mul-add-div_right,
+    add_comm, mul_comm, div-eq_of_lt, add-zero, zero-lt-suc, div-add-mod',
+    mod-lt, not-suc-le-zero, div-lt_iff_lt-mul
+from native.Bool use eqb, ltb, leb, eqb-eq-true_iff, eqb-eq-false_iff,
+    ltb-eq-true_iff, ltb-eq-false_iff
 
 -- Element read bridge: `atZ` (= get_or) returns a known get_elem? value.
 pub atZ_of_get : (l : List ℤ) (i : ℕ) {v : ℤ} → get_elem? l i ≡ some v → atZ l i ≡ v
@@ -22,13 +38,1059 @@ atZ_of_get l i {v} found =
     let bound = at_bound l i found in
     grind only (atZ, get_elem?-eq-get_or l (pos 0) bound, found)
 
-pub jpegifdct-fwd_row-returns {𝓁} : jpegifdct-fwd_row-returns-goal {𝓁}
-unfolding fwdRowTupleF fwdRowOutCellF fwdRowIn fwdRowOutF fwdKernelF
-jpegifdct-fwd_row-returns known = grind (atZ_of_get)
+-- ---- Bool / list / index helpers -------------------------------------------
 
-pub jpegifdct-fwd_col-returns {𝓁} : jpegifdct-fwd_col-returns-goal {𝓁}
-unfolding fwdColTupleF fwdColOutCellF fwdColOutF fwdKernelF
-jpegifdct-fwd_col-returns known = grind (atZ_of_get)
+pub cond_bool_false {𝓁} : {A : Type 𝓁} → (x y : A) → {b : Bool}
+    → b ≡ false → cond b x y ≡ y
+cond_bool_false x y e = ap (λ q. cond q x y) e
+
+pub cond_bool_true {𝓁} : {A : Type 𝓁} → (x y : A) → {b : Bool}
+    → b ≡ true → cond b x y ≡ x
+cond_bool_true x y e = ap (λ q. cond q x y) e
+
+pub and_false_right : (b : Bool) → (b && false) ≡ false
+and_false_right true = refl
+and_false_right false = refl
+
+pub and_true_right : (b : Bool) → (b && true) ≡ b
+and_true_right true = refl
+and_true_right false = refl
+
+pub and_false_left : (b : Bool) → (false && b) ≡ false
+and_false_left b = refl
+
+pub and_true : (b1 b2 : Bool) → b1 ≡ true → b2 ≡ true → (b1 && b2) ≡ true
+and_true b1 b2 e1 e2 =
+    ap (λ a. a && b2) e1 ∙ ap (λ b. true && b) e2
+
+pub buildZ_get : (f : ℕ → ℤ) (k n : ℕ) → k < n
+    → get_elem? (buildZ f n) k ≡ some (f k)
+buildZ_get f k zero h = absurd (not-suc-le-zero h)
+buildZ_get f zero (suc n) h = refl
+buildZ_get f (suc k) (suc n) h =
+    buildZ_get (λ i. f (suc i)) k n (omega only h)
+
+pub get_or_buildZ : (f : ℕ → ℤ) (i n : ℕ) → i < n
+    → get_or (buildZ f n) i (pos 0) ≡ f i
+unfolding buildZ get_or
+get_or_buildZ f i zero h = absurd (not-suc-le-zero h)
+get_or_buildZ f zero (suc n) h = refl
+get_or_buildZ f (suc i) (suc n) h =
+    get_or_buildZ (λ j. f (suc j)) i n (omega only h)
+
+pub buildZ_len : (f : ℕ → ℤ) (n : ℕ) → length (buildZ f n) ≡ n
+unfolding buildZ
+buildZ_len f zero = refl
+buildZ_len f (suc n) = ap suc (buildZ_len (λ i. f (suc i)) n)
+
+pub repZ_get : (k : ℕ) → k < 64
+    → get_elem? (replicate 64 (pos 0)) k ≡ some (pos 0)
+unfolding native.List.replicate
+repZ_get k h =
+    let len : length (replicate 64 (pos 0)) ≡ 64 = length-replicate 64 (pos 0) in
+    let hb : k < length (replicate 64 (pos 0)) =
+        subst (λ n. k < n) (sym len) h in
+    let e = get_elem?-eq-get_or (replicate 64 (pos 0)) (pos 0) hb in
+    let g = get_or-replicate (pos 0) (pos 0) {i = k} 64 h in
+    grind only (e, g)
+
+pub mod8_idx : (n u : ℕ) → u < 8 → (8 * n + u) % 8 ≡ u
+mod8_idx n u hu =
+    let e1 : (u + 8 * n) % 8 ≡ u % 8 =
+        add-mul-mod_self_left u 8 n in
+    let e2 : (u + 8 * n) ≡ (8 * n + u) = add_comm u (8 * n) in
+    let e3 : u % 8 ≡ u = mod-eq_of_lt hu in
+    ap (λ z. z % 8) (sym e2) ∙ e1 ∙ e3
+
+pub div8_idx : (n u : ℕ) → u < 8 → (8 * n + u) / 8 ≡ n
+div8_idx n u hu =
+    let e1 : (n * 8 + u) / 8 ≡ n + u / 8 =
+        mul-add-div_right {m = 8} (zero-lt-suc 7) n u in
+    let e2 : (8 * n + u) ≡ (n * 8 + u) =
+        ap (λ z. z + u) (sym (mul_comm n 8)) in
+    let e3 : u / 8 ≡ 0 = div-eq_of_lt hu in
+    let e4 : n + 0 ≡ n = add-zero n in
+    ap (λ z. z / 8) e2 ∙ e1 ∙ ap (λ z. n + z) e3 ∙ e4
+
+pub ltb_zero : (m : ℕ) → ltb m 0 ≡ false
+ltb_zero m = (ltb-eq-false_iff m 0).1 zero-le
+
+pub ltb_succ_same : (m n : ℕ) → m ≢ n → ltb m n ≡ ltb m (suc n)
+ltb_succ_same m n neq =
+    let cases : (m < n) ⊎ (n < m) = omega only neq in
+    elim cases [
+    | inl lt ↦
+        let t1 : ltb m n ≡ true = (ltb-eq-true_iff m n).1 lt in
+        let t2 : ltb m (suc n) ≡ true =
+            (ltb-eq-true_iff m (suc n)).1 (omega only lt) in
+        t1 ∙ sym t2
+    | inr gt ↦
+        let f1 : ltb m n ≡ false =
+            (ltb-eq-false_iff m n).1 (omega only gt) in
+        let f2 : ltb m (suc n) ≡ false =
+            (ltb-eq-false_iff m (suc n)).1 (omega only gt) in
+        f1 ∙ sym f2
+    ]
+
+-- ---- Workspace / output write models --------------------------------------
+
+pub colWriteZF : (l : List ℤ) → (u : ℕ) → (vals : List ℤ) → (n : ℕ) → List ℤ
+colWriteZF l u vals zero = l
+colWriteZF l u vals (suc n) =
+    set (colWriteZF l u vals n) (8 * n + u) (get_or vals n (pos 0))
+
+pub rowWriteZF : (l : List ℤ) → (y : ℕ) → (vals : List ℤ) → (n : ℕ) → List ℤ
+rowWriteZF l y vals zero = l
+rowWriteZF l y vals (suc n) =
+    set (rowWriteZF l y vals n) (8 * y + n) (get_or vals n (pos 0))
+
+pub colWriteZ_len : (l : List ℤ) (u : ℕ) (vals : List ℤ) (n : ℕ)
+    → length (colWriteZF l u vals n) ≡ length l
+unfolding colWriteZF
+colWriteZ_len l u vals zero = refl
+colWriteZ_len l u vals (suc n) =
+    length-set (colWriteZF l u vals n) (8 * n + u) (get_or vals n (pos 0))
+    ∙ colWriteZ_len l u vals n
+
+pub rowWriteZ_len : (l : List ℤ) (y : ℕ) (vals : List ℤ) (n : ℕ)
+    → length (rowWriteZF l y vals n) ≡ length l
+unfolding rowWriteZF
+rowWriteZ_len l y vals zero = refl
+rowWriteZ_len l y vals (suc n) =
+    length-set (rowWriteZF l y vals n) (8 * y + n) (get_or vals n (pos 0))
+    ∙ rowWriteZ_len l y vals n
+
+pub colWriteZ_get : (l : List ℤ) (u : ℕ) (vals : List ℤ) (k n : ℕ)
+    → length l ≡ 64 → u < 8 → length vals ≡ 8 → n ≤ 8 → k < 64
+    → get_elem? (colWriteZF l u vals n) k ≡
+      cond (eqb (k % 8) u && ltb (k / 8) n)
+        (some (get_or vals (k / 8) (pos 0))) (get_elem? l k)
+unfolding colWriteZF
+colWriteZ_get l u vals k zero hl hu hv hn hk =
+    let f : ltb (k / 8) 0 ≡ false = ltb_zero (k / 8) in
+    let b : (eqb (k % 8) u && ltb (k / 8) 0) ≡ false =
+        ap (λ z. eqb (k % 8) u && z) f ∙ and_false_right (eqb (k % 8) u) in
+    sym (cond_bool_false (some (get_or vals (k / 8) (pos 0))) (get_elem? l k) b)
+colWriteZ_get l u vals k (suc n) hl hu hv hn hk =
+    let ih = colWriteZ_get l u vals k n hl hu hv (omega only hn) hk in
+    let prev = colWriteZF l u vals n in
+    let v = get_or vals n (pos 0) in
+    let idx = 8 * n + u in
+    let nLt8 : n < 8 = omega only hn in
+    let idxLt64 : idx < 64 = omega only (hu, nLt8) in
+    let prevLen : length prev ≡ 64 = colWriteZ_len l u vals n ∙ hl in
+    let idxBound : idx < length prev =
+        subst (λ z. idx < z) (sym prevLen) idxLt64 in
+    let x = some (get_or vals (k / 8) (pos 0)) in
+    let y = get_elem? l k in
+    elim (same_or_not k idx) [
+    | inl same ↦
+        let atIdx : get_elem? (set prev idx v) idx ≡ some v =
+            at_set_same prev idx v idxBound in
+        let lhs : get_elem? (set prev idx v) k ≡ some v =
+            ap (λ z. get_elem? (set prev idx v) z) same ∙ atIdx in
+        let modEq : k % 8 ≡ u =
+            ap (λ z. z % 8) same ∙ mod8_idx n u hu in
+        let divEq : k / 8 ≡ n =
+            ap (λ z. z / 8) same ∙ div8_idx n u hu in
+        let eqbT : eqb (k % 8) u ≡ true =
+            (eqb-eq-true_iff (k % 8) u).1 modEq in
+        let ltbT : ltb (k / 8) (suc n) ≡ true =
+            (ltb-eq-true_iff (k / 8) (suc n)).1 (omega only divEq) in
+        let bt : (eqb (k % 8) u && ltb (k / 8) (suc n)) ≡ true =
+            and_true _ _ eqbT ltbT in
+        let c : cond (eqb (k % 8) u && ltb (k / 8) (suc n)) x y ≡ x =
+            cond_bool_true x y bt in
+        let valEq : get_or vals (k / 8) (pos 0) ≡ v =
+            ap (λ z. get_or vals z (pos 0)) divEq in
+        lhs ∙ sym (ap some valEq) ∙ sym c
+    | inr diff ↦
+        let prevGet : get_elem? (set prev idx v) k ≡ get_elem? prev k =
+            at_set_other prev idx k v diff in
+        elim (same_or_not (k % 8) u) [
+        | inl modEq ↦
+            let divDiff : k / 8 ≢ n = λ e.
+                let split : k / 8 * 8 + k % 8 ≡ k = div-add-mod' k 8 in
+                let kEqIdx : k ≡ 8 * n + u =
+                    sym split
+                    ∙ ap (λ z. z * 8 + k % 8) e
+                    ∙ ap (λ z. n * 8 + z) modEq
+                    ∙ ap (λ z. z + u) (mul_comm n 8) in
+                diff kEqIdx in
+            let ltbEq : ltb (k / 8) n ≡ ltb (k / 8) (suc n) =
+                ltb_succ_same (k / 8) n divDiff in
+            let condBEq :
+                (eqb (k % 8) u && ltb (k / 8) n)
+                ≡ (eqb (k % 8) u && ltb (k / 8) (suc n)) =
+                ap (λ z. eqb (k % 8) u && z) ltbEq in
+            prevGet ∙ ih ∙ ap (λ b. cond b x y) condBEq
+        | inr modDiff ↦
+            let eqbF : eqb (k % 8) u ≡ false =
+                (eqb-eq-false_iff (k % 8) u).1 modDiff in
+            let oldF : (eqb (k % 8) u && ltb (k / 8) n) ≡ false =
+                ap (λ z. z && ltb (k / 8) n) eqbF
+                ∙ and_false_left (ltb (k / 8) n) in
+            let newF : (eqb (k % 8) u && ltb (k / 8) (suc n)) ≡ false =
+                ap (λ z. z && ltb (k / 8) (suc n)) eqbF
+                ∙ and_false_left (ltb (k / 8) (suc n)) in
+            let oldC : cond (eqb (k % 8) u && ltb (k / 8) n) x y ≡ y =
+                cond_bool_false x y oldF in
+            let newC : cond (eqb (k % 8) u && ltb (k / 8) (suc n)) x y ≡ y =
+                cond_bool_false x y newF in
+            prevGet ∙ ih ∙ oldC ∙ sym newC
+        ]
+    ]
+
+pub rowWriteZ_get : (l : List ℤ) (y : ℕ) (vals : List ℤ) (k n : ℕ)
+    → length l ≡ 64 → y < 8 → length vals ≡ 8 → n ≤ 8 → k < 64
+    → get_elem? (rowWriteZF l y vals n) k ≡
+      cond (eqb (k / 8) y && ltb (k % 8) n)
+        (some (get_or vals (k % 8) (pos 0))) (get_elem? l k)
+unfolding rowWriteZF
+rowWriteZ_get l y vals k zero hl hy hv hn hk =
+    let f : ltb (k % 8) 0 ≡ false = ltb_zero (k % 8) in
+    let b : (eqb (k / 8) y && ltb (k % 8) 0) ≡ false =
+        ap (λ z. eqb (k / 8) y && z) f ∙ and_false_right (eqb (k / 8) y) in
+    sym (cond_bool_false (some (get_or vals (k % 8) (pos 0))) (get_elem? l k) b)
+rowWriteZ_get l y vals k (suc n) hl hy hv hn hk =
+    let ih = rowWriteZ_get l y vals k n hl hy hv (omega only hn) hk in
+    let prev = rowWriteZF l y vals n in
+    let v = get_or vals n (pos 0) in
+    let idx = 8 * y + n in
+    let nLt8 : n < 8 = omega only hn in
+    let idxLt64 : idx < 64 = omega only (hy, nLt8) in
+    let prevLen : length prev ≡ 64 = rowWriteZ_len l y vals n ∙ hl in
+    let idxBound : idx < length prev =
+        subst (λ z. idx < z) (sym prevLen) idxLt64 in
+    let x = some (get_or vals (k % 8) (pos 0)) in
+    let z = get_elem? l k in
+    elim (same_or_not k idx) [
+    | inl same ↦
+        let atIdx : get_elem? (set prev idx v) idx ≡ some v =
+            at_set_same prev idx v idxBound in
+        let lhs : get_elem? (set prev idx v) k ≡ some v =
+            ap (λ z. get_elem? (set prev idx v) z) same ∙ atIdx in
+        let divEq : k / 8 ≡ y =
+            ap (λ z. z / 8) same ∙ div8_idx y n nLt8 in
+        let modEq : k % 8 ≡ n =
+            ap (λ z. z % 8) same ∙ mod8_idx y n nLt8 in
+        let eqbT : eqb (k / 8) y ≡ true =
+            (eqb-eq-true_iff (k / 8) y).1 divEq in
+        let ltbT : ltb (k % 8) (suc n) ≡ true =
+            (ltb-eq-true_iff (k % 8) (suc n)).1 (omega only modEq) in
+        let bt : (eqb (k / 8) y && ltb (k % 8) (suc n)) ≡ true =
+            and_true _ _ eqbT ltbT in
+        let c : cond (eqb (k / 8) y && ltb (k % 8) (suc n)) x z ≡ x =
+            cond_bool_true x z bt in
+        let valEq : get_or vals (k % 8) (pos 0) ≡ v =
+            ap (λ z. get_or vals z (pos 0)) modEq in
+        lhs ∙ sym (ap some valEq) ∙ sym c
+    | inr diff ↦
+        let prevGet : get_elem? (set prev idx v) k ≡ get_elem? prev k =
+            at_set_other prev idx k v diff in
+        elim (same_or_not (k / 8) y) [
+        | inl divEq ↦
+            let modDiff : k % 8 ≢ n = λ e.
+                let split : k / 8 * 8 + k % 8 ≡ k = div-add-mod' k 8 in
+                let kEqIdx : k ≡ 8 * y + n =
+                    sym split
+                    ∙ ap (λ z. z * 8 + k % 8) divEq
+                    ∙ ap (λ z. y * 8 + z) e
+                    ∙ ap (λ z. z + n) (mul_comm y 8) in
+                diff kEqIdx in
+            let ltbEq : ltb (k % 8) n ≡ ltb (k % 8) (suc n) =
+                ltb_succ_same (k % 8) n modDiff in
+            let condBEq :
+                (eqb (k / 8) y && ltb (k % 8) n)
+                ≡ (eqb (k / 8) y && ltb (k % 8) (suc n)) =
+                ap (λ z. eqb (k / 8) y && z) ltbEq in
+            prevGet ∙ ih ∙ ap (λ b. cond b x z) condBEq
+        | inr divDiff ↦
+            let eqbF : eqb (k / 8) y ≡ false =
+                (eqb-eq-false_iff (k / 8) y).1 divDiff in
+            let oldF : (eqb (k / 8) y && ltb (k % 8) n) ≡ false =
+                ap (λ z. z && ltb (k % 8) n) eqbF
+                ∙ and_false_left (ltb (k % 8) n) in
+            let newF : (eqb (k / 8) y && ltb (k % 8) (suc n)) ≡ false =
+                ap (λ z. z && ltb (k % 8) (suc n)) eqbF
+                ∙ and_false_left (ltb (k % 8) (suc n)) in
+            let oldC : cond (eqb (k / 8) y && ltb (k % 8) n) x z ≡ z =
+                cond_bool_false x z oldF in
+            let newC : cond (eqb (k / 8) y && ltb (k % 8) (suc n)) x z ≡ z =
+                cond_bool_false x z newF in
+            prevGet ∙ ih ∙ oldC ∙ sym newC
+        ]
+    ]
+
+-- ---- Pass output combination lemmas ---------------------------------------
+
+pub fwdRowOutF_0 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdRowOutF k 0 ≡ shl64 k.0 2
+unfolding fwdRowOutF
+fwdRowOutF_0 k = refl
+
+pub fwdRowOutF_1 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdRowOutF k 1 ≡ descale11 k.1
+unfolding fwdRowOutF
+fwdRowOutF_1 k = refl
+
+pub fwdRowOutF_2 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdRowOutF k 2 ≡ descale11 k.2
+unfolding fwdRowOutF
+fwdRowOutF_2 k = refl
+
+pub fwdRowOutF_3 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdRowOutF k 3 ≡ descale11 k.3
+unfolding fwdRowOutF
+fwdRowOutF_3 k = refl
+
+pub fwdRowOutF_4 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdRowOutF k 4 ≡ shl64 k.4 2
+unfolding fwdRowOutF
+fwdRowOutF_4 k = refl
+
+pub fwdRowOutF_5 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdRowOutF k 5 ≡ descale11 k.5
+unfolding fwdRowOutF
+fwdRowOutF_5 k = refl
+
+pub fwdRowOutF_6 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdRowOutF k 6 ≡ descale11 k.6
+unfolding fwdRowOutF
+fwdRowOutF_6 k = refl
+
+pub fwdRowOutF_7 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdRowOutF k 7 ≡ descale11 k.7
+unfolding fwdRowOutF
+fwdRowOutF_7 k = refl
+
+pub fwdColOutF_0 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdColOutF k 0 ≡ descale2 k.0
+unfolding fwdColOutF
+fwdColOutF_0 k = refl
+
+pub fwdColOutF_1 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdColOutF k 1 ≡ descale15 k.1
+unfolding fwdColOutF
+fwdColOutF_1 k = refl
+
+pub fwdColOutF_2 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdColOutF k 2 ≡ descale15 k.2
+unfolding fwdColOutF
+fwdColOutF_2 k = refl
+
+pub fwdColOutF_3 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdColOutF k 3 ≡ descale15 k.3
+unfolding fwdColOutF
+fwdColOutF_3 k = refl
+
+pub fwdColOutF_4 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdColOutF k 4 ≡ descale2 k.4
+unfolding fwdColOutF
+fwdColOutF_4 k = refl
+
+pub fwdColOutF_5 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdColOutF k 5 ≡ descale15 k.5
+unfolding fwdColOutF
+fwdColOutF_5 k = refl
+
+pub fwdColOutF_6 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdColOutF k 6 ≡ descale15 k.6
+unfolding fwdColOutF
+fwdColOutF_6 k = refl
+
+pub fwdColOutF_7 : (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → fwdColOutF k 7 ≡ descale15 k.7
+unfolding fwdColOutF
+fwdColOutF_7 k = refl
+
+-- ---- Row / column output cell lemmas --------------------------------------
+
+pub fwdRowOut_0_kernel : (blk : List ℤ) (y : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))
+    → shl64 k.0 2 ≡ fwdRowOutCellF blk y 0
+unfolding fwdRowOutCellF fwdRowIn
+fwdRowOut_0_kernel blk y k e =
+    ap (λ z. shl64 z.0 2) e
+    ∙ sym (fwdRowOutF_0 (fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))))
+
+pub fwdRowOut_1_kernel : (blk : List ℤ) (y : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))
+    → descale11 k.1 ≡ fwdRowOutCellF blk y 1
+unfolding fwdRowOutCellF fwdRowIn
+fwdRowOut_1_kernel blk y k e =
+    ap (λ z. descale11 z.1) e
+    ∙ sym (fwdRowOutF_1 (fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))))
+
+pub fwdRowOut_2_kernel : (blk : List ℤ) (y : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))
+    → descale11 k.2 ≡ fwdRowOutCellF blk y 2
+unfolding fwdRowOutCellF fwdRowIn
+fwdRowOut_2_kernel blk y k e =
+    ap (λ z. descale11 z.2) e
+    ∙ sym (fwdRowOutF_2 (fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))))
+
+pub fwdRowOut_3_kernel : (blk : List ℤ) (y : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))
+    → descale11 k.3 ≡ fwdRowOutCellF blk y 3
+unfolding fwdRowOutCellF fwdRowIn
+fwdRowOut_3_kernel blk y k e =
+    ap (λ z. descale11 z.3) e
+    ∙ sym (fwdRowOutF_3 (fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))))
+
+pub fwdRowOut_4_kernel : (blk : List ℤ) (y : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))
+    → shl64 k.4 2 ≡ fwdRowOutCellF blk y 4
+unfolding fwdRowOutCellF fwdRowIn
+fwdRowOut_4_kernel blk y k e =
+    ap (λ z. shl64 z.4 2) e
+    ∙ sym (fwdRowOutF_4 (fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))))
+
+pub fwdRowOut_5_kernel : (blk : List ℤ) (y : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))
+    → descale11 k.5 ≡ fwdRowOutCellF blk y 5
+unfolding fwdRowOutCellF fwdRowIn
+fwdRowOut_5_kernel blk y k e =
+    ap (λ z. descale11 z.5) e
+    ∙ sym (fwdRowOutF_5 (fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))))
+
+pub fwdRowOut_6_kernel : (blk : List ℤ) (y : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))
+    → descale11 k.6 ≡ fwdRowOutCellF blk y 6
+unfolding fwdRowOutCellF fwdRowIn
+fwdRowOut_6_kernel blk y k e =
+    ap (λ z. descale11 z.6) e
+    ∙ sym (fwdRowOutF_6 (fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))))
+
+pub fwdRowOut_7_kernel : (blk : List ℤ) (y : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))
+    → descale11 k.7 ≡ fwdRowOutCellF blk y 7
+unfolding fwdRowOutCellF fwdRowIn
+fwdRowOut_7_kernel blk y k e =
+    ap (λ z. descale11 z.7) e
+    ∙ sym (fwdRowOutF_7 (fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7))))
+
+pub fwdColOut_0_kernel : (tmp : List ℤ) (u : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))
+    → descale2 k.0 ≡ fwdColOutCellF tmp u 0
+unfolding fwdColOutCellF
+fwdColOut_0_kernel tmp u k e =
+    ap (λ z. descale2 z.0) e
+    ∙ sym (fwdColOutF_0 (fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))))
+
+pub fwdColOut_1_kernel : (tmp : List ℤ) (u : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))
+    → descale15 k.1 ≡ fwdColOutCellF tmp u 1
+unfolding fwdColOutCellF
+fwdColOut_1_kernel tmp u k e =
+    ap (λ z. descale15 z.1) e
+    ∙ sym (fwdColOutF_1 (fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))))
+
+pub fwdColOut_2_kernel : (tmp : List ℤ) (u : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))
+    → descale15 k.2 ≡ fwdColOutCellF tmp u 2
+unfolding fwdColOutCellF
+fwdColOut_2_kernel tmp u k e =
+    ap (λ z. descale15 z.2) e
+    ∙ sym (fwdColOutF_2 (fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))))
+
+pub fwdColOut_3_kernel : (tmp : List ℤ) (u : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))
+    → descale15 k.3 ≡ fwdColOutCellF tmp u 3
+unfolding fwdColOutCellF
+fwdColOut_3_kernel tmp u k e =
+    ap (λ z. descale15 z.3) e
+    ∙ sym (fwdColOutF_3 (fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))))
+
+pub fwdColOut_4_kernel : (tmp : List ℤ) (u : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))
+    → descale2 k.4 ≡ fwdColOutCellF tmp u 4
+unfolding fwdColOutCellF
+fwdColOut_4_kernel tmp u k e =
+    ap (λ z. descale2 z.4) e
+    ∙ sym (fwdColOutF_4 (fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))))
+
+pub fwdColOut_5_kernel : (tmp : List ℤ) (u : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))
+    → descale15 k.5 ≡ fwdColOutCellF tmp u 5
+unfolding fwdColOutCellF
+fwdColOut_5_kernel tmp u k e =
+    ap (λ z. descale15 z.5) e
+    ∙ sym (fwdColOutF_5 (fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))))
+
+pub fwdColOut_6_kernel : (tmp : List ℤ) (u : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))
+    → descale15 k.6 ≡ fwdColOutCellF tmp u 6
+unfolding fwdColOutCellF
+fwdColOut_6_kernel tmp u k e =
+    ap (λ z. descale15 z.6) e
+    ∙ sym (fwdColOutF_6 (fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))))
+
+pub fwdColOut_7_kernel : (tmp : List ℤ) (u : ℕ)
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ)
+    → k ≡ fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))
+    → descale15 k.7 ≡ fwdColOutCellF tmp u 7
+unfolding fwdColOutCellF
+fwdColOut_7_kernel tmp u k e =
+    ap (λ z. descale15 z.7) e
+    ∙ sym (fwdColOutF_7 (fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u))))
+
+-- ---- Pass list get / length lemmas ----------------------------------------
+
+pub fwdTmpList_get : (blk : List ℤ) (k : ℕ) → k < 64
+    → get_elem? (fwdTmpListF blk) k
+      ≡ some (fwdRowOutCellF blk (k / 8) (k % 8))
+unfolding fwdTmpListF
+fwdTmpList_get blk k hk =
+    buildZ_get (λ i. fwdRowOutCellF blk (i / 8) (i % 8)) k 64 hk
+
+pub fwdTmpList_len : (blk : List ℤ)
+    → length (fwdTmpListF blk) ≡ 64
+unfolding fwdTmpListF
+fwdTmpList_len blk =
+    buildZ_len (λ i. fwdRowOutCellF blk (i / 8) (i % 8)) 64
+
+pub fwdColsFromTmp_get : (tmp : List ℤ) (k : ℕ) → k < 64
+    → get_elem? (fwdColsFromTmpF tmp) k
+      ≡ some (fwdColOutCellF tmp (k % 8) (k / 8))
+unfolding fwdColsFromTmpF
+fwdColsFromTmp_get tmp k hk =
+    buildZ_get (λ i. fwdColOutCellF tmp (i % 8) (i / 8)) k 64 hk
+
+pub fwdColsFromTmp_len : (tmp : List ℤ)
+    → length (fwdColsFromTmpF tmp) ≡ 64
+unfolding fwdColsFromTmpF
+fwdColsFromTmp_len tmp =
+    buildZ_len (λ i. fwdColOutCellF tmp (i % 8) (i / 8)) 64
+
+-- ---- Counted-loop FDCT proofs ---------------------------------------------
+
+pub jpegifdct-fwd_rows-loop-y-init {𝓁}
+    : jpegifdct-fwd_rows-loop-y-init-goal {𝓁}
+unfolding native.List.replicate
+jpegifdct-fwd_rows-loop-y-init known = λ k hk.
+    let g : get_elem? (replicate 64 (pos 0)) k ≡ some (pos 0) =
+        repZ_get k hk in
+    let e : ltb (k / 8) 0 ≡ false = ltb_zero (k / 8) in
+    let c : cond (ltb (k / 8) 0)
+            (fwdRowOutCellF known.args.block.now (k / 8) (k % 8))
+            (pos 0) ≡ pos 0 =
+        cond_bool_false _ _ e in
+    g ∙ sym (ap some c)
+
+pub jpegifdct-fwd_cols-loop-u-init {𝓁}
+    : jpegifdct-fwd_cols-loop-u-init-goal {𝓁}
+unfolding native.List.replicate
+jpegifdct-fwd_cols-loop-u-init known = λ k hk.
+    let g : get_elem? (replicate 64 (pos 0)) k ≡ some (pos 0) =
+        repZ_get k hk in
+    let e : ltb (k % 8) 0 ≡ false = ltb_zero (k % 8) in
+    let c : cond (ltb (k % 8) 0)
+            (fwdColOutCellF known.args.tmp.now (k % 8) (k / 8))
+            (pos 0) ≡ pos 0 =
+        cond_bool_false _ _ e in
+    g ∙ sym (ap some c)
+
+pub jpegifdct-fwd_rows-loop-y-preserved {𝓁}
+    : jpegifdct-fwd_rows-loop-y-preserved-goal {𝓁}
+unfolding rowWriteZF
+jpegifdct-fwd_rows-loop-y-preserved known =
+    let blk = known.args.block.now in
+    let y = known.loop-y.y in
+    let l = known.loop-y.tmp in
+    let kt = known.fwd_kernel-k.result in
+    let dE0 : known.element-block.value ≡ atZ blk ((8 * y) + 0) =
+        sym (atZ_of_get blk ((8 * y) + 0) known.element-block.is) in
+    let dE1 : known.element-block-2.value ≡ atZ blk ((8 * y) + 1) =
+        sym (atZ_of_get blk ((8 * y) + 1) known.element-block-2.is) in
+    let dE2 : known.element-block-3.value ≡ atZ blk ((8 * y) + 2) =
+        sym (atZ_of_get blk ((8 * y) + 2) known.element-block-3.is) in
+    let dE3 : known.element-block-4.value ≡ atZ blk ((8 * y) + 3) =
+        sym (atZ_of_get blk ((8 * y) + 3) known.element-block-4.is) in
+    let dE4 : known.element-block-5.value ≡ atZ blk ((8 * y) + 4) =
+        sym (atZ_of_get blk ((8 * y) + 4) known.element-block-5.is) in
+    let dE5 : known.element-block-6.value ≡ atZ blk ((8 * y) + 5) =
+        sym (atZ_of_get blk ((8 * y) + 5) known.element-block-6.is) in
+    let dE6 : known.element-block-7.value ≡ atZ blk ((8 * y) + 6) =
+        sym (atZ_of_get blk ((8 * y) + 6) known.element-block-7.is) in
+    let dE7 : known.element-block-8.value ≡ atZ blk ((8 * y) + 7) =
+        sym (atZ_of_get blk ((8 * y) + 7) known.element-block-8.is) in
+    let kEq : kt ≡ fwdKernelF
+          (atZ blk (8 * y + 0)) (atZ blk (8 * y + 1))
+          (atZ blk (8 * y + 2)) (atZ blk (8 * y + 3))
+          (atZ blk (8 * y + 4)) (atZ blk (8 * y + 5))
+          (atZ blk (8 * y + 6)) (atZ blk (8 * y + 7)) =
+        grind only (known.fwd_kernel-k.ensures.value,
+          dE0, dE1, dE2, dE3, dE4, dE5, dE6, dE7) in
+    let oEq0 : known.shl_i64-o0.result ≡ fwdRowOutCellF blk y 0 =
+        known.shl_i64-o0.ensures.value
+        ∙ fwdRowOut_0_kernel blk y kt kEq in
+    let oEq1 : known.descale11_i64-o1.result ≡ fwdRowOutCellF blk y 1 =
+        known.descale11_i64-o1.ensures.value
+        ∙ fwdRowOut_1_kernel blk y kt kEq in
+    let oEq2 : known.descale11_i64-o2.result ≡ fwdRowOutCellF blk y 2 =
+        known.descale11_i64-o2.ensures.value
+        ∙ fwdRowOut_2_kernel blk y kt kEq in
+    let oEq3 : known.descale11_i64-o3.result ≡ fwdRowOutCellF blk y 3 =
+        known.descale11_i64-o3.ensures.value
+        ∙ fwdRowOut_3_kernel blk y kt kEq in
+    let oEq4 : known.shl_i64-o4.result ≡ fwdRowOutCellF blk y 4 =
+        known.shl_i64-o4.ensures.value
+        ∙ fwdRowOut_4_kernel blk y kt kEq in
+    let oEq5 : known.descale11_i64-o5.result ≡ fwdRowOutCellF blk y 5 =
+        known.descale11_i64-o5.ensures.value
+        ∙ fwdRowOut_5_kernel blk y kt kEq in
+    let oEq6 : known.descale11_i64-o6.result ≡ fwdRowOutCellF blk y 6 =
+        known.descale11_i64-o6.ensures.value
+        ∙ fwdRowOut_6_kernel blk y kt kEq in
+    let oEq7 : known.descale11_i64-o7.result ≡ fwdRowOutCellF blk y 7 =
+        known.descale11_i64-o7.ensures.value
+        ∙ fwdRowOut_7_kernel blk y kt kEq in
+    let g : ℕ → ℤ = λ v. fwdRowOutCellF blk y v in
+    let vals : List ℤ = buildZ g 8 in
+    let hget0 : get_or vals 0 (pos 0) ≡ known.shl_i64-o0.result =
+        get_or_buildZ g 0 8 (omega) ∙ sym oEq0 in
+    let hget1 : get_or vals 1 (pos 0) ≡ known.descale11_i64-o1.result =
+        get_or_buildZ g 1 8 (omega) ∙ sym oEq1 in
+    let hget2 : get_or vals 2 (pos 0) ≡ known.descale11_i64-o2.result =
+        get_or_buildZ g 2 8 (omega) ∙ sym oEq2 in
+    let hget3 : get_or vals 3 (pos 0) ≡ known.descale11_i64-o3.result =
+        get_or_buildZ g 3 8 (omega) ∙ sym oEq3 in
+    let hget4 : get_or vals 4 (pos 0) ≡ known.shl_i64-o4.result =
+        get_or_buildZ g 4 8 (omega) ∙ sym oEq4 in
+    let hget5 : get_or vals 5 (pos 0) ≡ known.descale11_i64-o5.result =
+        get_or_buildZ g 5 8 (omega) ∙ sym oEq5 in
+    let hget6 : get_or vals 6 (pos 0) ≡ known.descale11_i64-o6.result =
+        get_or_buildZ g 6 8 (omega) ∙ sym oEq6 in
+    let hget7 : get_or vals 7 (pos 0) ≡ known.descale11_i64-o7.result =
+        get_or_buildZ g 7 8 (omega) ∙ sym oEq7 in
+    let newTmp = set (set (set (set (set (set (set (set l (8 * y + 0) known.shl_i64-o0.result) (8 * y + 1) known.descale11_i64-o1.result) (8 * y + 2) known.descale11_i64-o2.result) (8 * y + 3) known.descale11_i64-o3.result) (8 * y + 4) known.shl_i64-o4.result) (8 * y + 5) known.descale11_i64-o5.result) (8 * y + 6) known.descale11_i64-o6.result) (8 * y + 7) known.descale11_i64-o7.result in
+    let nestedEq : newTmp ≡ rowWriteZF l y vals 8 =
+        grind only (hget0, hget1, hget2, hget3, hget4, hget5, hget6, hget7) in
+    let hl : length l ≡ 64 = known.ranges-loop-y.tmp-length in
+    let hy : y < 8 = known.loop-y-test.is in
+    let vlen : length vals ≡ 8 = buildZ_len g 8 in
+    let yNext : (y + 1) % (address_space known.target) ≡ y + 1 =
+        mod-eq_of_lt (omega only (hy, known.wide_words.address_space)) in
+    λ k hk.
+        let lhsToCond : get_elem? newTmp k
+              ≡ cond (eqb (k / 8) y && ltb (k % 8) 8)
+                  (some (get_or vals (k % 8) (pos 0))) (get_elem? l k) =
+            ap (λ z. get_elem? z k) nestedEq
+            ∙ rowWriteZ_get l y vals k 8 hl hy vlen (omega) hk in
+        let X = some (get_or vals (k % 8) (pos 0)) in
+        let Y = get_elem? l k in
+        let modLt : k % 8 < 8 = mod-lt k (zero-lt-suc 7) in
+        let ltb8 : ltb (k % 8) 8 ≡ true =
+            (ltb-eq-true_iff (k % 8) 8).1 modLt in
+        elim (same_or_not (k / 8) y) [
+        | inl divEq ↦
+            let eqbT : eqb (k / 8) y ≡ true =
+                (eqb-eq-true_iff (k / 8) y).1 divEq in
+            let bt : (eqb (k / 8) y && ltb (k % 8) 8) ≡ true =
+                and_true _ _ eqbT ltb8 in
+            let cW : cond (eqb (k / 8) y && ltb (k % 8) 8) X Y ≡ X =
+                cond_bool_true X Y bt in
+            let valEq : get_or vals (k % 8) (pos 0)
+                    ≡ fwdRowOutCellF blk y (k % 8) =
+                get_or_buildZ g (k % 8) 8 modLt in
+            let ltbYY : ltb y (y + 1) ≡ true =
+                (ltb-eq-true_iff y (y + 1)).1 (omega) in
+            let ltbKY : ltb (k / 8) (y + 1) ≡ true =
+                subst (λ z. ltb z (y + 1) ≡ true) (sym divEq) ltbYY in
+            let ltbGoal : ltb (k / 8) ((y + 1) % (address_space known.target)) ≡ true =
+                subst (λ z. ltb (k / 8) z ≡ true) (sym yNext) ltbKY in
+            let cG : cond (ltb (k / 8) ((y + 1) % (address_space known.target)))
+                    (fwdRowOutCellF blk (k / 8) (k % 8)) (pos 0)
+                    ≡ fwdRowOutCellF blk (k / 8) (k % 8) =
+                cond_bool_true _ _ ltbGoal in
+            let lhsToF : get_elem? newTmp k
+                    ≡ some (fwdRowOutCellF blk y (k % 8)) =
+                lhsToCond ∙ cW ∙ ap some valEq in
+            let goalToF : some (cond (ltb (k / 8) ((y + 1) % (address_space known.target)))
+                    (fwdRowOutCellF blk (k / 8) (k % 8)) (pos 0))
+                    ≡ some (fwdRowOutCellF blk y (k % 8)) =
+                ap some cG
+                ∙ ap (λ z. some (fwdRowOutCellF blk z (k % 8))) divEq in
+            lhsToF ∙ sym goalToF
+        | inr divDiff ↦
+            let eqbF : eqb (k / 8) y ≡ false =
+                (eqb-eq-false_iff (k / 8) y).1 divDiff in
+            let cBF : (eqb (k / 8) y && ltb (k % 8) 8) ≡ false =
+                ap (λ z. z && ltb (k % 8) 8) eqbF
+                ∙ and_false_left (ltb (k % 8) 8) in
+            let cF : cond (eqb (k / 8) y && ltb (k % 8) 8) X Y ≡ Y =
+                cond_bool_false X Y cBF in
+            let invOld = known.loop-y.invariant k hk in
+            let succEq : y + 1 ≡ suc y = omega in
+            let ltbEq : ltb (k / 8) y ≡ ltb (k / 8) (y + 1) =
+                ltb_succ_same (k / 8) y divDiff
+                ∙ sym (ap (λ z. ltb (k / 8) z) succEq) in
+            let ltbGoal : ltb (k / 8) y
+                    ≡ ltb (k / 8) ((y + 1) % (address_space known.target)) =
+                ltbEq ∙ ap (λ z. ltb (k / 8) z) (sym yNext) in
+            lhsToCond ∙ cF ∙ invOld
+            ∙ ap some (ap (λ b. cond b (fwdRowOutCellF blk (k / 8) (k % 8)) (pos 0)) ltbGoal)
+        ]
+
+pub jpegifdct-fwd_cols-loop-u-preserved {𝓁}
+    : jpegifdct-fwd_cols-loop-u-preserved-goal {𝓁}
+unfolding colWriteZF
+jpegifdct-fwd_cols-loop-u-preserved known =
+    let tmp = known.args.tmp.now in
+    let u = known.loop-u.u in
+    let l = known.loop-u.out in
+    let kt = known.fwd_kernel-k.result in
+    let dE0 : known.element-tmp.value ≡ atZ tmp ((8 * 0) + u) =
+        sym (atZ_of_get tmp ((8 * 0) + u) known.element-tmp.is) in
+    let dE1 : known.element-tmp-2.value ≡ atZ tmp ((8 * 1) + u) =
+        sym (atZ_of_get tmp ((8 * 1) + u) known.element-tmp-2.is) in
+    let dE2 : known.element-tmp-3.value ≡ atZ tmp ((8 * 2) + u) =
+        sym (atZ_of_get tmp ((8 * 2) + u) known.element-tmp-3.is) in
+    let dE3 : known.element-tmp-4.value ≡ atZ tmp ((8 * 3) + u) =
+        sym (atZ_of_get tmp ((8 * 3) + u) known.element-tmp-4.is) in
+    let dE4 : known.element-tmp-5.value ≡ atZ tmp ((8 * 4) + u) =
+        sym (atZ_of_get tmp ((8 * 4) + u) known.element-tmp-5.is) in
+    let dE5 : known.element-tmp-6.value ≡ atZ tmp ((8 * 5) + u) =
+        sym (atZ_of_get tmp ((8 * 5) + u) known.element-tmp-6.is) in
+    let dE6 : known.element-tmp-7.value ≡ atZ tmp ((8 * 6) + u) =
+        sym (atZ_of_get tmp ((8 * 6) + u) known.element-tmp-7.is) in
+    let dE7 : known.element-tmp-8.value ≡ atZ tmp ((8 * 7) + u) =
+        sym (atZ_of_get tmp ((8 * 7) + u) known.element-tmp-8.is) in
+    let kEq : kt ≡ fwdKernelF
+          (atZ tmp (8 * 0 + u)) (atZ tmp (8 * 1 + u))
+          (atZ tmp (8 * 2 + u)) (atZ tmp (8 * 3 + u))
+          (atZ tmp (8 * 4 + u)) (atZ tmp (8 * 5 + u))
+          (atZ tmp (8 * 6 + u)) (atZ tmp (8 * 7 + u)) =
+        grind only (known.fwd_kernel-k.ensures.value,
+          dE0, dE1, dE2, dE3, dE4, dE5, dE6, dE7) in
+    let oEq0 : known.descale2_i64-o0.result ≡ fwdColOutCellF tmp u 0 =
+        known.descale2_i64-o0.ensures.value
+        ∙ fwdColOut_0_kernel tmp u kt kEq in
+    let oEq1 : known.descale15_i64-o1.result ≡ fwdColOutCellF tmp u 1 =
+        known.descale15_i64-o1.ensures.value
+        ∙ fwdColOut_1_kernel tmp u kt kEq in
+    let oEq2 : known.descale15_i64-o2.result ≡ fwdColOutCellF tmp u 2 =
+        known.descale15_i64-o2.ensures.value
+        ∙ fwdColOut_2_kernel tmp u kt kEq in
+    let oEq3 : known.descale15_i64-o3.result ≡ fwdColOutCellF tmp u 3 =
+        known.descale15_i64-o3.ensures.value
+        ∙ fwdColOut_3_kernel tmp u kt kEq in
+    let oEq4 : known.descale2_i64-o4.result ≡ fwdColOutCellF tmp u 4 =
+        known.descale2_i64-o4.ensures.value
+        ∙ fwdColOut_4_kernel tmp u kt kEq in
+    let oEq5 : known.descale15_i64-o5.result ≡ fwdColOutCellF tmp u 5 =
+        known.descale15_i64-o5.ensures.value
+        ∙ fwdColOut_5_kernel tmp u kt kEq in
+    let oEq6 : known.descale15_i64-o6.result ≡ fwdColOutCellF tmp u 6 =
+        known.descale15_i64-o6.ensures.value
+        ∙ fwdColOut_6_kernel tmp u kt kEq in
+    let oEq7 : known.descale15_i64-o7.result ≡ fwdColOutCellF tmp u 7 =
+        known.descale15_i64-o7.ensures.value
+        ∙ fwdColOut_7_kernel tmp u kt kEq in
+    let g : ℕ → ℤ = λ v. fwdColOutCellF tmp u v in
+    let vals : List ℤ = buildZ g 8 in
+    let hget0 : get_or vals 0 (pos 0) ≡ known.descale2_i64-o0.result =
+        get_or_buildZ g 0 8 (omega) ∙ sym oEq0 in
+    let hget1 : get_or vals 1 (pos 0) ≡ known.descale15_i64-o1.result =
+        get_or_buildZ g 1 8 (omega) ∙ sym oEq1 in
+    let hget2 : get_or vals 2 (pos 0) ≡ known.descale15_i64-o2.result =
+        get_or_buildZ g 2 8 (omega) ∙ sym oEq2 in
+    let hget3 : get_or vals 3 (pos 0) ≡ known.descale15_i64-o3.result =
+        get_or_buildZ g 3 8 (omega) ∙ sym oEq3 in
+    let hget4 : get_or vals 4 (pos 0) ≡ known.descale2_i64-o4.result =
+        get_or_buildZ g 4 8 (omega) ∙ sym oEq4 in
+    let hget5 : get_or vals 5 (pos 0) ≡ known.descale15_i64-o5.result =
+        get_or_buildZ g 5 8 (omega) ∙ sym oEq5 in
+    let hget6 : get_or vals 6 (pos 0) ≡ known.descale15_i64-o6.result =
+        get_or_buildZ g 6 8 (omega) ∙ sym oEq6 in
+    let hget7 : get_or vals 7 (pos 0) ≡ known.descale15_i64-o7.result =
+        get_or_buildZ g 7 8 (omega) ∙ sym oEq7 in
+    let newOut = set (set (set (set (set (set (set (set l (8 * 0 + u) known.descale2_i64-o0.result) (8 * 1 + u) known.descale15_i64-o1.result) (8 * 2 + u) known.descale15_i64-o2.result) (8 * 3 + u) known.descale15_i64-o3.result) (8 * 4 + u) known.descale2_i64-o4.result) (8 * 5 + u) known.descale15_i64-o5.result) (8 * 6 + u) known.descale15_i64-o6.result) (8 * 7 + u) known.descale15_i64-o7.result in
+    let nestedEq : newOut ≡ colWriteZF l u vals 8 =
+        grind only (hget0, hget1, hget2, hget3, hget4, hget5, hget6, hget7) in
+    let hl : length l ≡ 64 = known.ranges-loop-u.out-length in
+    let hu : u < 8 = known.loop-u-test.is in
+    let vlen : length vals ≡ 8 = buildZ_len g 8 in
+    let uNext : (u + 1) % (address_space known.target) ≡ u + 1 =
+        mod-eq_of_lt (omega only (hu, known.wide_words.address_space)) in
+    λ k hk.
+        let lhsToCond : get_elem? newOut k
+              ≡ cond (eqb (k % 8) u && ltb (k / 8) 8)
+                  (some (get_or vals (k / 8) (pos 0))) (get_elem? l k) =
+            ap (λ z. get_elem? z k) nestedEq
+            ∙ colWriteZ_get l u vals k 8 hl hu vlen (omega) hk in
+        let X = some (get_or vals (k / 8) (pos 0)) in
+        let Y = get_elem? l k in
+        let divLt : k / 8 < 8 =
+            (div-lt_iff_lt-mul {k = 8} (zero-lt-suc 7)).1 hk in
+        let ltb8 : ltb (k / 8) 8 ≡ true =
+            (ltb-eq-true_iff (k / 8) 8).1 divLt in
+        elim (same_or_not (k % 8) u) [
+        | inl modEq ↦
+            let eqbT : eqb (k % 8) u ≡ true =
+                (eqb-eq-true_iff (k % 8) u).1 modEq in
+            let bt : (eqb (k % 8) u && ltb (k / 8) 8) ≡ true =
+                and_true _ _ eqbT ltb8 in
+            let cW : cond (eqb (k % 8) u && ltb (k / 8) 8) X Y ≡ X =
+                cond_bool_true X Y bt in
+            let valEq : get_or vals (k / 8) (pos 0)
+                    ≡ fwdColOutCellF tmp u (k / 8) =
+                get_or_buildZ g (k / 8) 8 divLt in
+            let ltbUU : ltb u (u + 1) ≡ true =
+                (ltb-eq-true_iff u (u + 1)).1 (omega) in
+            let ltbKU : ltb (k % 8) (u + 1) ≡ true =
+                subst (λ z. ltb z (u + 1) ≡ true) (sym modEq) ltbUU in
+            let ltbGoal : ltb (k % 8) ((u + 1) % (address_space known.target)) ≡ true =
+                subst (λ z. ltb (k % 8) z ≡ true) (sym uNext) ltbKU in
+            let cG : cond (ltb (k % 8) ((u + 1) % (address_space known.target)))
+                    (fwdColOutCellF tmp (k % 8) (k / 8)) (pos 0)
+                    ≡ fwdColOutCellF tmp (k % 8) (k / 8) =
+                cond_bool_true _ _ ltbGoal in
+            let lhsToF : get_elem? newOut k
+                    ≡ some (fwdColOutCellF tmp u (k / 8)) =
+                lhsToCond ∙ cW ∙ ap some valEq in
+            let goalToF : some (cond (ltb (k % 8) ((u + 1) % (address_space known.target)))
+                    (fwdColOutCellF tmp (k % 8) (k / 8)) (pos 0))
+                    ≡ some (fwdColOutCellF tmp u (k / 8)) =
+                ap some cG
+                ∙ ap (λ z. some (fwdColOutCellF tmp z (k / 8))) modEq in
+            lhsToF ∙ sym goalToF
+        | inr modDiff ↦
+            let eqbF : eqb (k % 8) u ≡ false =
+                (eqb-eq-false_iff (k % 8) u).1 modDiff in
+            let cBF : (eqb (k % 8) u && ltb (k / 8) 8) ≡ false =
+                ap (λ z. z && ltb (k / 8) 8) eqbF
+                ∙ and_false_left (ltb (k / 8) 8) in
+            let cF : cond (eqb (k % 8) u && ltb (k / 8) 8) X Y ≡ Y =
+                cond_bool_false X Y cBF in
+            let invOld = known.loop-u.invariant k hk in
+            let succEq : u + 1 ≡ suc u = omega in
+            let ltbEq : ltb (k % 8) u ≡ ltb (k % 8) (u + 1) =
+                ltb_succ_same (k % 8) u modDiff
+                ∙ sym (ap (λ z. ltb (k % 8) z) succEq) in
+            let ltbGoal : ltb (k % 8) u
+                    ≡ ltb (k % 8) ((u + 1) % (address_space known.target)) =
+                ltbEq ∙ ap (λ z. ltb (k % 8) z) (sym uNext) in
+            lhsToCond ∙ cF ∙ invOld
+            ∙ ap some (ap (λ b. cond b (fwdColOutCellF tmp (k % 8) (k / 8)) (pos 0)) ltbGoal)
+        ]
+
+pub jpegifdct-fwd_rows-returns {𝓁}
+    : jpegifdct-fwd_rows-returns-goal {𝓁}
+jpegifdct-fwd_rows-returns known =
+    let yEq8 : known.loop-y.y ≡ 8 =
+        omega only (known.loop-y.is-between, known.loop-y-test.is) in
+    let blk = known.args.block.now in
+    same_elements known.loop-y.tmp (fwdTmpListF blk) λ k.
+        let cases : (k < 64) ⊎ (64 ≤ k) = omega in
+        elim cases [
+        | inl hk ↦
+            let invk = known.loop-y.invariant k hk in
+            let divLt : k / 8 < 8 =
+                (div-lt_iff_lt-mul {k = 8} (zero-lt-suc 7)).1 hk in
+            let ltb8 : ltb (k / 8) 8 ≡ true =
+                (ltb-eq-true_iff (k / 8) 8).1 divLt in
+            let ltbY : ltb (k / 8) known.loop-y.y ≡ true =
+                subst (λ z. ltb (k / 8) z ≡ true) (sym yEq8) ltb8 in
+            let c : cond (ltb (k / 8) known.loop-y.y)
+                    (fwdRowOutCellF blk (k / 8) (k % 8)) (pos 0)
+                    ≡ fwdRowOutCellF blk (k / 8) (k % 8) =
+                cond_bool_true _ _ ltbY in
+            invk ∙ ap some c ∙ sym (fwdTmpList_get blk k hk)
+        | inr hk ↦
+            let lenT : length known.loop-y.tmp ≡ 64 =
+                known.ranges-loop-y.tmp-length in
+            let hT : length known.loop-y.tmp ≤ k = omega only (lenT, hk) in
+            let nT : get_elem? known.loop-y.tmp k ≡ none =
+                get_elem?-eq-none known.loop-y.tmp hT in
+            let lenI : length (fwdTmpListF blk) ≡ 64 =
+                fwdTmpList_len blk in
+            let hI : length (fwdTmpListF blk) ≤ k =
+                omega only (lenI, hk) in
+            let nI : get_elem? (fwdTmpListF blk) k ≡ none =
+                get_elem?-eq-none (fwdTmpListF blk) hI in
+            nT ∙ sym nI
+        ]
+
+pub jpegifdct-fwd_cols-returns {𝓁}
+    : jpegifdct-fwd_cols-returns-goal {𝓁}
+jpegifdct-fwd_cols-returns known =
+    let uEq8 : known.loop-u.u ≡ 8 =
+        omega only (known.loop-u.is-between, known.loop-u-test.is) in
+    let tmp = known.args.tmp.now in
+    same_elements known.loop-u.out (fwdColsFromTmpF tmp) λ k.
+        let cases : (k < 64) ⊎ (64 ≤ k) = omega in
+        elim cases [
+        | inl hk ↦
+            let invk = known.loop-u.invariant k hk in
+            let modLt : k % 8 < 8 = mod-lt k (zero-lt-suc 7) in
+            let ltb8 : ltb (k % 8) 8 ≡ true =
+                (ltb-eq-true_iff (k % 8) 8).1 modLt in
+            let ltbU : ltb (k % 8) known.loop-u.u ≡ true =
+                subst (λ z. ltb (k % 8) z ≡ true) (sym uEq8) ltb8 in
+            let c : cond (ltb (k % 8) known.loop-u.u)
+                    (fwdColOutCellF tmp (k % 8) (k / 8)) (pos 0)
+                    ≡ fwdColOutCellF tmp (k % 8) (k / 8) =
+                cond_bool_true _ _ ltbU in
+            invk ∙ ap some c ∙ sym (fwdColsFromTmp_get tmp k hk)
+        | inr hk ↦
+            let lenO : length known.loop-u.out ≡ 64 =
+                known.ranges-loop-u.out-length in
+            let hO : length known.loop-u.out ≤ k = omega only (lenO, hk) in
+            let nO : get_elem? known.loop-u.out k ≡ none =
+                get_elem?-eq-none known.loop-u.out hO in
+            let lenI : length (fwdColsFromTmpF tmp) ≡ 64 =
+                fwdColsFromTmp_len tmp in
+            let hI : length (fwdColsFromTmpF tmp) ≤ k =
+                omega only (lenI, hk) in
+            let nI : get_elem? (fwdColsFromTmpF tmp) k ≡ none =
+                get_elem?-eq-none (fwdColsFromTmpF tmp) hI in
+            nO ∙ sym nI
+        ]
 
 -- ---- Quantizer vectors (sign-magnitude divisor q << 3, clamped i16) --------
 
