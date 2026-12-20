@@ -395,3 +395,135 @@ BestQuality two-pass).  Outputs in `bench*/` were produced by the committed
 - Fast multi mirror lives in the unproved CLI binary; exactness is empirical
   hash equality to the proved core, not a separate refinement proof (same
   arrangement as the scalar `prepare_one_pass_fast`).
+
+## 10. Output-size/parity pass (branch `bakesize`, base `42c4abb`)
+
+### 10.1 Reference output composition and semantics found
+
+Parsed the reference (`libultrahdr-rs-bake-ref`) outputs and studied its actual
+vendored libultrahdr v2.0.2 sources (not the newer `/home/mgt/projects/libultrahdr`
+copy). Findings:
+
+- **Gain-map sampling is 4:4:4 on both sides.** Reference secondary JPEGs have
+  SOF0 3 components all 1x1 (512: 512x512; 30MP/gallery: 4472x6708), identical
+  to our 3-component `encode_color_jpeg`.  4:2:0 was therefore not the cause.
+- **Base is the provided SDR compressed JPEG byte stream preserved unchanged**
+  (reference API-3 `encodeJPEGR(hdr_raw, sdr_compressed)` + `appendGainMap`):
+  segments are reordered and XMP/ISO/MPF appended, original EXIF/ICC/APP13/DRI
+  and 4:4:4 sampling survive.  For inputs without ICC, reference synthesizes an
+  ~618 B ICC APP2; ours currently does not.  Reference `--base-q` is unused on
+  this path.
+- **Reference is BestQuality two-pass with old v2.0.2 formulas**:
+  `computeGain(sdr_nits,hdr_nits) = log2((hdr_nits+1e-7)/(sdr_nits+1e-7))` with
+  `2/255` dark clamp to `2.3`; per-channel observed extrema merged when XMP is
+  on; clamped to [-14.3, 15.6]; `FLT_MIN`/`FLT_MAX` recommendation sentinels;
+  metadata min/max = `exp2(calibrated log2)`, offsets `1e-7` written into XMP
+  (actually `kSdrOffset=kHdrOffset=1e-7f` in the vendored header), gamma 1;
+  `affineMapGain` maps the observed log2 value linearly (`*255 + 0.5` trunc,
+  0/255 clipping); capacity max = target/203.
+- **HDR/SDR gamut aspects drive a hidden BT.709->P3 conversion.**  The reference
+  decoder outputs HDR with its primary JPEG ICC gamut, or **BT.709** when the
+  input has no ICC (our 512/30MP fixtures); reference sets SDR intent gamut to
+  its ICC or **Display P3** default.  With XMP enabled, `use_base_cg` is true
+  and `hdrGamutConversionFn` converts HDR linear RGB from HDR gamut (BT.709) to
+  SDR gamut (Display P3) and clips negatives before computing gains.  Applying
+  that exact matrix + 1e-7 offsets + 10-bit PQ inverse onto reference-decoded
+  source pixels reproduces reference metadata exactly (`min=1.28486`,
+  `max=12.91148` on 512).  Gallery inputs carry Display P3 ICC on both sides,
+  so no conversion there.
+- **Integer-scale source gain-map sampling uses Shepard inverse-distance
+  weights** (reference v2.0.2 `ShepardsIDW`, per block offset), not bilinear;
+  SDR linearization uses the 10-bit `srgbInvOetfLUT` grid.  Matching these
+  improved observed extrema parity substantially.
+
+### 10.2 Implemented changes (bake CLI only; no core specs/proofs touched)
+
+All in `bake/src/main.rt` (unproved binary); `//:uhdr` sources/specs/proofs
+unchanged, scalar single-channel path untouched:
+
+1. **BestQuality two-pass multichannel generator** `prepare_two_pass_multi_f`:
+   pass 1 computes/stores per-channel f32 `computeGain` log2 values over the
+   float HDR renderer output, tracks per-channel observed extrema, XMP-merges
+   channels, calibrates via proved `calibrate_gain_range` and builds metadata
+   with proved `meta_two_pass_from_extremes(true, true, ...)`; pass 2
+   `affine_map_gain` gamma 1 to u8 with `+0.5` truncation.  Uses a fast
+   1024-segment table log2 (~7e-7 abs error) and stores gains (12 B/map-pixel)
+   to avoid a second log2 pass.
+2. **Float HDR renderer** `render_hdr_linear_f32` for multichannel: same pure
+   decoders + GainLUT apply but outputs interleaved RGB f32 normalized to
+   target (no 8-bit linear quantization), with reference integer-scale Shepard
+   IDW sampling and 10-bit `srgbInvOetfLUT` grid for 256-entry linear tables.
+3. **Reference gamut handling**: `jpeg_icc_gamut` scans primary/SDR ICC APP2
+   with proved `read_icc_color_gamut`; HDR gamut = ICC else BT.709, SDR gamut =
+   ICC else Display P3; two-pass applies `gamut_convert(hdr_cg -> sdr_cg)` +
+   negative clipping per sample.
+4. **Preserve provided SDR JPEG bytes as base** on the multichannel path
+   (reference `set_compressed_image` semantics; `--base-q` then unused there).
+   Existing `finalize_encode` reorder keeps EXIF/ICC/APP13/DRI/sampling and
+   drops/replaces old APP1/APP2 MPF placeholders.
+5. Scalar `--multichannel=false` keeps original byte renderer + one-pass
+   `prepare_one_pass_fast` + re-encode `encode_color_jpeg_420` + gray encoder;
+   obsolete original multi one-pass/two-pass helper functions remain in file
+   but are no longer called.
+
+### 10.3 Sizes / metadata / validity (final outputs)
+
+| pair | ours bytes | ref bytes | ours/ref | base ours/ref | secondary ours/ref | XMP GainMapMin/Max ours | ref |
+|---|---:|---:|---:|---:|---:|---|---|
+| 512 synthetic | 806,104 | 822,840 | **0.980x** | 274,119 / 274,737 | 531,985 / 548,103 | 1.1923 / 6.7082 | 1.2849 / 12.9115 |
+| 30MP derived | 45,816,093 | 45,931,682 | **0.9975x** | 12,566,305 / 12,566,923 | 33,249,788 / 33,364,759 | -14.3 / 8.8017 | -14.3 / 11.2103 |
+| real gallery | 40,249,201 | 59,442,582 | **0.677x** | 9,684,366 / 9,684,366 | 30,564,835 / 49,758,216 | -14.3 / 4.6231 | -14.3 / 4.6490 |
+
+Base delta on 512/30MP = 618 B missing generated ICC APP2.  Gallery base bytes
+match exactly (input ICC/EXIF preserved).  `bake_cli check` on all: probe_stage 0,
+decode_ok=true:
+512 checksum 114,972,702; 30MP 11,297,170,808 (4472x6708); gallery 8,683,765,677;
+flags `--scale 4 --base-q 90 --gm-q 90 --target-peak 1600` multichannel final
+output 290,851 B (check max_boost 15.799, checksum 96,962,482), decode_ok.
+Reference `ultrahdr-bake` rebake of final 512/30MP/gallery outputs exit 0
+(886,781 B / 58,774,249 B / 57,053,619 B).  Positional auto == explicit
+for the multichannel 512 output (`7f2709a2...`).
+
+Scalar preservation hashes unchanged:
+512 default `006997c6...` (417,277 B); 512 flags `c3801090...` (203,802 B);
+30MP default `78ea38e5...` (31,322,149 B).  Multichannel final hashes:
+512 `7f2709a2b1b2832d576dc8bbca083bc5cfa979874d239288aa8eb7dfc121e992`;
+30MP `b138e9ca0dd1546060139d524457929a5e1bc37d89f85c7a0754a74685f8e87a`;
+gallery `30d66c0b90b1830f8ae0219ce5759e264052dbed98634f7f54a90d19b8acca16`.
+
+### 10.4 Benchmarks (pinned core 5, interleaved rounds, wall ms)
+
+Final build, `taskset -c 5 python3 bake/bench.py ...` (load average ~20-40 from
+concurrent host work; both binaries interleaved under same load):
+
+| case | ours min / med ms | ref min / med ms | ref/ours med (min) |
+|---|---:|---:|---:|
+| 512 synthetic, 15 rounds | 38.05 / 38.88 | 60.81 / 62.96 | **1.619x** (1.598x) |
+| 30MP derived, 5 rounds | 3373.02 / 3436.91 | 5905.33 / 5967.80 | **1.736x** (1.751x) |
+| real gallery, 5 rounds | 3132.29 / 3173.86 | 5999.46 / 6026.40 | **1.899x** (1.915x) |
+
+Single-run unloaded-ish direct wall: 512 ~0.052s; 30MP ~3.08s before host load
+rose (6.7s during load spike); gallery ~2.8s; reference direct wall gallery
+2.14s when unpinned (uses 4 threads), 30MP ~5.4s.  Pinned one-core interleaved
+ratios remain 1.62-1.90x.  Significant time is now float renderer + pass1
+log2/store + pass2 affine + 3-component 4:4:4 JPEG entropy encode.
+
+### 10.5 Remaining gaps / honest notes
+
+- 512/30MP total size parity is now ~2% / 0.25%; metadata `GainMapMin/Max`
+  remain slightly narrower than reference (512 max 6.71 vs 12.91, 30MP 8.80 vs
+  11.21) due SDR base path using pure libjpeg-style 8-bit integer RGB instead
+  of reference float YCbCr->RGB + 10-bit LUT; dark-pixel extrema are sensitive.
+- Gallery is now 32% **smaller** than reference (40.2 MB vs 59.4 MB) though
+  metadata range matches closely (max 4.62 vs 4.65).  The same 8-bit integer
+  SDR/base decode + pure JpegDecoderHelper/gainmap decode rounding produces a
+  smoother gain map than reference float decoders (lower JPEG entropy); size
+  direction crossed from +40% to -32%.
+- Base lacks generated ICC APP2 when SDR has no ICC (618 B) and our XMP packet
+  is 1-2 B shorter; secondary omits JFIF/COM markers (ours no markers).
+- Multichannel base preservation makes `--base-q` inert there (reference same);
+  scalar path still uses it.
+- Fast log2 table is unproved CLI helper; observed extrema/metadata are
+  approximate vs libm in last digits (target/size unaffected).
+- No core `//:uhdr` spec/proof changes; build `//bake:bake_cli` green; scalar
+  hashes preserved.
