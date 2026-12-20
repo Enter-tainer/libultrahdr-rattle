@@ -18,7 +18,7 @@
 -- Gamut conversion is `outputLinearPreF src dst` (identity for (0,0); P3 ->
 -- BT.709 is obtained with src=1, dst=0, as in the apply-output branch).
 
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, bit_and
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, bit_and
 from RattleIeee.Float use Float, binary32
 from RattleIeee.Bits use of_bits
 from RattleIeee.Convert use of_int
@@ -26,6 +26,9 @@ from RattleIntegers.Integer use pos
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
 from std.Bool use Bool, cond
 from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some
+from native.List use get_elem?, get_or
+from Rattle.core.specs.Numbers.Simd use floats
 from std.Path use ◌≡◌
 from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
 from Rattle.uhdr.specs.Meta use rd8, natDiv32
@@ -40,9 +43,10 @@ from RattleIeee.Arithmetic use add, sub, mul, div
 from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2
 from Rattle.uhdr.specs.TransferF use SrgbInvOetfColorOut, SrgbInvOetfOut
 from Rattle.uhdr.specs.GainFlow use ApplyGainPixelOut
-from Rattle.uhdr.specs.GainF use GainFactorOut
+from Rattle.uhdr.specs.GainF use GainFactorOut, applyGainWithFactorF
 from Rattle.uhdr.specs.GainOut use outputLinearPreF
-from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F
+from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F, quantScaledF, k255F
+from Rattle.uhdr.specs.ColorF use clampPixelFloatLinearF
 
 -- ---- Base RGBA8888 pixel at byte offset e as a Color ------------------------
 
@@ -286,3 +290,76 @@ GainFactorArgs gamma minB maxB logMin logMax gammaInv =
     Near32 (elemLog2 minB) logMin
   × Near32 (elemLog2 maxB) logMax
   × (gammaInv ≡ div binary32 kOneF gamma)
+
+
+-- ---- Vector-block (8-lane) helper contracts --------------------------------
+
+abbrev pub BlockCanonOut : (xs result : List Float) → Type 0
+BlockCanonOut xs result = result ≡ floats xs
+
+abbrev pub BlockBilinearOut :
+    (s00 s10 s01 s11 fxs : List Float) → (fy : Float) → (result : List Float) → Type 0
+BlockBilinearOut s00 s10 s01 s11 fxs fy result =
+    (i : ℕ) → i < 8 →
+      get_or result i kZeroF ≡
+        bilinearChannelF (get_or s00 i kZeroF) (get_or s10 i kZeroF)
+          (get_or s01 i kZeroF) (get_or s11 i kZeroF) (get_or fxs i kZeroF) fy
+
+abbrev pub BlockGainFactorOut :
+    (gs : List Float) → (gamma minB maxB weight : Float) → (fs : List Float) → Type 0
+BlockGainFactorOut gs gamma minB maxB weight fs =
+    (i : ℕ) → i < 8 →
+      GainFactorOut (get_or gs i kZeroF) gamma minB maxB weight (get_or fs i kZeroF)
+
+abbrev pub BlockApplyFactorOut :
+    (ecs fs : List Float) → (offSdr offHdr : Float) → (res : List Float) → Type 0
+BlockApplyFactorOut ecs fs offSdr offHdr res =
+    (i : ℕ) → i < 8 →
+      get_or res i kZeroF ≡
+        applyGainWithFactorF (get_or ecs i kZeroF) (get_or fs i kZeroF) offSdr offHdr
+
+abbrev pub BlockClampLinearOut :
+    (xs res : List Float) → Type 0
+BlockClampLinearOut xs res =
+    (i : ℕ) → i < 8 →
+      get_or res i kZeroF ≡ clampPixelFloatLinearF (get_or xs i kZeroF)
+
+abbrev pub BlockQuantScaleOut :
+    (xs res : List Float) → Type 0
+BlockQuantScaleOut xs res =
+    (i : ℕ) → i < 8 →
+      get_or res i kZeroF ≡ quantScaledF k255F (get_or xs i kZeroF)
+
+-- Four normalized gain-map taps read at one precomputed column/row geometry.
+abbrev pub RowTapsOut :
+    (gm : List ℕ) → (x0 x1 base0 base1 : ℕ)
+    → (s00 s10 s01 s11 : Float) → Type 0
+RowTapsOut gm x0 x1 base0 base1 s00 s10 s01 s11 =
+    (s00 ≡ normY8f (rd8 gm (x0 + base0)))
+  × (s10 ≡ normY8f (rd8 gm (x1 + base0)))
+  × (s01 ≡ normY8f (rd8 gm (x0 + base1)))
+  × (s11 ≡ normY8f (rd8 gm (x1 + base1)))
+
+abbrev pub BlockXGeomOut :
+    (x gm_w : ℕ) → (sx maxXf : Float)
+    → (xt0 xt1 : List ℕ) → (xtf : List Float) → Type 0
+BlockXGeomOut x gm_w sx maxXf xt0 xt1 xtf =
+    (i : ℕ) → i < 8 →
+      XGeomOut (x + i) gm_w sx maxXf
+        (get_or xt0 (x + i) 0) (get_or xt1 (x + i) 0) (get_or xtf (x + i) kZeroF)
+
+abbrev pub BlockPixelWordOut :
+    (base gm : List ℕ) → (width height gm_w gm_h x y : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (words : List ℕ) → Type 0
+BlockPixelWordOut base gm width height gm_w gm_h x y meta src dst weight words =
+    (w0 w1 w2 w3 w4 w5 w6 w7 : ℕ)
+  × (words ≡ [ w0, w1, w2, w3, w4, w5, w6, w7 ])
+  × ApplyPixelWordOut base gm width height gm_w gm_h x y meta src dst weight w0
+  × ApplyPixelWordOut base gm width height gm_w gm_h (x + 1) y meta src dst weight w1
+  × ApplyPixelWordOut base gm width height gm_w gm_h (x + 2) y meta src dst weight w2
+  × ApplyPixelWordOut base gm width height gm_w gm_h (x + 3) y meta src dst weight w3
+  × ApplyPixelWordOut base gm width height gm_w gm_h (x + 4) y meta src dst weight w4
+  × ApplyPixelWordOut base gm width height gm_w gm_h (x + 5) y meta src dst weight w5
+  × ApplyPixelWordOut base gm width height gm_w gm_h (x + 6) y meta src dst weight w6
+  × ApplyPixelWordOut base gm width height gm_w gm_h (x + 7) y meta src dst weight w7
