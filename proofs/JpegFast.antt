@@ -68,15 +68,30 @@
 --  * rgb_fast_chain_eq_bytes: unconditional RGB->YCbCr fast chain equality on
 --    u8 inputs r,g,b < 256.  `of_int_exact_small` (made pub in FloatCast)
 --    holds each byte exactly; every product (exact coefficient fractions times
---    a byte <= 255) and every row sum stays in [-768,768], far inside binary32
+--    a byte <= 255) and every row sum lies in [-768,768], far inside binary32
 --    range, so the three IsFinite preconditions are discharged from the input
 --    types alone.
+--  * build_huff_decode_lut_eq / dec_first9_wrap_eq / dec_valptr8_wrap_eq /
+--    dec_first9_len9 / canon_range_disjoint: canonical Huffman decode-table
+--    invariants.  `plain_from_eq`/`canonicalAt_plain` proves the wrapping
+--    Annex C walk equals the plain first-code/prefix-sum walk; `dec_first9`
+--    and `dec_valptr8` wrapping recurrences equal that walk's length-9 state
+--    and `dec_first9_len9` shows the first code at length 9 is that state.
+--    `canon_range_disjoint` proves canonical codes are prefix-free (later
+--    symbol's prefix block begins at or after the earlier block's end), so
+--    the LUT fill model `fillDecLutM` (over the buildCodeList/buildLensList
+--    canonical lists, with the replicated zero table and the fill-range
+--    guards) gives at every prefix p the first canonical match entry or zero:
+--    `fillDecLutM_get` + `scanFillV_canon_eq` + `build_huff_decode_lut_eq`,
+--    and `build_huff_lut_model_len` keeps the table length 256.
 --
 -- Remaining exact goals (honest partial):
---  * huff_decode_fb_fast 8-bit LUT vs old recursive decode: need
---    build_huff_table invariants (lut_dec/dec_first9/dec_valptr8 are canonical
---    exact length/value pointer), then LUT lookup equals huffDecodeStepF and
---    bulk refill equals bit loop.
+--  * huff_decode_fb_fast runtime loop vs old recursive decode: the decode-LUT
+--    contents and dec_first9/dec_valptr8 canonical state are now proved, but
+--    the wider `FastBits` lookahead/refill (`fb_fill_up_to`/`fb_read_bits`
+--    buffering with 32-bit pending bits) versus the 8-bit `BitReader` bit loop
+--    (`huffDecodeFrom` / `readBit`) and the runtime `huff_decode_fb_fast`
+--    control/fallback return path are not yet modelled/equal.
 --  * fill_blocks_color_420 fast quadrant fill vs old per-component block spec
 --    (#94).  The structural part (quadrant origins and chroma-cell offsets,
 --    box average `(b00+b01+b10+b11+2)/4` and level shift) is model-level;
@@ -102,11 +117,14 @@ from RattleIntegers.Integer use
     ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff
 from Rattle.uhdr.crate.proofs.FloatCast use of_int_exact_small
+from Rattle.uhdr.crate.proofs.JpegBits use
+    wrap_add_eq, wrap_mul_eq, buildCodeList_len, buildLensList_len, buildLists_len, and_true_parts
 from std.Path use refl, sym, ap, subst, ◌∙◌
-from native.List use length, get_or, get_or-eq_default
-from native.Nat use div-add-mod', mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
-    mul-add, mul_assoc, mul_comm, add_assoc, add_comm, mod-one, add-zero, mul-one, mul-le-mul_right, mul-le-mul_left,
-    mod-le, add-div_left, add-mod_right, zero-add
+from native.List use length, get_or, get_or-eq_default, set, replicate, get_or-set_same, get_or-set-ne,
+    length-set, length-replicate, get_or-append, get_or-append_right, take-append-drop, take, drop, take_of_length-le, take-add, get_or-replicate
+from native.Nat use le_trans, add-suc, div-add-mod', mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
+    mul-add, add-mul, mul_assoc, mul_comm, add_assoc, add_comm, one-mul, mod-one, add-zero, mul-one, mul-le-mul_right, mul-le-mul_left,
+    mod-le, add-div_left, add-mod_right, zero-add, le_refl, sub-zero, add-sub_of_le, sub-add-eq
 from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-two-pow-sub-one, lt-log2_self
 from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
     ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
@@ -121,11 +139,12 @@ from Rattle.uhdr.specs.JpegGrayEnc use sampleAtF, clampX, blockZF, blockZFrom, l
 from Rattle.uhdr.specs.JpegColorDec use
     yccRZ, yccGZ, yccBZ, yccRInt, yccGInt, yccBInt, rAdjZ, bAdjZ, gCbZ, gCrZ, ZLutOut,
     h1v2EvenF, h1v2OddF, h2v1EvenF, h2v1OddF, h2v2EvenF, h2v2OddF
-from std.Option use Option, some, none
+from std.Option use Option, some, none, some-injective
 from std.Logic use inl, inr
 from Rattle.uhdr.specs.JpegBits use
     huffEncodeSymbol, optCode, optLen, optHas, lookupCodeList, lookupLenList,
-    lookupHasList, buildCodeList, buildLensList, canonicalAt
+    lookupHasList, buildCodeList, buildLensList, canonicalAt,
+    canonicalFrom, sumCounts, wadd, wmul
 from Rattle.core.specs.Numbers.Int use wrapped, signed, unsigned, Fits, least, greatest
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
 from RattleIeee.Float use Float, Format, binary32, fin, inf, nan, up, down, is_nan, is_sign_negative
@@ -4547,3 +4566,1185 @@ render_rows_420_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
   rows420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
     width height dw dh 0 height hpw0 hpw1 hpw2 hw0 hw1 hw2
     hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hd hd3 hwlo hwhi hdh hhe (omega only)
+
+-- ---- Huffman decode LUT canonical invariants ------------------------------
+-- Model of `build_huff_table`'s decode tables (lut_dec/dec_first9/dec_valptr8)
+-- in terms of the canonical lists from specs/JpegBits.
+
+abbrev bin_get : (xs : List ℕ) (i : ℕ) → ℕ
+bin_get xs i = get_or xs i 0
+
+-- Prefix sum and first canonical code at each length level.
+abbrev cumWalk : (cs : List ℕ) (i : ℕ) → ℕ
+cumWalk cs zero = zero
+cumWalk cs (suc i) = cumWalk cs i + bin_get cs i
+
+abbrev firstWalk : (cs : List ℕ) (i : ℕ) → ℕ
+firstWalk cs zero = zero
+firstWalk cs (suc i) = (firstWalk cs i + bin_get cs i) * 2
+
+get_or_le_sum : (cs : List ℕ) (i : ℕ) → i < length cs
+  → get_or cs i 0 ≤ sumCounts cs
+get_or_le_sum [] i h = absurd (omega only h)
+get_or_le_sum (x ∷ xs) zero h = omega only
+get_or_le_sum (x ∷ xs) (suc i) h =
+  let ih = get_or_le_sum xs i (omega only h) in
+  omega only ih
+
+cumWalk_suc : (cs : List ℕ) (i : ℕ)
+  → cumWalk cs (suc i) ≡ cumWalk cs i + bin_get cs i
+cumWalk_suc cs i = refl
+
+firstWalk_suc : (cs : List ℕ) (i : ℕ)
+  → firstWalk cs (suc i) ≡ (firstWalk cs i + bin_get cs i) * 2
+firstWalk_suc cs i = refl
+
+firstWalk_le : (cs : List ℕ) (i C : ℕ) → length cs ≡ 16
+  → sumCounts cs ≡ C → i ≤ 16
+  → firstWalk cs i ≤ C * (2 ^ (i + 1) - 2)
+firstWalk_le cs zero C hlen hsum hi =
+  let h0 : 2 ^ (zero + 1) - 2 ≡ 0 = refl in
+  rw h0 (omega only)
+firstWalk_le cs (suc i) C hlen hsum hi =
+  let hlt : i < 16 = omega only hi in
+  let hilen : i < length cs = subst (λ z. i < z) (sym hlen) hlt in
+  let hc : bin_get cs i ≤ C =
+    subst (λ z. bin_get cs i ≤ z) hsum (get_or_le_sum cs i hilen) in
+  let ih = firstWalk_le cs i C hlen hsum (omega only hi) in
+  let hpow : 2 ^ (suc i + 1) ≡ 2 * 2 ^ (i + 1) =
+    ap (λ e. 2 ^ e) (omega only) ∙ pow-suc 2 (i + 1)
+      ∙ mul_comm (2 ^ (i + 1)) 2 in
+  let hF : firstWalk cs (suc i) ≡ (firstWalk cs i + bin_get cs i) * 2 = refl in
+  rw (hF, hpow)
+    (grind only (ih, hc, mul-add, mul_assoc, add_assoc, mul_comm, add_comm))
+
+firstWalk_lt25 : (cs : List ℕ) (i C : ℕ) → length cs ≡ 16
+  → sumCounts cs ≡ C → C ≤ 256 → i ≤ 16
+  → firstWalk cs i < 2 ^ 25
+firstWalk_lt25 cs i C hlen hsum hC hi =
+  let hb = firstWalk_le cs i C hlen hsum hi in
+  let hp0 : 2 ^ (i + 1) ≤ 2 ^ 17 =
+    two-pow-le-two-pow (i + 1) 17 (omega only hi) in
+  let hp17 : 2 ^ 17 ≡ 131072 = refl in
+  let hp : 2 ^ (i + 1) ≤ 131072 =
+    subst (λ z. 2 ^ (i + 1) ≤ z) hp17 hp0 in
+  let hk : 2 ^ (i + 1) - 2 ≤ 131070 = omega only hp in
+  let h1 : C * (2 ^ (i + 1) - 2) ≤ 256 * (2 ^ (i + 1) - 2) =
+    mul-le-mul_right (2 ^ (i + 1) - 2) hC in
+  let h2 : 256 * (2 ^ (i + 1) - 2) ≤ 256 * 131070 =
+    mul-le-mul_left 256 hk in
+  let hnum : 256 * 131070 < 2 ^ 25 = omega in
+  omega only (hb, h1, h2, hnum)
+
+sumCounts_append : (xs ys : List ℕ) → sumCounts (xs ++ ys) ≡ sumCounts xs + sumCounts ys
+sumCounts_append [] ys = sym (zero-add (sumCounts ys))
+sumCounts_append (x ∷ xs) ys = ap (λ z. x + z) (sumCounts_append xs ys) ∙ sym (add_assoc x (sumCounts xs) (sumCounts ys))
+
+cumWalk_cons : (x : ℕ) (xs : List ℕ) (i : ℕ)
+  → cumWalk (x ∷ xs) (suc i) ≡ x + cumWalk xs i
+cumWalk_cons x xs zero = omega
+cumWalk_cons x xs (suc i) =
+  let ih = cumWalk_cons x xs i in
+  rw (cumWalk_suc (x ∷ xs) (suc i), ih)
+    (omega only (cumWalk_suc xs i))
+
+cumWalk_take : (cs : List ℕ) (i : ℕ) → i ≤ length cs
+  → cumWalk cs i ≡ sumCounts (take i cs)
+cumWalk_take [] zero h = refl
+cumWalk_take [] (suc i) h = absurd (omega only h)
+cumWalk_take (x ∷ xs) zero h = refl
+cumWalk_take (x ∷ xs) (suc i) h =
+  let ih = cumWalk_take xs i (omega only h) in
+  let hc = cumWalk_cons x xs i in
+  rw (hc, ih) refl
+
+cumWalk_le_sum : (cs : List ℕ) (i : ℕ) → length cs ≡ 16 → i ≤ 16
+  → cumWalk cs i ≤ sumCounts cs
+cumWalk_le_sum cs i hlen hi =
+  let hilen : i ≤ length cs = subst (λ z. i ≤ z) (sym hlen) hi in
+  let ht : cumWalk cs i ≡ sumCounts (take i cs) = cumWalk_take cs i hilen in
+  let ha = sumCounts_append (take i cs) (drop i cs) in
+  let htad = take-append-drop i cs in
+  let hsumEq : sumCounts cs ≡ sumCounts (take i cs) + sumCounts (drop i cs) =
+    ap sumCounts (sym htad) ∙ ha in
+  let hle : sumCounts (take i cs) ≤ sumCounts cs = omega only hsumEq in
+  subst (λ z. z ≤ sumCounts cs) (sym ht) hle
+
+-- Wrapping-arithmetic forms matching the runtime unrolled dec_first9 /
+-- dec_valptr8 update recurrence.
+abbrev wfirst : (cs : List ℕ) (i : ℕ) → ℕ
+wfirst cs zero = zero
+wfirst cs (suc i) = wmul (wadd (wfirst cs i) (bin_get cs i)) 2
+
+abbrev wcum : (cs : List ℕ) (i : ℕ) → ℕ
+wcum cs zero = zero
+wcum cs (suc i) = wadd (wcum cs i) (bin_get cs i)
+
+wadd_plain : (a b : ℕ) → a + b < 2 ^ 32 → wadd a b ≡ a + b
+wadd_plain a b h = mod-eq_of_lt h
+
+wmul_plain : (a b : ℕ) → a * b < 2 ^ 32 → wmul a b ≡ a * b
+wmul_plain a b h = mod-eq_of_lt h
+
+wfirst_eq : (cs : List ℕ) (i C : ℕ) → length cs ≡ 16
+  → sumCounts cs ≡ C → C ≤ 256 → i ≤ 16
+  → wfirst cs i ≡ firstWalk cs i
+wfirst_eq cs zero C hlen hsum hC hi = refl
+wfirst_eq cs (suc i) C hlen hsum hC hi =
+  let ih = wfirst_eq cs i C hlen hsum hC (omega only hi) in
+  let hfw = firstWalk_lt25 cs i C hlen hsum hC (omega only hi) in
+  let hlt16 : i < 16 = omega only hi in
+  let hilen : i < length cs = subst (λ z. i < z) (sym hlen) hlt16 in
+  let hciSum : bin_get cs i ≤ sumCounts cs = get_or_le_sum cs i hilen in
+  let hci : bin_get cs i ≤ C = subst (λ z. bin_get cs i ≤ z) hsum hciSum in
+  let hsumlt : firstWalk cs i + bin_get cs i < 2 ^ 32 =
+    omega only (hfw, hci, hC) in
+  let hwadd : wadd (wfirst cs i) (bin_get cs i)
+      ≡ firstWalk cs i + bin_get cs i =
+    ap (λ z. wadd z (bin_get cs i)) ih
+      ∙ wadd_plain (firstWalk cs i) (bin_get cs i) hsumlt in
+  let hmul : (firstWalk cs i + bin_get cs i) * 2 < 2 ^ 32 =
+    omega only (hfw, hci, hC) in
+  let hwmul : wmul (firstWalk cs i + bin_get cs i) 2
+      ≡ (firstWalk cs i + bin_get cs i) * 2 =
+    wmul_plain _ _ hmul in
+  ap (λ z. wmul z 2) hwadd ∙ hwmul
+
+wcum_eq : (cs : List ℕ) (i C : ℕ) → length cs ≡ 16
+  → sumCounts cs ≡ C → C ≤ 256 → i ≤ 16
+  → wcum cs i ≡ cumWalk cs i
+wcum_eq cs zero C hlen hsum hC hi = refl
+wcum_eq cs (suc i) C hlen hsum hC hi =
+  let ih = wcum_eq cs i C hlen hsum hC (omega only hi) in
+  let hcs : cumWalk cs (suc i) ≤ sumCounts cs =
+    cumWalk_le_sum cs (suc i) hlen hi in
+  let hleC : cumWalk cs i + bin_get cs i ≤ C =
+    subst (λ z. z ≤ C) (cumWalk_suc cs i)
+      (subst (λ z. cumWalk cs (suc i) ≤ z) hsum hcs) in
+  let hlt : cumWalk cs i + bin_get cs i < 2 ^ 32 = omega only (hleC, hC) in
+  ap (λ z. wadd z (bin_get cs i)) ih ∙ wadd_plain _ _ hlt
+
+abbrev plainAtFrom : (cs : List ℕ) (K i fuel : ℕ) → Option (ℕ × ℕ)
+plainAtFrom cs K i zero = none
+plainAtFrom cs K i (suc fuel) =
+  cond (ltb (K - cumWalk cs i) (bin_get cs i))
+    (some (firstWalk cs i + (K - cumWalk cs i), suc i))
+    (plainAtFrom cs K (suc i) fuel)
+
+plain_from_eq : (cs : List ℕ) (K i fuel k code : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≤ 256 → K ≤ 256
+  → i + fuel ≤ 16 → cumWalk cs i ≤ K
+  → k ≡ K - cumWalk cs i → code ≡ firstWalk cs i
+  → canonicalFrom fuel cs i (suc i) k code ≡ plainAtFrom cs K i fuel
+plain_from_eq cs K i zero k code hlen hsum256 hK hi hcum hk hcode = refl
+plain_from_eq cs K i (suc f) k code hlen hsum256 hK hi hcum hk hcode =
+  let hfw : firstWalk cs i < 2 ^ 25 =
+    firstWalk_lt25 cs i (sumCounts cs) hlen refl hsum256 (omega only hi) in
+  let hilen : i < length cs =
+    subst (λ z. i < z) (sym hlen) (omega only hi) in
+  let hciSum : bin_get cs i ≤ sumCounts cs = get_or_le_sum cs i hilen in
+  let hci : bin_get cs i ≤ 256 = le_trans hciSum hsum256 in
+  rw (hk, hcode)
+    ((elim (ltb (K - cumWalk cs i) (bin_get cs i))
+        as (λ kk. (ltb (K - cumWalk cs i) (bin_get cs i) ≡ kk)
+          → canonicalFrom (suc f) cs i (suc i) (K - cumWalk cs i) (firstWalk cs i)
+            ≡ plainAtFrom cs K i (suc f)) [
+      | true ↦ λ hb.
+          let hlt : K - cumWalk cs i < bin_get cs i =
+            (ltb-eq-true_iff _ _).0 hb in
+          let hbound : firstWalk cs i + (K - cumWalk cs i) < 2 ^ 32 =
+            omega only (hfw, hK, hcum) in
+          let hwadd : wadd (firstWalk cs i) (K - cumWalk cs i)
+              ≡ firstWalk cs i + (K - cumWalk cs i) =
+            wadd_plain _ _ hbound in
+          rw (hb, hwadd) refl
+      | false ↦ λ hb.
+          let hge : bin_get cs i ≤ K - cumWalk cs i =
+            (ltb-eq-false_iff _ _).0 hb in
+          let hcum2 : cumWalk cs (suc i) ≤ K =
+            let hle : cumWalk cs i + bin_get cs i ≤ K =
+              omega only (hge, hcum) in
+            subst (λ z. z ≤ K) (sym (cumWalk_suc cs i)) hle in
+          let hi2 : suc i + f ≤ 16 = omega only hi in
+          let hkRec : (K - cumWalk cs i) - bin_get cs i
+              ≡ K - cumWalk cs (suc i) =
+            rw (cumWalk_suc cs i) (omega only hge) in
+          let hsumc : firstWalk cs i + bin_get cs i < 2 ^ 32 =
+            omega only (hfw, hci) in
+          let hmulc : (firstWalk cs i + bin_get cs i) * 2 < 2 ^ 32 =
+            omega only (hfw, hci) in
+          let hcodeRec : wmul (wadd (firstWalk cs i) (bin_get cs i)) 2
+              ≡ firstWalk cs (suc i) =
+            ap (λ z. wmul z 2) (wadd_plain _ _ hsumc)
+              ∙ wmul_plain _ _ hmulc in
+          let hrec0 = plain_from_eq cs K (suc i) f
+              (K - cumWalk cs (suc i)) (firstWalk cs (suc i))
+              hlen hsum256 hK hi2 hcum2 refl refl in
+          let hiEq : i + 1 ≡ suc i = omega in
+          let hlvlEq : suc (suc i) ≡ suc i + 1 = omega in
+          let hrec1 : canonicalFrom f cs (i + 1) (suc (suc i))
+              (K - cumWalk cs (suc i)) (firstWalk cs (suc i))
+              ≡ plainAtFrom cs K (suc i) f =
+            subst (λ z. canonicalFrom f cs z (suc (suc i))
+              (K - cumWalk cs (suc i)) (firstWalk cs (suc i))
+              ≡ plainAtFrom cs K (suc i) f) (sym hiEq) hrec0 in
+          let hrec : canonicalFrom f cs (i + 1) (suc i + 1)
+              (K - cumWalk cs (suc i)) (firstWalk cs (suc i))
+              ≡ plainAtFrom cs K (suc i) f =
+            subst (λ z. canonicalFrom f cs (i + 1) z
+              (K - cumWalk cs (suc i)) (firstWalk cs (suc i))
+              ≡ plainAtFrom cs K (suc i) f) hlvlEq hrec1 in
+          rw (hb, hkRec, hcodeRec) hrec
+    ]) refl)
+
+abbrev plainCanonAt : (cs : List ℕ) (K : ℕ) → Option (ℕ × ℕ)
+plainCanonAt cs K = plainAtFrom cs K 0 16
+
+canonicalAt_plain : (cs : List ℕ) (K : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≤ 256 → K ≤ 256
+  → canonicalAt cs K ≡ plainCanonAt cs K
+canonicalAt_plain cs K hlen hsum256 hK =
+  plain_from_eq cs K 0 16 K 0 hlen hsum256 hK (omega only)
+    (omega only) (sym (sub-zero K)) refl
+
+cumWalk_16_eq_sum : (cs : List ℕ) → length cs ≡ 16
+  → cumWalk cs 16 ≡ sumCounts cs
+cumWalk_16_eq_sum cs hlen =
+  let ht = cumWalk_take cs 16 (subst (λ z. 16 ≤ z) (sym hlen) (le_refl 16)) in
+  let htake : take 16 cs ≡ cs =
+    take_of_length-le cs (subst (λ z. z ≤ 16) (sym hlen) (le_refl 16)) in
+  ht ∙ ap sumCounts htake
+
+plainAtFrom_hit : (cs : List ℕ) (K i fuel : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≤ 256 → i + fuel ≤ 16
+  → cumWalk cs i ≤ K → K < cumWalk cs (i + fuel)
+  → (j : ℕ) × (i ≤ j) × (j < i + fuel) × (cumWalk cs j ≤ K)
+      × (K < cumWalk cs (suc j))
+      × (plainAtFrom cs K i fuel
+          ≡ some (firstWalk cs j + (K - cumWalk cs j), suc j))
+plainAtFrom_hit cs K i zero hlen hsum256 hi hcum hlt =
+  let hlt' : K < cumWalk cs i = subst (λ z. K < cumWalk cs z) (add-zero i) hlt in
+  absurd (omega only (hcum, hlt'))
+plainAtFrom_hit cs K i (suc f) hlen hsum256 hi hcum hlt =
+  (elim (ltb (K - cumWalk cs i) (bin_get cs i))
+      as (λ kk. (ltb (K - cumWalk cs i) (bin_get cs i) ≡ kk)
+        → (j : ℕ) × (i ≤ j) × (j < i + (suc f)) × (cumWalk cs j ≤ K)
+          × (K < cumWalk cs (suc j))
+          × (plainAtFrom cs K i (suc f)
+              ≡ some (firstWalk cs j + (K - cumWalk cs j), suc j))) [
+    | true ↦ λ hb.
+        let hltc : K - cumWalk cs i < bin_get cs i =
+          (ltb-eq-true_iff _ _).0 hb in
+        let hsucc : K < cumWalk cs (suc i) =
+          rw (cumWalk_suc cs i) (omega only (hltc, hcum)) in
+        (i, le_refl i, omega only, hcum, hsucc,
+          rw hb refl)
+    | false ↦ λ hb.
+        let hge : bin_get cs i ≤ K - cumWalk cs i =
+          (ltb-eq-false_iff _ _).0 hb in
+        let hcum2 : cumWalk cs (suc i) ≤ K =
+          let hle : cumWalk cs i + bin_get cs i ≤ K =
+            omega only (hge, hcum) in
+          subst (λ z. z ≤ K) (sym (cumWalk_suc cs i)) hle in
+        let hi2 : (suc i) + f ≤ 16 = omega only hi in
+        let hshift : (suc i) + f ≡ i + suc f = omega in
+        let hlt2 : K < cumWalk cs ((suc i) + f) =
+          subst (λ z. K < cumWalk cs z) (sym hshift) hlt in
+        let w = plainAtFrom_hit cs K (suc i) f hlen hsum256 hi2 hcum2 hlt2 in
+        (w.0, omega only w.1, omega only w.2, w.3, w.4, rw hb w.5)
+  ]) refl
+
+cumWalk_le_cum : (cs : List ℕ) (i j : ℕ) → length cs ≡ 16
+  → i ≤ j → j ≤ 16 → cumWalk cs i ≤ cumWalk cs j
+cumWalk_le_cum cs i j hlen hij hj =
+  let hi : i ≤ length cs = subst (λ z. i ≤ z) (sym hlen) (omega only (hij, hj)) in
+  let hjlen : j ≤ length cs = subst (λ z. j ≤ z) (sym hlen) hj in
+  let hci = cumWalk_take cs i hi in
+  let hcj = cumWalk_take cs j hjlen in
+  let hsum : i + (j - i) ≡ j = add-sub_of_le hij in
+  let htake0 = take-add i (j - i) cs in
+  let htake : take j cs ≡ take i cs ++ take (j - i) (drop i cs) =
+    subst (λ z. take z cs ≡ take i cs ++ take (j - i) (drop i cs)) hsum htake0 in
+  let hadd = sumCounts_append (take i cs) (take (j - i) (drop i cs)) in
+  let hsumJ : sumCounts (take j cs)
+      ≡ sumCounts (take i cs) + sumCounts (take (j - i) (drop i cs)) =
+    ap sumCounts htake ∙ hadd in
+  let hle : sumCounts (take i cs) ≤ sumCounts (take j cs) = omega only hsumJ in
+  subst (λ z. z ≤ cumWalk cs j) (sym hci)
+    (subst (λ z. sumCounts (take i cs) ≤ z) (sym hcj) hle)
+
+firstWalk_suc_ge : (cs : List ℕ) (i : ℕ)
+  → firstWalk cs i * 2 ≤ firstWalk cs (suc i)
+firstWalk_suc_ge cs i =
+  let h1 : firstWalk cs (suc i) ≡ (firstWalk cs i + bin_get cs i) * 2 = refl in
+  let h2 : (firstWalk cs i + bin_get cs i) * 2
+      ≡ firstWalk cs i * 2 + bin_get cs i * 2 = add-mul (firstWalk cs i) (bin_get cs i) 2 in
+  rw (h1, h2) (omega only)
+
+firstWalk_grow_add : (cs : List ℕ) (i n : ℕ)
+  → firstWalk cs i * 2 ^ n ≤ firstWalk cs (i + n)
+firstWalk_grow_add cs i zero =
+  rw (add-zero i, mul-one (firstWalk cs i)) (le_refl (firstWalk cs i))
+firstWalk_grow_add cs i (suc n) =
+  let ih = firstWalk_grow_add cs i n in
+  let hsuc : firstWalk cs (i + suc n) ≡ firstWalk cs (suc (i + n)) =
+    ap (λ z. firstWalk cs z) (add-suc i n) in
+  let hge = firstWalk_suc_ge cs (i + n) in
+  let hpow : 2 ^ suc n ≡ 2 ^ n * 2 = pow-suc 2 n in
+  let hmul : firstWalk cs i * (2 ^ n * 2)
+      ≡ (firstWalk cs i * 2 ^ n) * 2 =
+    sym (mul_assoc (firstWalk cs i) (2 ^ n) 2) in
+  let hle1 : (firstWalk cs i * 2 ^ n) * 2 ≤ firstWalk cs (i + n) * 2 =
+    mul-le-mul_right 2 ih in
+  rw (hpow, hmul, hsuc) (le_trans hle1 hge)
+
+canonicalAt_hit : (cs : List ℕ) (K : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≤ 256 → K < sumCounts cs
+  → (j : ℕ) × (j < 16) × (cumWalk cs j ≤ K) × (K < cumWalk cs (suc j))
+      × (canonicalAt cs K
+          ≡ some (firstWalk cs j + (K - cumWalk cs j), suc j))
+canonicalAt_hit cs K hlen hsum256 hK =
+  let hK256 : K ≤ 256 = omega only (hK, hsum256) in
+  let hcum : cumWalk cs 0 ≤ K = omega only in
+  let hsumEq : cumWalk cs 16 ≡ sumCounts cs = cumWalk_16_eq_sum cs hlen in
+  let h1 : K < cumWalk cs 16 =
+    subst (λ z. K < z) (sym hsumEq) hK in
+  let h2 : K < cumWalk cs (0 + 16) =
+    subst (λ z. K < z) (sym (ap (λ z. cumWalk cs z) (zero-add 16))) h1 in
+  let w = plainAtFrom_hit cs K 0 16 hlen hsum256 (omega only) hcum h2 in
+  (w.0, omega only w.2, w.3, w.4,
+    canonicalAt_plain cs K hlen hsum256 hK256 ∙ w.5)
+
+canonicalAt_levels_mono : (cs : List ℕ) (k1 k2 : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≤ 256 → k1 < k2 → k2 < sumCounts cs
+  → (j1 : ℕ) × (j2 : ℕ) × (j1 ≤ j2)
+      × (j1 < 16) × (j2 < 16)
+      × (cumWalk cs j1 ≤ k1) × (k1 < cumWalk cs (suc j1))
+      × (cumWalk cs j2 ≤ k2) × (k2 < cumWalk cs (suc j2))
+canonicalAt_levels_mono cs k1 k2 hlen hsum256 hk12 hk2 =
+  let w1 = canonicalAt_hit cs k1 hlen hsum256 (omega only (hk12, hk2)) in
+  let w2 = canonicalAt_hit cs k2 hlen hsum256 hk2 in
+  let hle : w1.0 ≤ w2.0 =
+    elim (dec_le w1.0 w2.0) [
+      | yes h ↦ h
+      | no hgt ↦
+          let hgt' : w2.0 < w1.0 = omega only hgt in
+          let hsle : suc (w2.0) ≤ w1.0 = omega only hgt' in
+          let hmono : cumWalk cs (suc (w2.0)) ≤ cumWalk cs w1.0 =
+            cumWalk_le_cum cs (suc (w2.0)) w1.0 hlen hsle
+              (omega only (hgt', w1.1)) in
+          absurd (omega only (w2.3, hmono, w1.2, hk12))
+    ] in
+  (w1.0, w2.0, hle, w1.1, w2.1, w1.2, w1.3, w2.2, w2.3)
+
+-- Canonical length-ordered codes are prefix-free: for k1 < k2, the code of
+-- the later symbol starts at or after the end of the earlier symbol's
+-- prefix block.
+canon_range_disjoint : (cs : List ℕ) (k1 k2 c1 l1 c2 l2 : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≤ 256
+  → k1 < k2 → k2 < sumCounts cs
+  → canonicalAt cs k1 ≡ some (c1, l1)
+  → canonicalAt cs k2 ≡ some (c2, l2)
+  → 1 ≤ l1 → l1 ≤ 8 → c1 < 2 ^ l1
+  → 1 ≤ l2 → l2 ≤ 8 → c2 < 2 ^ l2
+  → (c1 + 1) * 2 ^ (8 - l1) ≤ c2 * 2 ^ (8 - l2)
+canon_range_disjoint cs k1 k2 c1 l1 c2 l2 hlen hsum256 hk12 hk2 hcan1 hcan2
+    hl1min hl1max hc1lt hl2min hl2max hc2lt =
+  let w1 = canonicalAt_hit cs k1 hlen hsum256 (omega only (hk12, hk2)) in
+  let w2 = canonicalAt_hit cs k2 hlen hsum256 hk2 in
+  let hle : w1.0 ≤ w2.0 =
+    elim (dec_le w1.0 w2.0) [
+      | yes h ↦ h
+      | no hgt ↦
+          let hgt' : w2.0 < w1.0 = omega only hgt in
+          let hsle : suc (w2.0) ≤ w1.0 = omega only hgt' in
+          let hmono : cumWalk cs (suc (w2.0)) ≤ cumWalk cs w1.0 =
+            cumWalk_le_cum cs (suc (w2.0)) w1.0 hlen hsle
+              (omega only (hgt', w1.1)) in
+          absurd (omega only (w2.3, hmono, w1.2, hk12))
+    ] in
+  let v1 = firstWalk cs w1.0 + (k1 - cumWalk cs w1.0) in
+  let v2 = firstWalk cs w2.0 + (k2 - cumWalk cs w2.0) in
+  let hsome1 : some (c1, l1) ≡ some (v1, suc w1.0) =
+    sym hcan1 ∙ w1.4 in
+  let hpair1 : (c1, l1) ≡ (v1, suc w1.0) =
+    some-injective (c1, l1) (v1, suc w1.0) hsome1 in
+  let hc1 : c1 ≡ v1 = ap (λ p. p.0) hpair1 in
+  let hl1 : l1 ≡ suc w1.0 = ap (λ p. p.1) hpair1 in
+  let hsome2 : some (c2, l2) ≡ some (v2, suc w2.0) =
+    sym hcan2 ∙ w2.4 in
+  let hpair2 : (c2, l2) ≡ (v2, suc w2.0) =
+    some-injective (c2, l2) (v2, suc w2.0) hsome2 in
+  let hc2 : c2 ≡ v2 = ap (λ p. p.0) hpair2 in
+  let hl2 : l2 ≡ suc w2.0 = ap (λ p. p.1) hpair2 in
+  let hbody : (v1 + 1) * 2 ^ (8 - suc w1.0) ≤ v2 * 2 ^ (8 - suc w2.0) =
+    elim (dec_le (suc w1.0) w2.0) [
+      | yes hsuc ↦
+          let d = w2.0 - suc w1.0 in
+          let hsumJ : suc w1.0 + d ≡ w2.0 = add-sub_of_le hsuc in
+          let hw13 : k1 < cumWalk cs w1.0 + bin_get cs w1.0 =
+            subst (λ z. k1 < z) (cumWalk_suc cs w1.0) w1.3 in
+          let hKlt : k1 - cumWalk cs w1.0 < bin_get cs w1.0 =
+            omega only (hw13, w1.2) in
+          let hvle : v1 + 1 ≤ firstWalk cs w1.0 + bin_get cs w1.0 =
+            omega only (hKlt) in
+          let hm2 : 2 * (v1 + 1) ≤ (firstWalk cs w1.0 + bin_get cs w1.0) * 2 =
+            subst (λ z. 2 * (v1 + 1) ≤ z)
+              (sym (mul_comm (firstWalk cs w1.0 + bin_get cs w1.0) 2))
+              (mul-le-mul_left 2 hvle) in
+          let htwice : 2 * (v1 + 1) ≤ firstWalk cs (suc w1.0) =
+            rw (firstWalk_suc cs w1.0) hm2 in
+          let hmul1 : (v1 + 1) * 2 ^ (suc d)
+              ≡ (2 * (v1 + 1)) * 2 ^ d =
+            let hp : 2 ^ (suc d) ≡ 2 ^ d * 2 = pow-suc 2 d in
+            let h1 : (v1 + 1) * 2 ^ (suc d)
+                ≡ (v1 + 1) * (2 ^ d * 2) = ap (λ z. (v1 + 1) * z) hp in
+            let h2 : (v1 + 1) * (2 ^ d * 2)
+                ≡ ((v1 + 1) * 2 ^ d) * 2 =
+              sym (mul_assoc (v1 + 1) (2 ^ d) 2) in
+            let h3 : ((v1 + 1) * 2 ^ d) * 2
+                ≡ (2 * (v1 + 1)) * 2 ^ d =
+              grind only (mul_comm, mul_assoc) in
+            h1 ∙ h2 ∙ h3 in
+          let hstep1 : (v1 + 1) * 2 ^ (suc d)
+              ≤ firstWalk cs (suc w1.0) * 2 ^ d =
+            let hm = mul-le-mul_right (2 ^ d) htwice in
+            subst (λ z. z ≤ firstWalk cs (suc w1.0) * 2 ^ d) (sym hmul1) hm in
+          let hstep2 : firstWalk cs (suc w1.0) * 2 ^ d
+              ≤ firstWalk cs w2.0 =
+            let hg = firstWalk_grow_add cs (suc w1.0) d in
+            subst (λ z. firstWalk cs (suc w1.0) * 2 ^ d ≤ firstWalk cs z)
+              hsumJ hg in
+          let hstep3 : firstWalk cs w2.0 ≤ v2 =
+            omega only w2.2 in
+          let hcore : (v1 + 1) * 2 ^ (suc d) ≤ v2 =
+            le_trans hstep1 (le_trans hstep2 hstep3) in
+          let h8 : suc w2.0 ≤ 8 =
+            subst (λ z. z ≤ 8) hl2 hl2max in
+          let hmonoMul : (v1 + 1) * 2 ^ (suc d) * 2 ^ (8 - suc w2.0)
+              ≤ v2 * 2 ^ (8 - suc w2.0) =
+            mul-le-mul_right (2 ^ (8 - suc w2.0)) hcore in
+          let hw1l : suc w1.0 ≤ 8 =
+            subst (λ z. z ≤ 8) hl1 hl1max in
+          let hexp : suc d + (8 - suc w2.0) ≡ 8 - suc w1.0 =
+            omega only (hsumJ, h8, hw1l) in
+          let hpowAdd : 2 ^ (suc d + (8 - suc w2.0))
+              ≡ 2 ^ (suc d) * 2 ^ (8 - suc w2.0) =
+            pow-add 2 (suc d) (8 - suc w2.0) in
+          let hre : (v1 + 1) * 2 ^ (suc d) * 2 ^ (8 - suc w2.0)
+              ≡ (v1 + 1) * 2 ^ (8 - suc w1.0) =
+            let h1 : (v1 + 1) * 2 ^ (suc d) * 2 ^ (8 - suc w2.0)
+                ≡ (v1 + 1) * (2 ^ (suc d) * 2 ^ (8 - suc w2.0)) =
+              mul_assoc (v1 + 1) (2 ^ (suc d)) (2 ^ (8 - suc w2.0)) in
+            let h2 : (v1 + 1) * (2 ^ (suc d) * 2 ^ (8 - suc w2.0))
+                ≡ (v1 + 1) * 2 ^ (suc d + (8 - suc w2.0)) =
+              ap (λ z. (v1 + 1) * z) (sym hpowAdd) in
+            let h3 : (v1 + 1) * 2 ^ (suc d + (8 - suc w2.0))
+                ≡ (v1 + 1) * 2 ^ (8 - suc w1.0) =
+              ap (λ z. (v1 + 1) * 2 ^ z) hexp in
+            h1 ∙ h2 ∙ h3 in
+          subst (λ z. z ≤ v2 * 2 ^ (8 - suc w2.0)) hre hmonoMul
+      | no hno ↦
+          let hjeq : w2.0 ≡ w1.0 =
+            let hge : w2.0 ≤ w1.0 = omega only (hno, hle) in
+            omega only (hle, hge) in
+          let hfe : firstWalk cs w2.0 ≡ firstWalk cs w1.0 =
+            ap (λ z. firstWalk cs z) hjeq in
+          let hce : cumWalk cs w2.0 ≡ cumWalk cs w1.0 =
+            ap (λ z. cumWalk cs z) hjeq in
+          let hv2eq : v2 ≡ firstWalk cs w1.0 + (k2 - cumWalk cs w1.0) =
+            rw (hfe, hce) refl in
+          let hsubEq : k2 - cumWalk cs w1.0
+              ≡ (k1 - cumWalk cs w1.0) + (k2 - k1) =
+            omega only (w1.2, hk12) in
+          let hvge : v2 ≡ v1 + (k2 - k1) =
+            hv2eq ∙ ap (λ z. firstWalk cs w1.0 + z) hsubEq
+              ∙ sym (add_assoc (firstWalk cs w1.0)
+                  (k1 - cumWalk cs w1.0) (k2 - k1)) in
+          let hinc : v1 + 1 ≤ v2 = omega only (hvge, hk12) in
+          let hmR : (v1 + 1) * 2 ^ (8 - suc w2.0)
+              ≤ v2 * 2 ^ (8 - suc w2.0) =
+            mul-le-mul_right (2 ^ (8 - suc w2.0)) hinc in
+          let heqL : 2 ^ (8 - suc w1.0) ≡ 2 ^ (8 - suc w2.0) =
+            ap (λ z. 2 ^ (8 - suc z)) (sym hjeq) in
+          rw heqL hmR
+    ] in
+  rw (hc1, hl1, hc2, hl2) hbody
+
+-- ---- Runtime dec_first9 / dec_valptr8 invariants ---------------------------
+
+abbrev decFirst9F : (cs : List ℕ) → ℕ
+decFirst9F cs =
+  let f1 = wmul (wadd zero (bin_get cs 0)) 2 in
+  let f2 = wmul (wadd f1 (bin_get cs 1)) 2 in
+  let f3 = wmul (wadd f2 (bin_get cs 2)) 2 in
+  let f4 = wmul (wadd f3 (bin_get cs 3)) 2 in
+  let f5 = wmul (wadd f4 (bin_get cs 4)) 2 in
+  let f6 = wmul (wadd f5 (bin_get cs 5)) 2 in
+  let f7 = wmul (wadd f6 (bin_get cs 6)) 2 in
+    wmul (wadd f7 (bin_get cs 7)) 2
+
+abbrev decValptr8F : (cs : List ℕ) → ℕ
+decValptr8F cs =
+  let v1 = wadd zero (bin_get cs 0) in
+  let v2 = wadd v1 (bin_get cs 1) in
+  let v3 = wadd v2 (bin_get cs 2) in
+  let v4 = wadd v3 (bin_get cs 3) in
+  let v5 = wadd v4 (bin_get cs 4) in
+  let v6 = wadd v5 (bin_get cs 5) in
+  let v7 = wadd v6 (bin_get cs 6) in
+    wadd v7 (bin_get cs 7)
+
+decFirst9_wfirst : (cs : List ℕ) → decFirst9F cs ≡ wfirst cs 8
+decFirst9_wfirst cs = refl
+
+decValptr8_wcum : (cs : List ℕ) → decValptr8F cs ≡ wcum cs 8
+decValptr8_wcum cs = refl
+
+pub dec_first9_wrap_eq : (cs : List ℕ) (C : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≡ C → C ≤ 256
+  → decFirst9F cs ≡ firstWalk cs 8
+dec_first9_wrap_eq cs C hlen hsum hC =
+  decFirst9_wfirst cs ∙ wfirst_eq cs 8 C hlen hsum hC (omega only)
+
+pub dec_valptr8_wrap_eq : (cs : List ℕ) (C : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≡ C → C ≤ 256
+  → decValptr8F cs ≡ cumWalk cs 8
+dec_valptr8_wrap_eq cs C hlen hsum hC =
+  decValptr8_wcum cs ∙ wcum_eq cs 8 C hlen hsum hC (omega only)
+
+plainAtFrom_skip : (cs : List ℕ) (K i fuel : ℕ)
+  → length cs ≡ 16 → K ≤ 256
+  → cumWalk cs i ≤ K → cumWalk cs (suc i) ≤ K
+  → plainAtFrom cs K i (suc fuel) ≡ plainAtFrom cs K (suc i) fuel
+plainAtFrom_skip cs K i fuel hlen hK hcum hcum2 =
+  let hge : bin_get cs i ≤ K - cumWalk cs i =
+    let hle : cumWalk cs i + bin_get cs i ≤ K =
+      subst (λ z. z ≤ K) (cumWalk_suc cs i) hcum2 in
+    omega only (hle, hcum) in
+  let hfb : ltb (K - cumWalk cs i) (bin_get cs i) ≡ false =
+    (ltb-eq-false_iff (K - cumWalk cs i) (bin_get cs i)).1 hge in
+  rw hfb refl
+
+plainAtFrom_skip_n : (cs : List ℕ) (K i n fuel : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≤ 256 → K ≤ 256
+  → i + n ≤ 16 → n ≤ fuel
+  → cumWalk cs (i + n) ≤ K
+  → plainAtFrom cs K i fuel ≡ plainAtFrom cs K (i + n) (fuel - n)
+plainAtFrom_skip_n cs K i zero fuel hlen hsum hK hin hn hcum =
+  let hiz : i + zero ≡ i = add-zero i in
+  let hsub : fuel - zero ≡ fuel = sub-zero fuel in
+  rw (hiz, hsub) refl
+plainAtFrom_skip_n cs K i (suc n) fuel hlen hsum hK hin hn hcum =
+  let hleSN : suc i ≤ i + suc n = omega only hin in
+  let hcum1 : cumWalk cs (suc i) ≤ K =
+    let hm = cumWalk_le_cum cs (suc i) (i + suc n) hlen hleSN (omega only hin) in
+    let hle : cumWalk cs (suc i) ≤ cumWalk cs (i + suc n) = hm in
+    le_trans hle hcum in
+  let hcum0 : cumWalk cs i ≤ K =
+    le_trans (cumWalk_le_cum cs i (suc i) hlen (omega only) (omega only hin))
+      hcum1 in
+  let hsk = plainAtFrom_skip cs K i (fuel - 1) hlen hK hcum0 hcum1 in
+  -- fuel = suc (fuel - 1)
+  let hfuel : fuel ≡ suc (fuel - 1) = omega only hn in
+  let hstep : plainAtFrom cs K i (suc (fuel - 1)) ≡ plainAtFrom cs K (suc i) (fuel - 1) = hsk in
+  let hfuelEq : plainAtFrom cs K i fuel ≡ plainAtFrom cs K i (suc (fuel - 1)) =
+    ap (λ z. plainAtFrom cs K i z) hfuel in
+  let he : suc i + n ≡ i + suc n = omega in
+  let hcumN : cumWalk cs (suc i + n) ≤ K =
+    subst (λ z. cumWalk cs z ≤ K) (sym he) hcum in
+  let ih = plainAtFrom_skip_n cs K (suc i) n (fuel - 1) hlen hsum hK
+    (subst (λ z. z ≤ 16) (sym he) hin)
+    (omega only hn) hcumN in
+  let ih1 : plainAtFrom cs K (suc i) (fuel - 1)
+      ≡ plainAtFrom cs K (i + suc n) ((fuel - 1) - n) =
+    subst (λ z. plainAtFrom cs K (suc i) (fuel - 1)
+      ≡ plainAtFrom cs K z ((fuel - 1) - n)) he ih in
+  let hsubL : (fuel - 1) - n ≡ fuel - suc n = omega only hn in
+  let ih2 : plainAtFrom cs K (suc i) (fuel - 1)
+      ≡ plainAtFrom cs K (i + suc n) (fuel - suc n) =
+    subst (λ z. plainAtFrom cs K (suc i) (fuel - 1)
+      ≡ plainAtFrom cs K (i + suc n) z) hsubL ih1 in
+  hfuelEq ∙ hstep ∙ ih2
+
+plainAtFrom_cum_pos : (cs : List ℕ) (i f : ℕ)
+  → 0 < bin_get cs i
+  → plainAtFrom cs (cumWalk cs i) i (suc f)
+      ≡ some (firstWalk cs i, suc i)
+plainAtFrom_cum_pos cs i f hpos =
+  let hlt : cumWalk cs i - cumWalk cs i < bin_get cs i =
+    omega only hpos in
+  let htb : ltb (cumWalk cs i - cumWalk cs i) (bin_get cs i) ≡ true =
+    (ltb-eq-true_iff _ _).1 hlt in
+  let hzero : cumWalk cs i - cumWalk cs i ≡ zero = omega in
+  let hsum : firstWalk cs i + zero ≡ firstWalk cs i = add-zero (firstWalk cs i) in
+  rw (htb, hzero, hsum) refl
+
+pub dec_first9_len9 :
+    (cs : List ℕ)
+  → length cs ≡ 16 → sumCounts cs ≤ 256 → 0 < bin_get cs 8
+  → canonicalAt cs (cumWalk cs 8) ≡ some (firstWalk cs 8, 9)
+dec_first9_len9 cs hlen hsum256 hpos8 =
+  let hK : cumWalk cs 8 ≤ 256 =
+    le_trans (cumWalk_le_sum cs 8 hlen (omega only)) hsum256 in
+  let hplain : canonicalAt cs (cumWalk cs 8) ≡ plainAtFrom cs (cumWalk cs 8) 0 16 =
+    canonicalAt_plain cs (cumWalk cs 8) hlen hsum256 hK in
+  let hskip : plainAtFrom cs (cumWalk cs 8) 0 16
+      ≡ plainAtFrom cs (cumWalk cs 8) (0 + 8) (16 - 8) =
+    plainAtFrom_skip_n cs (cumWalk cs 8) 0 8 16 hlen hsum256 hK
+      (omega only) (omega only) (omega only) in
+  let hpos = plainAtFrom_cum_pos cs 8 7 hpos8 in
+  hplain ∙ hskip ∙ hpos
+
+-- ---- Pointwise canonical list access ---------------------------------------
+
+buildCodeList_at : (cs : List ℕ) (k0 n idx : ℕ) → idx < n
+  → get_or (buildCodeList cs k0 n) idx 0
+      ≡ optCode (canonicalAt cs (k0 + idx))
+buildCodeList_at cs k0 zero idx h = absurd (omega only h)
+buildCodeList_at cs k0 (suc n) zero h =
+  let e : k0 + zero ≡ k0 = omega in
+  rw e refl
+buildCodeList_at cs k0 (suc n) (suc idx) h =
+  let ih = buildCodeList_at cs (k0 + 1) n idx (omega only h) in
+  let e : k0 + suc idx ≡ (k0 + 1) + idx = omega in
+  ih ∙ ap (λ z. optCode (canonicalAt cs z)) (sym e)
+
+buildLensList_at : (cs : List ℕ) (k0 n idx : ℕ) → idx < n
+  → get_or (buildLensList cs k0 n) idx 0
+      ≡ optLen (canonicalAt cs (k0 + idx))
+buildLensList_at cs k0 zero idx h = absurd (omega only h)
+buildLensList_at cs k0 (suc n) zero h =
+  let e : k0 + zero ≡ k0 = omega in
+  rw e refl
+buildLensList_at cs k0 (suc n) (suc idx) h =
+  let ih = buildLensList_at cs (k0 + 1) n idx (omega only h) in
+  let e : k0 + suc idx ≡ (k0 + 1) + idx = omega in
+  ih ∙ ap (λ z. optLen (canonicalAt cs z)) (sym e)
+
+-- ---- Prefix-run fill model (mirrors fill_dec_prefix_run) -------------------
+
+abbrev fillDecRunM : (entry p rem : ℕ) (out : List ℕ) → List ℕ
+fillDecRunM entry p zero out = out
+fillDecRunM entry p (suc m) out =
+  cond (leb 256 p) out
+    (fillDecRunM entry (p + 1) m (set out p entry))
+
+fillDecRunM_len : (entry p rem : ℕ) (out : List ℕ)
+  → length (fillDecRunM entry p rem out) ≡ length out
+fillDecRunM_len entry p zero out = refl
+fillDecRunM_len entry p (suc m) out =
+  elim (leb 256 p) as (λ kk. (leb 256 p ≡ kk)
+      → length (fillDecRunM entry p (suc m) out) ≡ length out) [
+    | true ↦ λ hk. rw hk refl
+    | false ↦ λ hk.
+        rw hk (fillDecRunM_len entry (p + 1) m (set out p entry)
+          ∙ length-set out p entry)
+  ] refl
+
+fillDecRunM_below : (entry p rem i : ℕ) (out : List ℕ)
+  → length out ≡ 256 → i < 256 → i < p
+  → get_or (fillDecRunM entry p rem out) i 0 ≡ get_or out i 0
+fillDecRunM_below entry p zero i out hlen hi hiP = refl
+fillDecRunM_below entry p (suc m) i out hlen hi hiP =
+  elim (leb 256 p) as (λ kk. (leb 256 p ≡ kk)
+      → get_or (fillDecRunM entry p (suc m) out) i 0
+        ≡ get_or out i 0) [
+    | true ↦ λ hk. rw hk refl
+    | false ↦ λ hk.
+        let hne : p ≢ i = omega only hiP in
+        let hlen1 = length-set out p entry ∙ hlen in
+        let hrec = fillDecRunM_below entry (p + 1) m i (set out p entry)
+          hlen1 hi (omega only hiP) in
+        rw hk (hrec ∙ get_or-set-ne out p i entry 0 hne)
+  ] refl
+
+fillDecRunM_above : (entry p rem i : ℕ) (out : List ℕ)
+  → length out ≡ 256 → i < 256 → p + rem ≤ i
+  → get_or (fillDecRunM entry p rem out) i 0 ≡ get_or out i 0
+fillDecRunM_above entry p zero i out hlen hi hle = refl
+fillDecRunM_above entry p (suc m) i out hlen hi hle =
+  elim (leb 256 p) as (λ kk. (leb 256 p ≡ kk)
+      → get_or (fillDecRunM entry p (suc m) out) i 0
+        ≡ get_or out i 0) [
+    | true ↦ λ hk. rw hk refl
+    | false ↦ λ hk.
+        let he : (p + 1) + m ≡ p + suc m = omega in
+        let hle' : (p + 1) + m ≤ i =
+          subst (λ z. z ≤ i) (sym he) hle in
+        let hne : p ≢ i = omega only hle in
+        let hlen1 = length-set out p entry ∙ hlen in
+        let hrec = fillDecRunM_above entry (p + 1) m i (set out p entry)
+          hlen1 hi hle' in
+        rw hk (hrec ∙ get_or-set-ne out p i entry 0 hne)
+  ] refl
+
+fillDecRunM_in : (entry p rem i : ℕ) (out : List ℕ)
+  → p + rem ≤ 256 → length out ≡ 256
+  → p ≤ i → i < p + rem
+  → get_or (fillDecRunM entry p rem out) i 0 ≡ entry
+fillDecRunM_in entry p zero i out hpl hlen hpi hip = absurd (omega only (hpi, hip))
+fillDecRunM_in entry p (suc m) i out hpl hlen hpi hip =
+  let hp256 : p < 256 = omega only hpl in
+  let hfb : leb 256 p ≡ false = (leb-eq-false_iff 256 p).1 hp256 in
+  let hlen1 : length (set out p entry) ≡ 256 =
+    length-set out p entry ∙ hlen in
+  elim (dec_le i p) [
+    | yes hle ↦
+        let heq : i ≡ p = omega only (hle, hpi) in
+        let hbelow : get_or (fillDecRunM entry (p + 1) m (set out p entry)) p 0
+            ≡ get_or (set out p entry) p 0 =
+          fillDecRunM_below entry (p + 1) m p (set out p entry)
+            hlen1 (omega only hp256) (omega only) in
+        let hsame : get_or (set out p entry) p 0 ≡ entry =
+          get_or-set_same out p entry 0 (omega only (hlen, hp256)) in
+        rw (heq, hfb) (hbelow ∙ hsame)
+    | no hgt ↦
+        let hge : p < i = omega only hgt in
+        let hle1 : p + 1 ≤ i = omega only hge in
+        let he : (p + 1) + m ≡ p + suc m = omega in
+        let hpl' : (p + 1) + m ≤ 256 =
+          subst (λ z. z ≤ 256) (sym he) hpl in
+        let hip' : i < (p + 1) + m =
+          subst (λ z. i < z) (sym he) hip in
+        let hrec = fillDecRunM_in entry (p + 1) m i (set out p entry)
+          hpl' hlen1 hle1 hip' in
+        rw hfb hrec
+  ]
+
+-- ---- Canonical decode-LUT fill model ---------------------------------------
+
+abbrev decBase : (l c : ℕ) → ℕ
+decBase l c = c * 2 ^ (8 - l)
+
+abbrev decCount : (l : ℕ) → ℕ
+decCount l = 2 ^ (8 - l)
+
+abbrev decValid : (l c : ℕ) → Bool
+decValid l c = (leb 1 l && leb l 8) && ltb c (2 ^ l)
+
+decValid_parts : (l c : ℕ) → decValid l c ≡ true
+  → (1 ≤ l) × (l ≤ 8) × (c < 2 ^ l)
+decValid_parts l c h =
+  let p1 = and_true_parts (leb 1 l && leb l 8) (ltb c (2 ^ l)) h in
+  let p2 = and_true_parts (leb 1 l) (leb l 8) p1.0 in
+  let hle1 : 1 ≤ l = (leb-eq-true_iff 1 l).0 p2.0 in
+  let hle8 : l ≤ 8 = (leb-eq-true_iff l 8).0 p2.1 in
+  let hlt : c < 2 ^ l = (ltb-eq-true_iff c (2 ^ l)).0 p1.1 in
+  (hle1, hle8, hlt)
+
+decBase_add_count : (l c : ℕ)
+  → decBase l c + decCount l ≡ (c + 1) * 2 ^ (8 - l)
+decBase_add_count l c =
+  let K = 2 ^ (8 - l) in
+  let h1 : (c + 1) * K ≡ c * K + 1 * K = add-mul c 1 K in
+  let h2 : 1 * K ≡ K = one-mul K in
+  sym (h1 ∙ ap (λ z. c * K + z) h2)
+
+decValid_base_lt : (l c : ℕ) → decValid l c ≡ true
+  → decBase l c < 256
+decValid_base_lt l c h =
+  let (h1, h8, hc) = decValid_parts l c h in
+  let K = decCount l in
+  let hpos : 0 < K = two-pow-pos (8 - l) in
+  let hltc : c * K < 2 ^ l * K = mul-lt-mul_of_pos_right hc hpos in
+  let hexp : l + (8 - l) ≡ 8 = omega only h8 in
+  let hpow : 2 ^ (l + (8 - l)) ≡ 2 ^ l * K = pow-add 2 l (8 - l) in
+  let hpow2 : 2 ^ l * K ≡ 2 ^ 8 = sym hpow ∙ ap (λ z. 2 ^ z) hexp in
+  let hlt : c * K < 256 = subst (λ z. c * K < z) hpow2 hltc in
+  hlt
+
+decValid_upper_le : (l c : ℕ) → decValid l c ≡ true
+  → decBase l c + decCount l ≤ 256
+decValid_upper_le l c h =
+  let (h1, h8, hc) = decValid_parts l c h in
+  let K = decCount l in
+  let hcle : c + 1 ≤ 2 ^ l = omega only hc in
+  let hleK : (c + 1) * K ≤ 2 ^ l * K = mul-le-mul_right K hcle in
+  let hexp : l + (8 - l) ≡ 8 = omega only h8 in
+  let hpow : 2 ^ (l + (8 - l)) ≡ 2 ^ l * K = pow-add 2 l (8 - l) in
+  let hpow2 : 2 ^ l * K ≡ 256 = sym hpow ∙ ap (λ z. 2 ^ z) hexp ∙ refl in
+  let hpowLe : 2 ^ l * K ≤ 256 =
+    subst (λ z. 2 ^ l * K ≤ z) hpow2 (le_refl (2 ^ l * K)) in
+  let htarget : (c + 1) * K ≤ 256 = le_trans hleK hpowLe in
+  subst (λ z. z ≤ 256) (sym (decBase_add_count l c)) htarget
+
+abbrev decEntry : (l sym : ℕ) → ℕ
+decEntry l sym = l * 256 + sym
+
+abbrev fillDecLutM : (codes lens syms : List ℕ) (k rem : ℕ) (out : List ℕ) → List ℕ
+fillDecLutM codes lens syms k zero out = out
+fillDecLutM codes lens syms k (suc m) out =
+  let l = get_or lens k 0 in
+  let c = get_or codes k 0 in
+  let out1 = cond (decValid l c)
+    (fillDecRunM (decEntry l (get_or syms k 0)) (decBase l c) (decCount l) out)
+    out in
+  fillDecLutM codes lens syms (k + 1) m out1
+
+abbrev fillHit : (codes lens : List ℕ) (p k : ℕ) → Bool
+fillHit codes lens p k =
+  let l = get_or lens k 0 in
+  let c = get_or codes k 0 in
+  cond (decValid l c)
+    (leb (decBase l c) p && ltb p (decBase l c + decCount l))
+    false
+
+fillHit_true : (codes lens : List ℕ) (p k : ℕ) → fillHit codes lens p k ≡ true
+  → decValid (get_or lens k 0) (get_or codes k 0) ≡ true
+    × decBase (get_or lens k 0) (get_or codes k 0) ≤ p
+    × p < decBase (get_or lens k 0) (get_or codes k 0)
+        + decCount (get_or lens k 0)
+fillHit_true codes lens p k h =
+  let l = get_or lens k 0 in
+  let c = get_or codes k 0 in
+  let x = leb (decBase l c) p && ltb p (decBase l c + decCount l) in
+  elim (decValid l c) as (λ kk. (decValid l c ≡ kk)
+      → decValid l c ≡ true
+        × decBase l c ≤ p
+        × p < decBase l c + decCount l) [
+    | true ↦ λ hd.
+        let hcond : cond true x false ≡ true =
+          subst (λ z. cond z x false ≡ true) hd h in
+        let hh = and_true_parts (leb (decBase l c) p)
+            (ltb p (decBase l c + decCount l)) hcond in
+        let hle : decBase l c ≤ p = (leb-eq-true_iff _ _).0 hh.0 in
+        let hlt : p < decBase l c + decCount l =
+          (ltb-eq-true_iff _ _).0 hh.1 in
+        (hd, hle, hlt)
+    | false ↦ λ hd.
+        let hcond : cond false x false ≡ true =
+          subst (λ z. cond z x false ≡ true) hd h in
+        absurd (false≢true hcond)
+  ] refl
+
+fillDecLutM_no_hit :
+    (codes lens syms : List ℕ) (k rem p : ℕ) (out : List ℕ)
+  → p < 256 → length out ≡ 256
+  → ((j : ℕ) → k ≤ j → j < k + rem → fillHit codes lens p j ≡ false)
+  → get_or (fillDecLutM codes lens syms k rem out) p 0 ≡ get_or out p 0
+fillDecLutM_no_hit codes lens syms k zero p out hp hlen hnh = refl
+fillDecLutM_no_hit codes lens syms k (suc m) p out hp hlen hnh =
+  let l = get_or lens k 0 in
+  let c = get_or codes k 0 in
+  let hno0 : fillHit codes lens p k ≡ false =
+    hnh k (omega only) (omega only) in
+  let hnh' : (j : ℕ) → (k + 1) ≤ j → j < (k + 1) + m
+      → fillHit codes lens p j ≡ false =
+    λ j hj hjn. hnh j (omega only hj) (omega only hjn) in
+  elim (decValid l c) as (λ kk. (decValid l c ≡ kk)
+      → get_or (fillDecLutM codes lens syms k (suc m) out) p 0
+        ≡ get_or out p 0) [
+    | false ↦ λ hd.
+        let hrec = fillDecLutM_no_hit codes lens syms (k + 1) m p out
+          hp hlen hnh' in
+        rw hd hrec
+    | true ↦ λ hd.
+        let hb = decValid_base_lt l c hd in
+        let hu = decValid_upper_le l c hd in
+        let out1 = fillDecRunM (decEntry l (get_or syms k 0))
+            (decBase l c) (decCount l) out in
+        let hlen1 : length out1 ≡ 256 =
+          fillDecRunM_len (decEntry l (get_or syms k 0))
+            (decBase l c) (decCount l) out ∙ hlen in
+        let hout : get_or out1 p 0 ≡ get_or out p 0 =
+          elim (dec_le (decBase l c) p) [
+            | yes hle ↦
+                elim (dec_lt p (decBase l c + decCount l)) [
+                  | yes hlt ↦
+                      let hleb : leb (decBase l c) p ≡ true =
+                        (leb-eq-true_iff _ _).1 hle in
+                      let hltb : ltb p (decBase l c + decCount l) ≡ true =
+                        (ltb-eq-true_iff _ _).1 hlt in
+                      let hand : (leb (decBase l c) p
+                          && ltb p (decBase l c + decCount l)) ≡ true =
+                        rw (hleb, hltb) refl in
+                      let hitT : fillHit codes lens p k ≡ true =
+                        rw (hd, hand) refl in
+                      absurd (false≢true (sym hno0 ∙ hitT))
+                  | no hge ↦
+                      let hug : decBase l c + decCount l ≤ p = omega only hge in
+                      fillDecRunM_above (decEntry l (get_or syms k 0))
+                        (decBase l c) (decCount l) p out hlen hp hug
+                ]
+            | no hltp ↦
+                let hlp : p < decBase l c = omega only hltp in
+                fillDecRunM_below (decEntry l (get_or syms k 0))
+                  (decBase l c) (decCount l) p out hlen hp hlp
+          ] in
+        let hrec = fillDecLutM_no_hit codes lens syms (k + 1) m p out1
+          hp hlen1 hnh' in
+        rw hd (hrec ∙ hout)
+  ] refl
+
+bool_false_of_not_true : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+bool_false_of_not_true true h = absurd (h refl)
+bool_false_of_not_true false h = refl
+
+codes_canon_at : (cs codes : List ℕ) (n k : ℕ)
+  → codes ≡ buildCodeList cs 0 n → k < n
+  → get_or codes k 0 ≡ optCode (canonicalAt cs k)
+codes_canon_at cs codes n k hcodes hk =
+  let e : 0 + k ≡ k = zero-add k in
+  ap (λ xs. get_or xs k 0) hcodes
+    ∙ buildCodeList_at cs 0 n k hk
+    ∙ ap (λ z. optCode (canonicalAt cs z)) e
+
+lens_canon_at : (cs lens : List ℕ) (n k : ℕ)
+  → lens ≡ buildLensList cs 0 n → k < n
+  → get_or lens k 0 ≡ optLen (canonicalAt cs k)
+lens_canon_at cs lens n k hlens hk =
+  let e : 0 + k ≡ k = zero-add k in
+  ap (λ xs. get_or xs k 0) hlens
+    ∙ buildLensList_at cs 0 n k hk
+    ∙ ap (λ z. optLen (canonicalAt cs z)) e
+
+canon_at_some_of_lists : (cs codes lens : List ℕ) (n k : ℕ)
+  → length cs ≡ 16 → codes ≡ buildCodeList cs 0 n
+  → lens ≡ buildLensList cs 0 n → k < n
+  → decValid (get_or lens k 0) (get_or codes k 0) ≡ true
+  → canonicalAt cs k ≡ some (get_or codes k 0, get_or lens k 0)
+canon_at_some_of_lists cs codes lens n k hlen hcodes hlens hk hdv =
+  let c = get_or codes k 0 in
+  let l = get_or lens k 0 in
+  let o = canonicalAt cs k in
+  let hc : c ≡ optCode o = codes_canon_at cs codes n k hcodes hk in
+  let hl : l ≡ optLen o = lens_canon_at cs lens n k hlens hk in
+  (elim o as (λ z. (o ≡ z) → canonicalAt cs k ≡ some (c, l)) [
+    | none ↦ λ ho.
+        let hc0 : c ≡ zero = hc ∙ ap optCode ho in
+        let hl0 : l ≡ zero = hl ∙ ap optLen ho in
+        let hdv1 : decValid zero c ≡ true =
+          subst (λ a. decValid a c ≡ true) hl0 hdv in
+        let hdv0 : decValid zero zero ≡ true =
+          subst (λ b. decValid zero b ≡ true) hc0 hdv1 in
+        let hfalse : decValid zero zero ≡ false = refl in
+        absurd (false≢true (sym hfalse ∙ hdv0))
+    | some p ↦ λ ho.
+        let hc0 : c ≡ p.0 = hc ∙ ap optCode ho in
+        let hl0 : l ≡ p.1 = hl ∙ ap optLen ho in
+        let hpair : p ≡ (c, l) = rw (sym hc0, sym hl0) refl in
+        ho ∙ ap some hpair
+  ]) refl
+
+fill_no_later_hit :
+    (cs codes lens : List ℕ) (n k j p : ℕ)
+  → length cs ≡ 16 → n ≤ 256 → sumCounts cs ≡ n
+  → codes ≡ buildCodeList cs 0 n → lens ≡ buildLensList cs 0 n
+  → k < j → j < n
+  → fillHit codes lens p k ≡ true → fillHit codes lens p j ≡ true
+  → ⊥
+fill_no_later_hit cs codes lens n k j p hlen hn256 hsumN hcodes hlens hkj hjn hhk hhj =
+  let hkHit = fillHit_true codes lens p k hhk in
+  let hjHit = fillHit_true codes lens p j hhj in
+  let lk = get_or lens k 0 in
+  let ck = get_or codes k 0 in
+  let lj = get_or lens j 0 in
+  let cj = get_or codes j 0 in
+  let hAtK : canonicalAt cs k ≡ some (ck, lk) =
+    canon_at_some_of_lists cs codes lens n k hlen hcodes hlens (omega only (hkj, hjn)) hkHit.0 in
+  let hAtJ : canonicalAt cs j ≡ some (cj, lj) =
+    canon_at_some_of_lists cs codes lens n j hlen hcodes hlens hjn hjHit.0 in
+  let (hk1, hk8, hck) = decValid_parts lk ck hkHit.0 in
+  let (hj1, hj8, hcj) = decValid_parts lj cj hjHit.0 in
+  let hsumLe : sumCounts cs ≤ 256 = subst (λ z. z ≤ 256) (sym hsumN) hn256 in
+  let hsumNlt : j < sumCounts cs = subst (λ z. j < z) (sym hsumN) hjn in
+  let hord = canon_range_disjoint cs k j ck lk cj lj hlen hsumLe hkj hsumNlt
+    hAtK hAtJ hk1 hk8 hck hj1 hj8 hcj in
+  let hUpperEq : decBase lk ck + decCount lk ≡ (ck + 1) * 2 ^ (8 - lk) =
+    decBase_add_count lk ck in
+  let hUpper : p < (ck + 1) * 2 ^ (8 - lk) =
+    subst (λ z. p < z) hUpperEq hkHit.2 in
+  let hBaseJ : cj * 2 ^ (8 - lj) ≤ p = hjHit.1 in
+  absurd (omega only (hUpper, hord, hBaseJ))
+
+abbrev scanFillV : (codes lens syms : List ℕ) (p dflt k rem : ℕ) → ℕ
+scanFillV codes lens syms p dflt k zero = dflt
+scanFillV codes lens syms p dflt k (suc m) =
+  cond (fillHit codes lens p k)
+    (decEntry (get_or lens k 0) (get_or syms k 0))
+    (scanFillV codes lens syms p dflt (k + 1) m)
+
+fillDecLutM_get :
+    (cs syms codes lens : List ℕ) (n k rem p : ℕ) (out : List ℕ)
+  → length cs ≡ 16 → sumCounts cs ≡ n → n ≤ 256
+  → length syms ≡ n
+  → codes ≡ buildCodeList cs 0 n → lens ≡ buildLensList cs 0 n
+  → k + rem ≤ n → p < 256 → length out ≡ 256
+  → get_or (fillDecLutM codes lens syms k rem out) p 0
+    ≡ scanFillV codes lens syms p (get_or out p 0) k rem
+fillDecLutM_get cs syms codes lens n k zero p out hlen hsumN hn256 hsym hcodes hlens
+    hkrem hp hlenOut = refl
+fillDecLutM_get cs syms codes lens n k (suc m) p out hlen hsumN hn256 hsym hcodes hlens
+    hkrem hp hlenOut =
+  let l = get_or lens k 0 in
+  let c = get_or codes k 0 in
+  let sym = get_or syms k 0 in
+  elim (decValid l c) as (λ kk. (decValid l c ≡ kk)
+      → get_or (fillDecLutM codes lens syms k (suc m) out) p 0
+        ≡ scanFillV codes lens syms p (get_or out p 0) k (suc m)) [
+    | false ↦ λ hd.
+        let hfillF : fillHit codes lens p k ≡ false = rw hd refl in
+        let hkrem' : (k + 1) + m ≤ n = omega only hkrem in
+        let hrec = fillDecLutM_get cs syms codes lens n (k + 1) m p out
+          hlen hsumN hn256 hsym hcodes hlens hkrem' hp hlenOut in
+        rw hd hrec
+    | true ↦ λ hd.
+        let hb = decValid_base_lt l c hd in
+        let hu = decValid_upper_le l c hd in
+        let out1 = fillDecRunM (decEntry l sym) (decBase l c) (decCount l) out in
+        let hlen1 : length out1 ≡ 256 =
+          fillDecRunM_len (decEntry l sym) (decBase l c) (decCount l) out ∙ hlenOut in
+        let hkrem' : (k + 1) + m ≤ n = omega only hkrem in
+        elim (dec_le (decBase l c) p) [
+          | yes hle ↦
+              elim (dec_lt p (decBase l c + decCount l)) [
+                | yes hlt ↦
+                    let hleb : leb (decBase l c) p ≡ true =
+                      (leb-eq-true_iff _ _).1 hle in
+                    let hltb : ltb p (decBase l c + decCount l) ≡ true =
+                      (ltb-eq-true_iff _ _).1 hlt in
+                    let hand : (leb (decBase l c) p
+                        && ltb p (decBase l c + decCount l)) ≡ true =
+                      rw (hleb, hltb) refl in
+                    let hhitT : fillHit codes lens p k ≡ true =
+                      rw (hd, hand) refl in
+                    let hEntry : get_or out1 p 0 ≡ decEntry l sym =
+                      fillDecRunM_in (decEntry l sym) (decBase l c)
+                        (decCount l) p out hu hlenOut hle hlt in
+                    let hnh' : (j : ℕ) → (k + 1) ≤ j → j < (k + 1) + m
+                        → fillHit codes lens p j ≡ false =
+                      λ j hj hjn.
+                        bool_false_of_not_true (fillHit codes lens p j)
+                          (λ hht.
+                            fill_no_later_hit cs codes lens n k j p
+                              hlen hn256 hsumN hcodes hlens
+                              (omega only hj) (omega only (hj, hjn, hkrem))
+                              hhitT hht) in
+                    let hrecS = fillDecLutM_no_hit codes lens syms (k + 1) m p
+                        out1 hp hlen1 hnh' in
+                    rw (hd, hand) (hrecS ∙ hEntry)
+                | no hge ↦
+                    let hug : decBase l c + decCount l ≤ p = omega only hge in
+                    let hleb : leb (decBase l c) p ≡ true =
+                      (leb-eq-true_iff _ _).1 hle in
+                    let hltb : ltb p (decBase l c + decCount l) ≡ false =
+                      (ltb-eq-false_iff _ _).1 hug in
+                    let hhandF : (leb (decBase l c) p
+                        && ltb p (decBase l c + decCount l)) ≡ false =
+                      rw (hleb, hltb) refl in
+                    let hout : get_or out1 p 0 ≡ get_or out p 0 =
+                      fillDecRunM_above (decEntry l sym) (decBase l c)
+                        (decCount l) p out hlenOut hp hug in
+                    let hrec = fillDecLutM_get cs syms codes lens n (k + 1) m p out1
+                      hlen hsumN hn256 hsym hcodes hlens hkrem' hp hlen1 in
+                    rw (hd, hhandF)
+                      (hrec ∙ ap (λ z. scanFillV codes lens syms p z (k + 1) m) hout)
+              ]
+          | no hltp ↦
+              let hlp : p < decBase l c = omega only hltp in
+              let hleb : leb (decBase l c) p ≡ false =
+                (leb-eq-false_iff _ _).1 hlp in
+              let hhandF : (leb (decBase l c) p
+                  && ltb p (decBase l c + decCount l)) ≡ false =
+                rw hleb refl in
+              let hout : get_or out1 p 0 ≡ get_or out p 0 =
+                fillDecRunM_below (decEntry l sym) (decBase l c)
+                  (decCount l) p out hlenOut hp hlp in
+              let hrec = fillDecLutM_get cs syms codes lens n (k + 1) m p out1
+                hlen hsumN hn256 hsym hcodes hlens hkrem' hp hlen1 in
+              rw (hd, hhandF)
+                (hrec ∙ ap (λ z. scanFillV codes lens syms p z (k + 1) m) hout)
+        ]
+  ] refl
+
+fillDecLutM_len : (codes lens syms : List ℕ) (k rem : ℕ) (out : List ℕ)
+  → length (fillDecLutM codes lens syms k rem out) ≡ length out
+fillDecLutM_len codes lens syms k zero out = refl
+fillDecLutM_len codes lens syms k (suc m) out =
+  let l = get_or lens k 0 in
+  let c = get_or codes k 0 in
+  elim (decValid l c) as (λ kk. (decValid l c ≡ kk)
+      → length (fillDecLutM codes lens syms k (suc m) out) ≡ length out) [
+    | true ↦ λ hd.
+        rw hd (fillDecLutM_len codes lens syms (k + 1) m
+          (fillDecRunM (decEntry l (get_or syms k 0))
+            (decBase l c) (decCount l) out)
+          ∙ fillDecRunM_len (decEntry l (get_or syms k 0))
+            (decBase l c) (decCount l) out)
+    | false ↦ λ hd.
+        rw hd (fillDecLutM_len codes lens syms (k + 1) m out)
+  ] refl
+
+abbrev canonHitF : (cs : List ℕ) (p k : ℕ) → Bool
+canonHitF cs p k =
+  let l = optLen (canonicalAt cs k) in
+  let c = optCode (canonicalAt cs k) in
+  cond (decValid l c)
+    (leb (decBase l c) p && ltb p (decBase l c + decCount l))
+    false
+
+abbrev scanCanonV : (cs syms : List ℕ) (p dflt k rem : ℕ) → ℕ
+scanCanonV cs syms p dflt k zero = dflt
+scanCanonV cs syms p dflt k (suc m) =
+  cond (canonHitF cs p k)
+    (decEntry (optLen (canonicalAt cs k)) (get_or syms k 0))
+    (scanCanonV cs syms p dflt (k + 1) m)
+
+fillHit_eq_canon : (cs codes lens : List ℕ) (n p k : ℕ)
+  → length cs ≡ 16 → codes ≡ buildCodeList cs 0 n
+  → lens ≡ buildLensList cs 0 n → k < n
+  → fillHit codes lens p k ≡ canonHitF cs p k
+fillHit_eq_canon cs codes lens n p k hlen hcodes hlens hk =
+  let hc = codes_canon_at cs codes n k hcodes hk in
+  let hl = lens_canon_at cs lens n k hlens hk in
+  rw (hc, hl) refl
+
+scanFillV_canon_eq : (cs syms codes lens : List ℕ) (n p dflt k rem : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≡ n → n ≤ 256
+  → codes ≡ buildCodeList cs 0 n → lens ≡ buildLensList cs 0 n
+  → k + rem ≤ n
+  → scanFillV codes lens syms p dflt k rem
+    ≡ scanCanonV cs syms p dflt k rem
+scanFillV_canon_eq cs syms codes lens n p dflt k zero hlen hsumN hn256 hcodes hlens hkrem = refl
+scanFillV_canon_eq cs syms codes lens n p dflt k (suc m) hlen hsumN hn256 hcodes hlens hkrem =
+  let hkn : k < n = omega only hkrem in
+  let hhit = fillHit_eq_canon cs codes lens n p k hlen hcodes hlens hkn in
+  let hlenE = lens_canon_at cs lens n k hlens hkn in
+  let hkrem' : (k + 1) + m ≤ n = omega only hkrem in
+  let ih = scanFillV_canon_eq cs syms codes lens n p dflt (k + 1) m
+    hlen hsumN hn256 hcodes hlens hkrem' in
+  rw (hhit, hlenE, ih) refl
+
+build_huff_lut_model_len : (counts syms : List ℕ) (n : ℕ)
+  → sumCounts counts ≡ n
+  → length (fillDecLutM (buildCodeList counts 0 n)
+      (buildLensList counts 0 n) syms 0 n (replicate 256 zero)) ≡ 256
+build_huff_lut_model_len counts syms n hsumN =
+  fillDecLutM_len (buildCodeList counts 0 n) (buildLensList counts 0 n)
+    syms 0 n (replicate 256 zero)
+  ∙ length-replicate 256 zero
+
+pub build_huff_decode_lut_eq :
+    (counts syms : List ℕ) (n : ℕ)
+  → length counts ≡ 16 → sumCounts counts ≡ n → n ≤ 256
+  → length syms ≡ n
+  → (p : ℕ) → p < 256
+  → get_or (fillDecLutM (buildCodeList counts 0 n)
+        (buildLensList counts 0 n) syms 0 n (replicate 256 zero)) p 0
+    ≡ scanCanonV counts syms p 0 0 n
+build_huff_decode_lut_eq counts syms n hlen hsumN hn256 hsym p hp =
+  let out0 = replicate 256 zero in
+  let hlenOut : length out0 ≡ 256 = length-replicate 256 zero in
+  let hkrem : 0 + n ≤ n =
+    subst (λ z. z ≤ n) (sym (zero-add n)) (le_refl n) in
+  let hget = fillDecLutM_get counts syms (buildCodeList counts 0 n)
+      (buildLensList counts 0 n) n 0 n p out0 hlen hsumN hn256
+      hsym refl refl hkrem hp hlenOut in
+  let hdef : get_or out0 p 0 ≡ zero =
+    get_or-replicate zero zero 256 hp in
+  let hcanon = scanFillV_canon_eq counts syms (buildCodeList counts 0 n)
+      (buildLensList counts 0 n) n p zero 0 n hlen hsumN hn256 refl refl hkrem in
+  hget ∙ ap (λ z. scanFillV (buildCodeList counts 0 n)
+        (buildLensList counts 0 n) syms p z 0 n) hdef
+    ∙ hcanon
