@@ -1,0 +1,239 @@
+-- JPEG entropy bitstream and canonical Huffman specs.
+--
+-- ITU-T T.81 Annex C canonical Huffman construction, F.1.2.3 byte stuffing,
+-- F.1.2.1 one-bit padding on flush, F.2.2.3 canonical bit-by-bit decoding.
+--
+-- Writer state is (bytes, bitbuf, nbits) with pending bits right-aligned in
+-- `bitbuf`; `nbits` counts pending bits.  `bwPushBit` appends one bit and
+-- emits a byte when eight bits collect, inserting the 0x00 stuff byte after
+-- 0xFF.  `bwPutBits` writes n bits MSB-first; `bwFlush` pads the final partial
+-- byte with 1-bits.  `stuffed` asserts that every output 0xFF is followed by
+-- 0x00 (and no trailing lone 0xFF).
+--
+-- Reader state is `BitReader { pos, buf, nbits }` over the input byte list
+-- passed to the spec functions; `readBit` refills from the next data byte,
+-- skipping a 0x00 stuffed byte after 0xFF and returning a marker status when
+-- 0xFF is followed by a nonzero byte or by end of data.
+
+from Prim.Native.Nat use ℕ, zero, suc, bit_and, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, get_or, drop
+from std.Option use Option, none, some
+from Rattle.uhdr.specs.Meta use rd8
+from Rattle.uhdr.types use
+    jpegbits-BitReader as BitReader,
+    jpegbits-ReadStep as ReadStep
+
+-- ---- Bit writer -----------------------------------------------------------
+
+-- Output byte list of appending one bit and emitting/stuffing on 8 bits.
+abbrev pub bwPushOut : List ℕ → ℕ → ℕ → ℕ → List ℕ
+bwPushOut bs buf nb bit =
+    let nb1 = nb + 1 in
+    let buf1 = buf * 2 + bit in
+    cond (eqb nb1 8)
+      (cond (eqb buf1 255) (bs ++ [ buf1, 0 ]) (bs ++ [ buf1 ]))
+      bs
+
+abbrev pub bwPushBuf : ℕ → ℕ → ℕ → ℕ
+bwPushBuf buf nb bit =
+    cond (eqb (nb + 1) 8) zero (buf * 2 + bit)
+
+abbrev pub bwPushNb : ℕ → ℕ → ℕ
+bwPushNb nb bit = cond (eqb (nb + 1) 8) zero (nb + 1)
+
+-- Append one bit and emit/stuff when 8 bits collect.
+abbrev pub bwPushBit : List ℕ → ℕ → ℕ → ℕ → List ℕ × ℕ × ℕ
+bwPushBit bs buf nb bit =
+    (bwPushOut bs buf nb bit, bwPushBuf buf nb bit, bwPushNb nb bit)
+
+-- Write `n` bits MSB-first from the low bits of `bits`.
+abbrev pub bwPutBits : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ × ℕ × ℕ
+bwPutBits bs buf nb bits zero = (bs, buf, nb)
+bwPutBits bs buf nb bits (suc n) =
+    let bit = bit_and (bits / 2 ^ n) 1 in
+    let s = bwPushBit bs buf nb bit in
+    bwPutBits s.0 s.1 s.2 bits n
+
+-- Flush byte list: pad the final partial byte with 1-bits.
+abbrev pub bwFlushOut : List ℕ → ℕ → ℕ → List ℕ
+bwFlushOut bs buf nb =
+    cond (eqb nb zero)
+      bs
+      (let rem = 8 - nb in
+       let byte = buf * 2 ^ rem + (2 ^ rem - 1) in
+       cond (eqb byte 255) (bs ++ [ byte, 0 ]) (bs ++ [ byte ]))
+
+abbrev pub bwFlush : List ℕ → ℕ → ℕ → List ℕ × ℕ × ℕ
+bwFlush bs buf nb = (bwFlushOut bs buf nb, zero, zero)
+
+-- Every 0xFF byte in the list is immediately followed by 0x00.
+abbrev pub stuffed : List ℕ → Bool
+stuffed [] = true
+stuffed [ x ] = not (eqb x 255)
+stuffed (x ∷ y ∷ rest) =
+    cond (eqb x 255) (eqb y 0) true && stuffed (y ∷ rest)
+
+-- ---- Bit reader -----------------------------------------------------------
+
+-- Consume the next pending bit from a nonempty bit buffer.
+abbrev pub consumeBit : BitReader → ReadStep
+consumeBit st =
+    let nb = st.nbits in
+    let bit = bit_and (st.buf / 2 ^ (nb - 1)) 1 in
+    record {
+      status = zero;
+      value = bit;
+      marker = zero;
+      pos = st.pos;
+      buf = bit_and st.buf (2 ^ (nb - 1) - 1);
+      nbits = nb - 1
+    }
+
+-- Read one bit; refill (unstuffed) from bytes when the buffer is empty.
+abbrev pub readBit : List ℕ → BitReader → ReadStep
+readBit bs st =
+    cond (ltb zero st.nbits) (consumeBit st)
+      (cond (leb (length bs) st.pos)
+        (record { status = 2; value = zero; marker = zero;
+                  pos = st.pos; buf = zero; nbits = zero })
+        (cond (eqb (rd8 bs st.pos) 255)
+          (cond (leb (length bs) (st.pos + 1))
+            (record { status = 2; value = zero; marker = 255;
+                      pos = st.pos; buf = zero; nbits = zero })
+            (cond (eqb (rd8 bs (st.pos + 1)) 0)
+              (consumeBit (record { pos = st.pos + 2; buf = 255; nbits = 8 }))
+              (record { status = 1; value = zero;
+                        marker = rd8 bs (st.pos + 1);
+                        pos = st.pos; buf = st.buf; nbits = st.nbits })))
+          (consumeBit (record {
+            pos = st.pos + 1; buf = rd8 bs st.pos; nbits = 8 }))))
+
+-- Read n bits MSB-first, accumulating into `value`.
+abbrev pub readBits : List ℕ → BitReader → ℕ → ReadStep
+readBits bs st zero =
+    record { status = zero; value = zero; marker = zero;
+             pos = st.pos; buf = st.buf; nbits = st.nbits }
+readBits bs st (suc n) =
+    let r = readBit bs st in
+    cond (not (eqb r.status zero)) r
+      (let st1 : BitReader = record { pos = r.pos; buf = r.buf; nbits = r.nbits } in
+       let r2 = readBits bs st1 n in
+       cond (not (eqb r2.status zero)) r2
+         (record { status = zero;
+                   value = (r.value * 2 ^ n + r2.value) % 2 ^ 32;
+                   marker = zero;
+                   pos = r2.pos; buf = r2.buf; nbits = r2.nbits }))
+
+-- 32-bit wrapping arithmetic matching u32 wrapping operations (canonical
+-- code values fit 16 bits for valid DHT tables; modulo keeps invalid inputs
+-- total and matches the runtime's wrapping arithmetic exactly).
+abbrev pub wadd : ℕ → ℕ → ℕ
+wadd a b = (a + b) % 2 ^ 32
+
+abbrev pub wsub : ℕ → ℕ → ℕ
+wsub a b = (a + 2 ^ 32 - b) % 2 ^ 32
+
+abbrev pub wmul : ℕ → ℕ → ℕ
+wmul a b = (a * b) % 2 ^ 32
+
+-- ---- Canonical Huffman code construction (Annex C) -------------------------
+
+-- Walk the 16 length slots at cursor `idx`: `lvl` is the 1-based code
+-- length, `k` the symbol index within the counts, `code` the first canonical
+-- code at this length.  Codes are contiguous at each length and the first
+-- code shifts left when the length advances (including empty lengths).
+-- `fuel` is the number of slots remaining (16 - idx).
+abbrev pub canonicalFrom :
+    ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+canonicalFrom zero counts idx lvl k code = none
+canonicalFrom (suc fuel) counts idx lvl k code =
+    let c = get_or counts idx zero in
+    cond (ltb k c)
+      (some (wadd code k, lvl))
+      (canonicalFrom fuel counts (idx + 1) (lvl + 1)
+         (k - c) (wmul (wadd code c) 2))
+
+abbrev pub canonicalAt : List ℕ → ℕ → Option (ℕ × ℕ)
+canonicalAt counts k = canonicalFrom 16 counts zero 1 k zero
+
+-- Sum of the 16 length counts.
+abbrev pub sumCounts : List ℕ → ℕ
+sumCounts [] = zero
+sumCounts (c ∷ cs) = c + sumCounts cs
+
+-- Code projection of a canonical lookup (0 when exhausted, matching the
+-- guarded builder's fallback entry), and the length projection.
+abbrev pub optCode : Option (ℕ × ℕ) → ℕ
+optCode none = zero
+optCode (some p) = p.0
+
+abbrev pub optLen : Option (ℕ × ℕ) → ℕ
+optLen none = zero
+optLen (some p) = p.1
+
+-- Codes for symbol indices k .. k+n-1 (one entry per symbol index; the
+-- canonical lookup is always Some for valid DHT counts).
+abbrev pub buildCodeList : List ℕ → ℕ → ℕ → List ℕ
+buildCodeList counts k zero = []
+buildCodeList counts k (suc n) =
+    optCode (canonicalAt counts k) ∷ buildCodeList counts (k + 1) n
+
+-- Code lengths for symbol indices k .. k+n-1.
+abbrev pub buildLensList : List ℕ → ℕ → ℕ → List ℕ
+buildLensList counts k zero = []
+buildLensList counts k (suc n) =
+    optLen (canonicalAt counts k) ∷ buildLensList counts (k + 1) n
+
+-- ---- Canonical Huffman encode lookup ---------------------------------------
+
+-- Search symbols/codes/lens from cursor `pos` with `fuel` entries remaining.
+abbrev pub huffEncodeFrom :
+    ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+huffEncodeFrom zero syms codes lens sym pos = none
+huffEncodeFrom (suc fuel) syms codes lens sym pos =
+    cond (eqb (get_or syms pos 0) sym)
+      (some (get_or codes pos 0, get_or lens pos 0))
+      (huffEncodeFrom fuel syms codes lens sym (pos + 1))
+
+abbrev pub huffEncodeSymbol :
+    List ℕ → List ℕ → List ℕ → ℕ → Option (ℕ × ℕ)
+huffEncodeSymbol syms codes lens sym =
+    huffEncodeFrom (length syms) syms codes lens sym zero
+
+-- ---- Canonical Huffman decode (F.2.2.3) ------------------------------------
+
+-- Bit-by-bit canonical decode.  `len` is the number of bits read so far,
+-- `first` the first canonical code at the next length, `valptr` the symbol
+-- index of that length's first symbol, `code` the accumulated bits.  `fuel`
+-- is the remaining number of length levels (16 - len); zero means no match.
+abbrev pub huffDecodeFrom :
+    List ℕ → List ℕ → List ℕ → BitReader → ℕ → ℕ → ℕ → ℕ → ℕ
+      → Option (ℕ × BitReader)
+huffDecodeFrom counts symbols bs st zero len first valptr code = none
+huffDecodeFrom counts symbols bs st (suc fuel) len first valptr code =
+    let r = readBit bs st in
+    cond (not (eqb r.status zero)) none
+      (let c = get_or counts len zero in
+       let l1 = len + 1 in
+       let code1 = wadd (wmul code 2) r.value in
+       let upper = wadd first c in
+       let idx = wadd valptr (code1 - first) in
+       let st1 : BitReader = record { pos = r.pos; buf = r.buf; nbits = r.nbits } in
+       cond (eqb c zero)
+         (huffDecodeFrom counts symbols bs st1 fuel l1
+            (wmul upper 2) (wadd valptr c) code1)
+         (cond (leb first code1 && ltb code1 upper)
+           (cond (ltb idx (length symbols))
+             (some (get_or symbols idx zero, st1))
+             none)
+           (huffDecodeFrom counts symbols bs st1 fuel l1
+              (wmul upper 2) (wadd valptr c) code1)))
+
+abbrev pub huffDecode :
+    List ℕ → List ℕ → List ℕ → BitReader → Option (ℕ × BitReader)
+huffDecode counts symbols bs st =
+    huffDecodeFrom counts symbols bs st 16 zero zero zero zero
