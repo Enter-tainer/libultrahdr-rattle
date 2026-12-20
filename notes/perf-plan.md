@@ -832,3 +832,65 @@ to merge separately), with `idct_islow` ~0.5 ns/px and the remaining per-sample
 one-guard branches in the row renderers.  Generic fallback paths and the
 table-build loop are unchanged/small; no `jpegbits.rt`, `jpeggraydec.rt` or
 `jpegcolor.rt` edits were made.
+## 12. 4:2:0 color encoder fast shared sampling (branch `enc420opt`)
+
+Status date: 2026-12-20, branch `enc420opt`, base HEAD `7b3964e`.  Sources
+touched: `src/jpegcolorenc.rt` and loop invariants in
+`proofs/Invariants.antt` (plus new 32x32 / 33x17 4:2:0 verify cases and the
+`enc_color420_pure` bench kernel).  `bazel run //:uhdr.dev` and
+`bazel build //:uhdr` are green; all existing 4:4:4 and 4:2:0 hashes in
+`verify/jpegcolorenc` are unchanged, and the new interior/mixed cases match
+baseline (`32x32` hash `025ea515928b0e06`, `33x17` hash
+`ab467590bcf69687`).
+
+Changes:
+- `encode_mcu_color_420` no longer calls per-component `encode_block_comp` /
+  `encode_chroma_block_420` (which recomputed RGB->YCbCr for every sample and
+  for every chroma component).  It now fills six reusable `JIBlock`s via
+  `fill_blocks_color_420` and encodes them with the shared `encode_block_blk`
+  (same fast quantizer/AC entropy/DC predictor path as 4:4:4).
+- `fill_quadrant_color_420_interior` processes each 8x8 quadrant in 4x4
+  chroma cells: four pixels are converted once each with the fast JFIF chain
+  `rgb_to_ycbcr_fast`; the Y byte fills the quadrant Y block and the Cb/Cr
+  bytes are averaged as `(b00 + b01 + b10 + b11 + 2) / 4` (existing rounding)
+  into the matching cell of the 8x8 Cb/Cr blocks.  Interior MCUs
+  (`x0 + 16 <= width && y0 + 16 <= height`) use direct slice reads with
+  hoisted row bases; edge MCUs use `fill_quadrant_color_420_edge` with the
+  same per-pixel conversion and `pixel_ycbcr_at` edge clamp.  No temporary
+  `Color`/component recomputation remains on the active 4:2:0 path.
+- The existing 4:4:4 `fill_blocks_color` / `encode_mcu_color` path is
+  unchanged, and the old per-component 4:2:0 sampling helpers remain in the
+  file but are no longer called by `encode_color_jpeg_420`.
+- Fast chain equivalence (`rgb_to_ycbcr_fast` vs clamped `rgb_to_ycbcr`) was
+  re-checked exhaustively over all 2^24 RGB triples in C (0 differences);
+  exact 4:2:0 byte equality is checked by the verify hashes above.
+
+Proofs: loop invariants for `fill_quadrant_color_420_interior` and
+`fill_quadrant_color_420_edge` (`loop-cy`/`loop-cx` bounds and measures) are
+added to `proofs/Invariants.antt`; the existing `encode_color_jpeg_420`
+`ColorEncOut` proof and `rgba_channel`/`qtab_at` lemmas remain proved.  The
+new fill helpers carry totality/read-bounds/edge-clamp contracts (same shape
+as the fast 4:4:4 interior helper) and are not spec-equality-linked to the
+old recursive block specs; byte identity is checked by verify.
+
+Measured with `bench/purejpeg` O3 whole-program on the 512x512 q90 synthetic
+RGBA fixture (`enc_color420_pure` kernel added to the harness), 15 interleaved
+rounds of the pre-change baseline binary vs this branch's binary, both pinned
+with `taskset -c 5` in the same session (host load ~6; unchanged kernels
+`enc_gray_pure` and `enc_color_pure` 4:4:4 served as noise controls and both
+binaries agreed within <1%):
+
+| Kernel | Baseline min / med ns/px | enc420opt min / med ns/px | Change |
+|---|---:|---:|---:|
+| `enc_color420_pure` (4:2:0) | 26.354 / 26.431 | **9.639 / 9.696** | 2.73x min / 2.73x median (~-63%) |
+| `enc_color_pure` (4:4:4, unchanged) | 13.687 / 13.922 | 13.831 / 13.911 | same |
+| `enc_gray_pure` (host control) | 3.322 / 3.345 | 3.320 / 3.338 | same |
+
+A separate earlier interleaved session under much heavier host load (~20)
+gave the same direction and ratio (46.95 -> 20.53 ns/px, 2.29x) with the
+unchanged controls matched, so the speedup is not a load artifact.  Output
+bytes are unchanged on the 512x512 fixture too (`warm_len=105748`, 5-call
+`len_sum=528740`, `chk=2360` identical before/after; pure 4:2:0 decode of
+every verify fixture reports `diff_bytes=0` vs the libjpeg shim decode).  The
+libjpeg 4:2:0 byte gap (3305 vs 3310 on the 64x48 fixture) remains due to
+libjpeg's RGB conversion and fancy h2v2 downsampling, not addressed here.

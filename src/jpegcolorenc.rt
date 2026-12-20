@@ -326,6 +326,208 @@ fn sample_block_comp(
     ]
 }
 
+// ---- 4:2:0 fast block filling (shared per-pixel conversion) ----------------
+
+/// Fill one 8x8-aligned quadrant of a 4:2:0 MCU from an interior 8x8 pixel
+/// region at pixel origin (px0, py0).  Each pixel is converted RGB -> YCbCr
+/// once with the fast chain; its Y byte goes to the quadrant's level-shifted
+/// Y block and its Cb/Cr bytes feed the 2x2 box-downsampled chroma samples
+/// (`(b00 + b01 + b10 + b11 + 2) / 4` on unshifted bytes, then level shift).
+/// `coff` is the quadrant's 4x4 cell offset in the 8x8 chroma block
+/// (`(qy * 4) * 8 + qx * 4`).  Direct slice reads assume an interior region.
+#[total]
+#[inline(always)]
+fn fill_quadrant_color_420_interior(
+    rgba: &[u8], width: usize, height: usize,
+    px0: usize, py0: usize,
+    yb: &mut JIBlock, cbb: &mut JIBlock, crb: &mut JIBlock,
+    coff: usize,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { px0 + 8 ≤ width × py0 + 8 ≤ height }
+    requires { coff ≤ 36 }
+{
+    let mut cy: usize = 0;
+    while cy < 4 {
+        let ya: usize = py0 + cy * 2;
+        let ra: usize = (ya * width + px0) * 4;
+        let rb: usize = ra + width * 4;
+        let mut cx: usize = 0;
+        while cx < 4 {
+            let ba0: usize = ra + cx * 8;
+            let ba1: usize = ba0 + 4;
+            let bb0: usize = rb + cx * 8;
+            let bb1: usize = bb0 + 4;
+            let (y00, cb00, cr00) = rgb_to_ycbcr_fast(
+                rgba[ba0], rgba[ba0 + 1], rgba[ba0 + 2],
+            );
+            let (y01, cb01, cr01) = rgb_to_ycbcr_fast(
+                rgba[ba1], rgba[ba1 + 1], rgba[ba1 + 2],
+            );
+            let (y10, cb10, cr10) = rgb_to_ycbcr_fast(
+                rgba[bb0], rgba[bb0 + 1], rgba[bb0 + 2],
+            );
+            let (y11, cb11, cr11) = rgb_to_ycbcr_fast(
+                rgba[bb1], rgba[bb1 + 1], rgba[bb1 + 2],
+            );
+            let yi: usize = cy * 16 + cx * 2;
+            yb[yi] = i64::from(y00) - 128;
+            yb[yi + 1] = i64::from(y01) - 128;
+            yb[yi + 8] = i64::from(y10) - 128;
+            yb[yi + 9] = i64::from(y11) - 128;
+            let scb: usize = (cb00 as usize) + (cb01 as usize)
+                + (cb10 as usize) + (cb11 as usize) + 2;
+            let avgcb: u8 = (scb / 4) as u8;
+            let scr: usize = (cr00 as usize) + (cr01 as usize)
+                + (cr10 as usize) + (cr11 as usize) + 2;
+            let avgcr: u8 = (scr / 4) as u8;
+            let ci: usize = coff + cy * 8 + cx;
+            cbb[ci] = i64::from(avgcb) - 128;
+            crb[ci] = i64::from(avgcr) - 128;
+            cx = cx + 1;
+        }
+        cy = cy + 1;
+    }
+}
+
+/// Edge variant of the 4:2:0 quadrant fill: same per-pixel fast conversion and
+/// 2x2 chroma box average, but each full-resolution read is clamped to the
+/// last real column/row by `pixel_ycbcr_at` (expanding the image edge exactly
+/// like the original per-component `rgba_channel` sampling).
+#[total]
+#[inline(always)]
+fn fill_quadrant_color_420_edge(
+    rgba: &[u8], width: usize, height: usize,
+    px0: usize, py0: usize,
+    yb: &mut JIBlock, cbb: &mut JIBlock, crb: &mut JIBlock,
+    coff: usize,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { coff ≤ 36 }
+{
+    let mut cy: usize = 0;
+    while cy < 4 {
+        let yrow: usize = py0.wrapping_add(cy * 2);
+        let mut cx: usize = 0;
+        while cx < 4 {
+            let xcol: usize = px0.wrapping_add(cx * 2);
+            let (y00, cb00, cr00) = pixel_ycbcr_at(rgba, width, height, xcol, yrow);
+            let (y01, cb01, cr01) = pixel_ycbcr_at(
+                rgba, width, height, xcol.wrapping_add(1), yrow,
+            );
+            let (y10, cb10, cr10) = pixel_ycbcr_at(
+                rgba, width, height, xcol, yrow.wrapping_add(1),
+            );
+            let (y11, cb11, cr11) = pixel_ycbcr_at(
+                rgba, width, height, xcol.wrapping_add(1), yrow.wrapping_add(1),
+            );
+            let yi: usize = cy * 16 + cx * 2;
+            yb[yi] = i64::from(y00) - 128;
+            yb[yi + 1] = i64::from(y01) - 128;
+            yb[yi + 8] = i64::from(y10) - 128;
+            yb[yi + 9] = i64::from(y11) - 128;
+            let scb: usize = (cb00 as usize) + (cb01 as usize)
+                + (cb10 as usize) + (cb11 as usize) + 2;
+            let avgcb: u8 = (scb / 4) as u8;
+            let scr: usize = (cr00 as usize) + (cr01 as usize)
+                + (cr10 as usize) + (cr11 as usize) + 2;
+            let avgcr: u8 = (scr / 4) as u8;
+            let ci: usize = coff + cy * 8 + cx;
+            cbb[ci] = i64::from(avgcb) - 128;
+            crb[ci] = i64::from(avgcr) - 128;
+            cx = cx + 1;
+        }
+        cy = cy + 1;
+    }
+}
+
+/// Fill the four Y blocks and the Cb/Cr chroma blocks of a 4:2:0 MCU from an
+/// interior 16x16 pixel region at (x0, y0), in Y raster order (TL, TR, BL, BR).
+#[total]
+#[inline(always)]
+fn fill_blocks_color_420_interior(
+    rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
+    yb0: &mut JIBlock, yb1: &mut JIBlock,
+    yb2: &mut JIBlock, yb3: &mut JIBlock,
+    cbb: &mut JIBlock, crb: &mut JIBlock,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { x0 + 16 ≤ width × y0 + 16 ≤ height }
+{
+    fill_quadrant_color_420_interior(
+        rgba, width, height, x0, y0, yb0, cbb, crb, 0,
+    );
+    fill_quadrant_color_420_interior(
+        rgba, width, height, x0 + 8, y0, yb1, cbb, crb, 4,
+    );
+    fill_quadrant_color_420_interior(
+        rgba, width, height, x0, y0 + 8, yb2, cbb, crb, 32,
+    );
+    fill_quadrant_color_420_interior(
+        rgba, width, height, x0 + 8, y0 + 8, yb3, cbb, crb, 36,
+    );
+}
+
+/// Fill the four Y blocks and the Cb/Cr chroma blocks of a 4:2:0 MCU with
+/// edge replication on the quadrant reads.
+#[total]
+#[inline(always)]
+fn fill_blocks_color_420_edge(
+    rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
+    yb0: &mut JIBlock, yb1: &mut JIBlock,
+    yb2: &mut JIBlock, yb3: &mut JIBlock,
+    cbb: &mut JIBlock, crb: &mut JIBlock,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+{
+    fill_quadrant_color_420_edge(
+        rgba, width, height, x0, y0, yb0, cbb, crb, 0,
+    );
+    fill_quadrant_color_420_edge(
+        rgba, width, height, x0.wrapping_add(8), y0, yb1, cbb, crb, 4,
+    );
+    fill_quadrant_color_420_edge(
+        rgba, width, height, x0, y0.wrapping_add(8), yb2, cbb, crb, 32,
+    );
+    fill_quadrant_color_420_edge(
+        rgba, width, height, x0.wrapping_add(8), y0.wrapping_add(8), yb3, cbb, crb, 36,
+    );
+}
+
+/// Fill all six 4:2:0 MCU blocks at pixel origin (x0, y0), choosing the direct
+/// interior fast path when the 16x16 MCU lies fully inside the image.
+#[total]
+#[inline(always)]
+fn fill_blocks_color_420(
+    rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
+    yb0: &mut JIBlock, yb1: &mut JIBlock,
+    yb2: &mut JIBlock, yb3: &mut JIBlock,
+    cbb: &mut JIBlock, crb: &mut JIBlock,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+{
+    if let Some(xe) = x0.checked_add(16) {
+        if let Some(ye) = y0.checked_add(16) {
+            if xe <= width && ye <= height {
+                fill_blocks_color_420_interior(
+                    rgba, width, height, x0, y0,
+                    yb0, yb1, yb2, yb3, cbb, crb,
+                );
+                return;
+            }
+        }
+    }
+    fill_blocks_color_420_edge(
+        rgba, width, height, x0, y0,
+        yb0, yb1, yb2, yb3, cbb, crb,
+    );
+}
+
 // ---- 4:2:0 chroma sampling -------------------------------------------------
 
 /// Box-downsampled chroma sample at chroma-plane coordinate (cx, cy): average
@@ -824,26 +1026,22 @@ fn encode_mcu_color_420(
     requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
-    let (st1, p1) = encode_block_comp(
-        x0, y0, rgba, width, height, 0, qlum, dc_lum, ac_lum, state, prev_y,
+    let mut yb0: JIBlock = [0i64; 64];
+    let mut yb1: JIBlock = [0i64; 64];
+    let mut yb2: JIBlock = [0i64; 64];
+    let mut yb3: JIBlock = [0i64; 64];
+    let mut cbb: JIBlock = [0i64; 64];
+    let mut crb: JIBlock = [0i64; 64];
+    fill_blocks_color_420(
+        rgba, width, height, x0, y0,
+        &mut yb0, &mut yb1, &mut yb2, &mut yb3, &mut cbb, &mut crb,
     );
-    let (st2, p2) = encode_block_comp(
-        x0.wrapping_add(8), y0, rgba, width, height, 0, qlum, dc_lum, ac_lum, st1, p1,
-    );
-    let (st3, p3) = encode_block_comp(
-        x0, y0.wrapping_add(8), rgba, width, height, 0, qlum, dc_lum, ac_lum, st2, p2,
-    );
-    let (st4, p4) = encode_block_comp(
-        x0.wrapping_add(8), y0.wrapping_add(8), rgba, width, height, 0, qlum, dc_lum, ac_lum, st3, p3,
-    );
-    let cx0: usize = x0 / 2;
-    let cy0: usize = y0 / 2;
-    let (st5, p5) = encode_chroma_block_420(
-        cx0, cy0, rgba, width, height, 1, qchrom, dc_chrom, ac_chrom, st4, prev_cb,
-    );
-    let (st6, p6) = encode_chroma_block_420(
-        cx0, cy0, rgba, width, height, 2, qchrom, dc_chrom, ac_chrom, st5, prev_cr,
-    );
+    let (st1, p1) = encode_block_blk(&yb0, qlum, dc_lum, ac_lum, state, prev_y);
+    let (st2, p2) = encode_block_blk(&yb1, qlum, dc_lum, ac_lum, st1, p1);
+    let (st3, p3) = encode_block_blk(&yb2, qlum, dc_lum, ac_lum, st2, p2);
+    let (st4, p4) = encode_block_blk(&yb3, qlum, dc_lum, ac_lum, st3, p3);
+    let (st5, p5) = encode_block_blk(&cbb, qchrom, dc_chrom, ac_chrom, st4, prev_cb);
+    let (st6, p6) = encode_block_blk(&crb, qchrom, dc_chrom, ac_chrom, st5, prev_cr);
     (st6, p4, p5, p6)
 }
 
