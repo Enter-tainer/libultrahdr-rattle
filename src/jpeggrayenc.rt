@@ -401,19 +401,36 @@ pub fn gray_put_bits(
     }
     let (mut bytes, buf, nb) = state;
     let low: u32 = if n < 32 { bits & ((1u32 << n) - 1) } else { bits };
-    let acc: u64 = (buf as u64) * (1u64 << n) + (low as u64);
+    let acc: u64 = ((buf as u64) << n) | (low as u64);
     let total: u32 = nb + n;
-    let emit: u32 = total / 8;
     let new_nb: u32 = total % 8;
-    let mut i: u32 = emit;
-    while i > 0 {
-        let shift: u32 = new_nb + (i * 8 - 8);
-        let byte: u8 = ((acc >> shift) & 255) as u8;
-        bytes.push(byte);
-        if byte == 0xFF {
+    if total >= 8 {
+        let byte1: u8 = ((acc >> (total - 8)) & 255) as u8;
+        bytes.push(byte1);
+        if byte1 == 0xFF {
             bytes.push(0);
         }
-        i = i - 1;
+    }
+    if total >= 16 {
+        let byte2: u8 = ((acc >> (total - 16)) & 255) as u8;
+        bytes.push(byte2);
+        if byte2 == 0xFF {
+            bytes.push(0);
+        }
+    }
+    if total >= 24 {
+        let byte3: u8 = ((acc >> (total - 24)) & 255) as u8;
+        bytes.push(byte3);
+        if byte3 == 0xFF {
+            bytes.push(0);
+        }
+    }
+    if total >= 32 {
+        let byte4: u8 = ((acc >> (total - 32)) & 255) as u8;
+        bytes.push(byte4);
+        if byte4 == 0xFF {
+            bytes.push(0);
+        }
     }
     let new_buf: u32 = if new_nb == 0 {
         0
@@ -421,6 +438,105 @@ pub fn gray_put_bits(
         (acc & ((1u64 << new_nb) - 1)) as u32
     };
     (bytes, new_buf, new_nb)
+}
+
+/// Per-table combined symbol/amplitude accelerator for the gray entropy
+/// writer: `fast_len[s]` holds `len + (s & 15)` when symbol `s` is present
+/// and the combined write fits in 32 bits (else sentinel 33, taking the exact
+/// fallback sequence), and `shifted[s] = code << cat` for the fast case.
+#[derive(Drop)]
+pub struct GrayComb {
+    pub base: HuffTable,
+    pub fast_len: [u32; 256],
+    pub shifted: [u32; 256],
+}
+
+/// Build the combined symbol/amplitude table from a canonical HuffTable by
+/// reading its 256-entry encode lookup (lut_has/lut_code/lut_len).
+#[total]
+fn build_gray_comb(table: HuffTable) -> GrayComb
+    requires { length table.codes ≡ length table.symbols }
+    requires { length table.lens ≡ length table.symbols }
+    ensures { length result.base.codes ≡ length result.base.symbols }
+    ensures { length result.base.lens ≡ length result.base.symbols }
+{
+    let mut fast_len: [u32; 256] = [33u32; 256];
+    let mut shifted: [u32; 256] = [0u32; 256];
+    let mut s: usize = 0;
+    while s < 256 {
+        let has: u8 = table.lut_has[s];
+        if has != 0 {
+            let code: u32 = table.lut_code[s];
+            let len: u32 = table.lut_len[s] as u32;
+            let cat: u32 = (s as u32) & 15u32;
+            let total: u32 = len + cat;
+            if total > 0u32 && total <= 32u32 {
+                fast_len[s] = total;
+                let sh: u32 = code.wrapping_shl(cat);
+                shifted[s] = if total == 32u32 {
+                    sh
+                } else {
+                    sh & ((1u32 << total).wrapping_sub(1u32))
+                };
+            }
+        }
+        s = s + 1;
+    }
+    GrayComb { base: table, fast_len, shifted }
+}
+
+/// Cold fallback for `put_symbol_gray_fast`: absent symbols, category
+/// mismatch, zero-length symbol or total over 32 bits, matching
+/// `huff_put_value` bit-for-bit (including the 32-bit guards).  Out of line so
+/// the hot AC loop stays small.
+#[total]
+#[inline(never)]
+fn put_symbol_gray_slow(
+    state: (Vec<u8>, u32, u32), table: &HuffTable, sym: u8, vb: u32, cat: u32,
+) -> (Vec<u8>, u32, u32)
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length table.now.codes ≡ length table.now.symbols }
+    requires { length table.now.lens ≡ length table.now.symbols }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    if let Some((code, len)) = huff_encode_symbol(table, sym) {
+        let l: u32 = len as u32;
+        if l <= 32 && cat < 32 && l + cat <= 32 {
+            let combined: u32 = (code << cat) | vb;
+            gray_put_bits(state, combined, l + cat)
+        } else {
+            let s1 = if l <= 32 { gray_put_bits(state, code, l) } else { state };
+            if cat <= 32 { gray_put_bits(s1, vb, cat) } else { s1 }
+        }
+    } else {
+        if cat <= 32 { gray_put_bits(state, vb, cat) } else { state }
+    }
+}
+
+/// Append a Huffman symbol and `cat` amplitude bits of `v`: the common case
+/// (present symbol, `cat = sym & 15`, total ≤ 32 bits) uses the precomputed
+/// `fast_len`/`shifted` entry and one chunked writer call; other cases take
+/// the out-of-line fallback, preserving `huff_put_value` bit-for-bit.
+#[total]
+#[inline(always)]
+fn put_symbol_gray_fast(
+    state: (Vec<u8>, u32, u32), table: &GrayComb, sym: u8, v: i32, cat: u32,
+) -> (Vec<u8>, u32, u32)
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length table.now.base.codes ≡ length table.now.base.symbols }
+    requires { length table.now.base.lens ≡ length table.now.base.symbols }
+    requires { cat ≡ dcCategoryF v }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    let vb = value_bits(v, cat);
+    let idx: usize = sym as usize;
+    let n: u32 = table.fast_len[idx];
+    if cat == ((sym as u32) & 15u32) && n <= 32u32 {
+        let combined: u32 = table.shifted[idx] | vb;
+        gray_put_bits(state, combined, n)
+    } else {
+        put_symbol_gray_slow(state, &table.base, sym, vb, cat)
+    }
 }
 
 /// Fast exact ISLOW quantizer: mathematically identical to
@@ -549,19 +665,19 @@ pub fn ac_run_terms(
     run: u32,
     coeffs: &JIBlock,
     qtab: &[u8],
-    table: &HuffTable,
+    table: &GrayComb,
     state: (Vec<u8>, u32, u32),
 ) -> (Vec<u8>, u32, u32)
     requires { k ≤ 64 × run ≤ 15 }
     requires { length coeffs.now ≡ 64 × length qtab.now ≡ 64 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length table.now.codes ≡ length table.now.symbols }
-    requires { length table.now.lens ≡ length table.now.symbols }
+    requires { length table.now.base.codes ≡ length table.now.base.symbols }
+    requires { length table.now.base.lens ≡ length table.now.base.symbols }
     ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
 {
     if k == 64 {
         if run > 0 {
-            return huff_put(state, table, 0);
+            return put_symbol_gray_fast(state, table, 0, 0, 0);
         }
         return state;
     }
@@ -572,7 +688,7 @@ pub fn ac_run_terms(
     let c32: i32 = qc as i32;
     if c32 == 0 {
         if run == 15 {
-            let st1 = huff_put(state, table, 0xF0);
+            let st1 = put_symbol_gray_fast(state, table, 0xF0, 0, 0);
             ac_run_terms(k + 1, 0, coeffs, qtab, table, st1)
         } else {
             ac_run_terms(k + 1, run + 1, coeffs, qtab, table, state)
@@ -581,7 +697,7 @@ pub fn ac_run_terms(
         let cat = dc_category(c32);
         let sy: u32 = ((run << 4) | cat) & 0xFF;
         let sym: u8 = sy as u8;
-        let st2 = huff_put_value(state, table, sym, c32, cat);
+        let st2 = put_symbol_gray_fast(state, table, sym, c32, cat);
         ac_run_terms(k + 1, 0, coeffs, qtab, table, st2)
     }
 }
@@ -597,8 +713,8 @@ fn encode_block(
     width: usize,
     height: usize,
     qtab: &[u8],
-    dc_table: &HuffTable,
-    ac_table: &HuffTable,
+    dc_table: &GrayComb,
+    ac_table: &GrayComb,
     state: (Vec<u8>, u32, u32),
     prev_dc: i32,
 ) -> ((Vec<u8>, u32, u32), i32)
@@ -606,10 +722,10 @@ fn encode_block(
     requires { length gray.now ≡ width * height }
     requires { length qtab.now ≡ 64 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
-    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
-    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
-    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    requires { length dc_table.now.base.codes ≡ length dc_table.now.base.symbols }
+    requires { length dc_table.now.base.lens ≡ length dc_table.now.base.symbols }
+    requires { length ac_table.now.base.codes ≡ length ac_table.now.base.symbols }
+    requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = sample_block(gray, width, height, x0, y0);
@@ -620,7 +736,7 @@ fn encode_block(
     let cat = dc_category(diff);
     let sy: u32 = cat & 0xFF;
     let sym: u8 = sy as u8;
-    let st2 = huff_put_value(state, dc_table, sym, diff, cat);
+    let st2 = put_symbol_gray_fast(state, dc_table, sym, diff, cat);
     let st3 = ac_run_terms(1, 0, &coeffs, qtab, ac_table, st2);
     (st3, dc32)
 }
@@ -635,8 +751,8 @@ fn scan_row(
     width: usize,
     height: usize,
     qtab: &[u8],
-    dc_table: &HuffTable,
-    ac_table: &HuffTable,
+    dc_table: &GrayComb,
+    ac_table: &GrayComb,
     state: (Vec<u8>, u32, u32),
     prev_dc: i32,
 ) -> ((Vec<u8>, u32, u32), i32)
@@ -645,10 +761,10 @@ fn scan_row(
     requires { length qtab.now ≡ 64 }
     requires { bx + rem ≡ mcuCountF width }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
-    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
-    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
-    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    requires { length dc_table.now.base.codes ≡ length dc_table.now.base.symbols }
+    requires { length dc_table.now.base.lens ≡ length dc_table.now.base.symbols }
+    requires { length ac_table.now.base.codes ≡ length ac_table.now.base.symbols }
+    requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     if rem == 0 {
@@ -671,8 +787,8 @@ fn scan_rows(
     width: usize,
     height: usize,
     qtab: &[u8],
-    dc_table: &HuffTable,
-    ac_table: &HuffTable,
+    dc_table: &GrayComb,
+    ac_table: &GrayComb,
     state: (Vec<u8>, u32, u32),
     prev_dc: i32,
 ) -> ((Vec<u8>, u32, u32), i32)
@@ -681,10 +797,10 @@ fn scan_rows(
     requires { length qtab.now ≡ 64 }
     requires { by + rem_y ≡ mcuCountF height }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
-    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
-    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
-    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    requires { length dc_table.now.base.codes ≡ length dc_table.now.base.symbols }
+    requires { length dc_table.now.base.lens ≡ length dc_table.now.base.symbols }
+    requires { length ac_table.now.base.codes ≡ length ac_table.now.base.symbols }
+    requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     if rem_y == 0 {
@@ -759,10 +875,10 @@ pub fn encode_jpeg_gray_pure(
     build_qtable(&base, quality, 0, 64, &mut qtab);
     let dc_bits = std_lum_dc_bits();
     let dc_vals = std_lum_dc_vals();
-    let dc_table = build_huff_table(dc_bits, &dc_vals);
+    let dc_table = build_gray_comb(build_huff_table(dc_bits, &dc_vals));
     let ac_bits = std_lum_ac_bits();
     let ac_vals = std_lum_ac_vals();
-    let ac_table = build_huff_table(ac_bits, &ac_vals);
+    let ac_table = build_gray_comb(build_huff_table(ac_bits, &ac_vals));
     let mut state: (Vec<u8>, u32, u32) =
         (Vec::with_capacity(width * height / 2 + 1024), 0, 0);
     let mut prev_dc: i32 = 0;

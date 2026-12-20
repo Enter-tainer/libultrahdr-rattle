@@ -738,27 +738,25 @@ fn mcu_count_420(n: usize) -> usize
 
 // ---- Entropy coding helpers ------------------------------------------------
 
-/// Per-table combined symbol/amplitude accelerator: `meta[s]` packs the
-/// precomputed total bit length and a validity bit for the common case where
-/// the table's symbol `s` has category `s & 15` (`putSymbol` callers use
-/// `sym = (run << 4) | cat` for AC, `sym = cat` for DC).  `meta[s]` holds
-/// `total | 0x100` when the symbol is present and `len + cat <= 32` (fast
-/// combined bit write), `0x200` when present but longer than 32 bits, and 0
-/// when the symbol is absent.  `shifted[s] = code << cat` (low 32 bits) for
-/// the fast combined case.  Other category/symbol pairings fall back to the
-/// exact `put_symbol_bits_fast` sequence on `base`, preserving every case.
+/// Per-table combined symbol/amplitude accelerator: `fast_len[s]` holds the
+/// precomputed total bit length (`len + (s & 15)`) when symbol `s` is present
+/// in the table and that combined write fits in 32 bits (fast combined bit
+/// write), else the sentinel 33 (absent symbol or total longer than 32 bits,
+/// which take the exact fallback sequence on `base`).  `putSymbol` callers
+/// use `sym = (run << 4) | cat` for AC and `sym = cat` for DC, so `cat`
+/// normally equals `s & 15`.  `shifted[s] = code << cat` (low 32 bits) for
+/// the fast combined case.
 #[derive(Drop)]
 struct CombHuff {
     base: HuffTable,
-    meta: [u32; 256],
+    fast_len: [u32; 256],
     shifted: [u32; 256],
 }
 
 /// Build the combined symbol/amplitude table from a canonical HuffTable by
 /// reading its 256-entry encode lookup (lut_has/lut_code/lut_len).  Each
-/// `meta[s]`/`shifted[s]` entry reproduces what the scalar path computes for
-/// `sym = s`, `cat = s & 15`: present flag and `len + cat` total length, and
-/// the left-shifted code bits.
+/// `fast_len[s]`/`shifted[s]` entry reproduces what the scalar path computes
+/// for `sym = s`, `cat = s & 15` when the total fits in 32 bits.
 #[total]
 fn build_comb_huff(table: HuffTable) -> CombHuff
     requires { length table.codes ≡ length table.symbols }
@@ -766,7 +764,7 @@ fn build_comb_huff(table: HuffTable) -> CombHuff
     ensures { length result.base.codes ≡ length result.base.symbols }
     ensures { length result.base.lens ≡ length result.base.symbols }
 {
-    let mut meta: [u32; 256] = [0u32; 256];
+    let mut fast_len: [u32; 256] = [33u32; 256];
     let mut shifted: [u32; 256] = [0u32; 256];
     let mut s: usize = 0;
     while s < 256 {
@@ -776,16 +774,19 @@ fn build_comb_huff(table: HuffTable) -> CombHuff
             let len: u32 = table.lut_len[s] as u32;
             let cat: u32 = (s as u32) & 15u32;
             let total: u32 = len + cat;
-            if total <= 32u32 {
-                meta[s] = total | 256u32;
-                shifted[s] = code.wrapping_shl(cat);
-            } else {
-                meta[s] = 512u32;
+            if total > 0u32 && total <= 32u32 {
+                fast_len[s] = total;
+                let sh: u32 = code.wrapping_shl(cat);
+                shifted[s] = if total == 32u32 {
+                    sh
+                } else {
+                    sh & ((1u32 << total).wrapping_sub(1u32))
+                };
             }
         }
         s = s + 1;
     }
-    CombHuff { base: table, meta, shifted }
+    CombHuff { base: table, fast_len, shifted }
 }
 
 // Reciprocal multipliers for exact integer division by `8*q` on bounded
@@ -945,32 +946,70 @@ fn put_bits_fast(
     }
     let (b0, buf0, nb0) = state;
     let mut bytes = b0;
-    let mask: u64 = 0xFFFFFFFFu64 >> (32 - n);
-    let mut comb: u64 = ((buf0 as u64) << n) | (bits & mask);
-    let mut total: u32 = nb0 + n;
-    while total >= 8 {
-        let shift: u32 = total - 8;
-        let byte: u8 = ((comb >> shift) & 0xFF) as u8;
-        bytes.push(byte);
-        if byte == 0xFF {
+    let mask: u64 = k_bit_mask64[n as usize];
+    let comb: u64 = ((buf0 as u64) << n) | (bits & mask);
+    let total: u32 = nb0 + n;
+    let new_nb: u32 = total % 8;
+    if total >= 8 {
+        let byte1: u8 = ((comb >> (total - 8)) & 0xFF) as u8;
+        bytes.push(byte1);
+        if byte1 == 0xFF {
             bytes.push(0);
         }
-        total = total - 8;
     }
-    let newbuf: u32 = if total == 0 {
+    if total >= 16 {
+        let byte2: u8 = ((comb >> (total - 16)) & 0xFF) as u8;
+        bytes.push(byte2);
+        if byte2 == 0xFF {
+            bytes.push(0);
+        }
+    }
+    if total >= 24 {
+        let byte3: u8 = ((comb >> (total - 24)) & 0xFF) as u8;
+        bytes.push(byte3);
+        if byte3 == 0xFF {
+            bytes.push(0);
+        }
+    }
+    if total >= 32 {
+        let byte4: u8 = ((comb >> (total - 32)) & 0xFF) as u8;
+        bytes.push(byte4);
+        if byte4 == 0xFF {
+            bytes.push(0);
+        }
+    }
+    let newbuf: u32 = if new_nb == 0 {
         0
     } else {
-        (comb & ((1u64 << total) - 1)) as u32
+        (comb & ((1u64 << new_nb) - 1)) as u32
     };
-    (bytes, newbuf, total)
+    (bytes, newbuf, new_nb)
 }
+
+/// Precomputed `(1 << cat) - 1` amplitude-bit masks for categories 0..31
+/// (baseline JPEG categories are at most 16, so the table stays in hot L1).
+const k_cat_mask: [u32; 32] = [
+    0, 1, 3, 7, 15, 31, 63, 127,
+    255, 511, 1023, 2047, 4095, 8191, 16383, 32767,
+    65535, 131071, 262143, 524287, 1048575, 2097151, 4194303, 8388607,
+    16777215, 33554431, 67108863, 134217727, 268435455, 536870911, 1073741823, 2147483647,
+];
+
+/// Precomputed low-`n`-bit masks for `n = 0..32` (writer packing).  Keeps the
+/// hot symbol append to one table load instead of a variable shift/subtract.
+const k_bit_mask64: [u64; 33] = [
+    0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 4095, 8191, 16383, 32767,
+    65535, 131071, 262143, 524287, 1048575, 2097151, 4194303, 8388607,
+    16777215, 33554431, 67108863, 134217727, 268435455, 536870911,
+    1073741823, 2147483647, 4294967295,
+];
 
 /// Branchless `value_bits` for the hot symbol writer: same value as
 /// `jpeggrayenc::value_bits(v, cat)` whenever `cat = dcCategoryF v` (the
 /// contract on every caller).  For `cat <= 31`, `|v| < 2^cat`, so a negative
 /// value's amplitude bits are `mask - |v| = mask ^ |v|` and a non-negative
-/// value's are `|v|`; selecting the mask by sign avoids a sign branch per
-/// coefficient.
+/// value's are `|v|`; selecting the precomputed mask by sign avoids a sign
+/// branch and a variable shift per coefficient.
 #[total]
 #[inline(always)]
 fn value_bits_fast(v: i32, cat: u32) -> u32
@@ -979,35 +1018,27 @@ fn value_bits_fast(v: i32, cat: u32) -> u32
         0
     } else {
         let m: u32 = v.unsigned_abs();
-        let mask: u32 = (1u32 << cat).wrapping_sub(1u32);
+        let mask: u32 = k_cat_mask[cat as usize];
         let neg: u32 = if v < 0 { 0xFFFFFFFFu32 } else { 0u32 };
         m ^ (neg & mask)
     }
 }
 
-/// Append a Huffman symbol followed by the `cat` amplitude bits of `v` in one
-/// packed bit write when they fit in 32 bits (matching `huff_put` then
-/// `emit_value` bit-for-bit, including absent symbols and the 32-bit guards).
+/// Cold fallback for `put_symbol_bits_fast`: absent symbols, category mismatch
+/// or total lengths over 32 bits, matching `huff_put` then `emit_value`
+/// bit-for-bit (including the 32-bit guards).  Kept out of line so the hot
+/// AC symbol loop stays small and inlineable.
 #[total]
-#[inline(always)]
-fn put_symbol_bits_fast(
-    state: (Vec<u8>, u32, u32), table: &CombHuff, sym: u8, v: i32, cat: u32,
+#[inline(never)]
+fn put_symbol_bits_slow(
+    state: (Vec<u8>, u32, u32), table: &CombHuff, sym: u8, amp: u32, cat: u32,
 ) -> (Vec<u8>, u32, u32)
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
     requires { length table.now.base.codes ≡ length table.now.base.symbols }
     requires { length table.now.base.lens ≡ length table.now.base.symbols }
-    requires cat_ok { cat ≡ dcCategoryF v }
     ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
 {
-    let amp = value_bits_fast(v, cat);
-    let idx: usize = sym as usize;
-    let meta: u32 = table.meta[idx];
-    if cat == ((sym as u32) & 15u32) && (meta & 256u32) != 0u32
-        && (meta & 255u32) <= 32u32 {
-        let n: u32 = meta & 255u32;
-        let comb: u64 = (table.shifted[idx] as u64) | (amp as u64);
-        put_bits_fast(state, comb, n)
-    } else if let Some((code, len)) = crate::jpegbits::huff_encode_symbol(&table.base, sym) {
+    if let Some((code, len)) = crate::jpegbits::huff_encode_symbol(&table.base, sym) {
         let len32: u32 = len as u32;
         if len32 <= 32 && cat <= 32 && len32 + cat <= 32 {
             let n: u32 = len32 + cat;
@@ -1032,9 +1063,117 @@ fn put_symbol_bits_fast(
     }
 }
 
+/// Append a Huffman symbol followed by the `cat` amplitude bits of `v` in one
+/// packed bit write when they fit in 32 bits (matching `huff_put` then
+/// `emit_value` bit-for-bit, including absent symbols and the 32-bit guards).
+/// The common fast case (present symbol, `cat = sym & 15`, total <= 32) is
+/// inlined with a single table length lookup; other cases take the cold
+/// out-of-line `put_symbol_bits_slow` path.
+#[total]
+#[inline(always)]
+fn put_symbol_bits_fast(
+    state: (Vec<u8>, u32, u32), table: &CombHuff, sym: u8, v: i32, cat: u32,
+) -> (Vec<u8>, u32, u32)
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length table.now.base.codes ≡ length table.now.base.symbols }
+    requires { length table.now.base.lens ≡ length table.now.base.symbols }
+    requires cat_ok { cat ≡ dcCategoryF v }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    let amp = value_bits_fast(v, cat);
+    let idx: usize = sym as usize;
+    let n: u32 = table.fast_len[idx];
+    if cat == ((sym as u32) & 15u32) && n <= 32u32 {
+        let comb: u64 = (table.shifted[idx] as u64) | (amp as u64);
+        put_bits_fast(state, comb, n)
+    } else {
+        put_symbol_bits_slow(state, table, sym, amp, cat)
+    }
+}
+
+/// Flush all complete bytes from a 64-bit MSB-first bit accumulator into the
+/// output Vec (with 0xFF stuffing), leaving the low `nacc % 8` bits pending
+/// as the writer state `(bytes, buf, nb)`.  Same bit-stream semantics as
+/// `put_bits_fast`, but accepts up to 64 buffered bits (used at block end and
+/// on rare cold symbol paths).
+#[total]
+#[inline(always)]
+fn flush_acc(
+    bytes: Vec<u8>, acc: u64, nacc: u32,
+) -> (Vec<u8>, u32, u32)
+    requires { nacc ≤ 64 }
+    ensures {
+        result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127
+    }
+{
+    let mut out = bytes;
+    let mut rem: u32 = nacc;
+    while rem >= 8 {
+        let byte: u8 = ((acc >> (rem - 8)) & 0xFF) as u8;
+        out.push(byte);
+        if byte == 0xFF {
+            out.push(0);
+        }
+        rem = rem - 8;
+    }
+    let newbuf: u32 = if rem == 0 {
+        0
+    } else {
+        (acc & ((1u64 << rem) - 1)) as u32
+    };
+    (out, newbuf, rem)
+}
+
+/// Append one symbol's Huffman code and amplitude bits to the 64-bit block
+/// accumulator.  The common fast case (present symbol, `cat = sym & 15`,
+/// total ≤ 32 bits) combines the pre-masked shifted code with the amplitude
+/// bits, flushes just enough high bytes into `bytes` to keep the shift within
+/// 64 bits, then shifts the symbol into `acc` in one step.  Cold cases flush
+/// the accumulator and take `put_symbol_bits_slow`, preserving every fallback.
+#[total]
+#[inline(always)]
+fn put_symbol_acc(
+    bytes: Vec<u8>, acc: u64, nacc: u32,
+    table: &CombHuff, sym: u8, v: i32, cat: u32,
+) -> (Vec<u8>, u64, u32)
+    requires { nacc ≤ 64 }
+    requires { length table.now.base.codes ≡ length table.now.base.symbols }
+    requires { length table.now.base.lens ≡ length table.now.base.symbols }
+    requires cat_ok { cat ≡ dcCategoryF v }
+    ensures { result.2 ≤ 64 }
+{
+    let amp = value_bits_fast(v, cat);
+    let idx: usize = sym as usize;
+    let n: u32 = table.fast_len[idx];
+    if cat == ((sym as u32) & 15u32) && n <= 32u32 {
+        let low: u64 = (table.shifted[idx] as u64) | (amp as u64);
+        let limit: u32 = 64 - n;
+        let mut acc_l = acc;
+        let mut nacc_l = nacc;
+        let mut out = bytes;
+        while nacc_l > limit {
+            let byte: u8 = ((acc_l >> (nacc_l - 8)) & 0xFF) as u8;
+            out.push(byte);
+            if byte == 0xFF {
+                out.push(0);
+            }
+            nacc_l = nacc_l - 8;
+        }
+        let acc2: u64 = (acc_l << n) | low;
+        let nacc2: u32 = nacc_l + n;
+        (out, acc2, nacc2)
+    } else {
+        let s1 = flush_acc(bytes, acc, nacc);
+        let s2 = put_symbol_bits_slow((s1.0, s1.1, s1.2), table, sym, amp, cat);
+        (s2.0, s2.1 as u64, s2.2)
+    }
+}
+
 /// Iterative AC run-length entropy emission for one 8x8 block, matching
 /// `jpeggrayenc::ac_run_terms` (ZRL at 16 zeros, run/category symbol plus
 /// amplitude bits for nonzeros, trailing EOB; no EOB after a nonzero at 63).
+/// Bits are collected in a 64-bit accumulator during the block and flushed
+/// into the output Vec in batches, with 0xFF stuffing exact.
 #[total]
 #[inline(always)]
 fn ac_run_terms_fast(
@@ -1048,34 +1187,59 @@ fn ac_run_terms_fast(
     requires { length table.now.base.lens ≡ length table.now.base.symbols }
     ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
 {
-    let mut st = state;
+    let (b0, buf0, nb0) = state;
+    let mut bytes = b0;
+    let mut acc: u64 = buf0 as u64;
+    let mut nacc: u32 = nb0;
     let mut k: usize = 1;
     let mut run: u32 = 0;
     while k < 64 {
         let nat: usize = zigzag_nat(k);
         let qc: i32 = qcz[nat];
         let c32: i32 = qc;
+        let mut emit = false;
+        let mut sym: u8 = 0;
+        let mut val: i32 = 0;
+        let mut cat: u32 = 0;
         if c32 == 0 {
             if run == 15 {
-                st = put_symbol_bits_fast(st, table, 0xF0, 0, 0);
+                sym = 0xF0;
+                val = 0;
+                cat = 0;
+                emit = true;
                 run = 0;
             } else {
                 run = run + 1;
             }
         } else {
-            let cat = dc_category(c32);
+            cat = dc_category(c32);
             let sy: u32 = ((run << 4) | cat) & 0xFF;
-            let sym: u8 = sy as u8;
-            st = put_symbol_bits_fast(st, table, sym, c32, cat);
+            sym = sy as u8;
+            val = c32;
+            emit = true;
             run = 0;
+        }
+        if emit {
+            let r = put_symbol_acc(bytes, acc, nacc, table, sym, val, cat);
+            bytes = r.0;
+            acc = r.1;
+            nacc = r.2;
         }
         k = k + 1;
     }
     if run > 0 {
-        st = put_symbol_bits_fast(st, table, 0, 0, 0);
+        let r = put_symbol_acc(bytes, acc, nacc, table, 0, 0, 0);
+        bytes = r.0;
+        acc = r.1;
+        nacc = r.2;
     }
-    st
+    flush_acc(bytes, acc, nacc)
 }
+/// Iterative AC run-length entropy emission for one 8x8 block, matching
+/// `jpeggrayenc::ac_run_terms` (ZRL at 16 zeros, run/category symbol plus
+/// amplitude bits for nonzeros, trailing EOB; no EOB after a nonzero at 63).
+#[total]
+#[inline(always)]
 
 /// Encode one 8x8 block for component `comp` at pixel origin (x0, y0): FDCT,
 /// component quantization table, DC differential from `prev_dc` (per
