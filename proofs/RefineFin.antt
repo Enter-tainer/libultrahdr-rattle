@@ -1,0 +1,641 @@
+-- Finiteness of the eight exp2 outputs of `fraction_to_float`.
+--
+-- Result of the attempt to discharge `ExpFinite result` in
+-- `fraction_to_float_spec_bounded2`:
+--
+-- * Unconditionally from MetaValid + FitsMeta + FloatSpec it is NOT derivable:
+--   `expFinite_counterexample` gives concrete MetaValid/FitsMeta metadata and a
+--   FloatSpec result whose boosts are `inf false` (ratios 1000 overflow f32 exp2),
+--   and `metaUnbounded_any_spec_not_finite` shows every FloatSpec result for that
+--   metadata has a non-finite max_content_boost.0 (via exp2_upper_le160).
+-- * With the stronger range bound `MetaRangeBound126` (each of the eight fraction
+--   exponents has magnitude <= 126) the residual hypothesis closes:
+--   `exp_finite_of_meta_range126`.
+--
+-- The generic pieces: `exp2_near_finite_of_small` (Near32 + real x <= 127 gives
+-- finite r), `exp2_near_inf_of_large` (real x >= 128 gives inf false),
+-- `exp2_near_not_finite_of_arg_gt160` (contrapositive of exp2_upper_le160).
+
+from RattleGenerated.Prelude use ThisTarget
+mod RefineFin ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, ℤ, ◌≡◌, ◌⊎◌, true, false, cond, not
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌ as ◌*ℕ◌, ◌^◌, ◌-◌, ◌<◌ as ◌<ℕ◌, ◌≤◌ as ◌≤ℕ◌
+use Prim.Native.Nat as Nat
+from RattleIntegers.Integer use pos, negsuc, magnitude, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIeee.Float use Float, Format, binary32, fin, inf, nan, canonicalize, is_nan, emax
+from RattleIeee.Arithmetic use add, mul, div
+from RattleFloats.Ieee use fits, finite, of_bits, low, emax, down, up
+from RattleFloats.Value use val, IsFinite as VIsFinite, fl, largest, step, HasVal, unit_error, underflow_error, least_normal, grid_of
+from RattleFloats.Rounds use Rounds, RoundsWithin, Within, bit, real, round_rat
+from RattleFloats.Proofs.Rounds use
+    Rounds-unique, Rounds-underflow, bounds_of_Within, Rounds-mono, Rounds-overflow,
+    RoundsWithin-of_Rounds, RoundsWithin-stable, RoundsWithin-of_Within, Float-discrete
+from RattleFloats.Proofs.RoundRat use
+    round_rat-fits, bit_le_one, bit_pos, HasVal-round_rat, round_rat_between, round_rat_mono,
+    round_rat_of_negative, val-round_rat, fl-nat
+from RattleFloats.Proofs.Real use rat-add, rat-mul, rat-sub, rat_mono, rat_reflects, ℝ_algebra, rat_nonneg, rat_pos, of_abs_le, abs_le, ≤_trans, ≤_antisymm
+from RattleFloats.Proofs.Sizes use rat-abs
+from RattleFloats.Proofs.Whole use int
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, alike, ring as ringℚ
+from RattleFloats.Solve.Real use atom as atomℝ, follows as followsℝ, lin as linℝ, ◌&◌ as ◌&ℝ◌, of_≡ as of_≡ℝ, to_≡ as to_≡ℝ, ◌✕◌ as ◌✕ℝ◌
+from Rattle.core.specs.Numbers.Int use unsigned, signed, Fits
+from Rattle.core.specs.Numbers.Elementary use Near32, Outcome, exp2 as elemExp2, Gives as ElemGives
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2 as funcExp2, ln_2, ln-log
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use
+    exp2-add, exp2-neg, exp2_mono, ln_2_bounds, exp_moves, exp_below, exp2-whole
+from reals.Analysis.Exp use exp, exp-pos, exp_nonneg, exp_mono, exp-add, exp_reflects, one-≤-exp, exp-zero
+from reals.Analysis.Log use log
+from reals.Analysis.Power use pow, pow-pos, pow_mono, pow-add
+from reals.Field.Stable use obtain
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use
+    rat, neg, abs, inv, min, max, whole, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌ as ◌-ℝ◌, ◌<◌ as ◌<ℝ◌, ◌≤◌ as ◌≤ℝ◌, ◌≤±◌ as ◌≤±ℝ◌
+from reals.Rational.Rat use nat, neg as qneg, ℚ, 𝟘 as ℚ𝟘, 𝟙 as ℚ𝟙, ◌//◌, ◌/◌, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌<◌, ◌≤◌, ◌^◌ as ◌^ℚ◌, abs as qabs, computes, inv as qinv
+from reals.Rational.RatLaws use //_nonneg, //-mul, nat-mul, nat-add, nat_mono, nat_reflects, mul_comm, ℚ_algebra, ≤_dec, total
+use reals.Rational.RatLaws as QL
+from reals.Rational.RatFacts use inv-pos, mul-inv_of_pos
+from reals.Solver.Order use abs_nonneg, abs-neg, abs_of_nonneg, abs_of_nonpos, neg-neg, neg_anti, ≤-abs, neg-≤-abs, abs-≤, abs-add, abs-mul, mul_mono, mul_mono₂, add-le-add, mul_cancel
+from reals.Field.FieldLaws use
+    rat-pos, ≤_prop, ≤_of_<, <_irrefl, ≤_refl, rat-lt, not-≤_of_<, <_of_<_of_≤
+use reals.Field.FieldLaws as FL
+from reals.Solver.Ring use rat-neg
+from reals.Rational.Dec use T, T-prop
+from RattleFloats.Proofs.RoundRat use round_rat-fits, bit_le_one
+from RattleFloats.Proofs.Rounds use Rounds-unique, Rounds-underflow, bounds_of_Within
+from RattleFloats.Proofs.FloatOps use val-zero
+from RattleFloats.Proofs.Fractions use //_le_iff, //_pos
+from RattleSep.Proofs.Ieee.Class use fits→Proper
+from RattleFloats.Support.Numbers use pow_pos
+from RattleFloats.Support.Sets use Float-set
+use reals.Field.Size as FS
+use reals.Solver.Linear as Lin
+from reals.Field.Size use mul-sub
+from reals_classical.Classical use by_contradiction
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, sym, subst, subst₂, ◌∙◌, ◌≡◌
+from std.HLevel use ×_prop, Stable, dec→stable, →_prop
+from native.Nat use div-add-mod, div-add-mod', mod-lt, mul-pos, one-mul, mul-one, eq-zero-or-pos
+from Rattle.uhdr.types use ChanFrac, HeadFrac, MetaFrac, GainMapMetaReal
+from Rattle.uhdr.specs.Meta use
+    k65536f, u32Cast32, fracDiv32, natDiv32, FracR, NatFracR, IntR, NatR,
+    maxBoostOf, minBoostOf, gammaOf, offsetSdrOf, offsetHdrOf, capMinOf, capMaxOf,
+    MetaValid, ChanValid, HeadValid, FitsChan, FitsMeta, FitsHead, metaRealOf, MetaReal
+from Rattle.uhdr.specs.Gain use exp2 as gainExp2
+from Rattle.uhdr.specs.Color use rinv, rpow, rinv_mul, rpow_pos, rdiv
+from Rattle.uhdr.crate.proofs.Refine use
+    fracDiv32_real_bound, fracDiv32_result, exp2_near_bound_spec, fracR_rat_div,
+    gain_exp2_eq, abs_tri3, qdiv_abs, abs_int, den_one_le_abs, fits_abs_le, den_abs_le,
+    least_normal_le_one, fl_one_normal, fl_any_abs, natDiv32_real_bound, fracDiv32_error, natDiv32_error, natFracR_rat_div, qle_of_lt, qnotzero_of_pos,
+    exp2_near_unfold, RoundsWithin_elim, nat_pos_z
+from Rattle.uhdr.crate.proofs.RefineFields use
+    FloatSpec, ExpFinite, MetaRangeBound, exp2_near_rounds, exp2_near_fits32,
+    exp2_upper_le160, exp2_near_error_of_arg, exp2_near_error_neg_small,
+    near_tiny_zero, exp2_frac_div_bound, exp2_nat_div_bound,
+    exp2_frac_div_bound_no_range, exp2_nat_div_bound_no_range,
+    fraction_to_float_spec_bounded2, fraction_to_float_spec_bounded,
+    frac_float_bound, nat_float_bound, exp2_neg_whole_eq_bit, Rounds-of_round,
+    funcExp2_pos, funcExp2_mono, pos_of_ne_zero
+
+pub qscale127_le_largest :
+    (nat (2 ^ 127) +ℚ bit 52 *ℚ nat (2 ^ 127)) ≤ largest binary32
+unfolding largest bit computes
+qscale127_le_largest = tt
+
+pub scale127_le_largest :
+    (rat {R = ℝ} (nat (2 ^ 127)) + rat {R = ℝ} (bit 52) * rat {R = ℝ} (nat (2 ^ 127)))
+    ≤ℝ rat {R = ℝ} (largest binary32)
+scale127_le_largest =
+    let hq : (nat (2 ^ 127) +ℚ bit 52 *ℚ nat (2 ^ 127)) ≤ largest binary32 =
+        qscale127_le_largest in
+    let hR : rat {R = ℝ} (nat (2 ^ 127) +ℚ bit 52 *ℚ nat (2 ^ 127))
+        ≤ℝ rat {R = ℝ} (largest binary32) = rat_mono _ _ hq in
+    let eq : rat {R = ℝ} (nat (2 ^ 127) +ℚ bit 52 *ℚ nat (2 ^ 127))
+        ≡ rat {R = ℝ} (nat (2 ^ 127))
+          + rat {R = ℝ} (bit 52) * rat {R = ℝ} (nat (2 ^ 127)) =
+        rat-add (nat (2 ^ 127)) (bit 52 *ℚ nat (2 ^ 127))
+        ∙ ap₂ (λ a b. a + b) refl (rat-mul (bit 52) (nat (2 ^ 127))) in
+    subst (λ w. w ≤ℝ rat {R = ℝ} (largest binary32)) eq hR
+
+pub whole_nat_eq : (n : ℕ) → whole n ≡ rat {R = ℝ} (nat n)
+whole_nat_eq n = refl
+
+pub qpert_126_le_127 : (bit 21 *ℚ nat 126 +ℚ nat 126) ≤ nat 127
+unfolding bit computes
+qpert_126_le_127 = tt
+
+pub qabs_frac_le_127 :
+    (n : ℤ) (d : ℕ) →
+    Fits 32 n → ◌<ℕ◌ 0 d → ◌<ℕ◌ d (2 ^ 32) →
+    qabs (int n / nat d) ≤ nat 126 →
+    qabs (val (fracDiv32 n d)) ≤ nat 127
+qabs_frac_le_127 n d fits hpos hsmall hE =
+    let err = fracDiv32_error n d fits hpos hsmall in
+    let q : ℚ = val (fracDiv32 n d) in
+    let E : ℚ = int n / nat d in
+    let tri0 : qabs (q -ℚ ℚ𝟘) ≤ qabs (q -ℚ E) +ℚ qabs (E -ℚ ℚ𝟘) =
+        abs_tri3 q E ℚ𝟘 in
+    let eq_q0 : (q -ℚ ℚ𝟘) ≡ q = ringℚ (reify atom) unfold alike in tt in
+    let eq_E0 : (E -ℚ ℚ𝟘) ≡ E = ringℚ (reify atom) unfold alike in tt in
+    let tri1 : qabs q ≤ qabs (q -ℚ E) +ℚ qabs (E -ℚ ℚ𝟘) =
+        subst (λ z. z ≤ qabs (q -ℚ E) +ℚ qabs (E -ℚ ℚ𝟘))
+          (ap qabs eq_q0) tri0 in
+    let tri : qabs q ≤ qabs (q -ℚ E) +ℚ qabs E =
+        subst (λ z. qabs q ≤ qabs (q -ℚ E) +ℚ z)
+          (ap qabs eq_E0) tri1 in
+    let coeff_nn : ℚ𝟘 ≤ bit 21 = //_nonneg 1 (2 ^ 21) in
+    let hprod : bit 21 *ℚ qabs E ≤ bit 21 *ℚ nat 126 =
+        mul_mono₂ ℚ_algebra (bit 21) (bit 21) (qabs E) (nat 126)
+          coeff_nn (abs_nonneg ℚ_algebra E)
+          (Lin.≤_of_≡ ℚ_algebra (bit 21) (bit 21) refl) hE in
+    let sum0 : qabs (q -ℚ E) +ℚ qabs E ≤ (bit 21 *ℚ qabs E) +ℚ nat 126 =
+        add-le-add ℚ_algebra (qabs (q -ℚ E)) (bit 21 *ℚ qabs E)
+          (qabs E) (nat 126) err.1 hE in
+    let sum1 : (bit 21 *ℚ qabs E) +ℚ nat 126 ≤ (bit 21 *ℚ nat 126) +ℚ nat 126 =
+        add-le-add ℚ_algebra (bit 21 *ℚ qabs E) (bit 21 *ℚ nat 126)
+          (nat 126) (nat 126) hprod (Lin.≤_of_≡ ℚ_algebra (nat 126) (nat 126) refl) in
+    let sum2 : qabs (q -ℚ E) +ℚ qabs E ≤ (bit 21 *ℚ nat 126) +ℚ nat 126 =
+        QL.≤_trans (qabs (q -ℚ E) +ℚ qabs E)
+          ((bit 21 *ℚ qabs E) +ℚ nat 126)
+          ((bit 21 *ℚ nat 126) +ℚ nat 126) sum0 sum1 in
+    let sum3 : qabs (q -ℚ E) +ℚ qabs E ≤ nat 127 =
+        QL.≤_trans (qabs (q -ℚ E) +ℚ qabs E)
+          ((bit 21 *ℚ nat 126) +ℚ nat 126) (nat 127) sum2 qpert_126_le_127 in
+    QL.≤_trans (qabs q) (qabs (q -ℚ E) +ℚ qabs E) (nat 127) tri sum3
+
+
+pub real_frac_le_127_of_bound :
+    (n : ℤ) (d : ℕ) →
+    Fits 32 n → ◌<ℕ◌ 0 d → ◌<ℕ◌ d (2 ^ 32) →
+    qabs (int n / nat d) ≤ nat 126 →
+    real (fracDiv32 n d) ≤ℝ whole 127
+real_frac_le_127_of_bound n d fits hpos hsmall hE =
+    let dx : Float = fracDiv32 n d in
+    let hval : qabs (val dx) ≤ nat 127 =
+        qabs_frac_le_127 n d fits hpos hsmall hE in
+    let q_le : val dx ≤ nat 127 =
+        QL.≤_trans (val dx) (qabs (val dx)) (nat 127)
+          (≤-abs ℚ_algebra (val dx)) hval in
+    let hR : rat {R = ℝ} (val dx) ≤ℝ rat {R = ℝ} (nat 127) =
+        rat_mono (val dx) (nat 127) q_le in
+    let hRatWhole : rat {R = ℝ} (nat 127) ≡ whole 127 =
+        sym (whole_nat_eq 127) in
+    subst (λ w. rat {R = ℝ} (val dx) ≤ℝ w) hRatWhole hR
+
+pub real_nat_le_127_of_bound :
+    (n d : ℕ) →
+    ◌<ℕ◌ n (2 ^ 32) → ◌<ℕ◌ 0 d → ◌<ℕ◌ d (2 ^ 32) →
+    qabs (nat n / nat d) ≤ nat 126 →
+    real (natDiv32 n d) ≤ℝ whole 127
+real_nat_le_127_of_bound n d hn hpos hsmall hE =
+    let dx : Float = natDiv32 n d in
+    let err = natDiv32_error n d hn hpos hsmall in
+    let q : ℚ = val dx in
+    let E : ℚ = nat n / nat d in
+    let tri0 : qabs (q -ℚ ℚ𝟘) ≤ qabs (q -ℚ E) +ℚ qabs (E -ℚ ℚ𝟘) =
+        abs_tri3 q E ℚ𝟘 in
+    let eq_q0 : (q -ℚ ℚ𝟘) ≡ q = ringℚ (reify atom) unfold alike in tt in
+    let eq_E0 : (E -ℚ ℚ𝟘) ≡ E = ringℚ (reify atom) unfold alike in tt in
+    let tri1 : qabs q ≤ qabs (q -ℚ E) +ℚ qabs (E -ℚ ℚ𝟘) =
+        subst (λ z. z ≤ qabs (q -ℚ E) +ℚ qabs (E -ℚ ℚ𝟘))
+          (ap qabs eq_q0) tri0 in
+    let tri : qabs q ≤ qabs (q -ℚ E) +ℚ qabs E =
+        subst (λ z. qabs q ≤ qabs (q -ℚ E) +ℚ z)
+          (ap qabs eq_E0) tri1 in
+    let coeff_nn : ℚ𝟘 ≤ bit 21 = //_nonneg 1 (2 ^ 21) in
+    let hprod : bit 21 *ℚ qabs E ≤ bit 21 *ℚ nat 126 =
+        mul_mono₂ ℚ_algebra (bit 21) (bit 21) (qabs E) (nat 126)
+          coeff_nn (abs_nonneg ℚ_algebra E)
+          (Lin.≤_of_≡ ℚ_algebra (bit 21) (bit 21) refl) hE in
+    let sum0 : qabs (q -ℚ E) +ℚ qabs E ≤ (bit 21 *ℚ qabs E) +ℚ nat 126 =
+        add-le-add ℚ_algebra (qabs (q -ℚ E)) (bit 21 *ℚ qabs E)
+          (qabs E) (nat 126) err.1 hE in
+    let sum1 : (bit 21 *ℚ qabs E) +ℚ nat 126 ≤ (bit 21 *ℚ nat 126) +ℚ nat 126 =
+        add-le-add ℚ_algebra (bit 21 *ℚ qabs E) (bit 21 *ℚ nat 126)
+          (nat 126) (nat 126) hprod
+          (Lin.≤_of_≡ ℚ_algebra (nat 126) (nat 126) refl) in
+    let sum2 : qabs (q -ℚ E) +ℚ qabs E ≤ (bit 21 *ℚ nat 126) +ℚ nat 126 =
+        QL.≤_trans (qabs (q -ℚ E) +ℚ qabs E)
+          ((bit 21 *ℚ qabs E) +ℚ nat 126)
+          ((bit 21 *ℚ nat 126) +ℚ nat 126) sum0 sum1 in
+    let sum3 : qabs (q -ℚ E) +ℚ qabs E ≤ nat 127 =
+        QL.≤_trans (qabs (q -ℚ E) +ℚ qabs E)
+          ((bit 21 *ℚ nat 126) +ℚ nat 126) (nat 127) sum2 qpert_126_le_127 in
+    let hval : qabs (val dx) ≤ nat 127 =
+        QL.≤_trans (qabs q) (qabs (q -ℚ E) +ℚ qabs E) (nat 127) tri sum3 in
+    let q_le : val dx ≤ nat 127 =
+        QL.≤_trans (val dx) (qabs (val dx)) (nat 127)
+          (≤-abs ℚ_algebra (val dx)) hval in
+    let hR : rat {R = ℝ} (val dx) ≤ℝ rat {R = ℝ} (nat 127) =
+        rat_mono (val dx) (nat 127) q_le in
+    let hRatWhole : rat {R = ℝ} (nat 127) ≡ whole 127 =
+        sym (whole_nat_eq 127) in
+    subst (λ w. rat {R = ℝ} (val dx) ≤ℝ w) hRatWhole hR
+
+pub exp2_near_finite_of_small :
+    (x r : Float) →
+    VIsFinite x →
+    Near32 (elemExp2 x) r →
+    real x ≤ℝ whole 127 →
+    VIsFinite r
+exp2_near_finite_of_small x r xfin near hxle =
+    let y : ℝ = funcExp2 (real x) in
+    let rw : RoundsWithin binary32 52 y r = exp2_near_rounds x r xfin near in
+    RoundsWithin_elim binary32 52 y r (VIsFinite r) (T-prop (finite r)) rw
+      λ (q, within, is).
+        let ypos : (𝟘 {R = ℝ}) <ℝ y = funcExp2_pos (real x) in
+        let ynn : (𝟘 {R = ℝ}) ≤ℝ y = ≤_of_< 𝟘 y ypos in
+        let absy : abs y ≡ y = abs_of_nonneg ℝ_algebra y ynn in
+        let hb = bounds_of_Within 52 y q within in
+        let qlo : y -ℝ rat {R = ℝ} (bit 52) * y ≤ℝ rat {R = ℝ} q =
+            subst (λ w. y -ℝ rat {R = ℝ} (bit 52) * w ≤ℝ rat {R = ℝ} q)
+              absy hb.0 in
+        let qhi : rat {R = ℝ} q ≤ℝ y + rat {R = ℝ} (bit 52) * y =
+            subst (λ w. rat {R = ℝ} q ≤ℝ y + rat {R = ℝ} (bit 52) * w)
+              absy hb.1 in
+        let b : ℝ = rat {R = ℝ} (bit 52) in
+        let b_nn : (𝟘 {R = ℝ}) ≤ℝ b =
+            rat_nonneg (bit 52) (//_nonneg 1 (2 ^ 52)) in
+        let b_le1 : b ≤ℝ 𝟙 {R = ℝ} =
+            rat_mono (bit 52) ℚ𝟙 (bit_le_one 52) in
+        let mul_y_le : b * y ≤ℝ y =
+            let m0 : b * y ≤ℝ 𝟙 {R = ℝ} * y =
+                mul_mono ℝ_algebra b (𝟙 {R = ℝ}) y ynn b_le1 in
+            subst (λ w. b * y ≤ℝ w)
+              (FL.mul_comm (𝟙 {R = ℝ}) y ∙ FL.mul-one y) m0 in
+        let q_nn_R : (𝟘 {R = ℝ}) ≤ℝ rat {R = ℝ} q =
+            linℝ (ynn & mul_y_le & qlo) (reify atomℝ) unfold followsℝ in tt in
+        let q_nn : ℚ𝟘 ≤ q = rat_reflects ℚ𝟘 q q_nn_R in
+        let y_le_whole : y ≤ℝ whole (2 ^ 127) =
+            subst (λ w. y ≤ℝ w) (exp2-whole 127)
+              (funcExp2_mono (real x) (whole 127) hxle) in
+        let y_le_nat : y ≤ℝ rat {R = ℝ} (nat (2 ^ 127)) =
+            subst (λ w. y ≤ℝ w) (whole_nat_eq (2 ^ 127)) y_le_whole in
+        let bmul_le : b * y ≤ℝ b * rat {R = ℝ} (nat (2 ^ 127)) =
+            mul_mono₂ ℝ_algebra b b y (rat {R = ℝ} (nat (2 ^ 127)))
+              b_nn ynn (Lin.≤_of_≡ ℝ_algebra b b refl) y_le_nat in
+        let sum_le : y + b * y ≤ℝ rat {R = ℝ} (nat (2 ^ 127))
+            + b * rat {R = ℝ} (nat (2 ^ 127)) =
+            add-le-add ℝ_algebra y (rat {R = ℝ} (nat (2 ^ 127)))
+              (b * y) (b * rat {R = ℝ} (nat (2 ^ 127))) y_le_nat bmul_le in
+        let q_upper_R : rat {R = ℝ} q ≤ℝ rat {R = ℝ} (largest binary32) =
+            ≤_trans (rat {R = ℝ} q) (y + b * y) (rat {R = ℝ} (largest binary32))
+              qhi
+              (≤_trans (y + b * y)
+                (rat {R = ℝ} (nat (2 ^ 127)) + b * rat {R = ℝ} (nat (2 ^ 127)))
+                (rat {R = ℝ} (largest binary32))
+                sum_le scale127_le_largest) in
+        let q_le_largest : q ≤ largest binary32 =
+            rat_reflects q (largest binary32) q_upper_R in
+        let finite_q : VIsFinite (round_rat binary32 q) =
+            (HasVal-round_rat binary32 q q_nn q_le_largest).0 in
+        subst (λ z. VIsFinite z) is finite_q
+
+-- ---- All eight exp2 outputs are finite once every fraction exponent is at most 126.
+
+abbrev pub MetaRangeBound126 : MetaFrac → Type 0
+MetaRangeBound126 m =
+    (qabs (int m.c0.max_n / nat m.c0.max_d) ≤ nat 126)
+  × (qabs (int m.c1.max_n / nat m.c1.max_d) ≤ nat 126)
+  × (qabs (int m.c2.max_n / nat m.c2.max_d) ≤ nat 126)
+  × (qabs (int m.c0.min_n / nat m.c0.min_d) ≤ nat 126)
+  × (qabs (int m.c1.min_n / nat m.c1.min_d) ≤ nat 126)
+  × (qabs (int m.c2.min_n / nat m.c2.min_d) ≤ nat 126)
+  × (qabs (nat m.hr.alt_n / nat m.hr.alt_d) ≤ nat 126)
+  × (qabs (nat m.hr.base_n / nat m.hr.base_d) ≤ nat 126)
+
+pub exp_finite_of_meta_range126 :
+    (m : MetaFrac) (result : GainMapMetaReal) →
+    MetaValid m → FitsMeta m → MetaRangeBound126 m →
+    FloatSpec m result → ExpFinite result
+exp_finite_of_meta_range126 m result valid fits range specH =
+    let (v0, v1, v2, vh) = valid in
+    let (f0, f1, f2, fh) = fits in
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = range in
+    let (hmax0, hmax1, hmax2, hmin0, hmin1, hmin2,
+         hgam0, hgam1, hgam2, hsdr0, hsdr1, hsdr2,
+         hhdr0, hhdr1, hhdr2, hcapmax, hcapmin, huse) = specH in
+    let (min_dnz0, max_dnz0, gamma_dnz0, base_dnz0, alt_dnz0,
+         gam_pos0, base_nn0, alt_nn0, le0) = v0 in
+    let (min_n_fit0, min_d_lt0, max_n_fit0, max_d_lt0, gamma_n_lt0,
+         gamma_d_lt0, base_n_fit0, base_d_lt0, alt_n_fit0, alt_d_lt0) = f0 in
+    let (min_dnz1, max_dnz1, gamma_dnz1, base_dnz1, alt_dnz1,
+         gam_pos1, base_nn1, alt_nn1, le1) = v1 in
+    let (min_n_fit1, min_d_lt1, max_n_fit1, max_d_lt1, gamma_n_lt1,
+         gamma_d_lt1, base_n_fit1, base_d_lt1, alt_n_fit1, alt_d_lt1) = f1 in
+    let (min_dnz2, max_dnz2, gamma_dnz2, base_dnz2, alt_dnz2,
+         gam_pos2, base_nn2, alt_nn2, le2) = v2 in
+    let (min_n_fit2, min_d_lt2, max_n_fit2, max_d_lt2, gamma_n_lt2,
+         gamma_d_lt2, base_n_fit2, base_d_lt2, alt_n_fit2, alt_d_lt2) = f2 in
+    let (base_dnz, alt_dnz, base_ge, alt_gt) = vh in
+    let (base_n_lt, base_d_lt, alt_n_lt, alt_d_lt) = fh in
+    let max0_fin : VIsFinite result.max_content_boost.0 =
+        let dx = fracDiv32 m.c0.max_n m.c0.max_d in
+        let pd = pos_of_ne_zero m.c0.max_d max_dnz0 in
+        let hreal = real_frac_le_127_of_bound m.c0.max_n m.c0.max_d
+          max_n_fit0 pd max_d_lt0 r0 in
+        let xfin = (fracDiv32_error m.c0.max_n m.c0.max_d
+          max_n_fit0 pd max_d_lt0).0 in
+        exp2_near_finite_of_small dx result.max_content_boost.0 xfin hmax0 hreal in
+    let max1_fin : VIsFinite result.max_content_boost.1 =
+        let dx = fracDiv32 m.c1.max_n m.c1.max_d in
+        let pd = pos_of_ne_zero m.c1.max_d max_dnz1 in
+        let hreal = real_frac_le_127_of_bound m.c1.max_n m.c1.max_d
+          max_n_fit1 pd max_d_lt1 r1 in
+        let xfin = (fracDiv32_error m.c1.max_n m.c1.max_d
+          max_n_fit1 pd max_d_lt1).0 in
+        exp2_near_finite_of_small dx result.max_content_boost.1 xfin hmax1 hreal in
+    let max2_fin : VIsFinite result.max_content_boost.2 =
+        let dx = fracDiv32 m.c2.max_n m.c2.max_d in
+        let pd = pos_of_ne_zero m.c2.max_d max_dnz2 in
+        let hreal = real_frac_le_127_of_bound m.c2.max_n m.c2.max_d
+          max_n_fit2 pd max_d_lt2 r2 in
+        let xfin = (fracDiv32_error m.c2.max_n m.c2.max_d
+          max_n_fit2 pd max_d_lt2).0 in
+        exp2_near_finite_of_small dx result.max_content_boost.2 xfin hmax2 hreal in
+    let min0_fin : VIsFinite result.min_content_boost.0 =
+        let dx = fracDiv32 m.c0.min_n m.c0.min_d in
+        let pd = pos_of_ne_zero m.c0.min_d min_dnz0 in
+        let hreal = real_frac_le_127_of_bound m.c0.min_n m.c0.min_d
+          min_n_fit0 pd min_d_lt0 r3 in
+        let xfin = (fracDiv32_error m.c0.min_n m.c0.min_d
+          min_n_fit0 pd min_d_lt0).0 in
+        exp2_near_finite_of_small dx result.min_content_boost.0 xfin hmin0 hreal in
+    let min1_fin : VIsFinite result.min_content_boost.1 =
+        let dx = fracDiv32 m.c1.min_n m.c1.min_d in
+        let pd = pos_of_ne_zero m.c1.min_d min_dnz1 in
+        let hreal = real_frac_le_127_of_bound m.c1.min_n m.c1.min_d
+          min_n_fit1 pd min_d_lt1 r4 in
+        let xfin = (fracDiv32_error m.c1.min_n m.c1.min_d
+          min_n_fit1 pd min_d_lt1).0 in
+        exp2_near_finite_of_small dx result.min_content_boost.1 xfin hmin1 hreal in
+    let min2_fin : VIsFinite result.min_content_boost.2 =
+        let dx = fracDiv32 m.c2.min_n m.c2.min_d in
+        let pd = pos_of_ne_zero m.c2.min_d min_dnz2 in
+        let hreal = real_frac_le_127_of_bound m.c2.min_n m.c2.min_d
+          min_n_fit2 pd min_d_lt2 r5 in
+        let xfin = (fracDiv32_error m.c2.min_n m.c2.min_d
+          min_n_fit2 pd min_d_lt2).0 in
+        exp2_near_finite_of_small dx result.min_content_boost.2 xfin hmin2 hreal in
+    let capmax_fin : VIsFinite result.hdr_capacity_max =
+        let dx = natDiv32 m.hr.alt_n m.hr.alt_d in
+        let pd = pos_of_ne_zero m.hr.alt_d alt_dnz in
+        let hreal = real_nat_le_127_of_bound m.hr.alt_n m.hr.alt_d
+          alt_n_lt pd alt_d_lt r6 in
+        let xfin = (natDiv32_error m.hr.alt_n m.hr.alt_d
+          alt_n_lt pd alt_d_lt).0 in
+        exp2_near_finite_of_small dx result.hdr_capacity_max xfin hcapmax hreal in
+    let capmin_fin : VIsFinite result.hdr_capacity_min =
+        let dx = natDiv32 m.hr.base_n m.hr.base_d in
+        let pd = pos_of_ne_zero m.hr.base_d base_dnz in
+        let hreal = real_nat_le_127_of_bound m.hr.base_n m.hr.base_d
+          base_n_lt pd base_d_lt r7 in
+        let xfin = (natDiv32_error m.hr.base_n m.hr.base_d
+          base_n_lt pd base_d_lt).0 in
+        exp2_near_finite_of_small dx result.hdr_capacity_min xfin hcapmin hreal in
+    (max0_fin, max1_fin, max2_fin, min0_fin, min1_fin, min2_fin, capmax_fin, capmin_fin)
+
+-- ---- The obstruction: an argument above 160 cannot have a finite Near32 result.
+
+pub lower_coeff_129_ge_128 :
+    nat 128 ≤ (ℚ𝟙 -ℚ bit 21) *ℚ nat 129
+unfolding bit computes
+lower_coeff_129_ge_128 = tt
+
+pub real_ge128_of_qerr :
+    (x : Float) (q E : ℚ) →
+    real x ≡ rat {R = ℝ} q →
+    qabs (q -ℚ E) ≤ bit 21 *ℚ qabs E →
+    nat 129 ≤ E →
+    whole 128 ≤ℝ real x
+real_ge128_of_qerr x q E realx qerr hE =
+    let Enn : ℚ𝟘 ≤ E =
+        QL.≤_trans ℚ𝟘 (nat 129) E
+          (qle_of_lt ℚ𝟘 (nat 129) (nat_pos_z 128)) hE in
+    let Eabs : qabs E ≡ E = abs_of_nonneg ℚ_algebra E Enn in
+    let qerrE : qabs (q -ℚ E) ≤ bit 21 *ℚ E =
+        subst (λ z. qabs (q -ℚ E) ≤ bit 21 *ℚ z) Eabs qerr in
+    let h0 : qneg (q -ℚ E) ≤ bit 21 *ℚ E =
+        QL.≤_trans (qneg (q -ℚ E)) (qabs (q -ℚ E)) (bit 21 *ℚ E)
+          (neg-≤-abs ℚ_algebra (q -ℚ E)) qerrE in
+    let eqneg : qneg (q -ℚ E) ≡ E -ℚ q = ringℚ (reify atom) unfold alike in tt in
+    let hEminusq : E -ℚ q ≤ bit 21 *ℚ E =
+        subst (λ z. z ≤ bit 21 *ℚ E) eqneg h0 in
+    let coeff : ℚ = ℚ𝟙 -ℚ bit 21 in
+    let hcoeff_nn : ℚ𝟘 ≤ coeff =
+        lin (bit_le_one 21) (reify atom) unfold follows in tt in
+    let hq_low0 : coeff *ℚ E ≤ q =
+        lin hEminusq (reify atom) unfold follows in tt in
+    let hcoeff129 : coeff *ℚ nat 129 ≤ coeff *ℚ E =
+        mul_mono₂ ℚ_algebra coeff coeff (nat 129) E hcoeff_nn (//_nonneg 129 1)
+          (Lin.≤_of_≡ ℚ_algebra coeff coeff refl) hE in
+    let hq128 : nat 128 ≤ q =
+        QL.≤_trans (nat 128) (coeff *ℚ nat 129) q lower_coeff_129_ge_128
+          (QL.≤_trans (coeff *ℚ nat 129) (coeff *ℚ E) q hcoeff129 hq_low0) in
+    let hqR : rat {R = ℝ} (nat 128) ≤ℝ rat {R = ℝ} q = rat_mono (nat 128) q hq128 in
+    let hrealRat : rat {R = ℝ} (nat 128) ≤ℝ real x =
+        subst (λ w. rat {R = ℝ} (nat 128) ≤ℝ w) (sym realx) hqR in
+    let hWhole : whole 128 ≡ rat {R = ℝ} (nat 128) = whole_nat_eq 128 in
+    subst (λ w. w ≤ℝ real x) hWhole hrealRat
+
+pub exp2_near_inf_of_large :
+    (x : Float) →
+    VIsFinite x →
+    whole 128 ≤ℝ real x →
+    Near32 (elemExp2 x) (inf false)
+unfolding Near32 ElemGives elemExp2
+exp2_near_inf_of_large (fin s m e) xfin hlarge =
+    let y : ℝ = funcExp2 (real (fin s m e)) in
+    let ylow0 : funcExp2 (whole 128) ≤ℝ y =
+        funcExp2_mono (whole 128) (real (fin s m e)) hlarge in
+    let ylow1 : whole (2 ^ 128) ≤ℝ y =
+        subst (λ w. w ≤ℝ y) (exp2-whole 128) ylow0 in
+    let ylow : rat {R = ℝ} (nat (2 ^ 128)) ≤ℝ y =
+        subst (λ w. w ≤ℝ y) (whole_nat_eq (2 ^ 128)) ylow1 in
+    let rounds : Rounds binary32 y (inf false) =
+        Rounds-overflow binary32 y ylow in
+    let rw : RoundsWithin binary32 52 y (inf false) =
+        RoundsWithin-of_Rounds binary32 52 y (inf false) rounds in
+    rw
+exp2_near_inf_of_large (inf s) xfin _ = absurd xfin
+exp2_near_inf_of_large (nan s m e) xfin _ = absurd xfin
+
+-- ---- An explicit valid metadata whose exp2 arguments exceed the finite range.
+
+abbrev pub chanUnbounded : ChanFrac
+chanUnbounded = record {
+  min_n = pos 1000; min_d = 1;
+  max_n = pos 1000; max_d = 1;
+  gamma_n = 1; gamma_d = 1;
+  base_off_n = pos 0; base_off_d = 1;
+  alt_off_n = pos 0; alt_off_d = 1
+}
+
+abbrev pub headUnbounded : HeadFrac
+headUnbounded = record { base_n = 999; base_d = 1; alt_n = 1000; alt_d = 1 }
+
+abbrev pub metaUnbounded : MetaFrac
+metaUnbounded = record {
+  c0 = chanUnbounded; c1 = chanUnbounded; c2 = chanUnbounded;
+  hr = headUnbounded; backward = false; use_base_cg = false
+}
+
+pub metaUnbounded_valid : MetaValid metaUnbounded
+metaUnbounded_valid = grind
+
+pub metaUnbounded_fits : FitsMeta metaUnbounded
+metaUnbounded_fits = grind
+
+pub nat129_le_nat999 : nat 129 ≤ nat 999
+nat129_le_nat999 = nat_mono 129 999 omega
+
+pub nat129_le_nat1000 : nat 129 ≤ nat 1000
+nat129_le_nat1000 = nat_mono 129 1000 omega
+
+pub inv_one_eq : qinv (nat 1) ≡ ℚ𝟙
+inv_one_eq =
+    let nz : ¬ (nat 1 ≡ ℚ𝟘) =
+        qnotzero_of_pos (nat 1) (//_pos 1 1 omega omega) in
+    sym (QL.mul-one (qinv (nat 1)))
+    ∙ QL.mul_comm (qinv (nat 1)) (nat 1)
+    ∙ QL.mul-inv (nat 1) nz
+
+pub nat_div_one : (n : ℕ) → nat n / nat 1 ≡ nat n
+nat_div_one n =
+    ap (λ z. nat n *ℚ z) inv_one_eq
+    ∙ QL.mul-one (nat n)
+
+pub int_pos1000_eq : int (pos 1000) ≡ nat 1000
+int_pos1000_eq = refl
+
+pub fits_pos1000 : Fits 32 (pos 1000)
+fits_pos1000 = grind
+
+pub lt_0_1 : ◌<ℕ◌ 0 1
+lt_0_1 = omega
+
+pub lt_1_pow32 : ◌<ℕ◌ 1 (2 ^ 32)
+lt_1_pow32 = omega
+
+pub lt_999_pow32 : ◌<ℕ◌ 999 (2 ^ 32)
+lt_999_pow32 = omega
+
+pub lt_1000_pow32 : ◌<ℕ◌ 1000 (2 ^ 32)
+lt_1000_pow32 = omega
+
+pub E_frac1000 : nat 129 ≤ int (pos 1000) / nat 1
+E_frac1000 =
+    let eq : int (pos 1000) / nat 1 ≡ nat 1000 =
+        ap (λ z. z / nat 1) int_pos1000_eq ∙ nat_div_one 1000 in
+    subst (λ z. nat 129 ≤ z) (sym eq) nat129_le_nat1000
+
+pub E_nat1000 : nat 129 ≤ nat 1000 / nat 1
+E_nat1000 =
+    subst (λ z. nat 129 ≤ z) (sym (nat_div_one 1000)) nat129_le_nat1000
+
+pub E_nat999 : nat 129 ≤ nat 999 / nat 1
+E_nat999 =
+    subst (λ z. nat 129 ≤ z) (sym (nat_div_one 999)) nat129_le_nat999
+
+pub near_exp2_frac_ge129 :
+    (n : ℤ) (d : ℕ) →
+    Fits 32 n → ◌<ℕ◌ 0 d → ◌<ℕ◌ d (2 ^ 32) →
+    nat 129 ≤ int n / nat d →
+    Near32 (elemExp2 (fracDiv32 n d)) (inf false)
+near_exp2_frac_ge129 n d fits hpos hsmall hE =
+    let dx = fracDiv32 n d in
+    let err = fracDiv32_error n d fits hpos hsmall in
+    let hlarge : whole 128 ≤ℝ real dx =
+        real_ge128_of_qerr dx (val dx) (int n / nat d) refl err.1 hE in
+    exp2_near_inf_of_large dx err.0 hlarge
+
+pub near_exp2_nat_ge129 :
+    (n d : ℕ) →
+    ◌<ℕ◌ n (2 ^ 32) → ◌<ℕ◌ 0 d → ◌<ℕ◌ d (2 ^ 32) →
+    nat 129 ≤ nat n / nat d →
+    Near32 (elemExp2 (natDiv32 n d)) (inf false)
+near_exp2_nat_ge129 n d hn hpos hsmall hE =
+    let dx = natDiv32 n d in
+    let err = natDiv32_error n d hn hpos hsmall in
+    let hlarge : whole 128 ≤ℝ real dx =
+        real_ge128_of_qerr dx (val dx) (nat n / nat d) refl err.1 hE in
+    exp2_near_inf_of_large dx err.0 hlarge
+
+abbrev pub resultUnbounded : GainMapMetaReal
+resultUnbounded = record {
+  max_content_boost = (inf false, inf false, inf false);
+  min_content_boost = (inf false, inf false, inf false);
+  gamma = (natDiv32 1 1, natDiv32 1 1, natDiv32 1 1);
+  offset_sdr = (fracDiv32 (pos 0) 1, fracDiv32 (pos 0) 1, fracDiv32 (pos 0) 1);
+  offset_hdr = (fracDiv32 (pos 0) 1, fracDiv32 (pos 0) 1, fracDiv32 (pos 0) 1);
+  hdr_capacity_max = inf false;
+  hdr_capacity_min = inf false;
+  use_base_cg = false
+}
+
+pub resultUnbounded_spec : FloatSpec metaUnbounded resultUnbounded
+resultUnbounded_spec =
+    let hboost : Near32 (elemExp2 (fracDiv32 (pos 1000) 1)) (inf false) =
+        near_exp2_frac_ge129 (pos 1000) 1 fits_pos1000 lt_0_1 lt_1_pow32 E_frac1000 in
+    let hcapmax : Near32 (elemExp2 (natDiv32 1000 1)) (inf false) =
+        near_exp2_nat_ge129 1000 1 lt_1000_pow32 lt_0_1 lt_1_pow32 E_nat1000 in
+    let hcapmin : Near32 (elemExp2 (natDiv32 999 1)) (inf false) =
+        near_exp2_nat_ge129 999 1 lt_999_pow32 lt_0_1 lt_1_pow32 E_nat999 in
+    (hboost, hboost, hboost, hboost, hboost, hboost,
+     refl, refl, refl,
+     refl, refl, refl,
+     refl, refl, refl,
+     hcapmax, hcapmin, refl)
+
+pub metaUnbounded_not_expFinite : ¬ ExpFinite resultUnbounded
+metaUnbounded_not_expFinite h = absurd h.0
+
+pub expFinite_counterexample :
+    MetaValid metaUnbounded
+  × FitsMeta metaUnbounded
+  × FloatSpec metaUnbounded resultUnbounded
+  × ¬ ExpFinite resultUnbounded
+expFinite_counterexample =
+    (metaUnbounded_valid, metaUnbounded_fits, resultUnbounded_spec,
+     metaUnbounded_not_expFinite)
+
+pub metaUnbounded_backward : metaUnbounded.backward ≡ false
+metaUnbounded_backward = refl
+
+pub nat160_lt_nat1000 : nat 160 < nat 1000
+nat160_lt_nat1000 hle =
+    absurd (omega only (nat_reflects 1000 160 hle))
+
+pub E_frac1000_gt160 : nat 160 < int (pos 1000) / nat 1
+E_frac1000_gt160 =
+    let eq : int (pos 1000) / nat 1 ≡ nat 1000 =
+        ap (λ z. z / nat 1) int_pos1000_eq ∙ nat_div_one 1000 in
+    subst (λ z. nat 160 < z) (sym eq) nat160_lt_nat1000
+
+pub exp2_near_not_finite_of_arg_gt160 :
+    (x r : Float) (q E : ℚ) →
+    VIsFinite x → real x ≡ rat {R = ℝ} q →
+    qabs (q -ℚ E) ≤ bit 21 *ℚ qabs E →
+    Near32 (elemExp2 x) r →
+    (nat 160 < E) →
+    ¬ VIsFinite r
+exp2_near_not_finite_of_arg_gt160 x r q E xfin realx qerr near hgt rfin =
+    let hle : E ≤ nat 160 =
+        exp2_upper_le160 x r q E xfin realx qerr rfin near in
+    absurd (not-≤_of_< (rat {R = ℝ} (nat 160)) (rat {R = ℝ} E)
+      ((rat-lt ℝ (nat 160) E).0 hgt)
+      (rat_mono E (nat 160) hle))
+
+pub metaUnbounded_any_spec_not_finite :
+    (result : GainMapMetaReal) →
+    FloatSpec metaUnbounded result →
+    ¬ VIsFinite result.max_content_boost.0
+metaUnbounded_any_spec_not_finite result specH =
+    let (hmax0, hmax1, hmax2, hmin0, hmin1, hmin2,
+         hgam0, hgam1, hgam2, hsdr0, hsdr1, hsdr2,
+         hhdr0, hhdr1, hhdr2, hcapmax, hcapmin, huse) = specH in
+    let err = fracDiv32_error (pos 1000) 1 fits_pos1000 lt_0_1 lt_1_pow32 in
+    exp2_near_not_finite_of_arg_gt160
+      (fracDiv32 (pos 1000) 1) result.max_content_boost.0
+      (val (fracDiv32 (pos 1000) 1)) (int (pos 1000) / nat 1)
+      err.0 refl err.1 hmax0 E_frac1000_gt160
