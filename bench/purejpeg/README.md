@@ -276,3 +276,54 @@ from three 32-bit products) and the non-inlined call copies the 512-byte
 is unchanged: `verify/jpegifdct` reports 0 C-vector diff, gray 2551/2551 and
 4:4:4 5862/5862 bytes identical to libjpeg-turbo, 4:2:0 unchanged; all
 `verify/jpeggrayenc` / `verify/jpegcolorenc` fixture hashes are unchanged.
+
+## Entropy bit-writer pass (branch `vecbitwrite`)
+
+Before/after on the same 512x512 synthetic fixtures, q90, Rattle O3
+whole-program, 15 interleaved pinned-core (`taskset -c 5`) rounds from
+baseline HEAD `60967ca` vs this branch:
+
+| Kernel | before min / med (ns/px) | after min / med (ns/px) | median change |
+|---|---:|---:|---:|
+| enc_gray_pure | 3.314 / 3.319 | **3.090 / 3.105** | **-6.5%** (1.069x) |
+| enc_color_pure (4:4:4) | 12.759 / 12.846 | **12.407 / 12.444** | **-3.1%** (1.032x) |
+| enc_color420_pure (4:2:0) | 8.036 / 8.072 | **7.821 / 7.866** | **-2.6%** (1.026x) |
+
+All 15 fixture hash/length lines in `verify/jpeggrayenc` (gray 8x8/17x13) and
+`verify/jpegcolorenc` (color 4:4:4 8x8/17x13/23x11 and 4:2:0
+8x8/17x13/23x11/5x3/1x1/32x32/33x17, plus guards and SIMD exhaustive check)
+are byte-identical before/after.  `bazel run //:uhdr.dev` and
+`bazel build //:uhdr` are green (full verdict); existing `proofs/JpegFast.antt`
+spec-equality lemmas still match the same `putFastF` byte model, and loop
+invariants for the new loops are in `proofs/Invariants.antt`.
+
+What changed (bit-writer/entropy helpers only; sampling, quant loops, FDCT and
+SIMD kernels untouched):
+- `jpegcolorenc::put_bits_fast` emits up to four bytes with unrolled forward
+  branches (direct shifts from `total`, mask table `k_bit_mask64`) instead of
+  a per-byte while loop; `CombHuff` stores one sentinel `fast_len[s]` (valid
+  total in 1..32, else 33) plus pre-masked `shifted[s]`, replacing the old
+  `meta` flag/length checks.  `value_bits_fast` looks up precomputed
+  `k_cat_mask[cat]` instead of shifting/dividing per coefficient.
+- AC scan (`ac_run_terms_fast`) batches bits into a 64-bit accumulator
+  (`put_symbol_acc`/`flush_acc`): the fast case masks the symbol once, flushes
+  only enough high bytes to keep the shift within 64 bits, and flushes complete
+  bytes in batches with exact 0xFF stuffing; `put_symbol_bits_slow` is
+  `#[inline(never)]` so the hot loop stays small and inlined into
+  `encode_block_blk`.
+- Gray writer: `gray_put_bits` uses unrolled byte emission and a shift/or
+  accumulator; `GrayComb` (`build_gray_comb`) precomputes `fast_len` and
+  pre-masked `shifted` per symbol for `put_symbol_gray_fast`, whose cold
+  fallback `put_symbol_gray_slow` is out of line; `ac_run_terms`, `encode_block`
+  and the scan rows use `GrayComb`.
+
+Remaining hotspots (same harness, temporary AC-skip attribution run, not part
+of the 15-round table): gray AC quantization+entropy still costs about
+1.3-1.5 ns/px (dominant piece is the per-coefficient `div` in
+`quantize_islow_fast`, deliberately untouched as a quant-loop task); color
+4:4:4 AC symbol emission still costs ~2.2 ns/px (~18% of encode) after the
+accumulator pass, color 4:2:0 ~1.5 ns/px; `fdct_islow` remains ~73 ns/block
+(~1.1 ns/px gray, ~3.4 ns/px color 4:4:4) and RGB->YCbCr/block fill is the
+other major color cost.  Output Vec is still pre-sized by the existing
+estimates (no reallocation on these fixtures); per-byte `Vec` pushes remain in
+the batched flush loops, the main residual bit-writer cost.
