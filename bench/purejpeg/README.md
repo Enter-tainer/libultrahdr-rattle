@@ -68,9 +68,11 @@ gcc -O3 -Wall -Wextra -I third_party/jpeg/include \
 
 The micro-kernel lines imported from the library are:
 `jpegdct::fdct`, `jpegislow::idct_islow`, `jpeggrayenc::quantize_safe`,
-`jpegcolor::rgb_to_ycbcr`, `jpegcolor::ycbcr_to_rgb`.  They are timed with
-varying inputs in tight loops; use them as attribution estimates, not exact
-in-codec cycle shares (inlining differs between call sites and build levels).
+`jpeggrayenc::huff_put`, `jpegcolor::rgb_to_ycbcr`, `jpegcolor::ycbcr_to_rgb`,
+`jpegcolor::level_shift`, `jpegbits::huff_encode_symbol`, `jpegbits::put_bits`.
+They are timed with varying inputs in tight loops; use them as attribution
+estimates, not exact in-codec cycle shares (inlining differs between call sites
+and build levels).
 
 ## Results (2026-12-20, 15 interleaved rounds, `taskset -c 5`)
 
@@ -197,3 +199,38 @@ q90 fixture (2551/2551 and 5862/5862 bytes, pixel decode 0 diff). 4:2:0 output
 is valid/decodable but not byte-identical (3305 vs 3310 bytes): libjpeg's RGBA
 input conversion and fancy h2v2 chroma downsample differ from the pure
 encoder's binary32 YCbCr + box 2x2 rounding path.
+
+## Peripheral-kernel optimization pass (branch `optenc`)
+
+Before/after on the same 512x512 synthetic fixtures, q90, `taskset -c 5`;
+before was 5 interleaved rounds and after 10 rounds.  The unchanged `fdct`
+micro stays at ~1.475 us O3 in both runs, so the comparison is not skewed by
+host load.  All pure-encoder fixture hashes in `verify/jpeggrayenc` and
+`verify/jpegcolorenc` (gray 8x8/17x13; color 4:4:4 8x8/17x13/23x11 and 4:2:0
+8x8/17x13/23x11/5x3/1x1) are byte-identical before/after.
+
+| Kernel | before min / med | after min / med | change |
+|---|---:|---:|---:|
+| enc_gray_pure O3 (ns/px) | 32.72 / 32.86 | 29.17 / 29.27 | -10.8% |
+| enc_gray_pure dev | 51.26 / 83.17 | 31.69 / 32.38 | -38% / -61% |
+| enc_color_pure O3 (ns/px) | 124.64 / 124.81 | 111.86 / 112.30 | -10.0% |
+| enc_color_pure dev | 283.73 / 284.13 | 141.92 / 143.22 | -50% |
+| huff_encode_symbol O3 (ns/call) | 24.11 / 24.11 | 1.06 / 1.06 | 22.7x |
+| huff_put O3 (ns/call) | 49.24 / 49.24 | 11.84 / 11.93 | 4.1x |
+| put_bits O3 (ns/call) | 6.84 / 6.84 | 1.62 / 1.65 | 4.2x |
+| level_shift O3 (ns/call) | 0.69 / 0.69 | 0.65 / 0.65 | ~6% |
+| rgb_to_ycbcr O3 / dev | 4.69 / 11.86 | 4.69 / 10.80 | O3 same, dev -9% |
+| quantize_safe O3 / dev | 1.76 / 4.71 | 1.76 / 4.52 | O3 same, dev -4% |
+
+What changed (all proved against the existing exact specs; `fdct` untouched):
+`jpegbits::put_bits` is now an iterative `while` loop with `put_bit` inlined
+(loop invariant `bwPutBits` equality + length bound); canonical Huffman encode
+uses a flat 256-entry lookup (`lut_code/lut_len/lut_has` built by
+`build_lookup_loop`, guarded by a `HuffTable` ghost invariant tying it to
+`huffEncodeSymbol`) instead of a per-symbol linear scan.  Small color/entropy
+helpers gained `#[inline(always)]` (`level_shift`, `clamp_round_mn`,
+`rgb_to_ycbcr`, `ycbcr_to_rgb`, `quantize_coeff`, `quantize_safe`, `huff_put`,
+`emit_value`, gray slice/block accessors); the O3 whole-program build already
+inlined them, while dev builds benefit substantially.  No extra MaybeNan
+removal was attempted because the finite arithmetic is already lowered to
+plain scalar SSE operations under O3 (micro numbers unchanged).

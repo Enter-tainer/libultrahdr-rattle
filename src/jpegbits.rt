@@ -12,7 +12,7 @@
 
 ghost { from Rattle.uhdr.specs.Meta use rd8 };
 ghost { from native.List use get_or };
-ghost { from Rattle.uhdr.specs.JpegBits use bwPutBits, bwPushBit, bwFlush, stuffed, readBit, readBits, consumeBit, sumCounts, canonicalFrom, canonicalAt, buildCodeList, buildLensList, huffEncodeFrom, huffEncodeSymbol, huffDecodeFrom, huffDecode };
+ghost { from Rattle.uhdr.specs.JpegBits use bwPutBits, bwPushBit, bwFlush, stuffed, readBit, readBits, consumeBit, sumCounts, canonicalFrom, canonicalAt, buildCodeList, buildLensList, huffEncodeFrom, huffEncodeSymbol, lookupCodeList, lookupLenList, lookupHasList, huffDecodeFrom, huffDecode };
 
 use crate::misc::byte_at;
 
@@ -22,6 +22,7 @@ use crate::misc::byte_at;
 /// pending bit completes a byte, emit it and, if the byte is 0xFF, append the
 /// stuffing 0x00.  State invariant: `nbits` ≤ 7 and `bitbuf < 2^nbits`.
 #[total]
+#[inline(always)]
 fn put_bit(state: (Vec<u8>, u32, u32), bit: u32) -> (Vec<u8>, u32, u32)
     requires { bit ≤ 1 }
     requires { state.2 ≤ 7 }
@@ -32,6 +33,7 @@ fn put_bit(state: (Vec<u8>, u32, u32), bit: u32) -> (Vec<u8>, u32, u32)
     ensures { result.2 ≡ (bwPushBit state.0 state.1 state.2 bit).2 }
     ensures { result.2 ≤ 7 }
     ensures { result.1 < 2 ^ result.2 }
+    ensures { length result.0 ≤ length state.0 + 2 }
 {
     let (mut bytes, buf, nbits) = state;
     let nb1 = nbits + 1;
@@ -53,6 +55,7 @@ fn put_bit(state: (Vec<u8>, u32, u32), bit: u32) -> (Vec<u8>, u32, u32)
 /// byte stuffing.  `n ≤ 32`; the output grows by at most two bytes per input
 /// bit, hence at most `2 * n` bytes.
 #[total]
+#[inline(always)]
 pub fn put_bits(state: (Vec<u8>, u32, u32), bits: u32, n: u32) -> (Vec<u8>, u32, u32)
     requires { n ≤ 32 }
     requires { state.2 ≤ 7 }
@@ -68,15 +71,21 @@ pub fn put_bits(state: (Vec<u8>, u32, u32), bits: u32, n: u32) -> (Vec<u8>, u32,
     if n == 0 {
         return state;
     }
-    let bit = (bits >> (n - 1)) & 1;
-    let s1 = put_bit(state, bit);
-    put_bits(s1, bits, n - 1)
+    let mut cur = state;
+    let mut k: u32 = n;
+    while k > 0 {
+        let bit = (bits >> (k - 1)) & 1;
+        cur = put_bit(cur, bit);
+        k = k - 1;
+    }
+    cur
 }
 
 /// Flush the writer: pad the remaining low bits of the final partial byte
 /// with 1-bits (T.81 F.1.2.1) and emit it with stuffing; clears the pending
 /// bit buffer.  Emits nothing when no bits are pending.
 #[total]
+#[inline(always)]
 pub fn flush_bits(state: (Vec<u8>, u32, u32)) -> (Vec<u8>, u32, u32)
     requires { state.2 ≤ 7 }
     requires { state.1 < 2 ^ state.2 }
@@ -309,6 +318,15 @@ pub struct HuffTable {
     pub symbols: Vec<u8>,
     pub codes: Vec<u32>,
     pub lens: Vec<u8>,
+    pub lut_code: Vec<u32>,
+    pub lut_len: Vec<u8>,
+    pub lut_has: Vec<u8>,
+    ghost lookup_ok: {
+        (length lut_code ≡ 256) × (length lut_len ≡ 256) × (length lut_has ≡ 256)
+        × (lut_code ≡ lookupCodeList symbols codes lens 0 256)
+        × (lut_len ≡ lookupLenList symbols codes lens 0 256)
+        × (lut_has ≡ lookupHasList symbols codes lens 0 256)
+    },
 }
 
 /// Resolve the canonical `(code, length)` for symbol index `k` by walking the
@@ -378,6 +396,50 @@ fn build_codes_loop(
     build_codes_loop(counts, symbols_len, k + 1, rem - 1, out_code, out_len)
 }
 
+/// Tail loop appending the flat 256-entry encode lookup
+/// (code, length, presence) for symbols `k .. k + rem - 1`, using the linear
+/// first-match scan `encode_scan` per symbol.
+#[total]
+fn build_lookup_loop(
+    symbols: &[u8],
+    codes: &[u32],
+    lens: &[u8],
+    k: usize,
+    rem: usize,
+    out_code: &mut Vec<u32>,
+    out_len: &mut Vec<u8>,
+    out_has: &mut Vec<u8>,
+) -> ()
+    requires { length symbols.now ≡ length codes.now }
+    requires { length symbols.now ≡ length lens.now }
+    requires { length symbols.now ≤ 256 }
+    requires { k + rem ≤ 256 }
+    ensures { out_code.new ≡ out_code.old ++ lookupCodeList symbols.now codes.now lens.now k rem }
+    ensures { out_len.new ≡ out_len.old ++ lookupLenList symbols.now codes.now lens.now k rem }
+    ensures { out_has.new ≡ out_has.old ++ lookupHasList symbols.now codes.now lens.now k rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let sym: u8 = k as u8;
+    let r = encode_scan(symbols, codes, lens, symbols.len(), 0, sym);
+    match r {
+        Some((c, l)) => {
+            out_code.push(c);
+            out_len.push(l);
+            out_has.push(1);
+        }
+        None => {
+            out_code.push(0);
+            out_len.push(0);
+            out_has.push(0);
+        }
+    }
+    build_lookup_loop(
+        symbols, codes, lens, k + 1, rem - 1, out_code, out_len, out_has,
+    )
+}
+
 /// Build the canonical code and length lists from DHT counts and symbol list
 /// (Annex C: code starts 0; assign one code per symbol at each length; shift
 /// left when the length advances, including empty length slots).  Valid DHT
@@ -410,17 +472,33 @@ pub fn build_huff_table(counts: [u8; 16], symbols: &[u8]) -> HuffTable
     ensures { result.lens ≡ buildLensList counts 0 (length symbols.now) }
     ensures { length result.codes ≡ length symbols.now }
     ensures { length result.lens ≡ length symbols.now }
+    ensures { result.lut_code ≡ lookupCodeList result.symbols result.codes result.lens 0 256 }
+    ensures { result.lut_len ≡ lookupLenList result.symbols result.codes result.lens 0 256 }
+    ensures { result.lut_has ≡ lookupHasList result.symbols result.codes result.lens 0 256 }
+    ensures { length result.lut_code ≡ 256 }
+    ensures { length result.lut_len ≡ 256 }
+    ensures { length result.lut_has ≡ 256 }
 {
     let mut code = Vec::new();
     let mut len = Vec::new();
     build_codes_loop(&counts, symbols.len(), 0, symbols.len(), &mut code, &mut len);
     let mut sym = Vec::new();
     sym.extend_from_bytes(symbols);
+    let mut lut_code = Vec::new();
+    let mut lut_len = Vec::new();
+    let mut lut_has = Vec::new();
+    build_lookup_loop(
+        &sym, &code, &len, 0, 256,
+        &mut lut_code, &mut lut_len, &mut lut_has,
+    );
     HuffTable {
         counts,
         symbols: sym,
         codes: code,
         lens: len,
+        lut_code,
+        lut_len,
+        lut_has,
     }
 }
 
@@ -457,6 +535,7 @@ fn encode_scan(
 /// Look up the canonical `(code, len)` for symbol `sym` in `table`; returns
 /// `None` when the symbol is not present in the table.
 #[total]
+#[inline(always)]
 pub fn huff_encode_symbol(table: &HuffTable, sym: u8) -> Option<(u32, u8)>
     requires { length table.now.codes ≡ length table.now.symbols }
     requires { length table.now.lens ≡ length table.now.symbols }
@@ -464,14 +543,17 @@ pub fn huff_encode_symbol(table: &HuffTable, sym: u8) -> Option<(u32, u8)>
         result ≡ huffEncodeSymbol table.now.symbols table.now.codes table.now.lens sym
     }
 {
-    encode_scan(
-        &table.symbols,
-        &table.codes,
-        &table.lens,
-        table.symbols.len(),
-        0,
-        sym,
-    )
+    let idx: usize = sym as usize;
+    if idx >= 256 {
+        return None;
+    }
+    let has: u8 = table.lut_has[idx];
+    if has == 0 {
+        return None;
+    }
+    let c: u32 = table.lut_code[idx];
+    let l: u8 = table.lut_len[idx];
+    Some((c, l))
 }
 
 /// Decode-loop worker: canonical bit-by-bit decode (T.81 F.2.2.3).  `len` is

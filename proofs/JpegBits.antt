@@ -17,6 +17,7 @@ from Rattle.uhdr.types use jpegbits-BitReader as BitReader
 from Rattle.uhdr.specs.JpegBits use
     bwPutBits, bwPushBit, bwPushOut, bwFlush, bwFlushOut, readBit, readBits,
     canonicalAt, canonicalFrom, buildCodeList, buildLensList,
+    optCode, optLen, optHas, lookupCodeList, lookupLenList, lookupHasList,
     stuffed, huffEncodeSymbol, huffDecode, huffDecodeFrom, wadd, wmul
 from Rattle.uhdr.crate.needs use
     jpegbits-slice_at_u8-returns-goal,
@@ -29,6 +30,9 @@ from Rattle.uhdr.crate.needs use
     jpegbits-build_huff_codes-returns-clause-unnamed-3-goal,
     jpegbits-build_huff_table-returns-clause-unnamed-5-goal,
     jpegbits-build_huff_table-returns-clause-unnamed-6-goal,
+    jpegbits-build_huff_table-build_lookup_loop-requires-goal,
+    jpegbits-huff_encode_symbol-returns-then-has-eq0-goal,
+    jpegbits-huff_encode_symbol-returns-goal,
     jpegbits-decode_loop-returns-then-i-len-goal,
     jpegbits-decode_loop-returns-then-code1-wrapping_add-goal,
     jpegbits-decode_loop-returns-goal
@@ -267,6 +271,94 @@ pub buildLists_len :
 buildLists_len counts k n =
     buildCodeList_len counts k n ∙ sym (buildLensList_len counts k n)
 
+pub lookupCodeList_len :
+    (syms codes lens : List ℕ) → (k n : ℕ)
+    → length (lookupCodeList syms codes lens k n) ≡ n
+unfolding lookupCodeList
+lookupCodeList_len syms codes lens k zero = refl
+lookupCodeList_len syms codes lens k (suc n) =
+    ap suc (lookupCodeList_len syms codes lens (k + 1) n)
+
+pub lookupLenList_len :
+    (syms codes lens : List ℕ) → (k n : ℕ)
+    → length (lookupLenList syms codes lens k n) ≡ n
+unfolding lookupLenList
+lookupLenList_len syms codes lens k zero = refl
+lookupLenList_len syms codes lens k (suc n) =
+    ap suc (lookupLenList_len syms codes lens (k + 1) n)
+
+pub lookupHasList_len :
+    (syms codes lens : List ℕ) → (k n : ℕ)
+    → length (lookupHasList syms codes lens k n) ≡ n
+unfolding lookupHasList
+lookupHasList_len syms codes lens k zero = refl
+lookupHasList_len syms codes lens k (suc n) =
+    ap suc (lookupHasList_len syms codes lens (k + 1) n)
+
+-- Indexed access into the flat lookup lists.
+pub lookupCodeList_at :
+    (syms codes lens : List ℕ) → (k n idx : ℕ) → idx < n
+    → get_or (lookupCodeList syms codes lens k n) idx 0
+      ≡ optCode (huffEncodeSymbol syms codes lens (k + idx))
+unfolding lookupCodeList get_or
+lookupCodeList_at syms codes lens k zero idx h = absurd (omega only h)
+lookupCodeList_at syms codes lens k (suc n) zero h =
+    let e : k + zero ≡ k = omega in
+    rw e refl
+lookupCodeList_at syms codes lens k (suc n) (suc idx) h =
+    let ih = lookupCodeList_at syms codes lens (k + 1) n idx
+        (omega only h) in
+    let e : k + suc idx ≡ (k + 1) + idx = omega in
+    ih ∙ ap (λ z. optCode (huffEncodeSymbol syms codes lens z)) (sym e)
+
+pub lookupLenList_at :
+    (syms codes lens : List ℕ) → (k n idx : ℕ) → idx < n
+    → get_or (lookupLenList syms codes lens k n) idx 0
+      ≡ optLen (huffEncodeSymbol syms codes lens (k + idx))
+unfolding lookupLenList get_or
+lookupLenList_at syms codes lens k zero idx h = absurd (omega only h)
+lookupLenList_at syms codes lens k (suc n) zero h =
+    let e : k + zero ≡ k = omega in
+    rw e refl
+lookupLenList_at syms codes lens k (suc n) (suc idx) h =
+    let ih = lookupLenList_at syms codes lens (k + 1) n idx
+        (omega only h) in
+    let e : k + suc idx ≡ (k + 1) + idx = omega in
+    ih ∙ ap (λ z. optLen (huffEncodeSymbol syms codes lens z)) (sym e)
+
+pub lookupHasList_at :
+    (syms codes lens : List ℕ) → (k n idx : ℕ) → idx < n
+    → get_or (lookupHasList syms codes lens k n) idx 0
+      ≡ optHas (huffEncodeSymbol syms codes lens (k + idx))
+unfolding lookupHasList get_or
+lookupHasList_at syms codes lens k zero idx h = absurd (omega only h)
+lookupHasList_at syms codes lens k (suc n) zero h =
+    let e : k + zero ≡ k = omega in
+    rw e refl
+lookupHasList_at syms codes lens k (suc n) (suc idx) h =
+    let ih = lookupHasList_at syms codes lens (k + 1) n idx (omega only h) in
+    let e : k + suc idx ≡ (k + 1) + idx = omega in
+    ih ∙ ap (λ z. optHas (huffEncodeSymbol syms codes lens z)) (sym e)
+
+pub optHas_zero_none :
+    (o : Option (ℕ × ℕ)) → optHas o ≡ 0 → o ≡ none
+unfolding optHas
+optHas_zero_none none h = refl
+optHas_zero_none (some p) h = absurd (omega only h)
+
+pub optHas_one_some :
+    (o : Option (ℕ × ℕ)) → optHas o ≡ 1
+    → o ≡ some (optCode o, optLen o)
+unfolding optHas optCode optLen
+optHas_one_some none h = absurd (omega only h)
+optHas_one_some (some p) h = refl
+
+pub optHas_nonzero_one :
+    (o : Option (ℕ × ℕ)) → ¬ (optHas o ≡ 0) → optHas o ≡ 1
+unfolding optHas
+optHas_nonzero_one none h = absurd (h refl)
+optHas_nonzero_one (some p) h = refl
+
 -- ---- Proof answers for indexed readers -------------------------------------
 
 pub jpegbits-slice_at_u8-returns {𝓁} : jpegbits-slice_at_u8-returns-goal {𝓁}
@@ -465,6 +557,166 @@ jpegbits-build_huff_table-returns-clause-unnamed-6 known =
     known.len-2.ensures.value,
     buildLensList_len known.args.counts 0 known.len-2.result,
     append-nil)
+
+-- ---- Build-call requires for the flat lookup loop -------------------------
+
+pub jpegbits-build_huff_table-build_lookup_loop-requires {𝓁} :
+    jpegbits-build_huff_table-build_lookup_loop-requires-goal {𝓁}
+jpegbits-build_huff_table-build_lookup_loop-requires known =
+  grind only (
+    known.len-2.ensures.value,
+    known.deref.ensures.value,
+    known.extend_from_bytes.ensures.value,
+    known.new-sym.ensures.value,
+    known.deref-2.ensures.value,
+    known.build_codes_loop.ensures.value,
+    known.new-code.ensures.value,
+    known.deref-3.ensures.value,
+    known.build_codes_loop.ensures.unnamed-2,
+    known.new-len.ensures.value,
+    buildCodeList_len known.args.counts 0 known.len-2.result,
+    buildLensList_len known.args.counts 0 known.len-2.result,
+    append-nil,
+    known.requires)
+
+-- ---- Huffman flat lookup symbol encode answers -----------------------------
+
+pub jpegbits-huff_encode_symbol-returns-then-has-eq0 {𝓁} :
+    jpegbits-huff_encode_symbol-returns-then-has-eq0-goal {𝓁}
+jpegbits-huff_encode_symbol-returns-then-has-eq0 known =
+  let tab = known.args.table.now in
+  let idx = known.idx.result in
+  let inv = known.ranges.table-invariant.lookup_ok in
+  let (lenC, lenL, lenH, eqC, eqL, eqH) = inv in
+  let hlt : idx < 256 = known.if-idx-ge256.is in
+  let sEq : idx ≡ known.args.sym = known.idx.is in
+  let dHas : known.deref-has.result.now ≡ tab.lut_has =
+    known.deref-has.ensures.value in
+  let hlenHas : idx < length known.deref-has.result.now =
+    subst (λ x. idx < x) (sym (ap length dHas ∙ lenH)) hlt in
+  let geHas : get_elem? known.deref-has.result.now idx ≡
+      some (get_or known.deref-has.result.now idx 0) =
+    get_elem?-eq-get_or known.deref-has.result.now 0 hlenHas in
+  let hsomeHas : some (get_or known.deref-has.result.now idx 0) ≡
+      some known.element-value.value =
+    sym geHas ∙ known.element-value.is in
+  let hasAt : get_or known.deref-has.result.now idx 0 ≡
+      known.element-value.value =
+    grind_qf only hsomeHas in
+  let h0i : 0 + idx ≡ idx = omega in
+  let hlook : get_or (lookupHasList tab.symbols tab.codes tab.lens 0 256) idx 0
+      ≡ optHas (huffEncodeSymbol tab.symbols tab.codes tab.lens idx) =
+    lookupHasList_at tab.symbols tab.codes tab.lens 0 256 idx hlt
+      ∙ ap (λ z. optHas (huffEncodeSymbol tab.symbols tab.codes tab.lens z)) h0i in
+  let hvalIdx : known.element-value.value ≡
+      optHas (huffEncodeSymbol tab.symbols tab.codes tab.lens idx) =
+    sym hasAt ∙ ap (λ l. get_or l idx 0) dHas
+      ∙ ap (λ l. get_or l idx 0) eqH ∙ hlook in
+  let hval : known.element-value.value ≡
+      optHas (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym) =
+    hvalIdx ∙ ap (λ z. optHas
+        (huffEncodeSymbol tab.symbols tab.codes tab.lens z)) sEq in
+  let hzero : known.element-value.value ≡ 0 = known.if-has-eq0.is in
+  let ho0 : optHas (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym)
+      ≡ 0 = sym hval ∙ hzero in
+  let hnone : huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym
+      ≡ none =
+    optHas_zero_none
+      (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym) ho0 in
+  grind only (hzero, hval, ho0, hnone)
+
+pub jpegbits-huff_encode_symbol-returns {𝓁} :
+    jpegbits-huff_encode_symbol-returns-goal {𝓁}
+jpegbits-huff_encode_symbol-returns known =
+  let tab = known.args.table.now in
+  let idx = known.idx.result in
+  let inv = known.ranges.table-invariant.lookup_ok in
+  let (lenC, lenL, lenH, eqC, eqL, eqH) = inv in
+  let hlt : idx < 256 = known.if-idx-ge256.is in
+  let sEq : idx ≡ known.args.sym = known.idx.is in
+  let dHas : known.deref-has.result.now ≡ tab.lut_has =
+    known.deref-has.ensures.value in
+  let hlenHas : idx < length known.deref-has.result.now =
+    subst (λ x. idx < x) (sym (ap length dHas ∙ lenH)) hlt in
+  let geHas : get_elem? known.deref-has.result.now idx ≡
+      some (get_or known.deref-has.result.now idx 0) =
+    get_elem?-eq-get_or known.deref-has.result.now 0 hlenHas in
+  let hsomeHas : some (get_or known.deref-has.result.now idx 0) ≡
+      some known.element-value.value =
+    sym geHas ∙ known.element-value.is in
+  let hasAt : get_or known.deref-has.result.now idx 0 ≡
+      known.element-value.value =
+    grind_qf only hsomeHas in
+  let h0i : 0 + idx ≡ idx = omega in
+  let hlook : get_or (lookupHasList tab.symbols tab.codes tab.lens 0 256) idx 0
+      ≡ optHas (huffEncodeSymbol tab.symbols tab.codes tab.lens idx) =
+    lookupHasList_at tab.symbols tab.codes tab.lens 0 256 idx hlt
+      ∙ ap (λ z. optHas (huffEncodeSymbol tab.symbols tab.codes tab.lens z)) h0i in
+  let hval : known.element-value.value ≡
+      optHas (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym) =
+    sym hasAt ∙ ap (λ l. get_or l idx 0) dHas
+      ∙ ap (λ l. get_or l idx 0) eqH ∙ hlook
+      ∙ ap (λ z. optHas
+          (huffEncodeSymbol tab.symbols tab.codes tab.lens z)) sEq in
+  let hnz : ¬ (optHas
+      (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym) ≡ 0) =
+    λ h0. known.if-has-eq0.is (hval ∙ h0) in
+  let hone : optHas
+      (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym) ≡ 1 =
+    optHas_nonzero_one
+      (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym) hnz in
+  let hsome : huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym ≡
+      some (optCode (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym),
+            optLen (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym)) =
+    optHas_one_some
+      (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym) hone in
+  let dC : known.deref-c.result.now ≡ tab.lut_code =
+    known.deref-c.ensures.value in
+  let hlenC : idx < length known.deref-c.result.now =
+    subst (λ x. idx < x) (sym (ap length dC ∙ lenC)) hlt in
+  let geC : get_elem? known.deref-c.result.now idx ≡
+      some (get_or known.deref-c.result.now idx 0) =
+    get_elem?-eq-get_or known.deref-c.result.now 0 hlenC in
+  let hsomeC : some (get_or known.deref-c.result.now idx 0) ≡
+      some known.element-value-2.value =
+    sym geC ∙ known.element-value-2.is in
+  let cAt : get_or known.deref-c.result.now idx 0 ≡
+      known.element-value-2.value =
+    grind_qf only hsomeC in
+  let hlookC : get_or (lookupCodeList tab.symbols tab.codes tab.lens 0 256) idx 0
+      ≡ optCode (huffEncodeSymbol tab.symbols tab.codes tab.lens idx) =
+    lookupCodeList_at tab.symbols tab.codes tab.lens 0 256 idx hlt
+      ∙ ap (λ z. optCode (huffEncodeSymbol tab.symbols tab.codes tab.lens z)) h0i in
+  let hc : known.element-value-2.value ≡
+      optCode (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym) =
+    sym cAt ∙ ap (λ l. get_or l idx 0) dC
+      ∙ ap (λ l. get_or l idx 0) eqC ∙ hlookC
+      ∙ ap (λ z. optCode
+          (huffEncodeSymbol tab.symbols tab.codes tab.lens z)) sEq in
+  let dL : known.deref-l.result.now ≡ tab.lut_len =
+    known.deref-l.ensures.value in
+  let hlenL : idx < length known.deref-l.result.now =
+    subst (λ x. idx < x) (sym (ap length dL ∙ lenL)) hlt in
+  let geL : get_elem? known.deref-l.result.now idx ≡
+      some (get_or known.deref-l.result.now idx 0) =
+    get_elem?-eq-get_or known.deref-l.result.now 0 hlenL in
+  let hsomeL : some (get_or known.deref-l.result.now idx 0) ≡
+      some known.element-value-3.value =
+    sym geL ∙ known.element-value-3.is in
+  let lAt : get_or known.deref-l.result.now idx 0 ≡
+      known.element-value-3.value =
+    grind_qf only hsomeL in
+  let hlookL : get_or (lookupLenList tab.symbols tab.codes tab.lens 0 256) idx 0
+      ≡ optLen (huffEncodeSymbol tab.symbols tab.codes tab.lens idx) =
+    lookupLenList_at tab.symbols tab.codes tab.lens 0 256 idx hlt
+      ∙ ap (λ z. optLen (huffEncodeSymbol tab.symbols tab.codes tab.lens z)) h0i in
+  let hl : known.element-value-3.value ≡
+      optLen (huffEncodeSymbol tab.symbols tab.codes tab.lens known.args.sym) =
+    sym lAt ∙ ap (λ l. get_or l idx 0) dL
+      ∙ ap (λ l. get_or l idx 0) eqL ∙ hlookL
+      ∙ ap (λ z. optLen
+          (huffEncodeSymbol tab.symbols tab.codes tab.lens z)) sEq in
+  grind only (hsome, hc, hl)
 
 pub not_eqb00 : not (eqb 0 0) ≡ false
 not_eqb00 =

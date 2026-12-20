@@ -20,12 +20,13 @@ use uhdr::codecshim::{
 };
 use uhdr::jpegcolordec::decode_color_jpeg;
 use uhdr::jpegcolorenc::encode_color_jpeg;
-use uhdr::jpegcolor::{quantize_coeff, rgb_to_ycbcr, ycbcr_to_rgb};
+use uhdr::jpegbits::{build_huff_table, huff_encode_symbol, put_bits};
+use uhdr::jpegcolor::{level_shift, quantize_coeff, rgb_to_ycbcr, ycbcr_to_rgb};
 use uhdr::jpegdct::fdct;
 use uhdr::jpegifdct::fdct_islow;
 use uhdr::jpegislow::idct_islow;
 use uhdr::jpeggraydec::decode_jpeg_gray_pure;
-use uhdr::jpeggrayenc::{encode_jpeg_gray_pure, quantize_safe};
+use uhdr::jpeggrayenc::{encode_jpeg_gray_pure, huff_put, quantize_safe};
 
 const W: usize = 512;
 const H: usize = 512;
@@ -414,6 +415,77 @@ fn main() -> u8 {
     println!(
         "MICRO ycbcr_to_rgb calls={} chk={} ns={} ns_per_call={}",
         n_c, acc, ns, (ns as f64) / (n_c as f64)
+    );
+
+    // ---- jpegbits Huffman lookup / bit writer, level_shift micro ----
+    let ac_bits: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
+    let ac_vals: [u8; 162] = [
+        1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7,
+        34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240,
+        36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40,
+        41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73,
+        74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105,
+        106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137,
+        138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167,
+        168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197,
+        198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226,
+        227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248,
+        249, 250
+    ];
+    let ac_table = build_huff_table(ac_bits, &ac_vals);
+    let n_h: usize = 1000000;
+    let mut hacc: u64 = 0;
+    let t0 = Instant::now();
+    for it in 0..n_h {
+        let sym = ac_vals[it % 162];
+        if let Some((cc, ll)) = huff_encode_symbol(&ac_table, sym) {
+            hacc += (cc as u64) + (ll as u64);
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO huff_encode_symbol calls={} chk={} ns={} ns_per_call={}",
+        n_h, hacc, ns, (ns as f64) / (n_h as f64)
+    );
+
+    let n_pb: usize = 200000;
+    let mut st_pb: (Vec<u8>, u32, u32) = (Vec::new(), 0, 0);
+    let t0 = Instant::now();
+    for it in 0..n_pb {
+        st_pb = put_bits(st_pb, (it as u32) & 15, 4);
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO put_bits calls={} chk={} ns={} ns_per_call={}",
+        n_pb, st_pb.0.len(), ns, (ns as f64) / (n_pb as f64)
+    );
+
+    let n_hp: usize = 200000;
+    let mut st_hp: (Vec<u8>, u32, u32) = (Vec::new(), 0, 0);
+    let mut hpacc: u64 = 0;
+    let t0 = Instant::now();
+    for it in 0..n_hp {
+        let sym = ac_vals[it % 162];
+        st_hp = huff_put(st_hp, &ac_table, sym);
+        hpacc += (st_hp.0.len() as u64) + (st_hp.2 as u64);
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO huff_put calls={} chk={} ns={} ns_per_call={}",
+        n_hp, hpacc, ns, (ns as f64) / (n_hp as f64)
+    );
+
+    let n_ls: usize = 1000000;
+    let mut lacc: f64 = 0.0;
+    let t0 = Instant::now();
+    for it in 0..n_ls {
+        let v = (it % 256) as u8;
+        lacc += level_shift(v) as f64;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO level_shift calls={} chk={} ns={} ns_per_call={}",
+        n_ls, lacc as u64, ns, (ns as f64) / (n_ls as f64)
     );
 
     0
