@@ -1,0 +1,128 @@
+-- Pure-Rattle baseline colour (3-component YCbCr) JPEG decoder
+-- (`src/jpegcolordec.rt`).
+--
+-- Formal vocabulary for the baseline colour decoder:
+--   * `colorImageOk width height pixels` — result shape: nonempty dimensions
+--     within 1..=8192 and packed RGBA8888 length `(4 * width) * height`.
+--   * `ratioOk rh rv` — supported chroma sampling ratios {1,2} x {1,2}
+--     (4:4:4, 4:2:2, 4:2:0, 4:4:0).
+--   * `h2v1EvenF` / `h2v1OddF` / `h1v2EvenF` / `h1v2OddF` / `h2v2EvenF` /
+--     `h2v2OddF` — libjpeg `jdsample.c` fancy triangle-filter integer blends
+--     (3:1 nearest/far with ordered-dither biases +1/+2 for 2h1v and 1h2v
+--     shifted by 2; vertical h2v2 colsum `3*near+far` then horizontal 3:1
+--     with biases +8/+7 shifted by 4).
+--   * `clampZNat` — clamp an integer to 0..=255 as a natural.
+--   * `yccRZ` / `yccGZ` / `yccBZ` and `yccRInt` / `yccGInt` / `yccBInt` —
+--     libjpeg `jdcolor.c` fixed-point YCbCr->RGB formulas (16-bit FIX
+--     constants 91881, -22554, -46802, 116130, rounding +32768, arithmetic
+--     shift by 16, clamp 0..=255), matching `rgb_from_ycbcr`.
+
+from Prim.Native.Nat use ℕ, min, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌≤◌, ◌<◌, ◌^◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from native.List use length
+from native.Bool use eqb, leb, ltb
+from std.Path use ◌≡◌
+from RattleIntegers.Integer use ℤ, pos, negsuc
+
+from Rattle.uhdr.specs.JpegIslow use add64, sub64, mul64, shr64
+
+-- Maximum accepted image dimension (libultrahdr kMaxDimension).
+abbrev pub kColorMaxDim : ℕ
+kColorMaxDim = 8192
+
+-- Decoded colour image shape: nonempty dimensions within 1..=8192 and
+-- packed RGBA8888 length (4 * width) * height.
+abbrev pub colorImageOk : ℕ → ℕ → List ℕ → Bool
+colorImageOk width height pixels =
+    ltb 0 width && leb width kColorMaxDim
+  && (ltb 0 height && leb height kColorMaxDim)
+  && eqb (length pixels) ((4 * width) * height)
+
+-- Supported chroma upsampling ratios (max_samp / comp_samp): each axis 1 or 2.
+abbrev pub ratioOk : ℕ → ℕ → Bool
+ratioOk rh rv =
+    leb 1 rh && leb rh 2 && leb 1 rv && leb rv 2
+
+-- ---- Fancy upsampling integer blends (libjpeg jdsample.c) -----------------
+
+-- h2v1 even (-2) output pixel: 3*near + prev + 1, >> 2.
+abbrev pub h2v1EvenF : ℕ → ℕ → ℕ
+h2v1EvenF near prev = (3 * near + prev + 1) / 4
+
+-- h2v1 odd output pixel: 3*near + next + 2, >> 2.
+abbrev pub h2v1OddF : ℕ → ℕ → ℕ
+h2v1OddF near next = (3 * near + next + 2) / 4
+
+-- h1v2 upper output row (v=0): 3*near + above + 1, >> 2.
+abbrev pub h1v2EvenF : ℕ → ℕ → ℕ
+h1v2EvenF near above = (3 * near + above + 1) / 4
+
+-- h1v2 lower output row (v=1): 3*near + below + 2, >> 2.
+abbrev pub h1v2OddF : ℕ → ℕ → ℕ
+h1v2OddF near below = (3 * near + below + 2) / 4
+
+-- h2v2 even (-2) output pixel after vertical colsum: 3*near + prev + 8, >> 4.
+abbrev pub h2v2EvenF : ℕ → ℕ → ℕ
+h2v2EvenF near prev = (3 * near + prev + 8) / 16
+
+-- h2v2 odd output pixel after vertical colsum: 3*near + next + 7, >> 4.
+abbrev pub h2v2OddF : ℕ → ℕ → ℕ
+h2v2OddF near next = (3 * near + next + 7) / 16
+
+-- Expanded 2-D triangle weights for h2v2: vertical colsums
+-- near = 3*a+b and prev = 3*c+d give (9*a + 3*b + 3*c + d + bias) / 16.
+abbrev pub h2v2ExpandedF : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+h2v2ExpandedF a b c d bias = (9 * a + 3 * b + 3 * c + d + bias) / 16
+
+-- ---- Clamp and libjpeg fixed-point YCbCr -> RGB ---------------------------
+
+-- Clamp an integer to [0,255] as a natural.
+abbrev pub clampZNat : ℤ → ℕ
+clampZNat (pos n) = min 255 n
+clampZNat (negsuc n) = 0
+
+-- Fixed-point constants as integers.
+abbrev pub kYccRr : ℤ
+kYccRr = pos 91881
+
+abbrev pub kYccCbG : ℤ
+kYccCbG = negsuc 22553
+
+abbrev pub kYccCrG : ℤ
+kYccCrG = negsuc 46801
+
+abbrev pub kYccBb : ℤ
+kYccBb = pos 116130
+
+abbrev pub kYccHalf : ℤ
+kYccHalf = pos 32768
+
+-- R = Y + ((91881 * (Cr-128) + 32768) >> 16).
+abbrev pub yccRZ : ℕ → ℕ → ℕ → ℤ
+yccRZ y cb cr =
+    add64 (pos y)
+      (shr64 (add64 (mul64 kYccRr (sub64 (pos cr) (pos 128))) kYccHalf) 16)
+
+-- G = Y + ((-22554 * (Cb-128) + 32768 + -46802 * (Cr-128)) >> 16).
+abbrev pub yccGZ : ℕ → ℕ → ℕ → ℤ
+yccGZ y cb cr =
+    add64 (pos y)
+      (shr64 (add64
+        (add64 (mul64 kYccCbG (sub64 (pos cb) (pos 128))) kYccHalf)
+        (mul64 kYccCrG (sub64 (pos cr) (pos 128)))) 16)
+
+-- B = Y + ((116130 * (Cb-128) + 32768) >> 16).
+abbrev pub yccBZ : ℕ → ℕ → ℕ → ℤ
+yccBZ y cb cr =
+    add64 (pos y)
+      (shr64 (add64 (mul64 kYccBb (sub64 (pos cb) (pos 128))) kYccHalf) 16)
+
+abbrev pub yccRInt : ℕ → ℕ → ℕ → ℕ
+yccRInt y cb cr = clampZNat (yccRZ y cb cr)
+
+abbrev pub yccGInt : ℕ → ℕ → ℕ → ℕ
+yccGInt y cb cr = clampZNat (yccGZ y cb cr)
+
+abbrev pub yccBInt : ℕ → ℕ → ℕ → ℕ
+yccBInt y cb cr = clampZNat (yccBZ y cb cr)
