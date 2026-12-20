@@ -1,0 +1,1042 @@
+//! Pure-Rattle `bake` CLI: bake an UltraHDR JPEG from an HDR UltraHDR JPEG
+//! input plus an SDR base JPEG, mirroring the `ultrahdr-bake` semantics
+//! (Enter-tainer/libultrahdr-rs `ultrahdr-bake/src/{cli,encode,detect}.rs`).
+//!
+//! Supported command-line surface:
+//!   bake [FILE FILE | --hdr FILE --sdr FILE] [-o|--out FILE]
+//!        [--base-q N] [--gm-q|--gainmap-q N] [--scale N]
+//!        [--multichannel[=true|false]|-m|--mc] [--target-peak NITS]
+//!   check FILE      (probe/parse + full pure decode verification helper)
+//!   motion ...      (recognised, deliberately not implemented)
+//!
+//! Pipeline mapping onto our pure `uhdr` APIs:
+//!   1. probe_plan(HDR input) -> ranges + gain-map metadata (stage must be 0);
+//!      primary dims parsed with parse_basic_jpeg.
+//!   2. render_hdr_linear: pure baseline decoders on the input primary and
+//!      scalar/RGB gain map (decode_color_jpeg / decode_jpeg_gray_pure) plus
+//!      GainLUT apply at full display weight, emitting RGBA8888 linear HDR
+//!      pixels normalized to the target peak.  This replaces the reference
+//!      PQ RGBA1010102 decode path and avoids the pure PQ OETF per-pixel cost
+//!      (the bake CLI immediately re-linearizes for the encoder anyway).
+//!   3. decode_color_jpeg(SDR JPEG) -> RGBA8888 sRGB pixels for the primary
+//!      JPEG; a second copy is linearized through a 256-entry srgb_inv_oetf
+//!      LUT for the gain-map stage.
+//!   4. prepare_encode(sdr_lin, hdr_lin, ..., realtime=true one-pass preset,
+//!      gamma=1, hdr_white_nits=target peak, use_luminance=true,
+//!      use_base_cg=true, write_xmp=true) -> EncodeStage { meta, map_bytes }.
+//!   5. encode_color_jpeg_420(sdr gamma pixels, base-q) -> primary blob;
+//!      encode_jpeg_gray_pure(stage.map_bytes, gm-q) -> scalar gain-map blob;
+//!      finalize_encode(primary, gainmap, stage) -> full XMP+ISO JPEGR bytes.
+//!
+//! Honest scope/parity differences versus the reference CLI:
+//!   * single-channel scalar gain map only; --multichannel=true (reference
+//!     default) is accepted but falls back to single-channel with a note.
+//!   * one-pass realtime metadata (fixed range max boost = target_peak/203)
+//!     instead of the reference BestQuality two-pass observed-extrema scan,
+//!     because prepare_encode takes precomputed extrema and does not scan.
+//!   * RGBA8888 linear raw intent normalized to target peak (8-bit precision)
+//!     instead of reference PQ RGBA1010102 raw intent;
+//!   * output base JPEG is re-encoded from the pure SDR decoder's pixels, so
+//!     input ICC/EXIF/XMP/APP13 metadata is not carried forward;
+//!   * no ICC gamut detection: both inputs are treated as Display P3 (code 1)
+//!     and the output does not synthesize an ICC profile;
+//!   * no EXIF/XMP preservation from inputs (the pure primary encoder emits a
+//!     baseline JPEG without metadata; finalize_encode adds MPF/XMP/ISO);
+//!   * pure SDR/HDR decoders reject DRI/restart-interval JPEGs and malformed
+//!     MPF/gain-map-missing "UltraHDR" inputs (diagnosed with an error).
+//!
+//! Unproved binary (`proved = False`): observations only.
+
+#![dialect(Rust)]
+
+use uhdr::color::Color;
+use uhdr::decplan::probe_plan;
+use uhdr::encfinalize::finalize_encode;
+use uhdr::encstage::prepare_encode;
+use uhdr::gainlut::{apply_gain_lut_color, apply_gain_lut_scalar, build_gain_lut, get_gain_factor, GainLut};
+use uhdr::jpegcolordec::decode_color_jpeg;
+use uhdr::jpeggraydec::decode_jpeg_gray_pure;
+use uhdr::jpegcolorenc::encode_color_jpeg_420;
+use uhdr::jpeggrayenc::encode_jpeg_gray_pure;
+use uhdr::jpegmulti::parse_basic_jpeg;
+use uhdr::pixwr::quant_u8;
+use uhdr::transfer::srgb_inv_oetf;
+use uhdr::GainMapMetaReal;
+
+const SDR_WHITE_NITS: f32 = 203.0;
+const DEFAULT_TARGET_PEAK: f32 = 1600.0;
+const FLT_MIN: f32 = 1.1754943508222875e-38;
+const FLT_MAX: f32 = 3.4028234663852886e38;
+
+fn print_usage() -> () {
+    println!("Usage: bake [OPTIONS] [FILE]...");
+    println!("       bake <COMMAND>");
+    println!("Commands: bake (default), check FILE, motion (unimplemented)");
+    println!("Options:");
+    println!("  --hdr <FILE>         UltraHDR JPEG containing the HDR intent and gain map");
+    println!("  -s, --sdr <FILE>     SDR base JPEG to embed into the UltraHDR output");
+    println!("  -o, --out <FILE>     Output path (default <SDR-stem>-merge.jpg)");
+    println!("  --base-q <1-100>     JPEG quality for the SDR base image (default 95)");
+    println!("  --gm-q, --gainmap-q <1-100>  JPEG quality for the gain map (default 100)");
+    println!("  --scale <N>          Gain map scale factor (default 1)");
+    println!("  -m, --multichannel[=true|false]  Accepted; pure encoder emits single-channel");
+    println!("  --target-peak <NITS> Override target peak brightness (203..10000)");
+    println!("  -h, --help           Print help");
+}
+
+/// Default output path: same directory as SDR, stem + "-merge.jpg".
+fn default_out_for_sdr(sdr_path: &str) -> String {
+    let bytes = sdr_path.as_bytes();
+    let n = bytes.len();
+    let mut slash: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        if bytes[i] == b'/' || bytes[i] == b'\\' {
+            slash = i + 1;
+        }
+        i = i + 1;
+    }
+    let mut dot: usize = n;
+    let mut j: usize = slash;
+    while j < n {
+        if bytes[j] == b'.' {
+            dot = j;
+        }
+        j = j + 1;
+    }
+    let mut end: usize = n;
+    if dot < n && dot > slash {
+        end = dot;
+    }
+    let mut out = String::new();
+    let mut k: usize = 0;
+    while k < end {
+        out.push(bytes[k] as char);
+        k = k + 1;
+    }
+    out.push_str("-merge.jpg");
+    out
+}
+
+fn parse_u32_text(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let d: u32 = (b - b'0') as u32;
+        if acc > 429496729 {
+            return None;
+        }
+        acc = acc * 10 + d;
+        i = i + 1;
+    }
+    Some(acc)
+}
+
+/// JPEG dimensions from the baseline header parser (SOF width/height).
+fn jpeg_dims(bytes: &[u8]) -> Option<(usize, usize)> {
+    let basic = parse_basic_jpeg(bytes)?;
+    let frame = basic.frame.as_ref()?;
+    Some((frame.width as usize, frame.height as usize))
+}
+
+/// Check whether `bytes` probes as a complete JPEGR/UltraHDR stream: stage 0
+/// with ranges and valid metadata.
+fn is_ultrahdr(bytes: &[u8]) -> bool {
+    let plan = probe_plan(bytes);
+    plan.stage == 0 && plan.meta.is_some()
+}
+
+fn build_srgb_lut() -> Vec<u8> {
+    let mut table: Vec<u8> = Vec::with_capacity(256);
+    let mut i: usize = 0;
+    while i < 256 {
+        let v: f32 = (i as f32) / 255.0;
+        let lin: f32 = srgb_inv_oetf(v);
+        table.push(quant_u8(lin));
+        i = i + 1;
+    }
+    table
+}
+
+/// RGBA8888 sRGB bytes -> RGBA8888 linear bytes (alpha overwritten with 255).
+fn srgb_to_linear_rgba(rgba: &[u8], n: usize, lut: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(n * 4);
+    let mut i: usize = 0;
+    while i < n {
+        let off = i * 4;
+        let r: usize = rgba[off] as usize;
+        let g: usize = rgba[off + 1] as usize;
+        let b: usize = rgba[off + 2] as usize;
+        out.push(lut[r]);
+        out.push(lut[g]);
+        out.push(lut[b]);
+        out.push(255);
+        i = i + 1;
+    }
+    out
+}
+
+/// Repack RGBA8888 pixels to interleaved RGB888 (3 bytes per pixel).
+fn repack_rgb(rgba: &[u8], n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(n * 3);
+    let mut i: usize = 0;
+    while i < n {
+        let off = i * 4;
+        out.push(rgba[off]);
+        out.push(rgba[off + 1]);
+        out.push(rgba[off + 2]);
+        i = i + 1;
+    }
+    out
+}
+
+/// Bilinear sample one channel of an interleaved RGB888 (channels == 3) map.
+fn bilinear_gain_channel3(
+    gm: &[u8], gm_w: usize,
+    x0: usize, x1: usize, y0: usize, y1: usize,
+    fx: f32, fy: f32, ch: usize,
+) -> f32 {
+    let s00: f32 = (gm[(x0 + y0 * gm_w) * 3 + ch] as f32) / 255.0;
+    let s10: f32 = (gm[(x1 + y0 * gm_w) * 3 + ch] as f32) / 255.0;
+    let s01: f32 = (gm[(x0 + y1 * gm_w) * 3 + ch] as f32) / 255.0;
+    let s11: f32 = (gm[(x1 + y1 * gm_w) * 3 + ch] as f32) / 255.0;
+    let top = s00 * (1.0 - fx) + s10 * fx;
+    let bottom = s01 * (1.0 - fx) + s11 * fx;
+    top * (1.0 - fy) + bottom * fy
+}
+
+/// Apply scaling by `scale`, clamp to [0,1], and quantize to u8 without the
+/// proved helper call overhead.
+fn out_u8(res: f32, scale: f32) -> u8 {
+    let mut v: f32 = res * scale;
+    if v > 1.0 {
+        v = 1.0;
+    } else if v < 0.0 {
+        v = 0.0;
+    }
+    let q: f32 = v * 255.0 + 0.5;
+    q as u8
+}
+
+/// 256x256 precomputed output table for same-size scalar gain maps:
+/// index `gain_byte * 256 + base_gamma_byte` -> linear HDR RGBA8888 channel
+/// byte normalized to target peak.  Builds 65536 entries once.
+fn build_apply_table(
+    lin_lut: &Vec<f32>, lut: &GainLut, ch: u32,
+    off_sdr: f32, off_hdr: f32, scale_to_peak: f32,
+) -> Vec<u8> {
+    let mut table: Vec<u8> = Vec::with_capacity(65536);
+    let mut g: usize = 0;
+    while g < 256 {
+        let gv: f32 = (g as f32) / 255.0;
+        let factor: f32 = get_gain_factor(lut, ch, gv);
+        let mut b: usize = 0;
+        while b < 256 {
+            let e: f32 = lin_lut[b];
+            let mut res: f32 = (e + off_sdr) * factor - off_hdr;
+            res = res * scale_to_peak;
+            if res > 1.0 {
+                res = 1.0;
+            } else if res < 0.0 {
+                res = 0.0;
+            }
+            table.push(quant_u8(res));
+            b = b + 1;
+        }
+        g = g + 1;
+    }
+    table
+}
+
+/// Decode a JPEGR stream's primary base + scalar/RGB gain map with the pure
+/// baseline decoders and apply the gain map at full display weight using the
+/// GainLUT path, producing RGBA8888 linear HDR pixels normalized to `target`
+/// nits.  This avoids the expensive per-pixel PQ OETF in the pure apply
+/// output branches (the bake CLI immediately re-linearizes anyway).
+fn render_hdr_linear(
+    primary: &[u8], secondary: &[u8],
+    meta: &GainMapMetaReal,
+    width: usize, height: usize, target: f32,
+) -> Option<Vec<u8>> {
+    let base = decode_color_jpeg(primary)?;
+    if base.width != width || base.height != height {
+        return None;
+    }
+    if base.pixels.len() != width * height * 4 {
+        return None;
+    }
+    let basic2 = parse_basic_jpeg(secondary)?;
+    let frame2 = basic2.frame.as_ref()?;
+    let nc = frame2.num_comps;
+    let mut gm_w: usize = 0;
+    let mut gm_h: usize = 0;
+    let mut gm_bytes: Vec<u8> = Vec::new();
+    let mut channels: usize = 0;
+    if nc == 1 {
+        let Some(gimg) = decode_jpeg_gray_pure(secondary) else {
+            return None;
+        };
+        gm_w = gimg.width;
+        gm_h = gimg.height;
+        gm_bytes = gimg.pixels;
+        channels = 1;
+    } else if nc == 3 {
+        let Some(cimg) = decode_color_jpeg(secondary) else {
+            return None;
+        };
+        gm_w = cimg.width;
+        gm_h = cimg.height;
+        gm_bytes = repack_rgb(&cimg.pixels, gm_w * gm_h);
+        channels = 3;
+    } else {
+        return None;
+    }
+    if gm_w == 0 || gm_h == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    if channels == 1 && gm_bytes.len() < gm_w * gm_h {
+        return None;
+    }
+    if channels == 3 && gm_bytes.len() < gm_w * gm_h * 3 {
+        return None;
+    }
+
+    let mut lin_lut: Vec<f32> = Vec::with_capacity(256);
+    let mut li: usize = 0;
+    while li < 256 {
+        let v: f32 = (li as f32) / 255.0;
+        lin_lut.push(srgb_inv_oetf(v));
+        li = li + 1;
+    }
+    let lut = build_gain_lut(meta, 1.0);
+    let sx: f32 = (gm_w as f32) / (width as f32);
+    let sy: f32 = (gm_h as f32) / (height as f32);
+    let max_xf: f32 = (gm_w - 1) as f32;
+    let max_yf: f32 = (gm_h - 1) as f32;
+    let max_xi: usize = gm_w - 1;
+    let max_yi: usize = gm_h - 1;
+    let scale_to_peak: f32 = SDR_WHITE_NITS / target;
+    if gm_w == width && gm_h == height {
+        let np: usize = width * height;
+        let mut out: Vec<u8> = Vec::with_capacity(np * 4);
+        if channels == 1 {
+            let table = build_apply_table(
+                &lin_lut, &lut, 0, meta.offset_sdr.0, meta.offset_hdr.0, scale_to_peak,
+            );
+            let mut p: usize = 0;
+            while p < np {
+                let off = p * 4;
+                let rb: usize = (gm_bytes[p] as usize) * 256;
+                out.push(table[rb + base.pixels[off] as usize]);
+                out.push(table[rb + base.pixels[off + 1] as usize]);
+                out.push(table[rb + base.pixels[off + 2] as usize]);
+                out.push(255);
+                p = p + 1;
+            }
+            return Some(out);
+        } else {
+            let t0 = build_apply_table(
+                &lin_lut, &lut, 0, meta.offset_sdr.0, meta.offset_hdr.0, scale_to_peak,
+            );
+            let t1 = build_apply_table(
+                &lin_lut, &lut, 1, meta.offset_sdr.1, meta.offset_hdr.1, scale_to_peak,
+            );
+            let t2 = build_apply_table(
+                &lin_lut, &lut, 2, meta.offset_sdr.2, meta.offset_hdr.2, scale_to_peak,
+            );
+            let mut p: usize = 0;
+            while p < np {
+                let off = p * 4;
+                let goff = p * 3;
+                let rb0: usize = (gm_bytes[goff] as usize) * 256;
+                let rb1: usize = (gm_bytes[goff + 1] as usize) * 256;
+                let rb2: usize = (gm_bytes[goff + 2] as usize) * 256;
+                out.push(t0[rb0 + base.pixels[off] as usize]);
+                out.push(t1[rb1 + base.pixels[off + 1] as usize]);
+                out.push(t2[rb2 + base.pixels[off + 2] as usize]);
+                out.push(255);
+                p = p + 1;
+            }
+            return Some(out);
+        }
+    }
+    if channels == 1 && lut.gamma_inv0 == 1.0 {
+        // x geometry, gain-factor LUT from the GainLut table bits, and inline
+        // apply + quantization with plain f32 arithmetic.
+        let mut x0s: Vec<usize> = Vec::with_capacity(width);
+        let mut x1s: Vec<usize> = Vec::with_capacity(width);
+        let mut xfs: Vec<f32> = Vec::with_capacity(width);
+        let mut x: usize = 0;
+        while x < width {
+            let xf: f32 = x as f32;
+            let mut map_x: f32 = (xf + 0.5) * sx - 0.5;
+            if map_x < 0.0 {
+                map_x = 0.0;
+            }
+            if map_x > max_xf {
+                map_x = max_xf;
+            }
+            let x0t: usize = map_x as usize;
+            let x0: usize = if x0t < max_xi { x0t } else { max_xi };
+            let x1t: usize = x0 + 1;
+            let x1: usize = if x1t < max_xi { x1t } else { max_xi };
+            x0s.push(x0);
+            x1s.push(x1);
+            xfs.push(map_x - (x0 as f32));
+            x = x + 1;
+        }
+        let mut gf0: Vec<f32> = Vec::with_capacity(1024);
+        let mut ti: usize = 0;
+        while ti < 1024 {
+            gf0.push(f32::from_bits(lut.table0[ti]));
+            ti = ti + 1;
+        }
+        let off_sdr = meta.offset_sdr.0;
+        let off_hdr = meta.offset_hdr.0;
+        let mut out: Vec<u8> = Vec::with_capacity(width * height * 4);
+        let mut y: usize = 0;
+        while y < height {
+            let yf: f32 = y as f32;
+            let mut map_y: f32 = (yf + 0.5) * sy - 0.5;
+            if map_y < 0.0 {
+                map_y = 0.0;
+            }
+            if map_y > max_yf {
+                map_y = max_yf;
+            }
+            let y0t: usize = map_y as usize;
+            let y0: usize = if y0t < max_yi { y0t } else { max_yi };
+            let y1t: usize = y0 + 1;
+            let y1: usize = if y1t < max_yi { y1t } else { max_yi };
+            let fy: f32 = map_y - (y0 as f32);
+            let row0 = y0 * gm_w;
+            let row1 = y1 * gm_w;
+            let mut x: usize = 0;
+            while x < width {
+                let x0 = x0s[x];
+                let x1 = x1s[x];
+                let fx = xfs[x];
+                let off = (y * width + x) * 4;
+                let e0 = lin_lut[base.pixels[off] as usize];
+                let e1 = lin_lut[base.pixels[off + 1] as usize];
+                let e2 = lin_lut[base.pixels[off + 2] as usize];
+                let s00: f32 = (gm_bytes[x0 + row0] as f32) / 255.0;
+                let s10: f32 = (gm_bytes[x1 + row0] as f32) / 255.0;
+                let s01: f32 = (gm_bytes[x0 + row1] as f32) / 255.0;
+                let s11: f32 = (gm_bytes[x1 + row1] as f32) / 255.0;
+                let top = s00 * (1.0 - fx) + s10 * fx;
+                let bot = s01 * (1.0 - fx) + s11 * fx;
+                let g: f32 = top * (1.0 - fy) + bot * fy;
+                let mut gi: f32 = g * 1023.0 + 0.5;
+                if gi < 0.0 {
+                    gi = 0.0;
+                } else if gi > 1023.0 {
+                    gi = 1023.0;
+                }
+                let f: f32 = gf0[gi as usize];
+                let rr: f32 = (e0 + off_sdr) * f - off_hdr;
+                let rg: f32 = (e1 + off_sdr) * f - off_hdr;
+                let rb: f32 = (e2 + off_sdr) * f - off_hdr;
+                out.push(out_u8(rr, scale_to_peak));
+                out.push(out_u8(rg, scale_to_peak));
+                out.push(out_u8(rb, scale_to_peak));
+                out.push(255);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        return Some(out);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(width * height * 4);
+    let mut y: usize = 0;
+    while y < height {
+        let yf: f32 = y as f32;
+        let mut map_y: f32 = (yf + 0.5) * sy - 0.5;
+        if map_y < 0.0 {
+            map_y = 0.0;
+        }
+        if map_y > max_yf {
+            map_y = max_yf;
+        }
+        let y0t: usize = map_y as usize;
+        let y0: usize = if y0t < max_yi { y0t } else { max_yi };
+        let y1t: usize = y0 + 1;
+        let y1: usize = if y1t < max_yi { y1t } else { max_yi };
+        let fy: f32 = map_y - (y0 as f32);
+
+        let mut x: usize = 0;
+        while x < width {
+            let xf: f32 = x as f32;
+            let mut map_x: f32 = (xf + 0.5) * sx - 0.5;
+            if map_x < 0.0 {
+                map_x = 0.0;
+            }
+            if map_x > max_xf {
+                map_x = max_xf;
+            }
+            let x0t: usize = map_x as usize;
+            let x0: usize = if x0t < max_xi { x0t } else { max_xi };
+            let x1t: usize = x0 + 1;
+            let x1: usize = if x1t < max_xi { x1t } else { max_xi };
+            let fx: f32 = map_x - (x0 as f32);
+
+            let off = (y * width + x) * 4;
+            let e = Color {
+                r: lin_lut[base.pixels[off] as usize],
+                g: lin_lut[base.pixels[off + 1] as usize],
+                b: lin_lut[base.pixels[off + 2] as usize],
+            };
+
+            let res = if channels == 1 {
+                let s00: f32 = (gm_bytes[x0 + y0 * gm_w] as f32) / 255.0;
+                let s10: f32 = (gm_bytes[x1 + y0 * gm_w] as f32) / 255.0;
+                let s01: f32 = (gm_bytes[x0 + y1 * gm_w] as f32) / 255.0;
+                let s11: f32 = (gm_bytes[x1 + y1 * gm_w] as f32) / 255.0;
+                let top = s00 * (1.0 - fx) + s10 * fx;
+                let bot = s01 * (1.0 - fx) + s11 * fx;
+                let g: f32 = top * (1.0 - fy) + bot * fy;
+                apply_gain_lut_scalar(e, g, &lut, meta)
+            } else {
+                let gr = bilinear_gain_channel3(&gm_bytes, gm_w, x0, x1, y0, y1, fx, fy, 0);
+                let gg = bilinear_gain_channel3(&gm_bytes, gm_w, x0, x1, y0, y1, fx, fy, 1);
+                let gb = bilinear_gain_channel3(&gm_bytes, gm_w, x0, x1, y0, y1, fx, fy, 2);
+                let gc = Color { r: gr, g: gg, b: gb };
+                apply_gain_lut_color(e, gc, &lut, meta)
+            };
+
+            let mut rr: f32 = res.r * scale_to_peak;
+            let mut rg: f32 = res.g * scale_to_peak;
+            let mut rb: f32 = res.b * scale_to_peak;
+            if rr > 1.0 {
+                rr = 1.0;
+            } else if rr < 0.0 {
+                rr = 0.0;
+            }
+            if rg > 1.0 {
+                rg = 1.0;
+            } else if rg < 0.0 {
+                rg = 0.0;
+            }
+            if rb > 1.0 {
+                rb = 1.0;
+            } else if rb < 0.0 {
+                rb = 0.0;
+            }
+            out.push(quant_u8(rr));
+            out.push(quant_u8(rg));
+            out.push(quant_u8(rb));
+            out.push(255);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    Some(out)
+}
+
+/// Probe/parse + decode check for a candidate UltraHDR JPEG.
+fn check_file(path: &str) -> u8 {
+    let bytes = match std::fs::read(&path) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("CHECK {}: read failed", path);
+            return 1;
+        }
+    };
+    let plan = probe_plan(&bytes);
+    println!("CHECK {}: bytes={} probe_stage={}", path, bytes.len(), plan.stage);
+    let Some(ranges) = plan.ranges else {
+        println!("CHECK {}: no image ranges", path);
+        return 1;
+    };
+    let Some(meta) = plan.meta else {
+        println!("CHECK {}: no gain-map metadata", path);
+        return 1;
+    };
+    let ranges_ok = ranges.primary_begin <= bytes.len()
+        && ranges.primary_size <= bytes.len() - ranges.primary_begin
+        && ranges.secondary_begin <= bytes.len()
+        && ranges.secondary_size <= bytes.len() - ranges.secondary_begin;
+    if !ranges_ok {
+        println!(
+            "CHECK {}: ranges out of bounds primary={}+{} secondary={}+{}",
+            path, ranges.primary_begin, ranges.primary_size,
+            ranges.secondary_begin, ranges.secondary_size
+        );
+        return 1;
+    }
+    let primary = &bytes[ranges.primary_begin..ranges.primary_begin + ranges.primary_size];
+    let secondary = &bytes[ranges.secondary_begin..ranges.secondary_begin + ranges.secondary_size];
+    let p_dims = match jpeg_dims(primary) {
+        Some(d) => d,
+        None => (0, 0),
+    };
+    let g_dims = match jpeg_dims(secondary) {
+        Some(d) => d,
+        None => (0, 0),
+    };
+    println!(
+        "CHECK {}: primary={}x{} secondary={}x{} meta max_boost={:.3} cap_max={:.3}",
+        path, p_dims.0, p_dims.1, g_dims.0, g_dims.1,
+        meta.max_content_boost.0, meta.hdr_capacity_max
+    );
+    if plan.stage != 0 {
+        println!("CHECK {}: probe stage != 0", path);
+        return 1;
+    }
+    let mut check_target: f32 = meta.hdr_capacity_max * SDR_WHITE_NITS;
+    if !(check_target >= SDR_WHITE_NITS && check_target <= 10000.0) {
+        check_target = DEFAULT_TARGET_PEAK;
+    }
+    let Some(decoded) = render_hdr_linear(primary, secondary, &meta, p_dims.0, p_dims.1, check_target) else {
+        println!("CHECK {}: pure render_hdr_linear failed", path);
+        return 1;
+    };
+    let mut chk: u64 = 0;
+    let mut i: usize = 0;
+    let n = decoded.len();
+    while i < n {
+        chk = chk + (decoded[i] as u64);
+        i = i + 1;
+    }
+    println!("CHECK {}: decode_ok=true decoded_bytes={} checksum={}", path, n, chk);
+    0
+}
+
+fn motion_unsupported() -> u8 {
+    println!("Error: the `motion` subcommand is not implemented in this pure-Rattle bake CLI (bake only)");
+    1
+}
+
+fn main() -> u8 {
+    let mut argv = std::env::args();
+    let _program = argv.next();
+    let mut words: Vec<String> = Vec::new();
+    while let Some(w) = argv.next() {
+        words.push(w);
+    }
+    if words.len() == 0 {
+        print_usage();
+        return 2;
+    }
+
+    // Top-level subcommands/help/version.
+    let first = words[0].as_str();
+    if first == "--help" || first == "-h" || first == "help" {
+        print_usage();
+        return 0;
+    }
+    if first == "--version" || first == "-V" {
+        println!("bake (pure-Rattle libultrahdr) 0.1");
+        return 0;
+    }
+    if first == "motion" {
+        return motion_unsupported();
+    }
+    let mut start: usize = 0;
+    if first == "bake" {
+        start = 1;
+    }
+    if start < words.len() && words[start].as_str() == "check" {
+        if start + 1 >= words.len() {
+            println!("Error: check needs a FILE");
+            return 2;
+        }
+        return check_file(&words[start + 1]);
+    }
+
+    let mut hdr_path: String = String::new();
+    let mut sdr_path: String = String::new();
+    let mut out_path: String = String::new();
+    let mut has_hdr: bool = false;
+    let mut has_sdr: bool = false;
+    let mut has_out: bool = false;
+    let mut base_q: u32 = 95;
+    let mut gm_q: u32 = 100;
+    let mut scale: usize = 1;
+    let mut multichannel: bool = true;
+    let mut target_peak: Option<f32> = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut idx: usize = start;
+    while idx < words.len() {
+        let word = &words[idx];
+        let s = word.as_str();
+        if s == "--hdr" {
+            if idx + 1 >= words.len() {
+                println!("Error: --hdr needs a FILE");
+                return 2;
+            }
+            hdr_path = words[idx + 1].clone();
+            has_hdr = true;
+            idx = idx + 2;
+        } else if s == "--sdr" || s == "-s" {
+            if idx + 1 >= words.len() {
+                println!("Error: --sdr needs a FILE");
+                return 2;
+            }
+            sdr_path = words[idx + 1].clone();
+            has_sdr = true;
+            idx = idx + 2;
+        } else if s == "--out" || s == "-o" {
+            if idx + 1 >= words.len() {
+                println!("Error: --out needs a FILE");
+                return 2;
+            }
+            out_path = words[idx + 1].clone();
+            has_out = true;
+            idx = idx + 2;
+        } else if s == "--base-q" {
+            if idx + 1 >= words.len() {
+                println!("Error: --base-q needs a value");
+                return 2;
+            }
+            match parse_u32_text(words[idx + 1].as_str()) {
+                Some(v) if v >= 1 && v <= 100 => base_q = v,
+                _ => {
+                    println!("Error: --base-q must be an integer in 1..=100");
+                    return 2;
+                }
+            }
+            idx = idx + 2;
+        } else if s.starts_with("--base-q=") {
+            match parse_u32_text(&s[9..]) {
+                Some(v) if v >= 1 && v <= 100 => base_q = v,
+                _ => {
+                    println!("Error: --base-q must be an integer in 1..=100");
+                    return 2;
+                }
+            }
+            idx = idx + 1;
+        } else if s == "--gm-q" || s == "--gainmap-q" {
+            if idx + 1 >= words.len() {
+                println!("Error: --gm-q needs a value");
+                return 2;
+            }
+            match parse_u32_text(words[idx + 1].as_str()) {
+                Some(v) if v >= 1 && v <= 100 => gm_q = v,
+                _ => {
+                    println!("Error: --gm-q must be an integer in 1..=100");
+                    return 2;
+                }
+            }
+            idx = idx + 2;
+        } else if s.starts_with("--gm-q=") {
+            match parse_u32_text(&s[7..]) {
+                Some(v) if v >= 1 && v <= 100 => gm_q = v,
+                _ => {
+                    println!("Error: --gm-q must be an integer in 1..=100");
+                    return 2;
+                }
+            }
+            idx = idx + 1;
+        } else if s.starts_with("--gainmap-q=") {
+            match parse_u32_text(&s[12..]) {
+                Some(v) if v >= 1 && v <= 100 => gm_q = v,
+                _ => {
+                    println!("Error: --gm-q must be an integer in 1..=100");
+                    return 2;
+                }
+            }
+            idx = idx + 1;
+        } else if s == "--scale" {
+            if idx + 1 >= words.len() {
+                println!("Error: --scale needs a value");
+                return 2;
+            }
+            match parse_u32_text(words[idx + 1].as_str()) {
+                Some(v) if v >= 1 && v <= 128 => scale = v as usize,
+                _ => {
+                    println!("Error: --scale must be an integer in 1..=128");
+                    return 2;
+                }
+            }
+            idx = idx + 2;
+        } else if s.starts_with("--scale=") {
+            match parse_u32_text(&s[8..]) {
+                Some(v) if v >= 1 && v <= 128 => scale = v as usize,
+                _ => {
+                    println!("Error: --scale must be an integer in 1..=128");
+                    return 2;
+                }
+            }
+            idx = idx + 1;
+        } else if s == "--multichannel" || s == "--mc" || s == "-m" {
+            multichannel = true;
+            idx = idx + 1;
+        } else if s == "--multichannel=true" || s == "--mc=true" {
+            multichannel = true;
+            idx = idx + 1;
+        } else if s == "--multichannel=false" || s == "--mc=false" {
+            multichannel = false;
+            idx = idx + 1;
+        } else if s == "--target-peak" {
+            if idx + 1 >= words.len() {
+                println!("Error: --target-peak needs a value");
+                return 2;
+            }
+            match words[idx + 1].as_str().parse::<f32>() {
+                Ok(v) => {
+                    target_peak = Some(v);
+                }
+                Err(_) => {
+                    println!("Error: --target-peak must be a number");
+                    return 2;
+                }
+            }
+            idx = idx + 2;
+        } else if s.starts_with("--target-peak=") {
+            match s[14..].parse::<f32>() {
+                Ok(v) => {
+                    target_peak = Some(v);
+                }
+                Err(_) => {
+                    println!("Error: --target-peak must be a number");
+                    return 2;
+                }
+            }
+            idx = idx + 1;
+        } else if s == "--help" || s == "-h" {
+            print_usage();
+            return 0;
+        } else if s.starts_with("-") {
+            println!("Error: unknown option {}", s);
+            return 2;
+        } else {
+            positionals.push(word.clone());
+            idx = idx + 1;
+        }
+    }
+
+    if positionals.len() > 0 {
+        if has_hdr || has_sdr {
+            println!("Error: provide either two positional JPEGs for auto-detection or --hdr/--sdr, not both");
+            return 2;
+        }
+        if positionals.len() != 2 {
+            println!("Error: provide 2 positional JPEGs for auto-detection (or --hdr and --sdr)");
+            return 2;
+        }
+        let a_bytes = match std::fs::read(&positionals[0]) {
+            Ok(v) => v,
+            Err(_) => {
+                println!("Error: failed to read input {}", positionals[0]);
+                return 1;
+            }
+        };
+        let b_bytes = match std::fs::read(&positionals[1]) {
+            Ok(v) => v,
+            Err(_) => {
+                println!("Error: failed to read input {}", positionals[1]);
+                return 1;
+            }
+        };
+        let a_hdr = is_ultrahdr(&a_bytes);
+        let b_hdr = is_ultrahdr(&b_bytes);
+        if a_hdr && !b_hdr {
+            println!("Auto-detected HDR input: {} (probe gain-map metadata)", positionals[0]);
+            hdr_path = positionals[0].clone();
+            sdr_path = positionals[1].clone();
+        } else if !a_hdr && b_hdr {
+            println!("Auto-detected HDR input: {} (probe gain-map metadata)", positionals[1]);
+            hdr_path = positionals[1].clone();
+            sdr_path = positionals[0].clone();
+        } else if a_hdr && b_hdr {
+            println!("Error: both inputs look like UltraHDR; specify --hdr and --sdr explicitly");
+            return 2;
+        } else {
+            println!("Error: could not find valid UltraHDR gain-map metadata/container in either input; specify --hdr and --sdr explicitly");
+            return 2;
+        }
+        has_hdr = true;
+        has_sdr = true;
+    } else {
+        if !has_hdr || !has_sdr {
+            println!("Error: provide both --hdr and --sdr together (or two positional JPEGs)");
+            return 2;
+        }
+    }
+
+    if !has_out {
+        out_path = default_out_for_sdr(&sdr_path);
+    }
+
+    if let Some(tp) = target_peak {
+        if !(tp >= SDR_WHITE_NITS && tp <= 10000.0) {
+            println!("Error: --target-peak must be finite and in [203, 10000] nits");
+            return 2;
+        }
+    }
+
+    let hdr_bytes = match std::fs::read(&hdr_path) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("Error: failed to read HDR UltraHDR file {}", hdr_path);
+            return 1;
+        }
+    };
+    let sdr_bytes = match std::fs::read(&sdr_path) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("Error: failed to read SDR JPEG file {}", sdr_path);
+            return 1;
+        }
+    };
+
+    let plan = probe_plan(&hdr_bytes);
+    if plan.stage != 0 {
+        println!(
+            "Error: HDR input {} is not a valid UltraHDR JPEG (probe stage {}, metadata {}, MPF ranges/association must point to an in-file gain-map image)",
+            hdr_path, plan.stage, plan.meta.is_some()
+        );
+        return 1;
+    }
+    let Some(meta) = plan.meta else {
+        println!("Error: HDR input {} has no valid gain-map metadata", hdr_path);
+        return 1;
+    };
+    let Some(ranges) = plan.ranges else {
+        println!("Error: HDR input {} has no primary/gain-map image ranges", hdr_path);
+        return 1;
+    };
+    if ranges.primary_begin > hdr_bytes.len()
+        || ranges.primary_size > hdr_bytes.len() - ranges.primary_begin
+        || ranges.secondary_begin > hdr_bytes.len()
+        || ranges.secondary_size > hdr_bytes.len() - ranges.secondary_begin
+    {
+        println!("Error: HDR input {} has out-of-bounds MPF image ranges", hdr_path);
+        return 1;
+    }
+    let primary_in = &hdr_bytes[ranges.primary_begin..ranges.primary_begin + ranges.primary_size];
+    let secondary_in = &hdr_bytes[ranges.secondary_begin..ranges.secondary_begin + ranges.secondary_size];
+    let Some((width, height)) = jpeg_dims(primary_in) else {
+        println!("Error: failed to parse primary JPEG dimensions from HDR input");
+        return 1;
+    };
+    let Some((gm_width_in, gm_height_in)) = jpeg_dims(secondary_in) else {
+        println!("Error: failed to parse gain-map JPEG dimensions from HDR input");
+        return 1;
+    };
+    let _ = gm_width_in;
+    let _ = gm_height_in;
+    if width < 1 || height < 1 || width > 8192 || height > 8192 {
+        println!("Error: unsupported primary dimensions {}x{}", width, height);
+        return 1;
+    }
+
+    // Target peak: CLI override, else source metadata capacity max * 203,
+    // else 1600 nits (reference `encode.rs` semantics; setter range enforced).
+    let mut target: f32 = DEFAULT_TARGET_PEAK;
+    match target_peak {
+        Some(tp) => target = tp,
+        None => {
+            let source_tp: f32 = meta.hdr_capacity_max * SDR_WHITE_NITS;
+            if source_tp > 0.0 {
+                target = source_tp;
+            }
+        }
+    }
+    if !(target >= SDR_WHITE_NITS && target <= 10000.0) {
+        println!("Error: target peak {:.1} nits is outside the libultrahdr setter range [203, 10000]", target);
+        return 1;
+    }
+
+    println!(
+        "HDR input: {} ({}x{}, source capacity max {:.3}, target peak {:.1} nits)",
+        hdr_path, width, height, meta.hdr_capacity_max, target
+    );
+
+    let Some(hdr_lin) = render_hdr_linear(primary_in, secondary_in, &meta, width, height, target) else {
+        println!("Error: pure HDR UltraHDR decode failed (unsupported JPEG sampling/DRI or corrupt stream)");
+        return 1;
+    };
+    let px: usize = width * height;
+    if hdr_lin.len() != px * 4 {
+        println!("Error: decoded HDR byte length {} != {}x{}x4", hdr_lin.len(), width, height);
+        return 1;
+    }
+
+    // Decode the external SDR base JPEG to RGBA8888 sRGB.
+    let Some(sdr_img) = decode_color_jpeg(&sdr_bytes) else {
+        println!("Error: pure SDR JPEG decode failed for {} (requires baseline 3-component non-DRI/restart-free JPEG with supported sampling)", sdr_path);
+        return 1;
+    };
+    if sdr_img.width != width || sdr_img.height != height {
+        println!(
+            "Error: SDR JPEG is {}x{} but HDR input primary is {}x{}",
+            sdr_img.width, sdr_img.height, width, height
+        );
+        return 1;
+    }
+    if sdr_img.pixels.len() != px * 4 {
+        println!("Error: decoded SDR pixel buffer has unexpected length");
+        return 1;
+    }
+    println!("SDR input: {} ({}x{})", sdr_path, width, height);
+
+    if multichannel {
+        println!("note: pure pipeline emits a single-channel (luminance) gain map; --multichannel=true falls back to single-channel");
+    }
+
+    // Linearize the SDR gamma pixels for gain-map generation (normalized to
+    // 203-nit SDR white via the sRGB inverse OETF).  hdr_lin is already
+    // linearized normalized to `target` by render_hdr_linear.
+    let srgb_lut = build_srgb_lut();
+    let sdr_lin = srgb_to_linear_rgba(&sdr_img.pixels, px, &srgb_lut);
+
+    if scale > width || scale > height {
+        println!("Error: scale {} exceeds image dimensions {}x{}", scale, width, height);
+        return 1;
+    }
+
+    // One-pass (realtime) metadata + scalar map generation; gamma=1.0.
+    let Some(stage) = prepare_encode(
+        &sdr_lin, &hdr_lin, width, height, scale,
+        true, 0.0, 0.0, FLT_MIN, FLT_MAX,
+        1.0, target, target,
+        true, false, true, true,
+    ) else {
+        println!("Error: prepare_encode returned None (guard or metadata validation failure)");
+        return 1;
+    };
+
+    // Primary JPEG from the SDR gamma pixels (not the linearized gain-map copy).
+    let base_qv: u32 = base_q;
+    let Some(primary) = encode_color_jpeg_420(&sdr_img.pixels, width, height, base_qv) else {
+        println!("Error: pure primary JPEG encode failed (base-q {})", base_qv);
+        return 1;
+    };
+    let mw: usize = width / scale;
+    let mh: usize = height / scale;
+    let gm_qv: u32 = gm_q;
+    let Some(gainmap) = encode_jpeg_gray_pure(&stage.map_bytes, mw, mh, gm_qv) else {
+        println!("Error: pure gain-map JPEG encode failed (gm-q {})", gm_qv);
+        return 1;
+    };
+    let Some(out_bytes) = finalize_encode(&primary, &gainmap, &stage) else {
+        println!("Error: finalize_encode returned None (metadata fraction/rationalisation or assembly guard)");
+        return 1;
+    };
+
+    match std::fs::write(&out_path, &out_bytes) {
+        Ok(_) => {
+            println!(
+                "Wrote {} ({} bytes, base_q={} gm_q={} scale={} gainmap={}x{} primary={} gainmap_blob={} map_bytes={})",
+                out_path, out_bytes.len(), base_qv, gm_qv, scale, mw, mh,
+                primary.len(), gainmap.len(), stage.map_bytes.len()
+            );
+            0
+        }
+        Err(_) => {
+            println!("Error: failed to write output {}", out_path);
+            1
+        }
+    }
+}
