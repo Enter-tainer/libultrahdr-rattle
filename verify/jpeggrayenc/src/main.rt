@@ -1,0 +1,87 @@
+//! Runtime observation for the pure-Rattle grayscale baseline JPEG encoder
+//! in src/jpeggrayenc.rt.  Unproved Rust-dialect driver: encodes synthetic
+//! 8x8 and 17x13 gray gradients at quality 90 with `encode_jpeg_gray_pure`,
+//! then decodes the produced JPEG through the real libjpeg-turbo shim
+//! (`jpeg_decode_gray`) and prints output byte length, decoded dims and the
+//! maximum / mean absolute byte difference against the input.  Exit 0 iff
+//! both decodes report status 0, dims match, the decoded byte count matches
+//! width*height, mean absolute error <= 15, and guard failures return None.
+
+#![dialect(Rust)]
+
+use uhdr::codeciface::JpegDecodeDims;
+use uhdr::codecshim::jpeg_decode_gray;
+use uhdr::jpeggrayenc::encode_jpeg_gray_pure;
+
+fn check_case(name: &str, gray: &[u8], w: usize, h: usize, q: u32) -> u8 {
+    let Some(out) = encode_jpeg_gray_pure(gray, w, h, q) else {
+        println!("GRAYENC {} encode=None", name);
+        return 1;
+    };
+    let enc_len = out.len();
+    let mut dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut decoded: [u8; 1024] = [0u8; 1024];
+    let mut written: u32 = 0;
+    let status = jpeg_decode_gray(&out[..], &mut dims, &mut decoded, &mut written);
+    let n = w * h;
+    let mut total: u64 = 0;
+    let mut maxd: u64 = 0;
+    for i in 0..n {
+        let d: u64 = if decoded[i] >= gray[i] {
+            (decoded[i] - gray[i]) as u64
+        } else {
+            (gray[i] - decoded[i]) as u64
+        };
+        total += d;
+        if d > maxd {
+            maxd = d;
+        }
+    }
+    let mean = total / (n as u64);
+    println!(
+        "GRAYENC {} q={} enc_len={} status={} dims={}x{} comps={} fmt={} written={} total_diff={} max_diff={} mean_diff={}",
+        name, q, enc_len, status, dims.width, dims.height, dims.num_components,
+        dims.out_fmt, written, total, maxd, mean
+    );
+    let ok = status == 0
+        && dims.width == (w as u32)
+        && dims.height == (h as u32)
+        && dims.num_components == 1
+        && written == (n as u32)
+        && mean <= 15;
+    if ok { 0 } else { 2 }
+}
+
+fn main() -> u8 {
+    let mut g8 = [0u8; 64];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            g8[y * 8 + x] = ((x * 23 + y * 17 + 7) % 256) as u8;
+        }
+    }
+    let mut g17 = [0u8; 221];
+    for y in 0..13usize {
+        for x in 0..17usize {
+            g17[y * 17 + x] = ((x * 11 + y * 7 + 3) % 256) as u8;
+        }
+    }
+    let r1 = check_case("8x8", &g8, 8, 8, 90);
+    let r2 = check_case("17x13", &g17, 17, 13, 90);
+    let bad_dim = encode_jpeg_gray_pure(&g8, 0, 8, 90);
+    let bad_q = encode_jpeg_gray_pure(&g8, 8, 8, 0);
+    let bad_len = encode_jpeg_gray_pure(&g8, 8, 8, 90);
+    let _ = bad_len;
+    let gshort: [u8; 10] = [0u8; 10];
+    let bad_short = encode_jpeg_gray_pure(&gshort, 8, 8, 90);
+    let guards = match bad_dim { None => true, Some(_) => false }
+        && match bad_q { None => true, Some(_) => false }
+        && match bad_len { None => false, Some(_) => true }
+        && match bad_short { None => true, Some(_) => false };
+    println!("GRAYENC guards_ok={}", guards);
+    if r1 == 0 && r2 == 0 && guards { 0 } else { 3 }
+}

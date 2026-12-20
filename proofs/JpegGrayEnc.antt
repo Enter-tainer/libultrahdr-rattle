@@ -1,0 +1,507 @@
+-- Proofs and concrete vectors for the pure grayscale baseline JPEG encoder
+-- (specs/JpegGrayEnc.antt, src/jpeggrayenc.rt): safe slice reads, Huffman
+-- category/amplitude formulas, quality scaling, header bytes, scan helper
+-- ensures goals, and structural output lemmas.
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegGrayEnc ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, true, false, ⊤, Bool
+from Prim.Native.Nat use
+    suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and, log2
+from RattleIntegers.Integer use
+    pos, negsuc, ltb_ℤ, leb_ℤ, eqb_ℤ, magnitude, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌, ◌<ℤ◌
+from native.Bool use
+    eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
+    ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
+from native.List use
+    get_or, get_elem?, get_or-eq_default, get_elem?-eq-get_or, length, drop,
+    drop-eq-get_or-cons, drop-length, length-append, get_or-append, get_or-append_right,
+    get_or-take
+from std.List use append-nil, append_assoc
+from std.Option use some, none, Option
+from std.Logic use inl, inr
+from native.Nat use le_refl
+from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff
+from std.Path use refl, sym, ap, subst, ◌∙◌
+from native.Bits use
+    lt-log2_self, two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow
+from native.Nat use mod-eq_of_lt, pow-suc
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from Rattle.uhdr.specs.JpegGrayEnc use
+    dcCategoryF, valueBitsF, extendBitsF, qualityScale, quantEntry,
+    scaledLumFrom, scaledLum,
+    grayHeaderF, grayEncPreOk, GrayEncSomeOut, GrayEncOut,
+    soiPrefixOk, eoiTailOk, mcuCountF, graySofComp, graySosComp
+from Rattle.uhdr.specs.JpegDct use kZeroF
+from Rattle.uhdr.specs.JpegSeg use
+    soiBytes, eoiBytes, kStdLumQuant, kStdLumDcBits, kStdLumDcVals,
+    kStdLumAcBits, kStdLumAcVals, kStdLumDcDhtSegment,
+    app0DefaultSegment, dqtSegmentZigzag, dhtSegment, sof0Segment, sosSegment
+from Rattle.uhdr.types use
+    jpegseg-SofComp as SofComp, jpegseg-SosComp as SosComp
+from Rattle.uhdr.crate.needs use
+    jpeggrayenc-gray_get_or-returns-goal,
+    jpeggrayenc-block_get_or_block-returns-goal,
+    jpeggrayenc-qtab_get_or-returns-goal,
+    jpeggrayenc-value_bits-overflow_sub-mask-goal,
+    jpeggrayenc-value_bits-overflow_sub-result-goal,
+    jpeggrayenc-value_bits-returns-goal,
+    jpeggrayenc-build_qtable-returns-goal,
+    jpeggrayenc-encode_jpeg_gray_pure-scan_rows-st1-requires-goal,
+    jpeggrayenc-encode_jpeg_gray_pure-returns-goal
+
+-- ---- Safe slice read proofs ------------------------------------------------
+
+pub jpeggrayenc-gray_get_or-returns {𝓁} :
+    jpeggrayenc-gray_get_or-returns-goal {𝓁}
+jpeggrayenc-gray_get_or-returns known =
+  let xs = known.args.xs.now in
+  let i = known.args.i in
+  let lenEq : known.len.result ≡ length xs = known.len.ensures.value in
+  elim known.if-i-len.branch [
+    | inl way ↦
+        let hlen : i < length xs = subst (λ n. i < n) lenEq way.if-i-len.is in
+        let geq : get_elem? xs i ≡ some (get_or xs i 0) =
+          get_elem?-eq-get_or xs 0 hlen in
+        let eq : some (get_or xs i 0) ≡ some way.element-xs.value =
+          sym geq ∙ way.element-xs.is in
+        let valEq : get_or xs i 0 ≡ way.element-xs.value =
+          grind_qf only eq in
+        way.value-is ∙ sym valEq
+    | inr way ↦
+        let hle : length xs ≤ i = subst (λ n. n ≤ i) lenEq way.if-i-len.is in
+        let def : get_or xs i 0 ≡ 0 = get_or-eq_default xs 0 hle in
+        way.value-is ∙ sym def
+  ]
+
+pub jpeggrayenc-qtab_get_or-returns {𝓁} :
+    jpeggrayenc-qtab_get_or-returns-goal {𝓁}
+jpeggrayenc-qtab_get_or-returns known =
+  let xs = known.args.qtab.now in
+  let i = known.args.i in
+  let lenEq : known.len.result ≡ length xs = known.len.ensures.value in
+  elim known.if-i-len.branch [
+    | inl way ↦
+        let hlen : i < length xs = subst (λ n. i < n) lenEq way.if-i-len.is in
+        let geq : get_elem? xs i ≡ some (get_or xs i 0) =
+          get_elem?-eq-get_or xs 0 hlen in
+        let eq : some (get_or xs i 0) ≡ some way.element-qtab.value =
+          sym geq ∙ way.element-qtab.is in
+        let valEq : get_or xs i 0 ≡ way.element-qtab.value =
+          grind_qf only eq in
+        way.value-is ∙ sym valEq
+    | inr way ↦
+        let hle : length xs ≤ i = subst (λ n. n ≤ i) lenEq way.if-i-len.is in
+        let def : get_or xs i 0 ≡ 0 = get_or-eq_default xs 0 hle in
+        way.value-is ∙ sym def
+  ]
+
+pub kZeroF_eq : kZeroF ≡ of_bits binary32 0
+kZeroF_eq = refl
+
+pub jpeggrayenc-block_get_or_block-returns {𝓁} :
+    jpeggrayenc-block_get_or_block-returns-goal {𝓁}
+jpeggrayenc-block_get_or_block-returns known =
+  let xs = known.args.c.now in
+  let i = known.args.i in
+  elim known.if-i-lt64.branch [
+    | inl way ↦
+        let hlen : i < length xs = omega only (
+          known.ranges.c-length, way.if-i-lt64.is) in
+        let geq : get_elem? xs i ≡ some (get_or xs i kZeroF) =
+          get_elem?-eq-get_or xs kZeroF hlen in
+        let eq : some (get_or xs i kZeroF) ≡ some way.element-c.value =
+          sym geq ∙ way.element-c.is in
+        let valEq : get_or xs i kZeroF ≡ way.element-c.value =
+          grind_qf only eq in
+        way.value-is ∙ sym valEq
+    | inr way ↦
+        let hle : length xs ≤ i = omega only (
+          known.ranges.c-length, way.if-i-lt64.is) in
+        let def : get_or xs i kZeroF ≡ kZeroF = get_or-eq_default xs kZeroF hle in
+        way.value-is ∙ sym (def ∙ kZeroF_eq)
+  ]
+
+-- ---- Category and amplitude bit lemmas -------------------------------------
+
+pub mag_lt_two_pow_cat : (z : ℤ) → magnitude z < 2 ^ dcCategoryF z
+mag_lt_two_pow_cat z =
+  let n = magnitude z in
+  (elim (eqb n 0) as (λ k. (eqb n 0 ≡ k)
+      → n < 2 ^ cond k 0 (log2 n + 1))
+    [ true ↦ λ hk.
+        let hn : n ≡ 0 = (eqb-eq-true_iff n 0).0 hk in
+        rw hn (omega)
+    | false ↦ λ hk.
+        let h : n < 2 ^ suc (log2 n) = lt-log2_self n in
+        let s : suc (log2 n) ≡ log2 n + 1 = omega in
+        subst (λ e. n < 2 ^ e) s h
+    ]) refl
+
+pub jpeggrayenc-value_bits-overflow_sub-mask {𝓁} :
+    jpeggrayenc-value_bits-overflow_sub-mask-goal {𝓁}
+jpeggrayenc-value_bits-overflow_sub-mask known =
+  let cat = known.args.cat in
+  let hle : cat ≤ 31 = known.if-cat-gt31.is in
+  let hlt : 2 ^ cat < 2 ^ 32 = two-pow-lt-two-pow cat 32 (omega only hle) in
+  let hpos : 0 < 2 ^ cat = two-pow-pos cat in
+  let heq : ((1 * 2 ^ cat) % 2 ^ 32) ≡ 2 ^ cat =
+    mod-eq_of_lt (omega only (hlt, hpos)) ∙ omega in
+  subst (λ x. 1 ≤ x) (sym heq) hpos
+
+pub jpeggrayenc-value_bits-overflow_sub-result {𝓁} :
+    jpeggrayenc-value_bits-overflow_sub-result-goal {𝓁}
+jpeggrayenc-value_bits-overflow_sub-result known =
+  let v = known.args.v in
+  let cat = known.args.cat in
+  let hreq : cat ≡ dcCategoryF v = known.requires.cat_ok in
+  let hmag : magnitude v < 2 ^ cat =
+    subst (λ c. magnitude v < 2 ^ c) (sym hreq) (mag_lt_two_pow_cat v) in
+  let m = known.unsigned_abs-m.result in
+  let hm : m ≡ magnitude v = known.unsigned_abs-m.ensures.value in
+  let hlt : m < 2 ^ cat = subst (λ x. x < 2 ^ cat) (sym hm) hmag in
+  let hle : cat ≤ 31 = known.if-cat-gt31.is in
+  let hpowlt : 2 ^ cat < 2 ^ 32 = two-pow-lt-two-pow cat 32 (omega only hle) in
+  let hpowpos : 0 < 2 ^ cat = two-pow-pos cat in
+  let raw : ((1 * 2 ^ cat) % 2 ^ 32) ≡ 2 ^ cat =
+    mod-eq_of_lt (omega only (hpowlt, hpowpos)) ∙ omega in
+  let maskEq : known.mask.result ≡ 2 ^ cat - 1 =
+    known.mask.is ∙ ap (λ x. x - 1) raw in
+  subst (λ x. m ≤ x) (sym maskEq) (omega only hlt)
+
+pub jpeggrayenc-value_bits-returns {𝓁} :
+    jpeggrayenc-value_bits-returns-goal {𝓁}
+unfolding valueBitsF
+jpeggrayenc-value_bits-returns known =
+  let v = known.args.v in
+  let cat = known.args.cat in
+  let hreq : cat ≡ dcCategoryF v = known.requires.cat_ok in
+  elim known.if-cat-gt31.branch [
+    | inl way ↦
+        let hgt : 31 < cat = way.if-cat-gt31.is in
+        let hcond : ltb 31 cat ≡ true = (ltb-eq-true_iff 31 cat).1 hgt in
+        rw (hcond, way.value-is) refl
+    | inr way ↦
+        let hle : cat ≤ 31 = way.if-cat-gt31.is in
+        let hcond : ltb 31 cat ≡ false = (ltb-eq-false_iff 31 cat).1 hle in
+        elim way.if-v-lt0.branch [
+          | inl w2 ↦
+              let hneg : v <ℤ pos 0 = w2.if-v-lt0.is in
+              let hlc : ltb_ℤ v (pos 0) ≡ true = grind only hneg in
+              let hmag : magnitude v < 2 ^ cat =
+                subst (λ c. magnitude v < 2 ^ c) (sym hreq)
+                  (mag_lt_two_pow_cat v) in
+              let m = way.unsigned_abs-m.result in
+              let hm : m ≡ magnitude v = way.unsigned_abs-m.ensures.value in
+              let hlt : m < 2 ^ cat = subst (λ x. x < 2 ^ cat) (sym hm) hmag in
+              let hpowlt : 2 ^ cat < 2 ^ 32 =
+                two-pow-lt-two-pow cat 32 (omega only hle) in
+              let hpowpos : 0 < 2 ^ cat = two-pow-pos cat in
+              let raw : ((1 * 2 ^ cat) % 2 ^ 32) ≡ 2 ^ cat =
+                mod-eq_of_lt (omega only (hpowlt, hpowpos)) ∙ omega in
+              let maskEq : w2.mask.result ≡ 2 ^ cat - 1 =
+                w2.mask.is ∙ ap (λ x. x - 1) raw in
+              let valEq : way.if-v-lt0.value ≡ (2 ^ cat - 1) - magnitude v =
+                w2.value-is
+                  ∙ ap (λ x. x - m) maskEq
+                  ∙ ap (λ x. (2 ^ cat - 1) - x) hm in
+              rw (hcond, hlc) (way.value-is ∙ valEq)
+          | inr w2 ↦
+              let hposv : pos 0 ≤ℤ v = w2.if-v-lt0.is in
+              let hlc : ltb_ℤ v (pos 0) ≡ false = grind only hposv in
+              let m = way.unsigned_abs-m.result in
+              let hm : m ≡ magnitude v = way.unsigned_abs-m.ensures.value in
+              let valEq : way.if-v-lt0.value ≡ magnitude v =
+                w2.value-is ∙ hm in
+              rw (hcond, hlc) (way.value-is ∙ valEq)
+        ]
+  ]
+
+
+pub jpeggrayenc-build_qtable-returns {𝓁} :
+    jpeggrayenc-build_qtable-returns-goal {𝓁}
+unfolding scaledLumFrom
+jpeggrayenc-build_qtable-returns known =
+  let base = known.args.base.now in
+  let q = known.args.q in
+  let i = known.args.i in
+  let rem = known.args.rem in
+  let old = known.args.out.old in
+  let hsplit : i + rem ≡ length base = known.requires.split in
+  let hrne : ¬ (rem ≡ 0) = known.if-rem-eq0.is in
+  let hlt : i < length base = omega only (hsplit, hrne) in
+  let v = known.element-base.value in
+  let hv : get_or base i 0 ≡ v =
+    let geq : get_elem? base i ≡ some (get_or base i 0) =
+      get_elem?-eq-get_or base 0 hlt in
+    grind_qf only (sym geq ∙ known.element-base.is) in
+  let e = known.quant_entry-e.result in
+  let he : e ≡ quantEntry v q = known.quant_entry-e.ensures.value in
+  let dEq : drop i base ≡ get_or base i 0 ∷ drop (suc i) base =
+    drop-eq-get_or-cons base i 0 hlt in
+  let si : suc i ≡ i + 1 = omega in
+  let restEq : drop (suc i) base ≡ drop (i + 1) base =
+    ap (λ k. drop k base) si in
+  let rhs : scaledLumFrom q (drop i base) ≡
+      e ∷ scaledLumFrom q (drop (i + 1) base) =
+    rw (dEq, hv, he, restEq) refl in
+  let rest = scaledLumFrom q (drop (i + 1) base) in
+  let push : known.borrow-push.new ≡ old ++ [ e ] =
+    known.push.ensures.value in
+  let rec : known.args.out.new ≡ known.borrow-push.new ++ rest =
+    known.build_qtable.ensures.value in
+  let step : known.args.out.new ≡ old ++ ([ e ] ++ rest) =
+    rec ∙ ap (λ l. l ++ rest) push ∙ append_assoc old [ e ] rest in
+  step ∙ sym (ap (λ l. old ++ l) rhs)
+
+
+-- ---- Structural output lemmas ----------------------------------------------
+
+pub soiPrefixOk_soi : soiPrefixOk soiBytes ≡ true
+soiPrefixOk_soi = refl
+
+pub soiPrefixOk_len : (xs : List ℕ) → soiPrefixOk xs ≡ true
+    → 2 ≤ length xs
+unfolding soiPrefixOk
+soiPrefixOk_len xs h =
+  grind only (h, and-eq-true_iff, leb-eq-true_iff)
+
+pub soiPrefixOk_get0 : (xs : List ℕ) → soiPrefixOk xs ≡ true
+    → get_or xs 0 0 ≡ 255
+soiPrefixOk_get0 xs h =
+  grind only (h, and-eq-true_iff, eqb-eq-true_iff)
+
+pub soiPrefixOk_get1 : (xs : List ℕ) → soiPrefixOk xs ≡ true
+    → get_or xs 1 0 ≡ 216
+soiPrefixOk_get1 xs h =
+  grind only (h, and-eq-true_iff, eqb-eq-true_iff)
+
+pub soiPrefixOk_append : (xs ys : List ℕ) → soiPrefixOk xs ≡ true
+    → soiPrefixOk (xs ++ ys) ≡ true
+unfolding soiPrefixOk
+soiPrefixOk_append xs ys h =
+  let hlenx : 2 ≤ length xs = soiPrefixOk_len xs h in
+  let lenEq : length (xs ++ ys) ≡ length xs + length ys =
+    length-append xs ys in
+  let hsum : 2 ≤ length xs + length ys = omega only hlenx in
+  let hlen : 2 ≤ length (xs ++ ys) =
+    subst (λ n. 2 ≤ n) (sym lenEq) hsum in
+  let hcond : leb 2 (length (xs ++ ys)) ≡ true =
+    (leb-eq-true_iff 2 (length (xs ++ ys))).1 hlen in
+  let g0x : get_or xs 0 0 ≡ 255 = soiPrefixOk_get0 xs h in
+  let g0raw : get_or (xs ++ ys) 0 0 ≡ get_or xs 0 0 =
+    get_or-append xs ys 0 0 (omega only hlenx) in
+  let g0 : get_or (xs ++ ys) 0 0 ≡ 255 = g0raw ∙ g0x in
+  let hq0 : eqb (get_or (xs ++ ys) 0 0) 255 ≡ true =
+    (eqb-eq-true_iff (get_or (xs ++ ys) 0 0) 255).1 g0 in
+  let g1x : get_or xs 1 0 ≡ 216 = soiPrefixOk_get1 xs h in
+  let hlt1 : 1 < length xs = omega only hlenx in
+  let g1raw : get_or (xs ++ ys) 1 0 ≡ get_or xs 1 0 =
+    get_or-append xs ys 0 1 (omega only hlenx) in
+  let g1 : get_or (xs ++ ys) 1 0 ≡ 216 = g1raw ∙ g1x in
+  let hq1 : eqb (get_or (xs ++ ys) 1 0) 216 ≡ true =
+    (eqb-eq-true_iff (get_or (xs ++ ys) 1 0) 216).1 g1 in
+  rw (hcond, hq0, hq1) refl
+
+pub grayHeaderF_soiPrefix : (w h : ℕ) (qtab : List ℕ)
+    → soiPrefixOk (grayHeaderF w h qtab) ≡ true
+unfolding grayHeaderF
+grayHeaderF_soiPrefix w h qtab =
+  soiPrefixOk_append soiBytes
+    (app0DefaultSegment 0 1 1
+     ++ dqtSegmentZigzag 0 qtab
+     ++ kStdLumDcDhtSegment
+     ++ dhtSegment 1 0 kStdLumAcBits kStdLumAcVals
+     ++ sof0Segment 8 h w [ graySofComp ]
+     ++ sosSegment [ graySosComp ] 0 63 0 0)
+    soiPrefixOk_soi
+
+pub eoiTailOk_append : (pre : List ℕ)
+    → eoiTailOk (pre ++ eoiBytes) ≡ true
+unfolding eoiTailOk eoiBytes
+eoiTailOk_append pre =
+  let n = length pre in
+  let lenEq : length (pre ++ eoiBytes) ≡ n + 2 =
+    length-append pre eoiBytes ∙ omega in
+  let h2 : 2 ≤ length pre + 2 = omega in
+  let hlen2 : 2 ≤ length (pre ++ eoiBytes) =
+    subst (λ k. 2 ≤ k) (sym lenEq) h2 in
+  let hcond : leb 2 (length (pre ++ eoiBytes)) ≡ true =
+    (leb-eq-true_iff 2 (length (pre ++ eoiBytes))).1 hlen2 in
+  let i0 : length (pre ++ eoiBytes) - 2 ≡ n = omega only lenEq in
+  let i1 : length (pre ++ eoiBytes) - 1 ≡ n + 1 = omega only lenEq in
+  let g0a : get_or (pre ++ eoiBytes) (length (pre ++ eoiBytes) - 2) 0
+      ≡ get_or (pre ++ eoiBytes) n 0 =
+    ap (λ k. get_or (pre ++ eoiBytes) k 0) i0 in
+  let g0b : get_or (pre ++ eoiBytes) n 0 ≡ get_or eoiBytes (n - n) 0 =
+    get_or-append_right pre eoiBytes 0 n (le_refl n) in
+  let z0 : (n - n) ≡ 0 = omega in
+  let g0c : get_or eoiBytes (n - n) 0 ≡ get_or eoiBytes 0 0 =
+    ap (λ k. get_or eoiBytes k 0) z0 in
+  let g0 : get_or (pre ++ eoiBytes) (length (pre ++ eoiBytes) - 2) 0
+      ≡ 255 = g0a ∙ g0b ∙ g0c in
+  let hq0 : eqb (get_or (pre ++ eoiBytes)
+      (length (pre ++ eoiBytes) - 2) 0) 255 ≡ true =
+    (eqb-eq-true_iff _ 255).1 g0 in
+  let g1a : get_or (pre ++ eoiBytes) (length (pre ++ eoiBytes) - 1) 0
+      ≡ get_or (pre ++ eoiBytes) (n + 1) 0 =
+    ap (λ k. get_or (pre ++ eoiBytes) k 0) i1 in
+  let g1b : get_or (pre ++ eoiBytes) (n + 1) 0
+      ≡ get_or eoiBytes ((n + 1) - n) 0 =
+    get_or-append_right pre eoiBytes 0 (n + 1) (omega) in
+  let z1 : ((n + 1) - n) ≡ 1 = omega in
+  let g1c : get_or eoiBytes ((n + 1) - n) 0 ≡ get_or eoiBytes 1 0 =
+    ap (λ k. get_or eoiBytes k 0) z1 in
+  let g1 : get_or (pre ++ eoiBytes) (length (pre ++ eoiBytes) - 1) 0
+      ≡ 217 = g1a ∙ g1b ∙ g1c in
+  let hq1 : eqb (get_or (pre ++ eoiBytes)
+      (length (pre ++ eoiBytes) - 1) 0) 217 ≡ true =
+    (eqb-eq-true_iff _ 217).1 g1 in
+  rw (hcond, hq0, hq1) refl
+
+
+-- ---- Top-level encoder output relation -------------------------------------
+
+pub jpeggrayenc-encode_jpeg_gray_pure-returns {𝓁} :
+    jpeggrayenc-encode_jpeg_gray_pure-returns-goal {𝓁}
+unfolding grayEncPreOk GrayEncOut GrayEncSomeOut soiPrefixOk eoiTailOk
+jpeggrayenc-encode_jpeg_gray_pure-returns known =
+  let w = known.args.width in
+  let h = known.args.height in
+  let q = known.args.quality in
+  let gray = known.args.gray.now in
+  let len = known.len.result in
+  let e_w0 : eqb w 0 ≡ false =
+    (eqb-eq-false_iff w 0).1 known.if-width-eq0.is in
+  let e_wgt : ltb 65535 w ≡ false =
+    (ltb-eq-false_iff 65535 w).1 known.if-width-gt65535.is in
+  let e_h0 : eqb h 0 ≡ false =
+    (eqb-eq-false_iff h 0).1 known.if-height-eq0.is in
+  let e_hgt : ltb 65535 h ≡ false =
+    (ltb-eq-false_iff 65535 h).1 known.if-height-gt65535.is in
+  let e_q0 : eqb q 0 ≡ false =
+    (eqb-eq-false_iff q 0).1 known.if-quality-eq0.is in
+  let e_qgt : ltb 100 q ≡ false =
+    (ltb-eq-false_iff 100 q).1 known.if-quality-gt100.is in
+  let lenG : len ≡ length gray = known.len.ensures.value in
+  let e_lenEq : len ≡ w * h = known.if-len-width.is in
+  let e_lenEqG : length gray ≡ w * h = sym lenG ∙ e_lenEq in
+  let e_eqlen : eqb (length gray) (w * h) ≡ true =
+    (eqb-eq-true_iff (length gray) (w * h)).1 e_lenEqG in
+  let e_notlen : not (eqb (length gray) (w * h)) ≡ false = ap not e_eqlen in
+  let pre : grayEncPreOk gray w h q ≡ true =
+    rw (e_w0, e_wgt, e_h0, e_hgt, e_q0, e_qgt, e_notlen) refl in
+  let out = known.borrow-write_eoi.new in
+  let qtabNow = known.deref-2.result.now in
+  let qtabVec = known.borrow-build_qtable.new in
+  let qtabEq : qtabNow ≡ qtabVec = known.deref-2.ensures.value in
+  let outH = known.borrow-write_headers.new in
+  let hEq : outH ≡ known.new-out.result ++ grayHeaderF w h qtabNow =
+    known.write_headers.ensures.value in
+  let hEmpty : known.new-out.result ≡ [] = known.new-out.ensures.value in
+  let hHead : outH ≡ grayHeaderF w h qtabNow =
+    hEq ∙ ap (λ l. l ++ grayHeaderF w h qtabNow) hEmpty in
+  let soiH : soiPrefixOk outH ≡ true =
+    subst (λ l. soiPrefixOk l ≡ true) (sym hHead)
+      (grayHeaderF_soiPrefix w h qtabNow) in
+  let outE = known.borrow-extend_from_bytes.new in
+  let eEq : outE ≡ outH ++ known.deref-3.result.now =
+    known.extend_from_bytes.ensures.value in
+  let soiEbase : soiPrefixOk (outH ++ known.deref-3.result.now) ≡ true =
+    soiPrefixOk_append outH known.deref-3.result.now soiH in
+  let soiE : soiPrefixOk outE ≡ true =
+    subst (λ l. soiPrefixOk l ≡ true) (sym eEq) soiEbase in
+  let fEq : out ≡ outE ++ eoiBytes = known.write_eoi.ensures.value in
+  let soiEoi : soiPrefixOk (outE ++ eoiBytes) ≡ true =
+    soiPrefixOk_append outE eoiBytes soiE in
+  let soiF : soiPrefixOk out ≡ true =
+    subst (λ l. soiPrefixOk l ≡ true) (sym fEq) soiEoi in
+  let eoiF : eoiTailOk out ≡ true =
+    subst (λ l. eoiTailOk l ≡ true) (sym fEq) (eoiTailOk_append outE) in
+  let hdrLen : 2 ≤ length (grayHeaderF w h qtabNow) =
+    soiPrefixOk_len (grayHeaderF w h qtabNow)
+      (grayHeaderF_soiPrefix w h qtabNow) in
+  let outHLen : 2 ≤ length outH =
+    subst (λ l. 2 ≤ length l) (sym hHead) hdrLen in
+  let eLen : length outE ≡ length outH + length known.deref-3.result.now =
+    ap length eEq ∙ length-append outH known.deref-3.result.now in
+  let eLen2 : 2 ≤ length outE = omega only (eLen, outHLen) in
+  let eoiLen : length eoiBytes ≡ 2 = refl in
+  let fLen : length out ≡ length outE + 2 =
+    ap length fEq ∙ length-append outE eoiBytes ∙ subst (λ k. length outE + k ≡ length outE + 2) eoiLen refl in
+  let outLen : 4 ≤ length out = omega only (fLen, eLen2) in
+  let someOut : GrayEncSomeOut out = (soiF, eoiF, outLen) in
+  rw pre someOut
+
+-- ---- Concrete reference vectors (refl) -------------------------------------
+
+-- DC category : floor(log2 |v|) + 1 for nonzero, 0 for 0.
+pub dc_cat_0 : dcCategoryF (pos 0) ≡ 0
+dc_cat_0 = refl
+
+pub dc_cat_1 : dcCategoryF (pos 1) ≡ 1
+dc_cat_1 = refl
+
+pub dc_cat_3 : dcCategoryF (pos 3) ≡ 2
+dc_cat_3 = refl
+
+pub dc_cat_255 : dcCategoryF (pos 255) ≡ 8
+dc_cat_255 = refl
+
+pub dc_cat_neg255 : dcCategoryF (pos 0 -ℤ pos 255) ≡ 8
+dc_cat_neg255 = refl
+
+-- Amplitude bits: positive value itself, negative `2^cat - 1 - |v|`.
+pub value_bits_pos : valueBitsF (pos 5) 3 ≡ 5
+value_bits_pos = refl
+
+pub value_bits_neg : valueBitsF (pos 0 -ℤ pos 5) 3 ≡ 2
+value_bits_neg = refl
+
+pub value_bits_m1 : valueBitsF (pos 0 -ℤ pos 1) 1 ≡ 0
+value_bits_m1 = refl
+
+pub value_bits_neg8 : valueBitsF (pos 0 -ℤ pos 8) 4 ≡ 7
+value_bits_neg8 = refl
+
+-- Decoder EXTEND recovers the signed value from the amplitude bits.
+pub extend_pos : extendBitsF 5 3 ≡ pos 5
+extend_pos = refl
+
+pub extend_neg : extendBitsF 2 3 ≡ negsuc 4
+extend_neg = refl
+
+pub extend_neg8 : extendBitsF 7 4 ≡ negsuc 7
+extend_neg8 = refl
+
+-- Quality scaling at the identity point 50 and a few entries.
+pub quality_50 : qualityScale 50 ≡ 100
+quality_50 = refl
+
+pub quant_16_50 : quantEntry 16 50 ≡ 16
+quant_16_50 = refl
+
+pub quant_99_100 : quantEntry 99 100 ≡ 1
+quant_99_100 = refl
+
+-- Header segment byte vectors.
+pub soi_bytes_refl : soiBytes ≡ [ 255, 216 ]
+soi_bytes_refl = refl
+
+pub eoi_bytes_refl : eoiBytes ≡ [ 255, 217 ]
+eoi_bytes_refl = refl
+
+pub app0_bytes_refl : app0DefaultSegment 0 1 1 ≡
+    [ 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0 ]
+app0_bytes_refl = refl
+
+pub sof0_bytes_refl : sof0Segment 8 8 8 [ graySofComp ] ≡
+    [ 255, 192, 0, 11, 8, 0, 8, 0, 8, 1, 1, 17, 0 ]
+sof0_bytes_refl = refl
+
+pub sos_bytes_refl : sosSegment [ graySosComp ] 0 63 0 0 ≡
+    [ 255, 218, 0, 8, 1, 1, 0, 0, 63, 0 ]
+sos_bytes_refl = refl
