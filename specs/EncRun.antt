@@ -1,0 +1,79 @@
+-- End-to-end encode driver (`src/encrun.rt`): compose the pre-codec stage
+-- (`prepare_encode`, specs/EncStage.antt), real libjpeg-turbo primary and
+-- gain-map encodes (codecshim wrappers, specs/CodecShim.antt), and the final
+-- rationalisation + XMP/ISO container assembly (`finalize_encode`,
+-- specs/EncFinalize.antt).
+--
+-- The JPEG encode payloads are produced by the foreign libjpeg kernel; their
+-- bytes are not modelled here (as in DecApi).  A successful result therefore
+-- existentially names the prepared metadata and map bytes (constrained by the
+-- exact `prepare_encode` relation: one-pass or two-pass preset, descriptor
+-- valid, map length `(w / s) * (h / s)`) and the two compressed JPEG blobs,
+-- and requires that `finalizeOut` at the metadata emits exactly `some out`.
+-- Bad scalar dimension/quality guards force `none`; with valid guards `none`
+-- is allowed for any failed stage guard, codec status, or finalize guard.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from RattleIeee.Float use Float
+from RattleGenerated.Prelude use ⊤
+from Rattle.uhdr.types use GainMapMetaReal
+from Rattle.uhdr.specs.EncStage use StageOneOut, StageTwoOut
+from Rattle.uhdr.specs.EncFinalize use finalizeOut
+
+-- Scalar guards the driver enforces before touching the codec: non-zero
+-- dimensions inside the libjpeg `[1, 8192]` range and JPEG qualities ≤ 100.
+abbrev pub enrunPreOk : (w h rgbQ gmQ : ℕ) → Bool
+enrunPreOk w h rgbQ gmQ =
+    leb 1 w && leb w 8192
+  && leb 1 h && leb h 8192
+  && leb rgbQ 100 && leb gmQ 100
+
+-- Success relation: some prepared metadata/map bytes satisfying the exact
+-- prepare stage preset relation and length, plus two compressed blobs whose
+-- finalization emits the returned assembled JPEGR stream.
+abbrev pub EncRunSomeOut :
+    (sdr hdr : List ℕ) → (w h s : ℕ) → (realtime : Bool)
+    → (minLog2 maxLog2 loReq hiReq gamma hdrWhite target : Float)
+    → (writeXmp linear useLuma useBcg : Bool)
+    → (out : List ℕ) → Type 0
+EncRunSomeOut sdr hdr w h s realtime
+    minLog2 maxLog2 loReq hiReq gamma hdrWhite target
+    writeXmp linear useLuma useBcg out =
+    (m : GainMapMetaReal)
+  × (mapBytes : List ℕ)
+  × (primary : List ℕ)
+  × (gm : List ℕ)
+  × cond realtime
+      (StageOneOut sdr hdr w h s useLuma gamma hdrWhite target linear useBcg
+        m mapBytes)
+      (StageTwoOut sdr hdr w h s useLuma minLog2 maxLog2 loReq hiReq gamma
+        hdrWhite target writeXmp linear useBcg m mapBytes)
+  × (length mapBytes ≡ (w / s) * (h / s))
+  × finalizeOut primary gm m (some out)
+
+-- Whole driver relation: invalid scalar guards force `none`; otherwise a
+-- `none` is allowed for any failing stage/codec/assembly guard and a `some`
+-- must satisfy the composite success relation.
+abbrev pub EncRunOut :
+    (sdr hdr : List ℕ) → (w h s rgbQ gmQ : ℕ) → (realtime : Bool)
+    → (minLog2 maxLog2 loReq hiReq gamma hdrWhite target : Float)
+    → (writeXmp linear useLuma useBcg : Bool)
+    → (result : Option (List ℕ)) → Type 0
+EncRunOut sdr hdr w h s rgbQ gmQ realtime
+    minLog2 maxLog2 loReq hiReq gamma hdrWhite target
+    writeXmp linear useLuma useBcg result =
+    cond (enrunPreOk w h rgbQ gmQ)
+      (elim result [
+        | none ↦ ⊤
+        | some out ↦
+            EncRunSomeOut sdr hdr w h s realtime
+              minLog2 maxLog2 loReq hiReq gamma hdrWhite target
+              writeXmp linear useLuma useBcg out
+      ])
+      (result ≡ none)

@@ -1,0 +1,126 @@
+//! End-to-end JPEGR encode driver: `prepare_encode` -> libjpeg-turbo encode
+//! of the SDR base image (RGBA8888) and scalar gain map (gray8) through the
+//! codec shim -> `finalize_encode` (rationalisation + XMP/ISO container
+//! assembly).
+//!
+//! The primary and gain-map JPEG payloads are produced by the trusted foreign
+//! libjpeg kernel (amendments 001/003); Rattle keeps every guard, slice
+//! length arithmetic, output extraction and container assembly in proved
+//! code.  Codec buffers are explicit caller-owned `Vec<u8>` buffers passed as
+//! mutable slices to `jpeg_encode_rgba` / `jpeg_encode_gray`; their capacity
+//! is a generous worst-case bound (`8 * w * h + 65536` bytes for the RGB
+//! primary, `4 * mw * mh + 65536` for the 1-channel gain map) and a status other
+//! than 0 (including status 4 "need bigger buffer", invalid params, or codec
+//! error) returns `None`.  This keeps the driver total, loop-free and
+//! bounds-safe; capacity retry is deliberately left to callers with special
+//! output-size needs.
+//!
+//! `None` is returned for invalid scalar guards (`1 <= width, height <= 8192`,
+//! qualities <= 100), a failed `prepare_encode` guard (dimension/slice/scale
+//! or metadata descriptor), or any codec status / `finalize_encode` guard.
+//! On success the result is assembled from the first `out_len` bytes of each
+//! codec buffer (`4 <= out_len <= capacity` from the shim contract).
+//!
+//! Remaining / out of scope: encoder format options use the shim defaults
+//! (baseline YCbCr 4:2:0 primary, `JCS_GRAYSCALE` gain map, `JDCT_ISLOW`,
+//! standard Huffman/quant tables at the requested qualities); no ICC profile
+//! or EXIF payload is synthesized or embedded (container assembly only reuses
+//! markers present in the primary blob), and capacity retry on status 4 is
+//! left to callers that need a larger output than the generous bound.
+
+ghost { from Rattle.uhdr.specs.EncRun use EncRunOut };
+
+use crate::codecshim::{jpeg_encode_gray, jpeg_encode_rgba};
+use crate::encfinalize::finalize_encode;
+use crate::encstage::prepare_encode;
+
+/// Encode an SDR/HDR RGBA8888 pair into a full JPEGR stream: pre-codec gain
+/// map stage, real libjpeg primary + gain-map encodes, then final XMP/ISO
+/// assembly.  Total and bounds-safe on arbitrary inputs; `None` on any guard
+/// or codec/finalize failure.
+#[total]
+pub fn encode_jpegr_full(
+    sdr_rgba: &[u8],
+    hdr_rgba: &[u8],
+    width: usize,
+    height: usize,
+    s: usize,
+    realtime: bool,
+    min_log2: f32,
+    max_log2: f32,
+    min_boost_req: f32,
+    max_boost_req: f32,
+    gamma: f32,
+    hdr_white_nits: f32,
+    target_disp_peak: f32,
+    write_xmp: bool,
+    hdr_is_linear: bool,
+    use_luminance: bool,
+    use_base_cg: bool,
+    rgb_quality: u32,
+    gm_quality: u32,
+) -> Option<Vec<u8>>
+    ensures {
+        EncRunOut sdr_rgba.now hdr_rgba.now width height s
+            rgb_quality gm_quality realtime
+            min_log2 max_log2 min_boost_req max_boost_req gamma
+            hdr_white_nits target_disp_peak write_xmp hdr_is_linear
+            use_luminance use_base_cg result
+    }
+{
+    if width < 1 || width > 8192 || height < 1 || height > 8192 {
+        return None;
+    }
+    if rgb_quality > 100 || gm_quality > 100 {
+        return None;
+    }
+    let Some(stage) = prepare_encode(
+        sdr_rgba, hdr_rgba, width, height, s,
+        realtime, min_log2, max_log2,
+        min_boost_req, max_boost_req, gamma,
+        hdr_white_nits, target_disp_peak,
+        write_xmp, hdr_is_linear, use_luminance, use_base_cg,
+    ) else {
+        return None;
+    };
+
+    // Primary SDR base image: RGBA8888 -> baseline JPEG (alpha ignored).
+    let rgb_cap = 8 * width * height + 65536;
+    let mut rgb_buf = Vec::<u8>::zeroed(rgb_cap);
+    let mut rgb_len: usize = 0;
+    let rgb_code = jpeg_encode_rgba(
+        sdr_rgba,
+        width as u32,
+        height as u32,
+        rgb_quality,
+        &mut rgb_buf,
+        &mut rgb_len,
+    );
+    if rgb_code != 0 {
+        return None;
+    }
+    let mut primary: Vec<u8> = Vec::new();
+    primary.extend_from_bytes(&rgb_buf[..rgb_len]);
+
+    // Gain map: scalar single-channel 8bpp map -> grayscale baseline JPEG.
+    let mw = width / s;
+    let mh = height / s;
+    let gm_cap = 4 * mw * mh + 65536;
+    let mut gm_buf = Vec::<u8>::zeroed(gm_cap);
+    let mut gm_len: usize = 0;
+    let gm_code = jpeg_encode_gray(
+        &stage.map_bytes,
+        mw as u32,
+        mh as u32,
+        gm_quality,
+        &mut gm_buf,
+        &mut gm_len,
+    );
+    if gm_code != 0 {
+        return None;
+    }
+    let mut gainmap: Vec<u8> = Vec::new();
+    gainmap.extend_from_bytes(&gm_buf[..gm_len]);
+
+    finalize_encode(&primary, &gainmap, &stage)
+}

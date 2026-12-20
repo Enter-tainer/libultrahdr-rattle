@@ -1,0 +1,92 @@
+-- Proofs and concrete vectors for the end-to-end encode driver
+-- (specs/EncRun.antt, src/EncRun.rt): scalar guard vectors and the composite
+-- success/none relations conditional on the foreign codec-shim axioms.
+
+from RattleGenerated.Prelude use ThisTarget
+mod EncRun ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌≡◌, Bool, true, false, cond, ⊤
+from Prim.Native.Nat use ◌/◌, ◌*◌, ◌+◌, ◌≤◌
+from native.Bool use leb-eq-true_iff, leb
+from native.List use length
+from RattleIeee.Float use Float
+from std.Path use refl
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.uhdr.types use GainMapMetaReal
+from Rattle.uhdr.specs.EncRun use enrunPreOk, EncRunOut, EncRunSomeOut
+from Rattle.uhdr.specs.EncStage use StageOneOut, StageTwoOut
+from Rattle.uhdr.specs.EncFinalize use finalizeOut
+from Rattle.uhdr.crate.needs use encrun-encode_jpegr_full-returns-goal
+
+-- Every option is either `none` or `some a`, with a path to the scrutinee.
+pub option_split {ℓ} : {A : Type ℓ} → (o : Option A)
+    → (o ≡ none) ⊎ ((a : A) × (o ≡ some a))
+option_split {A = A} o =
+  elim o as (λ k. (k ≡ none) ⊎ ((a : A) × (k ≡ some a))) [
+    | none ↦ inl refl
+    | some a ↦ inr (a, refl)
+  ]
+
+pub encrun-encode_jpegr_full-returns {𝓁} : encrun-encode_jpegr_full-returns-goal {𝓁}
+encrun-encode_jpegr_full-returns known =
+  let w = known.args.width in
+  let h = known.args.height in
+  let rq = known.args.rgb_quality in
+  let gq = known.args.gm_quality in
+  let g1 : leb 1 w ≡ true = (leb-eq-true_iff 1 w).1 known.if-width-lt1.is in
+  let g2 : leb w 8192 ≡ true = (leb-eq-true_iff w 8192).1 known.if-width-gt8192.is in
+  let g3 : leb 1 h ≡ true = (leb-eq-true_iff 1 h).1 known.if-height-lt1.is in
+  let g4 : leb h 8192 ≡ true = (leb-eq-true_iff h 8192).1 known.if-height-gt8192.is in
+  let g5 : leb rq 100 ≡ true = (leb-eq-true_iff rq 100).1 known.if-rgb_quality-gt100.is in
+  let g6 : leb gq 100 ≡ true = (leb-eq-true_iff gq 100).1 known.if-gm_quality-gt100.is in
+  let pre : enrunPreOk w h rq gq ≡ true = rw (g1, g2, g3, g4, g5, g6) refl in
+  let stageRel : cond known.args.realtime
+      (StageOneOut known.args.sdr_rgba.now known.args.hdr_rgba.now w h known.args.s
+        known.args.use_luminance known.args.gamma known.args.hdr_white_nits
+        known.args.target_disp_peak known.args.hdr_is_linear known.args.use_base_cg
+        known.in-Some.field-0.meta known.in-Some.field-0.map_bytes)
+      (StageTwoOut known.args.sdr_rgba.now known.args.hdr_rgba.now w h known.args.s
+        known.args.use_luminance known.args.min_log2 known.args.max_log2
+        known.args.min_boost_req known.args.max_boost_req known.args.gamma
+        known.args.hdr_white_nits known.args.target_disp_peak known.args.write_xmp
+        known.args.hdr_is_linear known.args.use_base_cg
+        known.in-Some.field-0.meta known.in-Some.field-0.map_bytes) =
+    rw known.in-Some.is at known.prepare_encode-stage.ensures.value in
+  let mapLen : length known.in-Some.field-0.map_bytes
+      ≡ (w / known.args.s) * (h / known.args.s) =
+    rw known.in-Some.is at known.prepare_encode-stage.ensures.unnamed-2 in
+  let fin : finalizeOut known.deref-4.result.now known.deref-5.result.now
+      known.in-Some.field-0.meta known.finalize_encode.result =
+    known.finalize_encode.ensures.value in
+  let m = known.in-Some.field-0.meta in
+  let mapBytes = known.in-Some.field-0.map_bytes in
+  let primary = known.deref-4.result.now in
+  let gm = known.deref-5.result.now in
+  elim (option_split known.finalize_encode.result) [
+    | inl isNone ↦
+        rw isNone (rw pre tt)
+    | inr cases ↦
+        let out = cases.0 in
+        let isSome : known.finalize_encode.result ≡ some out = cases.1 in
+        let finSome : finalizeOut primary gm m (some out) =
+          rw isSome at fin in
+        rw isSome (rw pre (m, mapBytes, primary, gm, stageRel, mapLen, finSome))
+  ]
+
+-- ---- Scalar guard vectors ------------------------------------------------
+
+pub good_pre : enrunPreOk 8 8 85 85 ≡ true
+good_pre = refl
+
+pub zero_width_rejected : enrunPreOk 0 8 85 85 ≡ false
+zero_width_rejected = refl
+
+pub over_width_rejected : enrunPreOk 8193 8 85 85 ≡ false
+over_width_rejected = refl
+
+pub bad_rgb_quality_rejected : enrunPreOk 8 8 101 85 ≡ false
+bad_rgb_quality_rejected = refl
+
+pub bad_gm_quality_rejected : enrunPreOk 8 8 85 101 ≡ false
+bad_gm_quality_rejected = refl
