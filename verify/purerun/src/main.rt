@@ -1,0 +1,144 @@
+//! Runtime observation for the pure-Rattle end-to-end drivers in
+//! src/purerun.rt.  Unproved Rust-dialect driver: builds synthetic 16x16 and
+//! 17x13 SDR/HDR RGBA8888 gradients, encodes them with
+//! `encode_jpegr_full_pure`, decodes the result with both the pure path
+//! `decode_render_full_pure` and the libjpeg-shim path
+//! `decrun::decode_render_full`, and prints lengths, probe stage and RGB /
+//! pure-vs-shim difference statistics.  Exit 0 iff both encoders/decoders
+//! succeed with the expected output lengths, the lossy diff against the SDR
+//! source is moderate, guard failures return None, and all cases finish.
+
+#![dialect(Rust)]
+
+use uhdr::decplan::probe_plan;
+use uhdr::decrun::decode_render_full;
+use uhdr::purerun::{decode_render_full_pure, encode_jpegr_full_pure};
+
+fn make_rgba(w: usize, h: usize, bright: bool) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let mut r = (x * 17 + y * 7 + 3) % 256;
+            let mut g = (x * 5 + y * 19 + 31) % 256;
+            let mut b = (x * 13 + y * 29 + 77) % 256;
+            if bright {
+                r = (r * 3 + 17) / 2 % 256;
+                g = (g * 3 + 11) / 2 % 256;
+                b = (b * 3 + 7) / 2 % 256;
+            }
+            v.push(r as u8);
+            v.push(g as u8);
+            v.push(b as u8);
+            v.push(255);
+        }
+    }
+    v
+}
+
+// Return (total, max, mean) absolute RGB differences over w*h*3 samples.
+fn rgb_diff(dec: &[u8], orig: &[u8], w: usize, h: usize) -> (u64, u64, u64) {
+    let npix = w * h;
+    let mut total: u64 = 0;
+    let mut maxd: u64 = 0;
+    for i in 0..npix {
+        for c in 0..3usize {
+            let a = dec[i * 4 + c];
+            let b = orig[i * 4 + c];
+            let d: u64 = if a >= b { (a - b) as u64 } else { (b - a) as u64 };
+            total += d;
+            if d > maxd {
+                maxd = d;
+            }
+        }
+    }
+    let mean = total / ((npix * 3) as u64);
+    (total, maxd, mean)
+}
+
+// Return (total, max, mean, exact_count) over all bytes of two equal buffers.
+fn buf_diff(a: &[u8], b: &[u8]) -> (u64, u64, u64, u64) {
+    let n = if a.len() <= b.len() { a.len() } else { b.len() };
+    let mut total: u64 = 0;
+    let mut maxd: u64 = 0;
+    let mut exact: u64 = 0;
+    for i in 0..n {
+        let x = a[i];
+        let y = b[i];
+        let d: u64 = if x >= y { (x - y) as u64 } else { (y - x) as u64 };
+        total += d;
+        if d > maxd {
+            maxd = d;
+        }
+        if d == 0 {
+            exact += 1;
+        }
+    }
+    let mean = if n == 0 { 0 } else { total / (n as u64) };
+    (total, maxd, mean, exact)
+}
+
+fn run_case(name: &str, w: usize, h: usize, s: usize, rq: u32, gq: u32) -> u8 {
+    let sdr = make_rgba(w, h, false);
+    let hdr = make_rgba(w, h, true);
+    let Some(enc) = encode_jpegr_full_pure(
+        &sdr, &hdr, w, h, s,
+        true, 0.0, 8.0, 1.0, 1000.0, 1.0, 1000.0, -1.0,
+        false, false, true, true, rq, gq,
+    ) else {
+        println!("PURERUN {} encode=None", name);
+        return 1;
+    };
+    let enc_len = enc.len();
+    let plan = probe_plan(&enc);
+    let pstage = plan.stage;
+    println!("PURERUN {} encode=Some len={} probe_stage={}", name, enc_len, pstage);
+
+    let pure = decode_render_full_pure(&enc, 0, 0, 0);
+    let shim = decode_render_full(&enc, 0, 0, 0);
+    let Some(pure_out) = pure else {
+        println!("PURERUN {} pure_decode=None", name);
+        return 2;
+    };
+    let Some(shim_out) = shim else {
+        println!("PURERUN {} shim_decode=None", name);
+        return 3;
+    };
+    let exp_len = w * h * 4;
+    let pure_len = pure_out.len();
+    let shim_len = shim_out.len();
+    let (total, maxd, mean) = rgb_diff(&pure_out, &sdr, w, h);
+    let (c_total, c_max, c_mean, c_exact) = buf_diff(&pure_out, &shim_out);
+    println!(
+        "PURERUN {} pure_len={} shim_len={} sdr_diff total={} max={} mean={} pure_vs_shim total={} max={} mean={} exact={}",
+        name, pure_len, shim_len, total, maxd, mean, c_total, c_max, c_mean, c_exact
+    );
+    let ok = pstage == 0
+        && pure_len == exp_len
+        && shim_len == exp_len
+        && mean <= 60;
+    if ok { 0 } else { 4 }
+}
+
+fn main() -> u8 {
+    let r1 = run_case("16x16", 16, 16, 2, 90, 90);
+    let r2 = run_case("17x13", 17, 13, 2, 85, 85);
+
+    let sdr = make_rgba(16, 16, false);
+    let hdr = make_rgba(16, 16, true);
+    let bad_dim = encode_jpegr_full_pure(
+        &sdr, &hdr, 0, 16, 2,
+        true, 0.0, 8.0, 1.0, 1000.0, 1.0, 1000.0, -1.0,
+        false, false, true, true, 90, 90,
+    );
+    let bad_q = encode_jpegr_full_pure(
+        &sdr, &hdr, 16, 16, 2,
+        true, 0.0, 8.0, 1.0, 1000.0, 1.0, 1000.0, -1.0,
+        false, false, true, true, 101, 90,
+    );
+    let bad_decode = decode_render_full_pure(&[0xFF, 0xD8], 0, 0, 0);
+    let guards = match bad_dim { None => true, Some(_) => false }
+        && match bad_q { None => true, Some(_) => false }
+        && match bad_decode { None => true, Some(_) => false };
+    println!("PURERUN guards_ok={}", guards);
+    if r1 == 0 && r2 == 0 && guards { 0 } else { 5 }
+}

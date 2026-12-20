@@ -1,0 +1,134 @@
+-- Pure-Rattle end-to-end encode/decode drivers (`src/purerun.rt`, no FFI):
+-- encode composes `prepare_encode` (`specs/EncStage.antt`), the pure baseline
+-- 4:4:4 colour encoder (`ColorEncOut`, specs/JpegColorEnc.antt), the pure
+-- grayscale gain-map encoder (`GrayEncOut`, specs/JpegGrayEnc.antt), and
+-- `finalize_encode` (`finalizeOut`, specs/EncFinalize.antt).
+-- Decode composes `probe_plan`/header bounds (`decodeHeaderHas`,
+-- `decodeRunPreOk`, specs/DecRun.antt), the pure colour decoder
+-- (`colorImageOk`, specs/JpegColorDec.antt) for the primary and 3-component
+-- gain-map fallback, the pure grayscale decoder (`grayImageOk`,
+-- specs/JpegGrayDec.antt) for a 1-component gain map, and `apply_decoded`
+-- (`DecApplyOut`, specs/DecApply.antt).
+--
+-- Encode success existentially names the prepared metadata/map bytes
+-- (constrained by the exact prepare stage preset relation and map length
+-- `(w / s) * (h / s)`), the compressed primary and gain-map JPEG blobs (with
+-- the pure codec output relations at the requested dimensions/qualities), and
+-- requires `finalizeOut` to emit exactly `some out`.  Invalid scalar guards
+-- force `none`; with valid guards `none` is allowed for a failed stage guard,
+-- pure codec rejection, or finalize guard.
+--
+-- Decode success existentially names the decoded primary dimensions/bytes
+-- (passing `colorImageOk`), the gain-map dimensions/bytes (passing
+-- `grayImageOk` for the 1-channel path, or length `(3 * gw) * gh` for the
+-- 3-channel fallback), metadata and selected channel count (`1` or `3`), and
+-- requires `DecApplyOut` at those dimensions to emit exactly `some out`
+-- (hence `width * height * 4` rendered bytes).  Structural bad input
+-- (`decodeHeaderHas` false) or out-of-bounds image ranges force `none`;
+-- under valid in-bounds ranges `none` is allowed for failed probe/decode/apply
+-- guards.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from RattleIeee.Float use Float
+from RattleGenerated.Prelude use ⊤
+from Rattle.uhdr.types use GainMapMetaReal
+from Rattle.uhdr.specs.EncStage use StageOneOut, StageTwoOut
+from Rattle.uhdr.specs.EncFinalize use finalizeOut
+from Rattle.uhdr.specs.JpegColorEnc use ColorEncOut
+from Rattle.uhdr.specs.JpegGrayEnc use GrayEncOut
+from Rattle.uhdr.specs.JpegColorDec use colorImageOk
+from Rattle.uhdr.specs.JpegGrayDec use grayImageOk
+from Rattle.uhdr.specs.DecodeDrv use decodeHeaderHas
+from Rattle.uhdr.specs.DecRun use decodeRunPreOk
+from Rattle.uhdr.specs.DecApply use DecApplyOut
+
+-- Scalar guards the pure encode driver enforces before touching any codec:
+-- non-zero dimensions inside `[1, 8192]` and JPEG qualities ≤ 100.
+abbrev pub purEncPreOk : (w h rgbQ gmQ : ℕ) → Bool
+purEncPreOk w h rgbQ gmQ =
+    leb 1 w && leb w 8192
+  && leb 1 h && leb h 8192
+  && leb rgbQ 100 && leb gmQ 100
+
+-- Encode success relation: prepared metadata/map bytes satisfying the exact
+-- prepare stage preset relation and length, compressed primary/gain-map blobs
+-- emitted by the pure codecs, and a finalized JPEGR stream.
+abbrev pub purEncSomeOut :
+    (sdr hdr : List ℕ) → (w h s : ℕ) → (realtime : Bool)
+    → (minLog2 maxLog2 loReq hiReq gamma hdrWhite target : Float)
+    → (writeXmp linear useLuma useBcg : Bool)
+    → (rgbQ gmQ : ℕ)
+    → (out : List ℕ) → Type 0
+purEncSomeOut sdr hdr w h s realtime
+    minLog2 maxLog2 loReq hiReq gamma hdrWhite target
+    writeXmp linear useLuma useBcg rgbQ gmQ out =
+    (m : GainMapMetaReal)
+  × (mapBytes : List ℕ)
+  × (primary : List ℕ)
+  × (gm : List ℕ)
+  × cond realtime
+      (StageOneOut sdr hdr w h s useLuma gamma hdrWhite target linear useBcg
+        m mapBytes)
+      (StageTwoOut sdr hdr w h s useLuma minLog2 maxLog2 loReq hiReq gamma
+        hdrWhite target writeXmp linear useBcg m mapBytes)
+  × (length mapBytes ≡ (w / s) * (h / s))
+  × ColorEncOut sdr w h rgbQ (some primary)
+  × GrayEncOut mapBytes (w / s) (h / s) gmQ (some gm)
+  × finalizeOut primary gm m (some out)
+
+-- Whole pure-encode relation: invalid scalar guards force `none`; otherwise
+-- `none` is allowed on any stage/codec/finalize failure and `some out` must
+-- satisfy the composite success relation.
+abbrev pub purEncOut :
+    (sdr hdr : List ℕ) → (w h s rgbQ gmQ : ℕ) → (realtime : Bool)
+    → (minLog2 maxLog2 loReq hiReq gamma hdrWhite target : Float)
+    → (writeXmp linear useLuma useBcg : Bool)
+    → (result : Option (List ℕ)) → Type 0
+purEncOut sdr hdr w h s rgbQ gmQ realtime
+    minLog2 maxLog2 loReq hiReq gamma hdrWhite target
+    writeXmp linear useLuma useBcg result =
+    cond (purEncPreOk w h rgbQ gmQ)
+      (elim result [
+        | none ↦ ⊤
+        | some out ↦
+            purEncSomeOut sdr hdr w h s realtime
+              minLog2 maxLog2 loReq hiReq gamma hdrWhite target
+              writeXmp linear useLuma useBcg rgbQ gmQ out
+      ])
+      (result ≡ none)
+
+-- Pure-decode success relation: decoded primary (colour RGBA8888) and gain-map
+-- buffers at decoded dimensions, metadata, channel count and apply result.
+abbrev pub purDecSomeOut : (tf src dst : ℕ) → (out : List ℕ) → Type 0
+purDecSomeOut tf src dst out =
+    (w : ℕ) × (h : ℕ) × (gw : ℕ) × (gh : ℕ) ×
+    (ch : ℕ) × (base : List ℕ) × (gm : List ℕ) × (m : GainMapMetaReal) ×
+      (colorImageOk w h base ≡ true)
+    × cond (eqb ch 1)
+        (  (grayImageOk gw gh gm ≡ true)
+         × DecApplyOut base gm w h gw gh 1 tf src dst m (some out) )
+        (  (eqb ch 3 ≡ true)
+         × (eqb (length gm) (3 * (gw * gh)) ≡ true)
+         × DecApplyOut base gm w h gw gh 3 tf src dst m (some out) )
+
+-- Whole pure-decode relation.  Structural bad input (`decodeHeaderHas` false)
+-- or out-of-bounds image ranges force `none`; under valid in-bounds ranges
+-- `none` is allowed (failed probe stage, pure decode rejection, apply guard)
+-- and `some out` must satisfy `purDecSomeOut`.
+abbrev pub purDecOut :
+    (bs : List ℕ) → (tf src dst : ℕ) → (result : Option (List ℕ)) → Type 0
+purDecOut bs tf src dst result =
+    cond (decodeHeaderHas bs)
+      (cond (decodeRunPreOk bs)
+        (elim result [
+          | none ↦ ⊤
+          | some out ↦ purDecSomeOut tf src dst out
+        ])
+        (result ≡ none))
+      (result ≡ none)
