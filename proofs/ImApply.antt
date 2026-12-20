@@ -8,6 +8,7 @@ from RattleIeee.Compare use eq as f32eq, lt as f32lt, ne as f32ne, below
 from RattleIntegers.Integer use pos, neg_ℤ, negative, positive_part, negative_part, negsuc, modulo
 from RattleIntegers.Proofs.Integer use positive_part-neg
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.core.specs.Sequences.Slice.Bound use first_index, end_index, Included, Excluded
 from Rattle.core.specs.Numbers.Bits use little_endian
 from RattleFloats.Value use val
 from reals.Rational.Rat use ℚ, 𝟘 as ℚ𝟘, 𝟙 as ℚ𝟙, computes
@@ -85,7 +86,7 @@ from Rattle.uhdr.specs.ImApply use
     SrgbLutOut, SrgbLutAppendOut, NormLutOut, NormLutAppendOut,
     XGeomOut, XTableOut, XTableAppendOut, GainGeomOut, GainRowOut, GainRowPreOut, SrgbWordOut, RowTapsOut, BlockXGeomOut, BlockPixelWordOut,
     BlockBilinearVertOut, bilinearVertF, HRowValF, HRowSegOut, HRowAppendOut, HTableAppendOut, HTableOut
-from native.List use get_elem?, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-map, length-zip_with, length-replicate, get_or-map_same, get_or-replicate, length, drop, take, drop_left, length-append, take_of_length-le, take-append-drop, length-drop, get_or-take, get_or-drop, drop-take, drop-drop, get_or-append, get_or-append_right
+from native.List use get_elem?, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-map, length-zip_with, length-replicate, get_or-map_same, get_or-replicate, length, drop, take, drop_left, length-append, take_of_length-le, take-append-drop, length-drop, get_or-take, get_or-drop, drop-take, drop-drop, get_or-append, get_or-append_right, take-append, take-append_of_le, drop-append_of_le, drop-length
 from std.Option use some, none, some-injective
 from Rattle.uhdr.crate.proofs.XmpParse use bool_true_false
 from RattleIeee.Bits use to_bits
@@ -839,18 +840,14 @@ imapply-apply_row_tail-returns known =
   let args = known.args in
   let xb = known.xb.result in
   let xbEq : xb ≡ args.width - 8 = known.xb.is in
-  let mid0 = known.with_capacity-mid.result in
-  let mid0Eq : mid0 ≡ [] = known.with_capacity-mid.ensures.value in
+  let start = known.len-start.result in
+  let startEq : start ≡ length args.out.old = known.len-start.ensures.value in
   let mid = known.borrow-apply_block8_ht.new in
   let blockApp : ApplyRowAppendOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
-      args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight mid0 mid =
+      args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight args.out.old mid =
       known.apply_block8_ht.ensures.value in
-  let blockApp0 : ApplyRowAppendOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
-      args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight [] mid =
-      subst (λ o. ApplyRowAppendOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
-        args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight o mid) mid0Eq blockApp in
-  let (row8, eqMid0, prow8) = blockApp0 in
-  let eqMid : mid ≡ row8 = eqMid0 ∙ refl in
+  let (row8, eqMid0, prow8) = blockApp in
+  let eqMid : mid ≡ args.out.old ++ row8 = eqMid0 in
   let kmEq : (8 - args.rem) + args.rem ≡ 8 = omega only known.requires.unnamed-11 in
   let prow8' : ApplyRowOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
       args.y xb ((8 - args.rem) + args.rem) args.meta.now args.src_cg args.dst_cg args.weight row8 =
@@ -865,31 +862,80 @@ imapply-apply_row_tail-returns known =
       args.y args.x args.rem args.meta.now args.src_cg args.dst_cg args.weight q =
       subst (λ z. ApplyRowOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
         args.y z args.rem args.meta.now args.src_cg args.dst_cg args.weight q) eqPos prowQ in
-  let extEq : args.out.new ≡ args.out.old ++ known.index.result.now =
-      known.extend_from_bytes.ensures.value in
-  let lenEq0 : length mid ≡ length mid0 + 32 = known.apply_block8_ht.ensures.unnamed-2 in
-  let lenMid0 : length mid0 ≡ 0 = ap length mid0Eq ∙ refl in
-  let lenEq : length mid ≡ 32 = lenEq0 ∙ ap (λ z. z + 32) lenMid0 in
-  let lenR8 : length row8 ≡ 8 * 4 =
-      rowOut_len args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
-        args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight row8 prow8 in
-  let skipEq : known.skip.result ≡ (8 - args.rem) * 4 = known.skip.is in
-  let sliceEq : known.index.result.now ≡ drop known.skip.result (take 32 mid) =
-      grind only (known.index.ensures.value, known.deref.ensures.value) in
-  let takeEq : take 32 mid ≡ mid =
-      take_of_length-le mid {i = 32} (omega only (lenEq)) in
+  let skip = known.skip.result in
+  let skipEq : skip ≡ (8 - args.rem) * 4 = known.skip.is in
+  let total = known.total.result in
+  let totalEq : total ≡ start + 32 = known.total.is in
   let hLenP : length p ≡ (8 - args.rem) * 4 =
       rowOut_len args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
         args.y xb (8 - args.rem) args.meta.now args.src_cg args.dst_cg args.weight p prowP in
-  let midQ : mid ≡ p ++ q = eqMid ∙ eqRow in
-  let dropEq : drop known.skip.result mid ≡ q =
-      grind only (midQ, hLenP, skipEq, drop_left p q) in
-  let bytesEq : known.index.result.now ≡ q =
-      sliceEq ∙ ap (λ l. drop known.skip.result l) takeEq ∙ dropEq in
-  let eqGoal : args.out.new ≡ args.out.old ++ q = extEq ∙ ap (λ l. args.out.old ++ l) bytesEq in
-  let outModel : ApplyRowOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
-      args.y args.x args.rem args.meta.now args.src_cg args.dst_cg args.weight q = qrow in
-  (q, eqGoal, outModel)
+  let lenQ : length q ≡ args.rem * 4 =
+      rowOut_len args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+        args.y args.x args.rem args.meta.now args.src_cg args.dst_cg args.weight q qrow in
+  let skipLen : skip ≡ length p = skipEq ∙ sym hLenP in
+  let takeOld : take start mid ≡ args.out.old =
+      ap (λ l. take start l) eqMid
+      ∙ take-append_of_le start args.out.old row8 (omega only (startEq))
+      ∙ take_of_length-le args.out.old {i = start} (omega only (startEq)) in
+  let dropStartOld : drop start args.out.old ≡ [] =
+      ap (λ z. drop z args.out.old) startEq ∙ drop-length args.out.old in
+  let dropStartMid : drop start mid ≡ p ++ q =
+      ap (λ l. drop start l) eqMid
+      ∙ drop-append_of_le start args.out.old row8 (omega only (startEq))
+      ∙ ap (λ x. x ++ row8) dropStartOld ∙ refl
+      ∙ eqRow in
+  let dropSkipMid : drop (start + skip) mid ≡ q =
+      sym (drop-drop skip start mid)
+      ∙ ap (λ l. drop skip l) dropStartMid
+      ∙ ap (λ z. drop z (p ++ q)) skipLen
+      ∙ drop_left p q in
+  let mulSumEq : (8 - args.rem) * 4 + args.rem * 4 ≡ 32 =
+      sym (add-mul (8 - args.rem) args.rem 4) ∙ ap (λ z. z * 4) kmEq ∙ refl in
+  let dEq : total - (start + skip) ≡ args.rem * 4 =
+      omega only (totalEq, skipEq, mulSumEq) in
+  let rEq : start + (total - (start + skip)) ≡ start + args.rem * 4 =
+      omega only (dEq) in
+  let slOldEq : known.as_mut_slice-sl.result.old ≡ mid = known.as_mut_slice-sl.ensures.before in
+  let (first, last, starts, ends, bounds, endLe, pair) = known.copy_within.ensures.value in
+  let fEq : first ≡ Included (start + skip) = starts in
+  let lEq : last ≡ Excluded total = ends in
+  let fIdx : first_index first ≡ start + skip = ap first_index fEq ∙ refl in
+  let lIdx : end_index (length known.as_mut_slice-sl.result.old) last ≡ total =
+      ap (end_index (length known.as_mut_slice-sl.result.old)) lEq ∙ refl in
+  let copyEq0 : known.borrow-copy_within.new ≡
+      take start mid ++ (take (args.rem * 4) (drop (start + skip) mid) ++ drop (start + args.rem * 4) mid) =
+      grind_qf only (pair.1, fIdx, lIdx, slOldEq, dEq, rEq) in
+  let takeRemMid : take (args.rem * 4) (drop (start + skip) mid) ≡ q =
+      ap (λ l. take (args.rem * 4) l) dropSkipMid
+      ∙ take_of_length-le q {i = args.rem * 4} (omega only (lenQ)) in
+  let copyEq : known.borrow-copy_within.new ≡
+      args.out.old ++ (q ++ drop (start + args.rem * 4) mid) =
+      copyEq0
+      ∙ ap (λ a. a ++ (take (args.rem * 4) (drop (start + skip) mid) ++ drop (start + args.rem * 4) mid)) takeOld
+      ∙ ap (λ b. args.out.old ++ (b ++ drop (start + args.rem * 4) mid)) takeRemMid in
+  let outAfterCopy : known.borrow-as_mut_slice.new ≡ args.out.old ++ (q ++ drop (start + args.rem * 4) mid) =
+      known.as_mut_slice-sl.ensures.after ∙ known.end-sl ∙ copyEq in
+  let truncEq : args.out.new ≡ take (start + args.rem * 4) known.borrow-as_mut_slice.new =
+      known.truncate.ensures.keeps in
+  let outTrunc : args.out.new ≡
+      take (start + args.rem * 4) (args.out.old ++ (q ++ drop (start + args.rem * 4) mid)) =
+      truncEq ∙ ap (λ l. take (start + args.rem * 4) l) outAfterCopy in
+  let takeNOld : take (start + args.rem * 4) args.out.old ≡ args.out.old =
+      take_of_length-le args.out.old {i = start + args.rem * 4} (omega only (startEq)) in
+  let subEq : (start + args.rem * 4) - length args.out.old ≡ args.rem * 4 =
+      omega only (startEq) in
+  let takeRemTail : take (args.rem * 4) (q ++ drop (start + args.rem * 4) mid) ≡ q =
+      take-append_of_le (args.rem * 4) q (drop (start + args.rem * 4) mid) (omega only (lenQ))
+      ∙ take_of_length-le q {i = args.rem * 4} (omega only (lenQ)) in
+  let takeTailEq : take (start + args.rem * 4)
+      (args.out.old ++ (q ++ drop (start + args.rem * 4) mid)) ≡ args.out.old ++ q =
+      take-append (start + args.rem * 4) args.out.old (q ++ drop (start + args.rem * 4) mid)
+      ∙ ap (λ a. a ++ take ((start + args.rem * 4) - length args.out.old)
+          (q ++ drop (start + args.rem * 4) mid)) takeNOld
+      ∙ ap (λ k. args.out.old ++ take k (q ++ drop (start + args.rem * 4) mid)) subEq
+      ∙ ap (λ b. args.out.old ++ b) takeRemTail in
+  let eqGoal : args.out.new ≡ args.out.old ++ q = outTrunc ∙ takeTailEq in
+  (q, eqGoal, qrow)
 
 pub imapply-apply_rows_pre-returns {𝓁} : imapply-apply_rows_pre-returns-goal {𝓁}
 unfolding ApplyMapAppendOut ApplyMapOut
