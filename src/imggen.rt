@@ -29,7 +29,8 @@
 use crate::color::Color;
 use crate::gain::{make_encode_gain_pre, EncodeGainPre};
 use crate::gainflow::generate_gain_encoded_scalar_pre;
-use crate::pixloop::sample_rgba8888;
+use crate::imapply::build_norm_lut;
+use crate::pixloop::sample_rgba8888_lut;
 use core::num::casts::FloatCast;
 
 ghost {
@@ -38,6 +39,7 @@ ghost {
 };
 
 ghost { from Rattle.uhdr.specs.GainF use EncodeGainPreF };
+ghost { from Rattle.uhdr.specs.ImApply use NormLutOut };
 ghost { from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned } ;
 
 // ---- Per-pixel scalar generation + u8 write --------------------------------
@@ -83,6 +85,7 @@ fn gen_row(
     width: usize, height: usize, s: usize, mw: usize,
     use_luminance: bool, min_b: f32, max_b: f32, gamma: f32, hdr_nits: f32,
     pre: &EncodeGainPre,
+    nlut: &[f32],
     out: &mut Vec<u8>,
 ) -> ()
     requires { 0 < s }
@@ -92,6 +95,8 @@ fn gen_row(
     requires { (y + 1) * s ≤ height }
     requires { (y * s) * (width * 4) + s * (width * 4) ≤ length sdr.now }
     requires { (y * s) * (width * 4) + s * (width * 4) ≤ length hdr.now }
+    requires { 256 ≤ length nlut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
     ensures {
         GenRowAppendOut sdr.now hdr.now width s y x rem use_luminance
             min_b max_b gamma hdr_nits out.old out.new
@@ -100,13 +105,13 @@ fn gen_row(
     if rem == 0 {
         return;
     }
-    let sdr_px = sample_rgba8888(sdr, width, height, s, x, y);
-    let hdr_px = sample_rgba8888(hdr, width, height, s, x, y);
+    let sdr_px = sample_rgba8888_lut(sdr, width, height, s, x, y, nlut);
+    let hdr_px = sample_rgba8888_lut(hdr, width, height, s, x, y, nlut);
     let b = gen_pixel(sdr_px, hdr_px, use_luminance, min_b, max_b, gamma, hdr_nits, pre);
     out.push(b);
     gen_row(
         rem - 1, x + 1, y, sdr, hdr, width, height, s, mw,
-        use_luminance, min_b, max_b, gamma, hdr_nits, pre, out,
+        use_luminance, min_b, max_b, gamma, hdr_nits, pre, nlut, out,
     );
 }
 
@@ -121,6 +126,7 @@ fn gen_rows(
     width: usize, height: usize, s: usize, mw: usize, mh: usize,
     use_luminance: bool, min_b: f32, max_b: f32, gamma: f32, hdr_nits: f32,
     pre: &EncodeGainPre,
+    nlut: &[f32],
     out: &mut Vec<u8>,
 ) -> ()
     requires { 0 < s }
@@ -131,6 +137,8 @@ fn gen_rows(
     requires { mw * s ≤ width }
     requires { width * height * 4 ≤ length sdr.now }
     requires { width * height * 4 ≤ length hdr.now }
+    requires { 256 ≤ length nlut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
     ensures {
         GenMapAppendOut sdr.now hdr.now width s mw y rem use_luminance
             min_b max_b gamma hdr_nits out.old out.new
@@ -141,11 +149,11 @@ fn gen_rows(
     }
     gen_row(
         mw, 0, y, sdr, hdr, width, height, s, mw,
-        use_luminance, min_b, max_b, gamma, hdr_nits, pre, out,
+        use_luminance, min_b, max_b, gamma, hdr_nits, pre, nlut, out,
     );
     gen_rows(
         rem - 1, y + 1, sdr, hdr, width, height, s, mw, mh,
-        use_luminance, min_b, max_b, gamma, hdr_nits, pre, out,
+        use_luminance, min_b, max_b, gamma, hdr_nits, pre, nlut, out,
     );
 }
 
@@ -190,11 +198,12 @@ pub fn gen_gainmap_rgba8888(
     let mw = width / s;
     let mh = height / s;
     let pre = make_encode_gain_pre(min_content_boost, max_content_boost);
+    let nlut = build_norm_lut();
     let mut out = Vec::new();
     gen_rows(
         mh, 0, sdr, hdr, width, height, s, mw, mh,
         use_luminance, min_content_boost, max_content_boost, gamma,
-        hdr_sample_nits, &pre, &mut out,
+        hdr_sample_nits, &pre, &nlut, &mut out,
     );
     out
 }
