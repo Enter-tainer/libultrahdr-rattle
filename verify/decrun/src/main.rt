@@ -1,0 +1,144 @@
+//! Runtime test for the end-to-end decode+render driver (`decode_render_full`).
+//!
+//! Unproved Rust-dialect binary (proved = False): observations only.  Exit 0 iff
+//!   - decode_render_full on empty bytes, garbage bytes and SOI-only bytes
+//!     returns None;
+//!   - an 8x8 RGBA base JPEG and 8x8 grayscale gain-map JPEG encoded through
+//!     the libjpeg shim, assembled into an ISO-only JPEGR container
+//!     (`assemble_jpegr_iso`) with valid fraction metadata, decode end-to-end
+//!     through `decode_render_full` to a 256-byte RGB output (channels == 1
+//!     gray gain-map path);
+#![dialect(Rust)]
+
+use uhdr::codecshim::{jpeg_encode_gray, jpeg_encode_rgba};
+use uhdr::decrun::decode_render_full;
+use uhdr::encasm::assemble_jpegr_iso;
+use uhdr::meta::frac_valid;
+use uhdr::metafrac::real_to_frac;
+use uhdr::GainMapMetaReal;
+
+fn main() -> u8 {
+    let empty: &[u8] = &[];
+    match decode_render_full(empty, 0, 0, 0) {
+        None => {}
+        Some(_) => return 1,
+    }
+    let garbage: &[u8] = &[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+    match decode_render_full(garbage, 1, 0, 1) {
+        None => {}
+        Some(_) => return 2,
+    }
+    let soi: &[u8] = &[0xFF, 0xD8];
+    match decode_render_full(soi, 0, 0, 0) {
+        None => {}
+        Some(_) => return 3,
+    }
+
+    // 8x8 RGBA gradient: R=x*32, G=y*32, B=(x+y)*16, A=255.
+    let pixels: [u8; 256] = [
+        0x00, 0x00, 0x00, 0xff, 0x20, 0x00, 0x10, 0xff, 0x40, 0x00, 0x20, 0xff, 0x60, 0x00, 0x30, 0xff,
+        0x80, 0x00, 0x40, 0xff, 0xa0, 0x00, 0x50, 0xff, 0xc0, 0x00, 0x60, 0xff, 0xe0, 0x00, 0x70, 0xff,
+        0x00, 0x20, 0x10, 0xff, 0x20, 0x20, 0x20, 0xff, 0x40, 0x20, 0x30, 0xff, 0x60, 0x20, 0x40, 0xff,
+        0x80, 0x20, 0x50, 0xff, 0xa0, 0x20, 0x60, 0xff, 0xc0, 0x20, 0x70, 0xff, 0xe0, 0x20, 0x80, 0xff,
+        0x00, 0x40, 0x20, 0xff, 0x20, 0x40, 0x30, 0xff, 0x40, 0x40, 0x40, 0xff, 0x60, 0x40, 0x50, 0xff,
+        0x80, 0x40, 0x60, 0xff, 0xa0, 0x40, 0x70, 0xff, 0xc0, 0x40, 0x80, 0xff, 0xe0, 0x40, 0x90, 0xff,
+        0x00, 0x60, 0x30, 0xff, 0x20, 0x60, 0x40, 0xff, 0x40, 0x60, 0x50, 0xff, 0x60, 0x60, 0x60, 0xff,
+        0x80, 0x60, 0x70, 0xff, 0xa0, 0x60, 0x80, 0xff, 0xc0, 0x60, 0x90, 0xff, 0xe0, 0x60, 0xa0, 0xff,
+        0x00, 0x80, 0x40, 0xff, 0x20, 0x80, 0x50, 0xff, 0x40, 0x80, 0x60, 0xff, 0x60, 0x80, 0x70, 0xff,
+        0x80, 0x80, 0x80, 0xff, 0xa0, 0x80, 0x90, 0xff, 0xc0, 0x80, 0xa0, 0xff, 0xe0, 0x80, 0xb0, 0xff,
+        0x00, 0xa0, 0x50, 0xff, 0x20, 0xa0, 0x60, 0xff, 0x40, 0xa0, 0x70, 0xff, 0x60, 0xa0, 0x80, 0xff,
+        0x80, 0xa0, 0x90, 0xff, 0xa0, 0xa0, 0xa0, 0xff, 0xc0, 0xa0, 0xb0, 0xff, 0xe0, 0xa0, 0xc0, 0xff,
+        0x00, 0xc0, 0x60, 0xff, 0x20, 0xc0, 0x70, 0xff, 0x40, 0xc0, 0x80, 0xff, 0x60, 0xc0, 0x90, 0xff,
+        0x80, 0xc0, 0xa0, 0xff, 0xa0, 0xc0, 0xb0, 0xff, 0xc0, 0xc0, 0xc0, 0xff, 0xe0, 0xc0, 0xd0, 0xff,
+        0x00, 0xe0, 0x70, 0xff, 0x20, 0xe0, 0x80, 0xff, 0x40, 0xe0, 0x90, 0xff, 0x60, 0xe0, 0xa0, 0xff,
+        0x80, 0xe0, 0xb0, 0xff, 0xa0, 0xe0, 0xc0, 0xff, 0xc0, 0xe0, 0xd0, 0xff, 0xe0, 0xe0, 0xe0, 0xff,
+    ];
+
+    // 8x8 grayscale gain-map gradient: value = 16*(x+y).
+    let gray: [u8; 64] = [
+        0, 16, 32, 48, 64, 80, 96, 112,
+        16, 32, 48, 64, 80, 96, 112, 128,
+        32, 48, 64, 80, 96, 112, 128, 144,
+        48, 64, 80, 96, 112, 128, 144, 160,
+        64, 80, 96, 112, 128, 144, 160, 176,
+        80, 96, 112, 128, 144, 160, 176, 192,
+        96, 112, 128, 144, 160, 176, 192, 208,
+        112, 128, 144, 160, 176, 192, 208, 224,
+    ];
+
+    let meta = GainMapMetaReal {
+        max_content_boost: (4.0, 4.0, 4.0),
+        min_content_boost: (1.0, 1.0, 1.0),
+        gamma: (1.0, 1.0, 1.0),
+        offset_sdr: (0.0, 0.0, 0.0),
+        offset_hdr: (0.0, 0.0, 0.0),
+        hdr_capacity_max: 4.0,
+        hdr_capacity_min: 1.0,
+        use_base_cg: true,
+    };
+    let frac = match real_to_frac(&meta) {
+        Some(f) => f,
+        None => return 4,
+    };
+    if !frac_valid(&frac) {
+        return 5;
+    }
+
+    // Encode the 8x8 RGBA base JPEG.
+    let mut base_buf = [0u8; 4096];
+    let mut base_len: usize = 0;
+    let base_code = jpeg_encode_rgba(&pixels, 8, 8, 85, &mut base_buf, &mut base_len);
+    if base_code != 0 || base_len < 4 || base_len > 4096 {
+        return 6;
+    }
+    let base_jpeg = &base_buf[..base_len];
+
+    // Gray gain map JPEG (1 component -> channels == 1 path).
+    let mut gray_buf = [0u8; 4096];
+    let mut gray_len: usize = 0;
+    let gray_code = jpeg_encode_gray(&gray, 8, 8, 85, &mut gray_buf, &mut gray_len);
+    if gray_code != 0 || gray_len < 4 || gray_len > 4096 {
+        return 7;
+    }
+    let gray_jpeg = &gray_buf[..gray_len];
+
+    // RGB gain map JPEG (3 components -> repack RGB path channels == 3).
+    let mut rgb_buf = [0u8; 4096];
+    let mut rgb_len: usize = 0;
+    let rgb_code = jpeg_encode_rgba(&pixels, 8, 8, 85, &mut rgb_buf, &mut rgb_len);
+    if rgb_code != 0 || rgb_len < 4 || rgb_len > 4096 {
+        return 8;
+    }
+    let rgb_jpeg = &rgb_buf[..rgb_len];
+
+    // ISO-only JPEGR container with the gray gain map.
+    let container1 = match assemble_jpegr_iso(base_jpeg, gray_jpeg, &frac) {
+        Some(c) => c,
+        None => return 9,
+    };
+    match decode_render_full(&container1, 0, 0, 0) {
+        Some(out) => {
+            if out.len() != 256 {
+                return 10;
+            }
+        }
+        None => return 10,
+    }
+
+    // ISO-only JPEGR container with the 3-component RGB gain map, selectable
+    // output transfer / gamut conversion.
+    let container3 = match assemble_jpegr_iso(base_jpeg, rgb_jpeg, &frac) {
+        Some(c) => c,
+        None => return 11,
+    };
+    match decode_render_full(&container3, 3, 1, 2) {
+        Some(out) => {
+            if out.len() != 256 {
+                return 12;
+            }
+        }
+        None => return 12,
+    }
+
+    0
+}

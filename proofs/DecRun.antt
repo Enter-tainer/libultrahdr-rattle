@@ -1,0 +1,109 @@
+-- Proofs and concrete vectors for the end-to-end decode+render driver
+-- (specs/DecRun.antt, src/decrun.rt): bounds guard helper lemmas and
+-- structural None vectors (empty / SOI-only / bad SOI).  The exact JPEG
+-- shim probe/decode outputs are a trusted FFI boundary (specs/CodecShim.antt).
+
+from RattleGenerated.Prelude use ThisTarget
+mod DecRun ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌*◌, ◌-◌, ◌≡◌, length, true, false, ⊤
+from Prim.Native.Nat use ◌≤◌
+from native.Bool use ltb, ltb-eq-false_iff
+from std.Bool use false≢true
+from std.Option use none, some
+from std.Path use refl
+from Rattle.uhdr.types use extract-ImageRanges as ImageRanges, GainMapMetaReal
+from Rattle.uhdr.specs.DecRun use
+    DecRunOut, DecRunSomeOut, decodeRunPreOk, secondarySliceOk
+from Rattle.uhdr.specs.DecApply use DecApplyOut
+from Rattle.uhdr.specs.DecApi use primarySliceOk
+from Rattle.uhdr.crate.proofs.DecApi use primarySliceOk_of_le
+from Rattle.uhdr.specs.DecodeDrv use decodeHeaderHas, decodeHeaderSpec
+from Rattle.uhdr.specs.CodecShim use jpegProbeDimsOk
+from native.Bool use eqb
+from std.Bool use cond, ◌&&◌
+from std.Option use Option
+
+-- ---- Guard helper lemmas ---------------------------------------------------
+
+-- Secondary-slice bounds from the two order facts produced by the explicit
+-- range guards (`secondary_begin ≤ len`, `secondary_size ≤ len - begin`).
+pub secondarySliceOk_of_le :
+    (bs : List ℕ) (r : ImageRanges) →
+    r.secondary_begin ≤ length bs →
+    r.secondary_size ≤ length bs - r.secondary_begin →
+    secondarySliceOk bs r ≡ true
+secondarySliceOk_of_le bs r h1 h2 =
+    let e1 : ltb (length bs) r.secondary_begin ≡ false =
+      (ltb-eq-false_iff (length bs) r.secondary_begin).1 h1 in
+    let e2 : ltb (length bs - r.secondary_begin) r.secondary_size ≡ false =
+      (ltb-eq-false_iff (length bs - r.secondary_begin) r.secondary_size).1 h2 in
+    rw (e1, e2) refl
+
+-- A successful header stage whose ranges select both image slices in bounds
+-- passes the composite pre-guard `decodeRunPreOk`.
+pub decodeRunPreOk_of_header :
+    (bs : List ℕ) (r : ImageRanges) →
+    (hhas : decodeHeaderHas bs ≡ true) →
+    (hrel : elim (decodeHeaderSpec bs) [
+      | some s ↦ r ≡ s.ranges
+      | none ↦ ⊤
+    ]) →
+    r.primary_begin ≤ length bs →
+    r.primary_size ≤ length bs - r.primary_begin →
+    r.secondary_begin ≤ length bs →
+    r.secondary_size ≤ length bs - r.secondary_begin →
+    decodeRunPreOk bs ≡ true
+decodeRunPreOk_of_header bs r hhas hrel hb hs hb2 hs2 =
+    let ps : primarySliceOk bs r ≡ true = primarySliceOk_of_le bs r hb hs in
+    let ss : secondarySliceOk bs r ≡ true = secondarySliceOk_of_le bs r hb2 hs2 in
+    grind only (hhas, hrel, ps, ss, false≢true)
+
+-- ---- Composite output helpers ---------------------------------------------
+
+-- Under a structurally valid in-bounds container, `none` satisfies `DecRunOut`.
+pub decRunOut_none :
+    (bs : List ℕ) (tf src dst : ℕ) →
+    decodeHeaderHas bs ≡ true →
+    decodeRunPreOk bs ≡ true →
+    DecRunOut bs tf src dst none
+decRunOut_none bs tf src dst hhas pre = rw (hhas, pre) tt
+
+-- Under a structurally valid in-bounds container, an apply dispatcher output
+-- relation at matching probed dimensions/channels yields `DecRunOut` on the
+-- same result (`none` or `some out`).
+pub decRunOut_of_apply :
+    (bs : List ℕ) (tf src dst w h gw gh ncp ncg ch : ℕ)
+    (base gm : List ℕ) (m : GainMapMetaReal) (result : Option (List ℕ)) →
+    decodeHeaderHas bs ≡ true →
+    decodeRunPreOk bs ≡ true →
+    jpegProbeDimsOk w h ncp ≡ true →
+    jpegProbeDimsOk gw gh ncg ≡ true →
+    cond (eqb ncg 1) (eqb ch 1) (eqb ncg 3 && eqb ch 3) ≡ true →
+    DecApplyOut base gm w h gw gh ch tf src dst m result →
+    DecRunOut bs tf src dst result
+decRunOut_of_apply bs tf src dst w h gw gh ncp ncg ch base gm m none
+    hhas pre dp1 dp2 eqch ap =
+  decRunOut_none bs tf src dst hhas pre
+decRunOut_of_apply bs tf src dst w h gw gh ncp ncg ch base gm m (some out)
+    hhas pre dp1 dp2 eqch ap =
+  rw (hhas, pre) (w, h, gw, gh, ncp, ncg, ch, base, gm, m, dp1, dp2, eqch, ap)
+
+-- ---- Structural bad inputs force none -------------------------------------
+
+pub decrun_empty_none :
+    DecRunOut [] 0 0 0 none
+decrun_empty_none = refl
+
+pub decrun_soi_only_none :
+    DecRunOut [ 0xFF, 0xD8 ] 0 0 0 none
+decrun_soi_only_none = refl
+
+pub decrun_bad_soi_none :
+    DecRunOut [ 0x00, 0xD8 ] 0 0 0 none
+decrun_bad_soi_none = refl
+
+pub decrun_pre_empty : decodeRunPreOk [] ≡ false
+decrun_pre_empty = refl
+
+pub decrun_pre_soi_only : decodeRunPreOk [ 0xFF, 0xD8 ] ≡ false
+decrun_pre_soi_only = refl

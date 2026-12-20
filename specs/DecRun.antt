@@ -1,0 +1,90 @@
+-- End-to-end decode+render driver (`src/decrun.rt`): compose the decoder
+-- probe plan (`probe_plan`, specs/DecPlan.antt), require a successful probe
+-- (`stage == 0`) with ranges and metadata, slice the primary and secondary
+-- image ranges with explicit bounds guards, probe and decode both images
+-- through the codec shim (`jpeg_probe`, `jpeg_decode_rgba`,
+-- `jpeg_decode_gray`), repack a 3-component gain map from RGBA8888 to
+-- interleaved RGB888, then dispatch the decoded buffers and metadata through
+-- the apply dispatcher (`DecApplyOut`, specs/DecApply.antt).
+--
+-- The C JPEG header/decode shim is a trusted FFI boundary whose decoded
+-- buffers are not modelled byte-for-byte in AnTT.  As in `specs/DecApi.antt`,
+-- the success branch existentially names the probed primary and gain-map
+-- dimensions/component counts, the decoded buffers, the chosen channel count
+-- and the metadata, requires both dimension triples to satisfy the pure
+-- `jpegProbeDimsOk` predicate, requires the gain-map channel count to select
+-- the matching apply channel count (1 -> 1, 3 -> 3), and requires `DecApplyOut`
+-- at those dimensions with a `some out` result (which carries the
+-- `width * height * 4` output length).  The structural bad-input guard is
+-- exact: when the header stage selects no ranges (`decodeHeaderHas` false), or
+-- ranges exist but either image range falls outside the input slice, the
+-- result must be `none`.  Under valid in-bounds ranges `none` is allowed for
+-- failed probe stages, rejected/failed shim probes or decodes, or a failing
+-- apply guard.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.uhdr.types use extract-ImageRanges as ImageRanges, GainMapMetaReal
+from Rattle.uhdr.specs.DecodeDrv use decodeHeaderSpec, decodeHeaderHas
+from Rattle.uhdr.specs.DecApply use DecApplyOut
+from Rattle.uhdr.specs.DecApi use primarySliceOk
+from Rattle.uhdr.specs.CodecShim use jpegProbeDimsOk
+
+-- Secondary (gain-map) image slice bounds within `bs`:
+-- `[secondary_begin, secondary_begin + secondary_size)` lies inside the byte
+-- list (length arithmetic guarded exactly like `primarySliceOk`).
+abbrev pub secondarySliceOk : (bs : List ℕ) → (r : ImageRanges) → Bool
+secondarySliceOk bs r =
+    not (ltb (length bs) r.secondary_begin)
+  && not (ltb (length bs - r.secondary_begin) r.secondary_size)
+
+-- Successful header stage with both image slices inside the container: the
+-- header stage yields primary and secondary ranges and both guards hold.
+abbrev pub decodeRunPreOk : List ℕ → Bool
+decodeRunPreOk bs =
+    elim (decodeHeaderSpec bs) [
+      | none ↦ false
+      | some h ↦
+          primarySliceOk bs h.ranges && secondarySliceOk bs h.ranges
+    ]
+
+-- Successful composite output relation for a `some out` result: there are
+-- probed primary dimensions `(w, h)` with component count `ncp`, probed
+-- gain-map dimensions `(gw, gh)` with component count `ncg`, a channel count
+-- `ch`, decoded base and gain-map buffers, and metadata `m` such that both
+-- dimension triples pass `jpegProbeDimsOk`, the gain-map component count
+-- matches the apply channel count (1 -> 1, 3 -> 3), and the decoded-buffers
+-- apply dispatcher emits exactly `some out` at those dimensions (hence length
+-- `w * h * 4` and a valid metadata descriptor).
+abbrev pub DecRunSomeOut :
+    (tf src dst : ℕ) → (out : List ℕ) → Type 0
+DecRunSomeOut tf src dst out =
+    (w : ℕ) × (h : ℕ) × (gw : ℕ) × (gh : ℕ) ×
+    (ncp : ℕ) × (ncg : ℕ) × (ch : ℕ) ×
+    (base : List ℕ) × (gm : List ℕ) × (m : GainMapMetaReal) ×
+      (jpegProbeDimsOk w h ncp ≡ true)
+    × (jpegProbeDimsOk gw gh ncg ≡ true)
+    × (cond (eqb ncg 1) (eqb ch 1) (eqb ncg 3 && eqb ch 3) ≡ true)
+    × DecApplyOut base gm w h gw gh ch tf src dst m (some out)
+
+-- Whole composite relation.  Structural bad input (`decodeHeaderHas` false)
+-- or either image range outside the container forces `none`; under valid
+-- in-bounds ranges `none` is allowed (failed probe stage, shim probe/decode
+-- failure, apply guard) and `some out` must satisfy `DecRunSomeOut`.
+abbrev pub DecRunOut :
+    (bs : List ℕ) → (tf src dst : ℕ) → (result : Option (List ℕ)) → Type 0
+DecRunOut bs tf src dst result =
+    cond (decodeHeaderHas bs)
+      (cond (decodeRunPreOk bs)
+        (elim result [
+          | none ↦ ⊤
+          | some out ↦ DecRunSomeOut tf src dst out
+        ])
+        (result ≡ none))
+      (result ≡ none)
