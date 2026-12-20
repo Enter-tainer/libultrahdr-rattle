@@ -1,0 +1,639 @@
+//! Differential test driver: pure-Rattle grayscale baseline JPEG encoder and
+//! decoder vs the real libjpeg-turbo shim, over deterministic synthetic
+//! grayscale images.
+//!
+//! Unproved Rust-dialect binary (`proved = False`), observations only.
+//! For every (size, pattern, gray-range variant, quality) case:
+//!   A. pure encoder -> bytes -> libjpeg shim decode (and pure decode) vs
+//!      original pixels and vs libjpeg-encoded decode; encoder length stats.
+//!   B. libjpeg shim encode -> bytes -> pure decoder vs libjpeg shim decode of
+//!      the same bytes (expect byte-exact JDCT_ISLOW), plus pure parser fields
+//!      on the shim bytes (and on pure-encoder bytes).
+//!   C. pure encoder -> pure decoder roundtrip vs libjpeg shim decode of the
+//!      same bytes and vs original, with mean/max absolute byte differences.
+//! Emits one `CASE ...` line per case plus `SUMMARY ...` aggregates.  Exit 0
+//! iff every case executed with valid shapes, all parser checks pass, and the
+//! shim-decoder vs pure-decoder comparison on shim bytes is byte-exact.
+
+#![dialect(Rust)]
+
+use uhdr::codeciface::JpegDecodeDims;
+use uhdr::codecshim::{jpeg_decode_gray, jpeg_encode_gray};
+use uhdr::jpeggraydec::decode_jpeg_gray_pure;
+use uhdr::jpeggrayenc::encode_jpeg_gray_pure;
+use uhdr::jpegmulti::parse_basic_jpeg;
+
+struct Totals {
+    total: u64,
+    enc_pure_ok: u64,
+    enc_shim_ok: u64,
+    p_same_bytes: u64,
+    plen_equal: u64,
+    plen_shorter: u64,
+    plen_longer: u64,
+    plen_sum: u64,
+    plen_min: u64,
+    plen_max: u64,
+    slen_sum: u64,
+    slen_min: u64,
+    slen_max: u64,
+    a_ok: u64,
+    sdec_ok: u64,
+    a_pixels: u64,
+    a_orig_sum: u64,
+    a_orig_max: u64,
+    a_orig_diffpix: u64,
+    a_vs_shim_cmp: u64,
+    a_vs_shim_sum: u64,
+    a_vs_shim_max: u64,
+    a_vs_shim_diffpix: u64,
+    a_vs_shim_exact: u64,
+    pp_ok: u64,
+    pp_cmp: u64,
+    pp_exact_a: u64,
+    pp_vs_a_sum: u64,
+    pp_vs_a_max: u64,
+    pp_vs_a_diffpix: u64,
+    pp_pixels: u64,
+    pp_orig_sum: u64,
+    pp_orig_max: u64,
+    pp_orig_diffpix: u64,
+    ps_ok: u64,
+    b_cmp: u64,
+    b_exact: u64,
+    b_pixels: u64,
+    b_sum: u64,
+    b_max: u64,
+    b_diffpix: u64,
+    parse_pure_ok: u64,
+    parse_shim_ok: u64,
+    c_cmp: u64,
+    c_exact: u64,
+    c_pixels: u64,
+    c_sum: u64,
+    c_max: u64,
+    c_diffpix: u64,
+    unchecked_cases: u64,
+}
+
+fn empty_totals() -> Totals {
+    Totals {
+        total: 0,
+        enc_pure_ok: 0,
+        enc_shim_ok: 0,
+        p_same_bytes: 0,
+        plen_equal: 0,
+        plen_shorter: 0,
+        plen_longer: 0,
+        plen_sum: 0,
+        plen_min: 1000000,
+        plen_max: 0,
+        slen_sum: 0,
+        slen_min: 1000000,
+        slen_max: 0,
+        a_ok: 0,
+        sdec_ok: 0,
+        a_pixels: 0,
+        a_orig_sum: 0,
+        a_orig_max: 0,
+        a_orig_diffpix: 0,
+        a_vs_shim_cmp: 0,
+        a_vs_shim_sum: 0,
+        a_vs_shim_max: 0,
+        a_vs_shim_diffpix: 0,
+        a_vs_shim_exact: 0,
+        pp_ok: 0,
+        pp_cmp: 0,
+        pp_exact_a: 0,
+        pp_vs_a_sum: 0,
+        pp_vs_a_max: 0,
+        pp_vs_a_diffpix: 0,
+        pp_pixels: 0,
+        pp_orig_sum: 0,
+        pp_orig_max: 0,
+        pp_orig_diffpix: 0,
+        ps_ok: 0,
+        b_cmp: 0,
+        b_exact: 0,
+        b_pixels: 0,
+        b_sum: 0,
+        b_max: 0,
+        b_diffpix: 0,
+        parse_pure_ok: 0,
+        parse_shim_ok: 0,
+        c_cmp: 0,
+        c_exact: 0,
+        c_pixels: 0,
+        c_sum: 0,
+        c_max: 0,
+        c_diffpix: 0,
+        unchecked_cases: 0,
+    }
+}
+
+fn pat_name(p: usize) -> &'static str {
+    if p == 0 {
+        "gradient"
+    } else if p == 1 {
+        "checker"
+    } else if p == 2 {
+        "noise"
+    } else {
+        "highfreq"
+    }
+}
+
+fn var_name(v: usize) -> &'static str {
+    if v == 0 {
+        "full"
+    } else if v == 1 {
+        "dark"
+    } else {
+        "bright"
+    }
+}
+
+// Deterministic pixel generator with 4 patterns and 3 grayscale range variants.
+fn gen_pixel(pat: usize, var: usize, x: usize, y: usize, w: usize, h: usize) -> u8 {
+    let mut base: usize = 0;
+    if pat == 0 {
+        let gx = if w > 1 { (x * 255) / (w - 1) } else { 0 };
+        let gy = if h > 1 { (y * 255) / (h - 1) } else { 0 };
+        base = (gx + gy) / 2;
+        if var == 0 {
+            return base as u8;
+        }
+        if var == 1 {
+            return (base / 4) as u8;
+        }
+        return (128 + base / 2) as u8;
+    } else if pat == 1 {
+        let c = if ((x / 4) + (y / 4)) % 2 == 0 { 255 } else { 0 };
+        if var == 0 {
+            return c as u8;
+        }
+        if var == 1 {
+            return (c / 4) as u8;
+        }
+        return (if c == 255 { 255 } else { 160 }) as u8;
+    } else if pat == 2 {
+        let v = (x * 73 + y * 151 + x * y * 17 + 91) % 256;
+        if var == 0 {
+            return v as u8;
+        }
+        if var == 1 {
+            return (v / 4) as u8;
+        }
+        return (128 + v / 2) as u8;
+    } else {
+        let v = ((x * 37 + y * 91 + (x * y * 5) % 256) % 256) as usize;
+        if var == 0 {
+            return v as u8;
+        }
+        if var == 1 {
+            return (v / 4) as u8;
+        }
+        return (128 + v / 2) as u8;
+    }
+}
+
+// (sum abs diff, max abs diff, count of differing pixels)
+fn diff_metrics(a: &[u8], b: &[u8], n: usize) -> (u64, u64, u64) {
+    let mut sum: u64 = 0;
+    let mut maxd: u64 = 0;
+    let mut cnt: u64 = 0;
+    for i in 0..n {
+        let d: u64 = if a[i] >= b[i] {
+            (a[i] - b[i]) as u64
+        } else {
+            (b[i] - a[i]) as u64
+        };
+        sum += d;
+        if d != 0 {
+            cnt += 1;
+        }
+        if d > maxd {
+            maxd = d;
+        }
+    }
+    (sum, maxd, cnt)
+}
+
+// Pure-Rattle parser field validation on a baseline grayscale JPEG stream.
+fn parse_check(jpeg: &[u8], w: usize, h: usize) -> bool {
+    let out = match parse_basic_jpeg(jpeg) {
+        Some(v) => v,
+        None => return false,
+    };
+    let p = out.frame.as_ref();
+    let s = out.scan.as_ref();
+    let ok_dims = match p {
+        Some(f) => {
+            f.width == (w as u16)
+                && f.height == (h as u16)
+                && f.precision == 8
+                && f.num_comps == 1
+                && f.comps.len() == 1
+                && f.comps[0].id == 1
+                && f.comps[0].h == 1
+                && f.comps[0].v == 1
+                && f.comps[0].tq == 0
+        }
+        None => false,
+    };
+    let ok_scan = match s {
+        Some(sc) => {
+            sc.num_comps == 1
+                && sc.ss == 0
+                && sc.se == 63
+                && sc.ah == 0
+                && sc.al == 0
+                && sc.comps.len() == 1
+                && sc.comps[0].cs == 1
+                && sc.comps[0].td == 0
+                && sc.comps[0].ta == 0
+        }
+        None => false,
+    };
+    let mut dqt_ok = out.dqt.len() >= 1;
+    for t in out.dqt.iter() {
+        if t.values.len() != 64 {
+            dqt_ok = false;
+        }
+    }
+    let mut dht_ok = out.dht.len() >= 2;
+    for ht in out.dht.iter() {
+        if ht.counts.len() != 16 || ht.symbols.len() == 0 {
+            dht_ok = false;
+        }
+    }
+    let bounds_ok = out.dri == 0
+        && out.has_eoi
+        && out.entropy_start < jpeg.len()
+        && out.entropy_start <= out.entropy_end
+        && out.entropy_end <= jpeg.len();
+    ok_dims && ok_scan && dqt_ok && dht_ok && bounds_ok
+}
+
+// Shim decode returning (status, width, height, num_components, written).
+fn shim_decode(jpeg: &[u8], out: &mut [u8; 3072]) -> (u32, u32, u32, u32, u32) {
+    let mut dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut written: u32 = 0;
+    let code = jpeg_decode_gray(jpeg, &mut dims, out, &mut written);
+    (code, dims.width, dims.height, dims.num_components, written)
+}
+
+fn check_case(
+    t: &mut Totals,
+    id: usize,
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    pat: usize,
+    var: usize,
+    q: u32,
+) {
+    let n = w * h;
+    t.total += 1;
+
+    let pure_jpeg = match encode_jpeg_gray_pure(gray, w, h, q) {
+        Some(v) => v,
+        None => {
+            println!(
+                "CASE {} {}x{} pat={} var={} q={} pure_encode=NONE",
+                id, w, h, pat_name(pat), var_name(var), q
+            );
+            t.unchecked_cases += 1;
+            return;
+        }
+    };
+    let plen = pure_jpeg.len();
+    t.enc_pure_ok += 1;
+    t.plen_sum += plen as u64;
+    if (plen as u64) < t.plen_min {
+        t.plen_min = plen as u64;
+    }
+    if (plen as u64) > t.plen_max {
+        t.plen_max = plen as u64;
+    }
+
+    let mut sbuf = [0u8; 32768];
+    let mut slen: usize = 0;
+    let shenc_code = jpeg_encode_gray(gray, w as u32, h as u32, q, &mut sbuf, &mut slen);
+    let shim_ok = shenc_code == 0 && slen >= 4 && slen <= 32768;
+    let mut same_bytes = false;
+    if shim_ok {
+        t.enc_shim_ok += 1;
+        t.slen_sum += slen as u64;
+        if (slen as u64) < t.slen_min {
+            t.slen_min = slen as u64;
+        }
+        if (slen as u64) > t.slen_max {
+            t.slen_max = slen as u64;
+        }
+        if plen == slen {
+            t.plen_equal += 1;
+            let mut same = true;
+            for i in 0..plen {
+                if pure_jpeg[i] != sbuf[i] {
+                    same = false;
+                }
+            }
+            same_bytes = same;
+            if same {
+                t.p_same_bytes += 1;
+            }
+        } else if plen < slen {
+            t.plen_shorter += 1;
+        } else {
+            t.plen_longer += 1;
+        }
+    }
+
+    // ---- A: pure encoder bytes -> libjpeg shim decode ----------------------
+    let mut out_a = [0u8; 3072];
+    let (a_code, a_w, a_h, a_nc, a_wr) = shim_decode(&pure_jpeg[..], &mut out_a);
+    let a_ok = a_code == 0
+        && a_w == (w as u32)
+        && a_h == (h as u32)
+        && a_nc == 1
+        && a_wr == (n as u32);
+    let mut a_orig_sum: u64 = 0;
+    let mut a_orig_max: u64 = 0;
+    let mut a_orig_diff: u64 = 0;
+    if a_ok {
+        t.a_ok += 1;
+        t.a_pixels += n as u64;
+        let (s, m, c) = diff_metrics(&out_a[..n], gray, n);
+        a_orig_sum = s;
+        a_orig_max = m;
+        a_orig_diff = c;
+        t.a_orig_sum += s;
+        t.a_orig_diffpix += c;
+        if m > t.a_orig_max {
+            t.a_orig_max = m;
+        }
+    }
+
+    // ---- shim encode bytes -> libjpeg shim decode (reference) -------------
+    let mut out_s = [0u8; 3072];
+    let mut sdec_ok = false;
+    let mut sdec_code: u32 = 0;
+    let mut sdec_w: u32 = 0;
+    let mut sdec_h: u32 = 0;
+    let mut sdec_wr: u32 = 0;
+    if shim_ok {
+        let (c, dw, dh, dnc, dwr) = shim_decode(&sbuf[..slen], &mut out_s);
+        sdec_code = c;
+        sdec_w = dw;
+        sdec_h = dh;
+        sdec_wr = dwr;
+        sdec_ok = c == 0
+            && dw == (w as u32)
+            && dh == (h as u32)
+            && dnc == 1
+            && dwr == (n as u32);
+        if sdec_ok {
+            t.sdec_ok += 1;
+        }
+    }
+
+    // A: pure-encoded shim decode vs shim-encoded shim decode.
+    let mut a_shim_sum: u64 = 0;
+    let mut a_shim_max: u64 = 0;
+    let mut a_shim_diff: u64 = 0;
+    let mut a_shim_exact = false;
+    if a_ok && sdec_ok {
+        t.a_vs_shim_cmp += 1;
+        let (s, m, c) = diff_metrics(&out_a[..n], &out_s[..n], n);
+        a_shim_sum = s;
+        a_shim_max = m;
+        a_shim_diff = c;
+        a_shim_exact = c == 0;
+        t.a_vs_shim_sum += s;
+        t.a_vs_shim_diffpix += c;
+        if m > t.a_vs_shim_max {
+            t.a_vs_shim_max = m;
+        }
+        if a_shim_exact {
+            t.a_vs_shim_exact += 1;
+        }
+    }
+
+    // ---- Pure decoder on pure-encoder bytes (A/C path) --------------------
+    let mut out_pp = [0u8; 3072];
+    let mut pp_ok = false;
+    match decode_jpeg_gray_pure(&pure_jpeg[..]) {
+        Some(img) => {
+            if img.width == w && img.height == h && img.pixels.len() == n {
+                for i in 0..n {
+                    out_pp[i] = img.pixels[i];
+                }
+                pp_ok = true;
+                t.pp_ok += 1;
+                t.pp_pixels += n as u64;
+            }
+        }
+        None => {}
+    }
+    let mut pp_orig_sum: u64 = 0;
+    let mut pp_orig_max: u64 = 0;
+    let mut pp_orig_diff: u64 = 0;
+    if pp_ok {
+        let (s, m, c) = diff_metrics(&out_pp[..n], gray, n);
+        pp_orig_sum = s;
+        pp_orig_max = m;
+        pp_orig_diff = c;
+        t.pp_orig_sum += s;
+        t.pp_orig_diffpix += c;
+        if m > t.pp_orig_max {
+            t.pp_orig_max = m;
+        }
+    }
+    let mut pp_vs_a_sum: u64 = 0;
+    let mut pp_vs_a_max: u64 = 0;
+    let mut pp_vs_a_diff: u64 = 0;
+    let mut pp_exact_a = false;
+    if pp_ok && a_ok {
+        t.pp_cmp += 1;
+        let (s, m, c) = diff_metrics(&out_pp[..n], &out_a[..n], n);
+        pp_vs_a_sum = s;
+        pp_vs_a_max = m;
+        pp_vs_a_diff = c;
+        pp_exact_a = c == 0;
+        t.pp_vs_a_sum += s;
+        t.pp_vs_a_diffpix += c;
+        if m > t.pp_vs_a_max {
+            t.pp_vs_a_max = m;
+        }
+        if pp_exact_a {
+            t.pp_exact_a += 1;
+        }
+    }
+
+    // ---- B: shim encoder bytes -> pure decoder vs shim decode --------------
+    let mut out_ps = [0u8; 3072];
+    let mut ps_ok = false;
+    if shim_ok {
+        match decode_jpeg_gray_pure(&sbuf[..slen]) {
+            Some(img) => {
+                if img.width == w && img.height == h && img.pixels.len() == n {
+                    for i in 0..n {
+                        out_ps[i] = img.pixels[i];
+                    }
+                    ps_ok = true;
+                    t.ps_ok += 1;
+                }
+            }
+            None => {}
+        }
+    }
+    let mut b_sum: u64 = 0;
+    let mut b_max: u64 = 0;
+    let mut b_diff: u64 = 0;
+    let mut b_exact = false;
+    if ps_ok && sdec_ok {
+        t.b_cmp += 1;
+        t.b_pixels += n as u64;
+        let (s, m, c) = diff_metrics(&out_ps[..n], &out_s[..n], n);
+        b_sum = s;
+        b_max = m;
+        b_diff = c;
+        b_exact = c == 0;
+        t.b_sum += s;
+        t.b_diffpix += c;
+        if m > t.b_max {
+            t.b_max = m;
+        }
+        if b_exact {
+            t.b_exact += 1;
+        }
+    }
+
+    // ---- C: pure encode -> pure decode vs shim decode of same bytes --------
+    let mut c_sum: u64 = 0;
+    let mut c_max: u64 = 0;
+    let mut c_diff: u64 = 0;
+    let mut c_exact = false;
+    if pp_ok && a_ok {
+        t.c_cmp += 1;
+        t.c_pixels += n as u64;
+        let (s, m, c) = diff_metrics(&out_pp[..n], &out_a[..n], n);
+        c_sum = s;
+        c_max = m;
+        c_diff = c;
+        c_exact = c == 0;
+        t.c_sum += s;
+        t.c_diffpix += c;
+        if m > t.c_max {
+            t.c_max = m;
+        }
+        if c_exact {
+            t.c_exact += 1;
+        }
+    }
+
+    // ---- Pure parser fields on both byte streams ---------------------------
+    let parse_p_ok = parse_check(&pure_jpeg[..], w, h);
+    if parse_p_ok {
+        t.parse_pure_ok += 1;
+    }
+    let parse_s_ok = if shim_ok { parse_check(&sbuf[..slen], w, h) } else { false };
+    if parse_s_ok {
+        t.parse_shim_ok += 1;
+    }
+
+    println!(
+        "CASE {} {}x{} pat={} var={} q={} pure_len={} shim_len={} shim_enc_code={} same_bytes={} A_dec_code={} A_dims={}x{} A_comp={} A_fmt=2 A_written={} A_ok={} A_orig_sum={} A_orig_max={} A_orig_diffpix={} S_dec_code={} S_dims={}x{} S_written={} S_ok={} A_vs_S_sum={} A_vs_S_max={} A_vs_S_diffpix={} A_vs_S_exact={} PP_ok={} PP_orig_sum={} PP_orig_max={} PP_orig_diffpix={} PP_vs_A_sum={} PP_vs_A_max={} PP_vs_A_diffpix={} PP_vs_A_exact={} PS_ok={} B_exact={} B_sum={} B_max={} B_diffpix={} parse_pure_ok={} parse_shim_ok={} C_vs_A_sum={} C_vs_A_max={} C_vs_A_diffpix={} C_vs_A_exact={}",
+        id, w, h, pat_name(pat), var_name(var), q,
+        plen, slen, shenc_code,
+        if same_bytes { 1 } else { 0 },
+        a_code, a_w, a_h, a_nc, a_wr, if a_ok { 1 } else { 0 },
+        a_orig_sum, a_orig_max, a_orig_diff,
+        sdec_code, sdec_w, sdec_h, sdec_wr, if sdec_ok { 1 } else { 0 },
+        a_shim_sum, a_shim_max, a_shim_diff, if a_shim_exact { 1 } else { 0 },
+        if pp_ok { 1 } else { 0 }, pp_orig_sum, pp_orig_max, pp_orig_diff,
+        pp_vs_a_sum, pp_vs_a_max, pp_vs_a_diff, if pp_exact_a { 1 } else { 0 },
+        if ps_ok { 1 } else { 0 }, if b_exact { 1 } else { 0 }, b_sum, b_max, b_diff,
+        if parse_p_ok { 1 } else { 0 }, if parse_s_ok { 1 } else { 0 },
+        c_sum, c_max, c_diff, if c_exact { 1 } else { 0 }
+    );
+}
+
+fn main() -> u8 {
+    let ws = [8usize, 16usize, 17usize, 23usize, 32usize, 64usize];
+    let hs = [8usize, 16usize, 13usize, 19usize, 8usize, 48usize];
+    let qs = [75u32, 85u32, 90u32, 95u32];
+    let mut t = empty_totals();
+    let mut id: usize = 0;
+    for si in 0..6usize {
+        let w = ws[si];
+        let h = hs[si];
+        let n = w * h;
+        for pat in 0..4usize {
+            for var in 0..3usize {
+                let mut gray = [0u8; 3072];
+                for y in 0..h {
+                    for x in 0..w {
+                        gray[y * w + x] = gen_pixel(pat, var, x, y, w, h);
+                    }
+                }
+                for qi in 0..4usize {
+                    check_case(&mut t, id, &gray[..n], w, h, pat, var, qs[qi]);
+                    id += 1;
+                }
+            }
+        }
+    }
+
+    println!(
+        "SUMMARY cases={} enc_pure_ok={} enc_shim_ok={} unchecked={}",
+        t.total, t.enc_pure_ok, t.enc_shim_ok, t.unchecked_cases
+    );
+    println!(
+        "SUMMARY enc_len pure min={} max={} sum={} mean_x1000={} | shim min={} max={} sum={} mean_x1000={} | equal={} shorter={} longer={} same_bytes={}",
+        t.plen_min, t.plen_max, t.plen_sum,
+        (t.plen_sum * 1000) / t.enc_pure_ok,
+        t.slen_min, t.slen_max, t.slen_sum,
+        (t.slen_sum * 1000) / t.enc_shim_ok,
+        t.plen_equal, t.plen_shorter, t.plen_longer, t.p_same_bytes
+    );
+    println!(
+        "SUMMARY A shim_decode_pure_ok={} shim_decode_shim_ok={} pixels={} orig_sum={} orig_max={} orig_diffpix={} vs_shim_cmp={} vs_shim_sum={} vs_shim_max={} vs_shim_diffpix={} vs_shim_exact={}",
+        t.a_ok, t.sdec_ok, t.a_pixels, t.a_orig_sum, t.a_orig_max, t.a_orig_diffpix,
+        t.a_vs_shim_cmp, t.a_vs_shim_sum, t.a_vs_shim_max, t.a_vs_shim_diffpix, t.a_vs_shim_exact
+    );
+    println!(
+        "SUMMARY B shim_bytes_pure_decode_ok={} cmp={} pixels={} exact_cases={} sum={} max={} diffpix={} parse_pure_ok={} parse_shim_ok={}",
+        t.ps_ok, t.b_cmp, t.b_pixels, t.b_exact, t.b_sum, t.b_max, t.b_diffpix,
+        t.parse_pure_ok, t.parse_shim_ok
+    );
+    println!(
+        "SUMMARY C puredec_ok={} vs_shim_cmp={} pixels={} exact_cases={} sum={} max={} diffpix={} orig_sum={} orig_max={} orig_diffpix={}",
+        t.pp_ok, t.c_cmp, t.c_pixels, t.c_exact, t.c_sum, t.c_max, t.c_diffpix,
+        t.pp_orig_sum, t.pp_orig_max, t.pp_orig_diffpix
+    );
+
+    let ok = t.unchecked_cases == 0
+        && t.enc_pure_ok == t.total
+        && t.enc_shim_ok == t.total
+        && t.a_ok == t.total
+        && t.sdec_ok == t.total
+        && t.pp_ok == t.total
+        && t.ps_ok == t.total
+        && t.b_cmp == t.total
+        && t.b_exact == t.total
+        && t.parse_pure_ok == t.total
+        && t.parse_shim_ok == t.total
+        && t.c_cmp == t.total;
+    if ok {
+        0
+    } else {
+        1
+    }
+}
