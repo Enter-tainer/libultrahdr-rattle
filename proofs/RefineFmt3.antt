@@ -1,0 +1,858 @@
+-- RefineFmt3: fixed-integer branch of `render_six` and `fmt_g6` bridge lemmas.
+--
+-- Closed here (honest partial overall):
+--   * `xmpfmt-render_six-returns-then-p-le309`: the fixed-integer branch
+--     `p' ∈ 304..309` of `render_six` -> `renderSix`, all six p values and all
+--     trailing-zero / fracDigits tail branches; the `render_six` ensures on
+--     `src/xmpfmt.rt` is now unconditional.
+--   * `first_passing_stops`, `worth_below`, `firstPlaceOf_of_IsFirstPlace`,
+--     `firstPlace_lt_1400`, `firstPlaceOf_of_core`: runtime `first_place`
+--     (IsFirstPlace) agrees with spec `firstPlaceOf`.
+--   * `rounded_at_bounds`: for finite nonzero magnitude, the rounded sixth-digit
+--     word is in [100000, 1000000], matching the `render_six` contract premise.
+--   * `magOfBits_pos`, `saturating_add_small`: positivity of finite nonzero
+--     magnitude and no saturation at q = p + 5 for p < 1400.
+-- Still open (outside this file's closed lemmas):
+--   * core `rounded_word` None arm unreachability is not derivable from its
+--     current contract (contract only says Some digits -> digits = rounded_at);
+--   * wide conversion bits `converted binary32 binary64 args.x` -> widened
+--     pattern bridge for fmt_g6;
+--   * hence the universal fmt_g6 ensures is not added; exact open goal is
+--     `xmpfmt-fmt_g6-returns` (finite nonzero: match-rounded_word.value ≡ fmtG6 x,
+--     line 297 if ensures added to fmt_g6).
+from RattleGenerated.Prelude use ThisTarget
+mod RefineFmt3 ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use
+    ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, ◌⊎◌
+from Prim.Native.Nat use suc, zero, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌, ◌∣◌
+from RattleIeee.Float use Float, Format, binary32, binary64, fin, inf, nan, prec, low, up, down
+from RattleIeee.Bits use hid, ones, of_bits, of_fields, to_bits, top
+from RattleIeee.Arithmetic use closest
+from RattleIeee.Round use minus, odd, size
+from RattleSep.Proofs.Ieee.Exact use HasValue, odd_sign
+from RattleSep.Proofs.Ieee.Fields use pattern_of, InFields
+from RattleSep.Proofs.Ieee.Digits use size-gt, size-le, size-lt, size_reaches, size_exact
+from RattleSep.Proofs.Ieee.Numbers use pow_pos, pow_mono, cond_no
+from RattleSep.Proofs.Ieee.Nearest use closest_mono, closest_whole
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from Rattle.core.specs.Numbers.FloatPlaces use magnitude_of, IsFirstPlace, EndsBy, HasRoom, halved, rounded_at, worth
+from Rattle.core.specs.Numbers.FloatDigits use unit, first_passing, scale, least_at, most_at, nearest_at, shortest, digits_of, last_digits
+from Rattle.core.specs.Numbers.FloatSteps use IsNearPlace, IsPlaceOf, IsScaled, AreInRange
+from Rattle.core.specs.Numbers.Decimal use digit, minus as dminus, plus, of_natural, digits_within
+from Rattle.core.specs.Lemmas.Numbers.Decimal use last_digit
+from Rattle.uhdr.specs.XmpFmt use
+    magOfBits, firstPlaceOf, renderSix, stripTens, trailingZeros, sigDigits,
+    fracDigits, padTwo, expTail, normR, normP, zerosOf, fmtG6
+from Rattle.uhdr.crate.proofs.RefineFmt use
+    refineMagBits_split, refineHasValue, wideQ, wideK, magSign, magField, magFrac
+from Rattle.uhdr.crate.proofs.RefineFmt2 use
+    refineMagnitude_of, wideQ_bounds, wideQ_zero_k, wideK_le, pattern_magnitude, zeroPatternMag,
+    ofNat6_expr, ofNat_prefix, ofNat_short, ofNat_long, last_digits_slice, last_digits_mod,
+    last_digits_len, last_digits_split, last_digits_trim, tz_le, trailingZeros_mod, frac_trim,
+    frac_exact_eq, frac_zero_cond, strip_stop, strip_zero, strip_t1, strip_t2, strip_t3,
+    strip_t4, strip_t5, sig_take, mod_pow_div, mod_pow_step, leb_suc_suc, cond_add_one, order_le
+from Rattle.uhdr.crate.needs use
+    xmpfmt-render_six-returns-then-p-le309-goal
+from native.Bool use
+    eqb, is_eq, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff,
+    ltb-eq-true_iff, ltb-eq-false_iff
+from native.Nat use
+    div-add-mod, div-add-mod', mod-lt, mul-pos, one-mul, one-le-pow,
+    eq-zero-or-pos, mul_assoc, mul-le-mul_right, mul-lt-mul_of_pos_right,
+    div-one, mod-one, pow-suc, pow-add, eq_of_mul-eq-mul_right, div-eq_of_eq-mul_left,
+    mul-div_cancel, mul-div_cancel', pow-zero, mul-one, mod-eq_of_lt, div-div-eq-div-mul, mul_comm,
+    dvd-mul_left, dvd-mul_left_of_dvd, dvd-mul_right, mod-mod_of_dvd, mod-eq-sub-mul-div, mul-mod_right, mul-mod_left,
+    dvd_of_mod-eq-zero, dvd_trans, dvd_of_mul-dvd-mul_left, mod-eq-zero_of_dvd, zero-mod,
+    eq-or-lt_of_le, lt_of_not-le, le_of_lt, le_trans, mul-le-mul_left, pow-le-pow_right, min-eq_left, suc-le-suc_iff, le_of_suc-le-suc
+from std.Bool use cond, not, ◌&&◌, ◌||◌
+from std.List use append-nil, append_assoc
+from native.List use take, drop, length, take_of_length-le, take-append_of_le, take-take, length-take_of_le, length-append, length-take, take-append-drop, drop_of_length-le, take_left, drop_left, drop-append_of_le, length-drop
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+
+-- ---- Fixed-integer tail helpers ----
+
+tz_stop : (fuel r : ℕ) → ¬ (r % 10 ≡ 0) → trailingZeros fuel r ≡ 0
+unfolding trailingZeros cond
+tz_stop fuel r nz =
+    let ef : eqb (r % 10) 0 ≡ false = (eqb-eq-false_iff (r % 10) 0).1 nz in
+    elim fuel as (λ k. trailingZeros k r ≡ 0) [
+      | zero ↦ refl
+      | suc f ↦ simp (ef, cond) refl
+    ]
+
+pub tail_of_frac : (k t r : ℕ) → k ≤ 5
+    → r % 10 ^ t ≡ 0 → ¬ ((r / 10 ^ t) % 10 ≡ 0)
+    → length (of_natural r) ≡ 6
+    → cond (eqb (r % 10 ^ k) 0) [] (46 ∷ fracDigits k (r % 10 ^ k))
+      ≡ cond (leb k t) [] (46 ∷ take (k - t) (drop (6 - k) (of_natural r)))
+unfolding fracDigits last_digits trailingZeros cond eqb
+tail_of_frac k t r kBound h0 nz lenNat =
+    let z : eqb (r % 10 ^ k) 0 ≡ leb k t = frac_zero_cond k t r h0 nz in
+    let f : fracDigits k (r % 10 ^ k) ≡
+        take (k - cond (leb k t) k t) (drop (6 - k) (of_natural r)) =
+      frac_exact_eq k t r (omega only kBound) h0 nz lenNat in
+    elim (order_le t k) [
+      | inl tltk ↦
+          let lebF : leb k t ≡ false = (leb-eq-false_iff k t).1 (omega only tltk) in
+          simp (z, lebF, f, cond) refl
+      | inr klet ↦
+          let lebT : leb k t ≡ true = (leb-eq-true_iff k t).1 klet in
+          simp (z, lebT, cond) refl
+    ]
+
+pub tz6_val : (v r : ℕ) → v < 6 → r < 1000000
+    → r % 10 ^ v ≡ 0 → ¬ ((r / 10 ^ v) % 10 ≡ 0)
+    → trailingZeros 6 r ≡ v
+unfolding trailingZeros cond
+tz6_val v r vlt rlt h0 nz =
+    let mod6 : r % 10 ^ 6 ≡ r = mod-eq_of_lt {n = r} {m = 10 ^ 6} (omega only rlt) in
+    let tz : trailingZeros 6 (r % 10 ^ 6) ≡ cond (leb 6 v) 6 v =
+      trailingZeros_mod 6 v r h0 nz in
+    let lebF : leb 6 v ≡ false = (leb-eq-false_iff 6 v).1 (omega only vlt) in
+    let c : cond (leb 6 v) 6 v ≡ v = simp (lebF, cond) refl in
+    ap (λ x. trailingZeros 6 x) (sym mod6) ∙ tz ∙ c
+
+cond_tv_last : (k tv last : ℕ) → last ≡ 6 - tv → tv < 6 → k ≤ 5
+    → (X : List ℕ) → cond (leb k tv) [] X ≡ cond (leb (7 - k) last) X []
+cond_tv_last k tv last lastEq tvlt kBound X =
+    elim (order_le tv k) [
+      | inl tvltk ↦
+          let lebF : leb k tv ≡ false = (leb-eq-false_iff k tv).1 tvltk in
+          let le : 7 - k ≤ last = omega only (lastEq, tvltk, kBound) in
+          let lebR : leb (7 - k) last ≡ true = (leb-eq-true_iff (7 - k) last).1 le in
+          simp (lebF, lebR, cond) refl
+      | inr kletv ↦
+          let lebT : leb k tv ≡ true = (leb-eq-true_iff k tv).1 kletv in
+          let lt : last < 7 - k = omega only (lastEq, kletv, kBound) in
+          let lebR : leb (7 - k) last ≡ false = (leb-eq-false_iff (7 - k) last).1 lt in
+          simp (lebT, lebR, cond) refl
+    ]
+
+pub tail_last : (k tv last r : ℕ) → k ≤ 5 → tv < 6
+    → last ≡ 6 - tv
+    → r % 10 ^ tv ≡ 0 → ¬ ((r / 10 ^ tv) % 10 ≡ 0)
+    → length (of_natural r) ≡ 6
+    → cond (eqb (r % 10 ^ k) 0) [] (46 ∷ fracDigits k (r % 10 ^ k))
+      ≡ cond (leb (7 - k) last)
+          (46 ∷ take (k - (6 - last)) (drop (6 - k) (of_natural r))) []
+tail_last k tv last r kBound tvlt lastEq h0 nz lenNat =
+    let tf : cond (eqb (r % 10 ^ k) 0) [] (46 ∷ fracDigits k (r % 10 ^ k))
+        ≡ cond (leb k tv) [] (46 ∷ take (k - tv) (drop (6 - k) (of_natural r))) =
+      tail_of_frac k tv r kBound h0 nz lenNat in
+    let tvEq : tv ≡ 6 - last = omega only (lastEq, tvlt) in
+    let tf2 : cond (eqb (r % 10 ^ k) 0) [] (46 ∷ fracDigits k (r % 10 ^ k))
+        ≡ cond (leb k tv) [] (46 ∷ take (k - (6 - last)) (drop (6 - k) (of_natural r))) =
+      tf ∙ ap (λ x. cond (leb k tv) [] (46 ∷ take (k - x) (drop (6 - k) (of_natural r)))) tvEq in
+    let X = 46 ∷ take (k - (6 - last)) (drop (6 - k) (of_natural r)) in
+    tf2 ∙ cond_tv_last k tv last lastEq tvlt kBound X
+
+-- ---- First-place bridge between spec and core ----
+
+pub first_passing_stops : (count : ℕ) (test : ℕ → Bool) (start q : ℕ)
+    → start ≤ q → q < start + count → test q ≡ true
+    → (test (first_passing count test start) ≡ true) × (first_passing count test start ≤ q)
+first_passing_stops zero _ _ _ from within _ = absurd (omega only (from, within))
+first_passing_stops (suc count) test start q from within passes =
+    let later = λ (after : start < q).
+      first_passing_stops count test (start + 1) q (omega only after) (omega only within) passes in
+    grind_qf only (from, passes, later)
+
+pub worth_below : (m p q : ℕ) → q < p → worth m p < 10 * unit → worth m q < unit
+worth_below m p q qlt plt =
+    let d = p - q in
+    let dpos : 0 < d = omega only qlt in
+    let e = d - 1 in
+    let dS : d ≡ suc e = omega only dpos in
+    let sumEq : q + d ≡ p = omega only qlt in
+    let powP : 10 ^ p ≡ 10 ^ q * 10 ^ d =
+      ap (λ x. 10 ^ x) (sym sumEq) ∙ pow-add 10 q d in
+    let powEq : worth m p ≡ worth m q * 10 ^ d =
+      -- (4*m*10^p) = (4*m*10^q)*10^d
+      let step1 : 4 * m * 10 ^ p ≡ 4 * m * (10 ^ q * 10 ^ d) =
+        ap (λ x. 4 * m * x) powP in
+      let step2 : 4 * m * (10 ^ q * 10 ^ d) ≡ (4 * m * 10 ^ q) * 10 ^ d =
+        sym (mul_assoc (4 * m) (10 ^ q) (10 ^ d)) in
+      step1 ∙ step2 in
+    let powsuc : 10 ^ d ≡ 10 ^ e * 10 =
+      ap (λ x. 10 ^ x) dS ∙ pow-suc 10 e in
+    let lower0 : 1 * 10 ≤ 10 ^ e * 10 =
+      mul-le-mul_right 10 (one-le-pow e 10 (omega only)) in
+    let lower1 : 10 ≤ 10 ^ e * 10 =
+      subst (λ x. x ≤ 10 ^ e * 10) (sym (one-mul 10)) lower0 in
+    let tenle : 10 ≤ 10 ^ d =
+      subst (λ x. 10 ≤ x) (sym powsuc) lower1 in
+    let notle : ¬ (unit ≤ worth m q) =
+      λ hge.
+        let h1 : 10 * unit ≤ 10 * worth m q =
+          let p0 : unit * 10 ≤ worth m q * 10 = mul-le-mul_right 10 hge in
+          let p1 : 10 * unit ≤ worth m q * 10 =
+            subst (λ x. x ≤ worth m q * 10) (mul_comm unit 10) p0 in
+          subst (λ x. 10 * unit ≤ x) (mul_comm (worth m q) 10) p1 in
+        let h2 : 10 * worth m q ≤ 10 ^ d * worth m q =
+          mul-le-mul_right (worth m q) tenle in
+        let h3 : 10 ^ d * worth m q ≡ worth m q * 10 ^ d = mul_comm (10 ^ d) (worth m q) in
+        let h23 : 10 * worth m q ≤ worth m q * 10 ^ d =
+          subst (λ x. 10 * worth m q ≤ x) h3 h2 in
+        let h4 : 10 * unit ≤ worth m q * 10 ^ d = le_trans h1 h23 in
+        let h5 : 10 * unit ≤ worth m p = subst (λ x. 10 * unit ≤ x) (sym powEq) h4 in
+        absurd (omega only (h5, plt)) in
+    lt_of_not-le notle
+
+pub firstPlaceOf_of_IsFirstPlace : (m p : ℕ) → 0 < m → p < 1400
+    → IsFirstPlace m p → firstPlaceOf m ≡ p
+firstPlaceOf_of_IsFirstPlace m p mpos pbound first =
+    let some = first.1 mpos in
+    let passes : leb unit (worth m p) ≡ true =
+      (leb-eq-true_iff unit (worth m p)).1 some.0 in
+    let stop = first_passing_stops 1400 (λ q. leb unit (worth m q)) 0 p
+      (omega only) (omega only pbound) passes in
+    let r = first_passing 1400 (λ q. leb unit (worth m q)) 0 in
+    elim (eq-or-lt_of_le stop.1) [
+      | inl here ↦ here
+      | inr rlt ↦
+          let wlt : worth m r < unit = worth_below m p r rlt some.1 in
+          let lebF : leb unit (worth m r) ≡ false =
+            (leb-eq-false_iff unit (worth m r)).1 (omega only wlt) in
+          absurd (grind only (lebF, stop.0))
+    ]
+
+pub firstPlace_lt_1400 : (m p : ℕ) → 0 < m → IsFirstPlace m p → p < 1400
+firstPlace_lt_1400 m p mpos first =
+    lt_of_not-le
+      (λ (pge : 1400 ≤ p).
+        let some = first.1 mpos in
+        let wmono : worth m 1400 ≤ worth m p =
+          mul-le-mul_left (4 * m) (pow-le-pow_right {n = 10} (omega only) pge) in
+        let w1400_ge : 4 * 10 ^ 1400 ≤ worth m 1400 =
+          let four_le : 4 ≤ 4 * m = omega only mpos in
+          mul-le-mul_right {m = 4} {n = 4 * m} (10 ^ 1400) four_le in
+        let huge : 10 * unit < 4 * 10 ^ 1400 = omega only in
+        absurd (omega only (huge, w1400_ge, wmono, some.1)))
+
+pub firstPlaceOf_of_core : (m p : ℕ) → 0 < m → IsFirstPlace m p → firstPlaceOf m ≡ p
+firstPlaceOf_of_core m p mpos first =
+    firstPlaceOf_of_IsFirstPlace m p mpos (firstPlace_lt_1400 m p mpos first) first
+
+pub rounded_at_bounds : (m p : ℕ) → 0 < m → IsFirstPlace m p
+    → (100000 ≤ rounded_at m (p + 5)) × (rounded_at m (p + 5) ≤ 1000000)
+unfolding rounded_at worth cond closest
+rounded_at_bounds m p mpos first =
+    let some = first.1 mpos in
+    let unitPos : 0 < unit = omega only in
+    let wshift : worth m (p + 5) ≡ worth m p * 100000 =
+      let pow5 : 10 ^ (p + 5) ≡ 10 ^ p * 10 ^ 5 = pow-add 10 p 5 in
+      let step1 : 4 * m * 10 ^ (p + 5) ≡ 4 * m * (10 ^ p * 10 ^ 5) =
+        ap (λ x. 4 * m * x) pow5 in
+      let step2 : 4 * m * (10 ^ p * 10 ^ 5) ≡ (4 * m * 10 ^ p) * 10 ^ 5 =
+        sym (mul_assoc (4 * m) (10 ^ p) (10 ^ 5)) in
+      let ten5 : 10 ^ 5 ≡ 100000 = omega only in
+      step1 ∙ step2 ∙ ap (λ x. (4 * m * 10 ^ p) * x) ten5 in
+    let lowCond : (100000 * unit) * unit ≤ worth m (p + 5) * unit =
+      let base : unit ≤ worth m p = some.0 in
+      let scaled : unit * 100000 ≤ worth m p * 100000 = mul-le-mul_right 100000 base in
+      let left : 100000 * unit ≤ worth m (p + 5) =
+        subst (λ x. x ≤ worth m (p + 5)) (mul_comm unit 100000)
+          (subst (λ x. unit * 100000 ≤ x) (sym wshift) scaled) in
+      mul-le-mul_right unit left in
+    let low : 100000 ≤ rounded_at m (p + 5) =
+      let cmp0 : closest (100000 * unit) unit ≤ closest (worth m (p + 5)) unit =
+        closest_mono (100000 * unit) unit (worth m (p + 5)) unit
+          unitPos unitPos lowCond in
+      let wh : closest (100000 * unit) unit ≡ 100000 =
+        closest_whole 100000 unit unitPos in
+      subst (λ x. x ≤ closest (worth m (p + 5)) unit) wh cmp0 in
+    let upCond : worth m (p + 5) * unit ≤ (1000000 * unit) * unit =
+      let base : worth m (p + 5) < 1000000 * unit =
+        let lt0 : worth m p * 100000 < 10 * unit * 100000 =
+          mul-lt-mul_of_pos_right some.1 (omega only) in
+        let rhsEq : 10 * unit * 100000 ≡ 1000000 * unit =
+          let a1 : 10 * unit * 100000 ≡ 10 * (unit * 100000) = mul_assoc 10 unit 100000 in
+          let a2 : 10 * (unit * 100000) ≡ 10 * (100000 * unit) =
+            ap (λ x. 10 * x) (mul_comm unit 100000) in
+          let a3 : 10 * (100000 * unit) ≡ (10 * 100000) * unit =
+            sym (mul_assoc 10 100000 unit) in
+          let a4 : 10 * 100000 ≡ 1000000 = omega only in
+          a1 ∙ a2 ∙ a3 ∙ ap (λ x. x * unit) a4 in
+        subst (λ x. worth m (p + 5) < x) (sym rhsEq)
+          (subst (λ x. x < 10 * unit * 100000) (sym wshift) lt0) in
+      le_of_lt (mul-lt-mul_of_pos_right base unitPos) in
+    let up : rounded_at m (p + 5) ≤ 1000000 =
+      let cmp0 : closest (worth m (p + 5)) unit ≤ closest (1000000 * unit) unit =
+        closest_mono (worth m (p + 5)) unit (1000000 * unit) unit
+          unitPos unitPos upCond in
+      let wh : closest (1000000 * unit) unit ≡ 1000000 =
+        closest_whole 1000000 unit unitPos in
+      subst (λ x. closest (worth m (p + 5)) unit ≤ x) wh cmp0 in
+    (low, up)
+
+pub magOfBits_pos : (b : ℕ) → b < 2 ^ 32 → magField b < 255
+    → ¬ (magField b ≡ 0 × magFrac b ≡ 0) → 0 < magOfBits b
+unfolding magOfBits magField magFrac cond
+magOfBits_pos b within below nz =
+    let field = magField b in
+    let frac = magFrac b in
+    let n255 : eqb field 255 ≡ false =
+      (eqb-eq-false_iff field 255).1
+        (λ same. absurd (omega only (below, same))) in
+    elim (eq-zero-or-pos field) [
+      | inl f0 ↦
+          let nf : ¬ (frac ≡ 0) = λ r0. nz (f0, r0) in
+          let ef : eqb field 0 ≡ true = (eqb-eq-true_iff field 0).1 f0 in
+          elim (eq-zero-or-pos frac) [
+            | inl r0 ↦ absurd (nf r0)
+            | inr rpos ↦
+                let nr : eqb frac 0 ≡ false =
+                  (eqb-eq-false_iff frac 0).1
+                    (λ same. absurd (omega only (rpos, same))) in
+                simp (ef, nr, n255, cond) (mul-pos rpos (pow_pos 925))
+          ]
+      | inr fpos ↦
+          let nf : eqb field 0 ≡ false =
+            (eqb-eq-false_iff field 0).1
+              (λ same. absurd (omega only (fpos, same))) in
+          simp (nf, n255, cond)
+            (mul-pos (omega only fpos) (pow_pos (field + 924)))
+    ]
+
+pub saturating_add_small : (p : ℕ) → p < 1400
+    → min (p + 5) (2 ^ 64 - 1) ≡ p + 5
+saturating_add_small p pbound =
+    min-eq_left {n = p + 5} {m = 2 ^ 64 - 1} (omega only pbound)
+
+pub xmpfmt-render_six-returns-then-p-le309 {𝓁} :
+    xmpfmt-render_six-returns-then-p-le309-goal {𝓁}
+unfolding renderSix normR normP sigDigits stripTens trailingZeros fracDigits padTwo expTail zerosOf last_digits of_natural digits_within eqb
+xmpfmt-render_six-returns-then-p-le309 known = λ hlo hhi.
+    let negEq : known.if-neg.out ≡ cond known.args.neg [ dminus ] [] =
+      elim known.if-neg.branch [
+        | inl way ↦
+            let ht : known.args.neg ≡ true = way.if-neg.is in
+            let pu : way.borrow-push.new ≡ known.new-out.result ++ [ 45 ] =
+              way.push.ensures.value in
+            let ne : known.new-out.result ≡ [] = known.new-out.ensures.value in
+            rw (way.out-is, pu, ne, ht) refl
+        | inr way ↦
+            let hf : known.args.neg ≡ false = way.if-neg.is in
+            let ne : known.new-out.result ≡ [] = known.new-out.ensures.value in
+            rw (way.out-is, ne, hf) refl
+      ] in
+    let r = known.if-carry.r in
+    let rb : (100000 ≤ r) × (r < 1000000) =
+      elim known.if-carry.branch [
+        | inl way ↦
+            let carryT : known.carry.result ≡ true = way.if-carry.is in
+            let lebT : leb 1000000 known.args.r_in ≡ true =
+              sym known.carry.is ∙ carryT in
+            let ge : 1000000 ≤ known.args.r_in =
+              (leb-eq-true_iff 1000000 known.args.r_in).0 lebT in
+            let same : known.args.r_in ≡ 1000000 = omega only (ge, hhi) in
+            let divc : 1000000 / 10 ≡ 100000 = omega only in
+            let rEq : r ≡ 100000 =
+              way.r-is ∙ way.r.is ∙ ap (λ x. x / 10) same ∙ divc in
+            (subst (λ x. 100000 ≤ x) (sym rEq) (omega only),
+             subst (λ x. x < 1000000) (sym rEq) (omega only))
+        | inr way ↦
+            let carryF : known.carry.result ≡ false = way.if-carry.is in
+            let lebF : leb 1000000 known.args.r_in ≡ false =
+              sym known.carry.is ∙ carryF in
+            let lt : known.args.r_in < 1000000 =
+              (leb-eq-false_iff 1000000 known.args.r_in).0 lebF in
+            let rEq : r ≡ known.args.r_in = way.r-is in
+            (subst (λ x. 100000 ≤ x) (sym rEq) hlo,
+             subst (λ x. x < 1000000) (sym rEq) lt)
+      ] in
+    let p = known.if-carry-2.p in
+    let specRel : (normR known.args.r_in ≡ r) × (normP known.args.r_in known.args.p_in ≡ p) =
+      elim known.if-carry.branch [
+        | inl way ↦
+            let carryT : known.carry.result ≡ true = way.if-carry.is in
+            let lebT : leb 1000000 known.args.r_in ≡ true =
+              sym known.carry.is ∙ carryT in
+            let nR0 : normR known.args.r_in ≡ known.args.r_in / 10 =
+              simp (lebT, cond) refl in
+            let rEq : r ≡ known.args.r_in / 10 = way.r-is ∙ way.r.is in
+            let nR : normR known.args.r_in ≡ r = nR0 ∙ sym rEq in
+            elim known.if-carry-2.branch [
+              | inl wayp ↦
+                  let nP0 : normP known.args.r_in known.args.p_in ≡ known.args.p_in - 1 =
+                    simp (lebT, cond) refl in
+                  let pEq : p ≡ known.args.p_in - 1 =
+                    wayp.p-is ∙ wayp.saturating_sub-p.ensures.value in
+                  (nR, nP0 ∙ sym pEq)
+              | inr wayp ↦
+                  absurd (grind only (carryT, wayp.if-carry-2.is))
+            ]
+        | inr way ↦
+            let carryF : known.carry.result ≡ false = way.if-carry.is in
+            let lebF : leb 1000000 known.args.r_in ≡ false =
+              sym known.carry.is ∙ carryF in
+            let nR0 : normR known.args.r_in ≡ known.args.r_in =
+              simp (lebF, cond) refl in
+            let nR : normR known.args.r_in ≡ r = nR0 ∙ sym way.r-is in
+            elim known.if-carry-2.branch [
+              | inl wayp ↦
+                  absurd (grind only (carryF, wayp.if-carry-2.is))
+              | inr wayp ↦
+                  let nP0 : normP known.args.r_in known.args.p_in ≡ known.args.p_in =
+                    simp (lebF, cond) refl in
+                  let pEq : p ≡ known.args.p_in = wayp.p-is in
+                  (nR, nP0 ∙ sym pEq)
+            ]
+      ] in
+    let ks = normP known.args.r_in known.args.p_in - 304 in
+    let kBound : ks ≤ 6 = omega only (specRel.1, known.if-p-le303.is, known.if-p-le309.is) in
+    let ofn = ofNat6_expr r (rb.0) (rb.1) in
+    let lenNat : length (of_natural r) ≡ 6 = ap length ofn in
+    let leafLt : r / 100000 < 10 = omega only (rb.1) in
+    let leafMod : r / 100000 % 10 ≡ r / 100000 = mod-eq_of_lt leafLt in
+    let leafPos : 1 ≤ r / 100000 = omega only (rb.0) in
+    let sigEq : of_natural (stripTens 6 r) ≡ take known.if-d6-ne0.last (of_natural r) =
+      elim known.if-d6-ne0.branch [
+        | inl way6 ↦
+            let nz6 : ¬ (r % 10 ≡ 0) =
+              λ h. way6.if-d6-ne0.is (known.d6.is ∙ h) in
+            let se = strip_stop 6 r nz6 in
+            let se0 : stripTens 6 r ≡ r / 10 ^ 0 = se ∙ (omega only) in
+            let leq : known.if-d6-ne0.last ≡ 6 - 0 = omega only (way6.last-is) in
+            sig_take 0 r known.if-d6-ne0.last leq (omega only) lenNat se0
+        | inr way6 ↦
+            let m6 : r % 10 ≡ 0 = sym known.d6.is ∙ way6.if-d6-ne0.is in
+            elim way6.if-d5-ne0.branch [
+              | inl way5 ↦
+                  let nz5 : ¬ ((r / 10) % 10 ≡ 0) =
+                    λ h. way5.if-d5-ne0.is (known.d5.is ∙ h) in
+                  let se = strip_t1 r m6 nz5 in
+                  let leq : known.if-d6-ne0.last ≡ 6 - 1 = way6.last-is ∙ way5.last-is in
+                  sig_take 1 r known.if-d6-ne0.last leq (omega only) lenNat se
+              | inr way5 ↦
+                  let m5 : (r / 10) % 10 ≡ 0 = sym known.d5.is ∙ way5.if-d5-ne0.is in
+                  elim way5.if-d4-ne0.branch [
+                    | inl way4 ↦
+                        let nz4 : ¬ ((r / 100) % 10 ≡ 0) =
+                          λ h. way4.if-d4-ne0.is (known.d4.is ∙ h) in
+                        let se = strip_t2 r m6 m5 nz4 in
+                        let leq : known.if-d6-ne0.last ≡ 6 - 2 = way6.last-is ∙ way5.last-is ∙ way4.last-is in
+                        sig_take 2 r known.if-d6-ne0.last leq (omega only) lenNat se
+                    | inr way4 ↦
+                        let m4 : (r / 100) % 10 ≡ 0 = sym known.d4.is ∙ way4.if-d4-ne0.is in
+                        elim way4.if-d3-ne0.branch [
+                          | inl way3 ↦
+                              let nz3 : ¬ ((r / 1000) % 10 ≡ 0) =
+                                λ h. way3.if-d3-ne0.is (known.d3.is ∙ h) in
+                              let se = strip_t3 r m6 m5 m4 nz3 in
+                              let leq : known.if-d6-ne0.last ≡ 6 - 3 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is in
+                              sig_take 3 r known.if-d6-ne0.last leq (omega only) lenNat se
+                          | inr way3 ↦
+                              let m3 : (r / 1000) % 10 ≡ 0 = sym known.d3.is ∙ way3.if-d3-ne0.is in
+                              elim way3.if-d2-ne0.branch [
+                                | inl way2 ↦
+                                    let nz2 : ¬ ((r / 10000) % 10 ≡ 0) =
+                                      λ h. way2.if-d2-ne0.is (known.d2.is ∙ h) in
+                                    let se = strip_t4 r m6 m5 m4 m3 nz2 in
+                                    let leq : known.if-d6-ne0.last ≡ 6 - 4 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is ∙ way2.last-is in
+                                    sig_take 4 r known.if-d6-ne0.last leq (omega only) lenNat se
+                                | inr way2 ↦
+                                    let m2 : (r / 10000) % 10 ≡ 0 = sym known.d2.is ∙ way2.if-d2-ne0.is in
+                                    let nz1 : ¬ ((r / 100000) % 10 ≡ 0) =
+                                      λ h. absurd (omega only (leafPos, sym leafMod ∙ h)) in
+                                    let se = strip_t5 r m6 m5 m4 m3 m2 nz1 in
+                                    let leq : known.if-d6-ne0.last ≡ 6 - 5 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is ∙ way2.last-is in
+                                    sig_take 5 r known.if-d6-ne0.last leq (omega only) lenNat se
+                              ]
+                        ]
+                  ]
+            ]
+      ] in
+    let p10_1 : 10 ^ 1 ≡ 10 = pow-suc 10 0 ∙ ap (λ x. x * 10) (pow-zero 10) ∙ one-mul 10 in
+    let p10_2 : 10 ^ 2 ≡ 100 = omega only in
+    let p10_3 : 10 ^ 3 ≡ 1000 = omega only in
+    let p10_4 : 10 ^ 4 ≡ 10000 = omega only in
+    let p10_5 : 10 ^ 5 ≡ 100000 = omega only in
+    let lastInfo : (v : ℕ) × (v < 6) × (known.if-d6-ne0.last ≡ 6 - v)
+        × (r % 10 ^ v ≡ 0) × (¬ ((r / 10 ^ v) % 10 ≡ 0)) =
+      elim known.if-d6-ne0.branch [
+        | inl way6 ↦
+            let nz6 : ¬ (r % 10 ≡ 0) =
+              λ h. way6.if-d6-ne0.is (known.d6.is ∙ h) in
+            let nz0 : ¬ ((r / 10 ^ 0) % 10 ≡ 0) =
+              λ h. nz6 (sym (ap (λ q. q % 10) (div-one r)) ∙ h) in
+            let leq : known.if-d6-ne0.last ≡ 6 - 0 = way6.last-is ∙ (omega only) in
+            let h0 : r % 10 ^ 0 ≡ 0 = mod-one r in
+            let teq : trailingZeros 6 r ≡ 0 = tz6_val 0 r (omega only) rb.1 h0 nz0 in
+            (0, omega only, leq, h0, nz0)
+        | inr way6 ↦
+            let m6 : r % 10 ≡ 0 = sym known.d6.is ∙ way6.if-d6-ne0.is in
+            elim way6.if-d5-ne0.branch [
+              | inl way5 ↦
+                  let nz5 : ¬ ((r / 10) % 10 ≡ 0) =
+                    λ h. way5.if-d5-ne0.is (known.d5.is ∙ h) in
+                  let leq : known.if-d6-ne0.last ≡ 6 - 1 = way6.last-is ∙ way5.last-is in
+                  let h0 : r % 10 ^ 1 ≡ 0 = m6 in
+                  let teq : trailingZeros 6 r ≡ 1 = tz6_val 1 r (omega only) rb.1 h0 nz5 in
+                  (1, omega only, leq, h0, nz5)
+              | inr way5 ↦
+                  let m5 : (r / 10) % 10 ≡ 0 = sym known.d5.is ∙ way5.if-d5-ne0.is in
+                  elim way5.if-d4-ne0.branch [
+                    | inl way4 ↦
+                        let nz4 : ¬ ((r / 100) % 10 ≡ 0) =
+                          λ h. way4.if-d4-ne0.is (known.d4.is ∙ h) in
+                        let h0 : r % 10 ^ 2 ≡ 0 =
+                          mod_pow_step 1 r m6 (ap (λ q. q % 10) (ap (λ d. r / d) p10_1) ∙ m5) in
+                        let leq : known.if-d6-ne0.last ≡ 6 - 2 = way6.last-is ∙ way5.last-is ∙ way4.last-is in
+                        let teq : trailingZeros 6 r ≡ 2 = tz6_val 2 r (omega only) rb.1 h0 nz4 in
+                        (2, omega only, leq, h0, nz4)
+                    | inr way4 ↦
+                        let m4 : (r / 100) % 10 ≡ 0 = sym known.d4.is ∙ way4.if-d4-ne0.is in
+                        elim way4.if-d3-ne0.branch [
+                          | inl way3 ↦
+                              let nz3 : ¬ ((r / 1000) % 10 ≡ 0) =
+                                λ h. way3.if-d3-ne0.is (known.d3.is ∙ h) in
+                              let h0_2 : r % 10 ^ 2 ≡ 0 =
+                                mod_pow_step 1 r m6 (ap (λ q. q % 10) (ap (λ d. r / d) p10_1) ∙ m5) in
+                              let h0 : r % 10 ^ 3 ≡ 0 = mod_pow_step 2 r h0_2 (ap (λ q. q % 10) (ap (λ d. r / d) p10_2) ∙ m4) in
+                              let leq : known.if-d6-ne0.last ≡ 6 - 3 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is in
+                              let teq : trailingZeros 6 r ≡ 3 = tz6_val 3 r (omega only) rb.1 h0 nz3 in
+                              (3, omega only, leq, h0, nz3)
+                          | inr way3 ↦
+                              let m3 : (r / 1000) % 10 ≡ 0 = sym known.d3.is ∙ way3.if-d3-ne0.is in
+                              elim way3.if-d2-ne0.branch [
+                                | inl way2 ↦
+                                    let nz2 : ¬ ((r / 10000) % 10 ≡ 0) =
+                                      λ h. way2.if-d2-ne0.is (known.d2.is ∙ h) in
+                                    let h0_2 : r % 10 ^ 2 ≡ 0 =
+                                      mod_pow_step 1 r m6 (ap (λ q. q % 10) (ap (λ d. r / d) p10_1) ∙ m5) in
+                                    let h0_3 : r % 10 ^ 3 ≡ 0 = mod_pow_step 2 r h0_2 (ap (λ q. q % 10) (ap (λ d. r / d) p10_2) ∙ m4) in
+                                    let h0 : r % 10 ^ 4 ≡ 0 = mod_pow_step 3 r h0_3 (ap (λ q. q % 10) (ap (λ d. r / d) p10_3) ∙ m3) in
+                                    let leq : known.if-d6-ne0.last ≡ 6 - 4 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is ∙ way2.last-is in
+                                    let teq : trailingZeros 6 r ≡ 4 = tz6_val 4 r (omega only) rb.1 h0 nz2 in
+                                    (4, omega only, leq, h0, nz2)
+                                | inr way2 ↦
+                                    let m2 : (r / 10000) % 10 ≡ 0 = sym known.d2.is ∙ way2.if-d2-ne0.is in
+                                    let nz1 : ¬ ((r / 100000) % 10 ≡ 0) =
+                                      λ h. absurd (omega only (leafPos, sym leafMod ∙ h)) in
+                                    let h0_2 : r % 10 ^ 2 ≡ 0 =
+                                      mod_pow_step 1 r m6 (ap (λ q. q % 10) (ap (λ d. r / d) p10_1) ∙ m5) in
+                                    let h0_3 : r % 10 ^ 3 ≡ 0 = mod_pow_step 2 r h0_2 (ap (λ q. q % 10) (ap (λ d. r / d) p10_2) ∙ m4) in
+                                    let h0_4 : r % 10 ^ 4 ≡ 0 = mod_pow_step 3 r h0_3 (ap (λ q. q % 10) (ap (λ d. r / d) p10_3) ∙ m3) in
+                                    let h0 : r % 10 ^ 5 ≡ 0 = mod_pow_step 4 r h0_4 (ap (λ q. q % 10) (ap (λ d. r / d) p10_4) ∙ m2) in
+                                    let leq : known.if-d6-ne0.last ≡ 6 - 5 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is ∙ way2.last-is in
+                                    let teq : trailingZeros 6 r ≡ 5 = tz6_val 5 r (omega only) rb.1 h0 nz1 in
+                                    (5, omega only, leq, h0, nz1)
+                              ]
+                        ]
+                  ]
+            ]
+      ] in
+    let tv : ℕ = lastInfo.0 in
+    let tlt6 : tv < 6 = lastInfo.1 in
+    let lastEq : known.if-d6-ne0.last ≡ 6 - tv = lastInfo.2 in
+    let lastLe6 : known.if-d6-ne0.last ≤ 6 = omega only lastEq in
+    let d1lt : known.d1.result < 10 =
+      subst (λ x. x < 10) (sym known.d1.is) (mod-lt (r / 100000) {m = 10} (omega only)) in
+    let d2lt : known.d2.result < 10 =
+      subst (λ x. x < 10) (sym known.d2.is) (mod-lt (r / 10000) {m = 10} (omega only)) in
+    let d3lt : known.d3.result < 10 =
+      subst (λ x. x < 10) (sym known.d3.is) (mod-lt (r / 1000) {m = 10} (omega only)) in
+    let d4lt : known.d4.result < 10 =
+      subst (λ x. x < 10) (sym known.d4.is) (mod-lt (r / 100) {m = 10} (omega only)) in
+    let d5lt : known.d5.result < 10 =
+      subst (λ x. x < 10) (sym known.d5.is) (mod-lt (r / 10) {m = 10} (omega only)) in
+    let d6lt : known.d6.result < 10 =
+      subst (λ x. x < 10) (sym known.d6.is) (mod-lt r {m = 10} (omega only)) in
+    let h0t : r % 10 ^ tv ≡ 0 = lastInfo.3 in
+    let nzt : ¬ ((r / 10 ^ tv) % 10 ≡ 0) = lastInfo.4 in
+    elim known.if-p-eq304.branch [
+      | inl way ↦
+          let p304 : p ≡ 304 = way.if-p-eq304.is in
+          let ext : way.borrow-extend_from_bytes-then-p-eq304.new
+              ≡ known.if-neg.out ++ way.deref-then-p-eq304.result.now =
+            way.extend_from_bytes-then-p-eq304.ensures.value in
+          let dr : way.deref-then-p-eq304.result.now ≡ way.u64_text-wb.result =
+            way.deref-then-p-eq304.ensures.value in
+          let tx : way.u64_text-wb.result ≡ of_natural r =
+            way.u64_text-wb.ensures.value in
+          rw (way.out-is, ext, dr, tx, negEq, specRel.0, specRel.1, p304,
+              div-one r, mod-one r, append-nil) refl
+      | inr way ↦
+          elim way.if-p-eq305.branch [
+            | inl way1 ↦
+                let p305 : p ≡ 305 = way1.if-p-eq305.is in
+                let specP : normP known.args.r_in known.args.p_in ≡ 305 =
+                  specRel.1 ∙ p305 in
+                let tailEq1 : cond (eqb (r % 10) 0) [] (46 ∷ fracDigits 1 (r % 10))
+                    ≡ cond (leb 6 known.if-d6-ne0.last)
+                        (46 ∷ take (1 - (6 - known.if-d6-ne0.last)) (drop 5 (of_natural r))) [] =
+                  rw (sym p10_1)
+                    (tail_last 1 tv known.if-d6-ne0.last r (omega only) tlt6 lastEq h0t nzt lenNat) in
+                let ext : way1.borrow-extend_from_bytes-then-p-eq305.new
+                    ≡ known.if-neg.out ++ way1.deref-then-p-eq305.result.now =
+                  way1.extend_from_bytes-then-p-eq305.ensures.value in
+                let dr : way1.deref-then-p-eq305.result.now ≡ way1.u64_text-wb-then-p-eq305.result =
+                  way1.deref-then-p-eq305.ensures.value in
+                let tx : way1.u64_text-wb-then-p-eq305.result ≡ of_natural (r / 10) =
+                  way1.u64_text-wb-then-p-eq305.ensures.value in
+                elim way1.if-last-ge6-then-p-eq305.branch [
+                  | inl w2 ↦
+                      let hlast : 6 ≤ known.if-d6-ne0.last = w2.if-last-ge6-then-p-eq305.is in
+                      let l6 : known.if-d6-ne0.last ≡ 6 = omega only (hlast, lastLe6) in
+                      let d6lt : known.d6.result < 10 =
+                        subst (λ x. x < 10) (sym known.d6.is)
+                          (mod-lt r {m = 10} (omega only)) in
+                      let p1 : w2.borrow-push_digit-then-last-ge6-2.new
+                          ≡ w2.borrow-push-then-last-ge6.new ++ [ digit known.d6.result ] =
+                        w2.push_digit-then-last-ge6-2.ensures.value d6lt in
+                      let p0 : w2.borrow-push-then-last-ge6.new
+                          ≡ way1.borrow-extend_from_bytes-then-p-eq305.new ++ [ 46 ] =
+                        w2.push-then-last-ge6.ensures.value in
+                      let tail6 : cond (leb 6 known.if-d6-ne0.last)
+                          (46 ∷ take (1 - (6 - known.if-d6-ne0.last)) (drop 5 (of_natural r))) []
+                          ≡ 46 ∷ [ digit known.d6.result ] =
+                        rw (l6, ofn)
+                          (grind only (l6, ofn, known.d6.is, leb-eq-true_iff, cond)) in
+                      simp (way.out-is, way1.out-is, w2.out-is, p1, p0, ext, dr, tx, negEq,
+                        specRel.0, specP, tailEq1, tail6, append_assoc, append-nil) refl
+                  | inr w2 ↦
+                      let hlast : known.if-d6-ne0.last < 6 = w2.if-last-ge6-then-p-eq305.is in
+                      let ln6 : leb 6 known.if-d6-ne0.last ≡ false =
+                        (leb-eq-false_iff 6 known.if-d6-ne0.last).1 hlast in
+                      let tail0 : cond (leb 6 known.if-d6-ne0.last)
+                          (46 ∷ take (1 - (6 - known.if-d6-ne0.last)) (drop 5 (of_natural r))) [] ≡ [] =
+                        simp (ln6, cond) refl in
+                      simp (way.out-is, way1.out-is, w2.out-is, ext, dr, tx, negEq,
+                        specRel.0, specP, tailEq1, tail0, append-nil) refl
+                ]
+            | inr way1 ↦
+                elim way1.if-p-eq306.branch [
+                  | inl way2 ↦
+                      let p306 : p ≡ 306 = way2.if-p-eq306.is in
+                      let specP : normP known.args.r_in known.args.p_in ≡ 306 = specRel.1 ∙ p306 in
+                      let tailEq2 : cond (eqb (r % 100) 0) [] (46 ∷ fracDigits 2 (r % 100))
+                          ≡ cond (leb 5 known.if-d6-ne0.last)
+                              (46 ∷ take (2 - (6 - known.if-d6-ne0.last)) (drop (4) (of_natural r))) [] =
+                          rw (sym p10_2)
+                            (tail_last 2 tv known.if-d6-ne0.last r (omega only) tlt6 lastEq h0t nzt lenNat) in
+                                            elim way2.if-last-ge5-then-p-eq306.branch [
+                        | inl lvl0 ↦
+                          elim lvl0.if-last-ge6-then-last-ge5.branch [
+                            | inl lvl1 ↦
+                              let htrue6 : 6 ≤ known.if-d6-ne0.last = lvl1.if-last-ge6-then-last-ge5.is in
+                              let lval : known.if-d6-ne0.last ≡ 6 = omega only (htrue6, lastLe6) in
+                              let tailLeaf : cond (leb 5 known.if-d6-ne0.last)
+                                  (46 ∷ take (2 - (6 - known.if-d6-ne0.last)) (drop (4) (of_natural r))) [] ≡ 46 ∷ digit known.d5.result ∷ digit known.d6.result ∷ [] =
+                                  rw (lval, ofn)
+                                    (grind only (lval, ofn, known.d5.is, known.d6.is, leb-eq-true_iff, cond)) in
+                              simp (way.out-is, way1.out-is, way2.out-is, lvl0.out-is, lvl1.out-is, way2.u64_text-wb-then-p-eq306.ensures.value, way2.deref-then-p-eq306.ensures.value, way2.extend_from_bytes-then-p-eq306.ensures.value, lvl0.push-then-last-ge5.ensures.value, lvl0.push_digit-then-last-ge5-2.ensures.value d5lt, lvl1.push_digit-then-last-ge6-3.ensures.value d6lt, negEq, specRel.0, specP, tailEq2, tailLeaf, append_assoc, append-nil) refl
+                            | inr lvl1 ↦
+                              let hprev : 5 ≤ known.if-d6-ne0.last = lvl0.if-last-ge5-then-p-eq306.is in
+                              let hfalse : known.if-d6-ne0.last < 6 = lvl1.if-last-ge6-then-last-ge5.is in
+                              let lval : known.if-d6-ne0.last ≡ 5 = omega only (hprev, hfalse) in
+                              let tailLeaf : cond (leb 5 known.if-d6-ne0.last)
+                                  (46 ∷ take (2 - (6 - known.if-d6-ne0.last)) (drop (4) (of_natural r))) [] ≡ 46 ∷ digit known.d5.result ∷ [] =
+                                  rw (lval, ofn)
+                                    (grind only (lval, ofn, known.d5.is, leb-eq-true_iff, cond)) in
+                              simp (way.out-is, way1.out-is, way2.out-is, lvl0.out-is, lvl1.out-is, way2.u64_text-wb-then-p-eq306.ensures.value, way2.deref-then-p-eq306.ensures.value, way2.extend_from_bytes-then-p-eq306.ensures.value, lvl0.push-then-last-ge5.ensures.value, lvl0.push_digit-then-last-ge5-2.ensures.value d5lt, negEq, specRel.0, specP, tailEq2, tailLeaf, append_assoc, append-nil) refl
+                          ]
+                        | inr lvl0 ↦
+                          let hlt : known.if-d6-ne0.last < 5 = lvl0.if-last-ge5-then-p-eq306.is in
+                          let ln : leb 5 known.if-d6-ne0.last ≡ false = (leb-eq-false_iff 5 known.if-d6-ne0.last).1 hlt in
+                          let tailLeaf : cond (leb 5 known.if-d6-ne0.last)
+                              (46 ∷ take (2 - (6 - known.if-d6-ne0.last)) (drop (4) (of_natural r))) [] ≡ [] =
+                              simp (ln, cond) refl in
+                          simp (way.out-is, way1.out-is, way2.out-is, lvl0.out-is, way2.u64_text-wb-then-p-eq306.ensures.value, way2.deref-then-p-eq306.ensures.value, way2.extend_from_bytes-then-p-eq306.ensures.value, negEq, specRel.0, specP, tailEq2, tailLeaf, append_assoc, append-nil) refl
+                      ]
+                  | inr way2 ↦
+                    elim way2.if-p-eq307.branch [
+                      | inl way3 ↦
+                          let p307 : p ≡ 307 = way3.if-p-eq307.is in
+                          let specP : normP known.args.r_in known.args.p_in ≡ 307 = specRel.1 ∙ p307 in
+                          let tailEq3 : cond (eqb (r % 1000) 0) [] (46 ∷ fracDigits 3 (r % 1000))
+                              ≡ cond (leb 4 known.if-d6-ne0.last)
+                                  (46 ∷ take (3 - (6 - known.if-d6-ne0.last)) (drop (3) (of_natural r))) [] =
+                              rw (sym p10_3)
+                                (tail_last 3 tv known.if-d6-ne0.last r (omega only) tlt6 lastEq h0t nzt lenNat) in
+                                                    elim way3.if-last-ge4-then-p-eq307.branch [
+                            | inl lvl0 ↦
+                              elim lvl0.if-last-ge5-then-last-ge4.branch [
+                                | inl lvl1 ↦
+                                  elim lvl1.if-last-ge6-then-last-ge5-2.branch [
+                                    | inl lvl2 ↦
+                                      let htrue6 : 6 ≤ known.if-d6-ne0.last = lvl2.if-last-ge6-then-last-ge5-2.is in
+                                      let lval : known.if-d6-ne0.last ≡ 6 = omega only (htrue6, lastLe6) in
+                                      let tailLeaf : cond (leb 4 known.if-d6-ne0.last)
+                                          (46 ∷ take (3 - (6 - known.if-d6-ne0.last)) (drop (3) (of_natural r))) [] ≡ 46 ∷ digit known.d4.result ∷ digit known.d5.result ∷ digit known.d6.result ∷ [] =
+                                          rw (lval, ofn)
+                                            (grind only (lval, ofn, known.d4.is, known.d5.is, known.d6.is, leb-eq-true_iff, cond)) in
+                                      simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, lvl0.out-is, lvl1.out-is, lvl2.out-is, way3.u64_text-wb-then-p-eq307.ensures.value, way3.deref-then-p-eq307.ensures.value, way3.extend_from_bytes-then-p-eq307.ensures.value, lvl0.push-then-last-ge4.ensures.value, lvl0.push_digit-then-last-ge4-2.ensures.value d4lt, lvl1.push_digit-then-last-ge5-3.ensures.value d5lt, lvl2.push_digit-then-last-ge6-4.ensures.value d6lt, negEq, specRel.0, specP, tailEq3, tailLeaf, append_assoc, append-nil) refl
+                                    | inr lvl2 ↦
+                                      let hprev : 5 ≤ known.if-d6-ne0.last = lvl1.if-last-ge5-then-last-ge4.is in
+                                      let hfalse : known.if-d6-ne0.last < 6 = lvl2.if-last-ge6-then-last-ge5-2.is in
+                                      let lval : known.if-d6-ne0.last ≡ 5 = omega only (hprev, hfalse) in
+                                      let tailLeaf : cond (leb 4 known.if-d6-ne0.last)
+                                          (46 ∷ take (3 - (6 - known.if-d6-ne0.last)) (drop (3) (of_natural r))) [] ≡ 46 ∷ digit known.d4.result ∷ digit known.d5.result ∷ [] =
+                                          rw (lval, ofn)
+                                            (grind only (lval, ofn, known.d4.is, known.d5.is, leb-eq-true_iff, cond)) in
+                                      simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, lvl0.out-is, lvl1.out-is, lvl2.out-is, way3.u64_text-wb-then-p-eq307.ensures.value, way3.deref-then-p-eq307.ensures.value, way3.extend_from_bytes-then-p-eq307.ensures.value, lvl0.push-then-last-ge4.ensures.value, lvl0.push_digit-then-last-ge4-2.ensures.value d4lt, lvl1.push_digit-then-last-ge5-3.ensures.value d5lt, negEq, specRel.0, specP, tailEq3, tailLeaf, append_assoc, append-nil) refl
+                                  ]
+                                | inr lvl1 ↦
+                                  let hprev : 4 ≤ known.if-d6-ne0.last = lvl0.if-last-ge4-then-p-eq307.is in
+                                  let hfalse : known.if-d6-ne0.last < 5 = lvl1.if-last-ge5-then-last-ge4.is in
+                                  let lval : known.if-d6-ne0.last ≡ 4 = omega only (hprev, hfalse) in
+                                  let tailLeaf : cond (leb 4 known.if-d6-ne0.last)
+                                      (46 ∷ take (3 - (6 - known.if-d6-ne0.last)) (drop (3) (of_natural r))) [] ≡ 46 ∷ digit known.d4.result ∷ [] =
+                                      rw (lval, ofn)
+                                        (grind only (lval, ofn, known.d4.is, leb-eq-true_iff, cond)) in
+                                  simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, lvl0.out-is, lvl1.out-is, way3.u64_text-wb-then-p-eq307.ensures.value, way3.deref-then-p-eq307.ensures.value, way3.extend_from_bytes-then-p-eq307.ensures.value, lvl0.push-then-last-ge4.ensures.value, lvl0.push_digit-then-last-ge4-2.ensures.value d4lt, negEq, specRel.0, specP, tailEq3, tailLeaf, append_assoc, append-nil) refl
+                              ]
+                            | inr lvl0 ↦
+                              let hlt : known.if-d6-ne0.last < 4 = lvl0.if-last-ge4-then-p-eq307.is in
+                              let ln : leb 4 known.if-d6-ne0.last ≡ false = (leb-eq-false_iff 4 known.if-d6-ne0.last).1 hlt in
+                              let tailLeaf : cond (leb 4 known.if-d6-ne0.last)
+                                  (46 ∷ take (3 - (6 - known.if-d6-ne0.last)) (drop (3) (of_natural r))) [] ≡ [] =
+                                  simp (ln, cond) refl in
+                              simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, lvl0.out-is, way3.u64_text-wb-then-p-eq307.ensures.value, way3.deref-then-p-eq307.ensures.value, way3.extend_from_bytes-then-p-eq307.ensures.value, negEq, specRel.0, specP, tailEq3, tailLeaf, append_assoc, append-nil) refl
+                          ]
+                      | inr way3 ↦
+                        elim way3.if-p-eq308.branch [
+                          | inl way4 ↦
+                              let p308 : p ≡ 308 = way4.if-p-eq308.is in
+                              let specP : normP known.args.r_in known.args.p_in ≡ 308 = specRel.1 ∙ p308 in
+                              let tailEq4 : cond (eqb (r % 10000) 0) [] (46 ∷ fracDigits 4 (r % 10000))
+                                  ≡ cond (leb 3 known.if-d6-ne0.last)
+                                      (46 ∷ take (4 - (6 - known.if-d6-ne0.last)) (drop (2) (of_natural r))) [] =
+                                  rw (sym p10_4)
+                                    (tail_last 4 tv known.if-d6-ne0.last r (omega only) tlt6 lastEq h0t nzt lenNat) in
+                                                            elim way4.if-last-ge3-then-p-eq308.branch [
+                                | inl lvl0 ↦
+                                  elim lvl0.if-last-ge4-then-last-ge3.branch [
+                                    | inl lvl1 ↦
+                                      elim lvl1.if-last-ge5-then-last-ge4-2.branch [
+                                        | inl lvl2 ↦
+                                          elim lvl2.if-last-ge6-then-last-ge5-3.branch [
+                                            | inl lvl3 ↦
+                                              let htrue6 : 6 ≤ known.if-d6-ne0.last = lvl3.if-last-ge6-then-last-ge5-3.is in
+                                              let lval : known.if-d6-ne0.last ≡ 6 = omega only (htrue6, lastLe6) in
+                                              let tailLeaf : cond (leb 3 known.if-d6-ne0.last)
+                                                  (46 ∷ take (4 - (6 - known.if-d6-ne0.last)) (drop (2) (of_natural r))) [] ≡ 46 ∷ digit known.d3.result ∷ digit known.d4.result ∷ digit known.d5.result ∷ digit known.d6.result ∷ [] =
+                                                  rw (lval, ofn)
+                                                    (grind only (lval, ofn, known.d3.is, known.d4.is, known.d5.is, known.d6.is, leb-eq-true_iff, cond)) in
+                                              simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, lvl1.out-is, lvl2.out-is, lvl3.out-is, way4.u64_text-wb-then-p-eq308.ensures.value, way4.deref-then-p-eq308.ensures.value, way4.extend_from_bytes-then-p-eq308.ensures.value, lvl0.push-then-last-ge3.ensures.value, lvl0.push_digit-then-last-ge3-2.ensures.value d3lt, lvl1.push_digit-then-last-ge4-3.ensures.value d4lt, lvl2.push_digit-then-last-ge5-4.ensures.value d5lt, lvl3.push_digit-then-last-ge6-5.ensures.value d6lt, negEq, specRel.0, specP, tailEq4, tailLeaf, append_assoc, append-nil) refl
+                                            | inr lvl3 ↦
+                                              let hprev : 5 ≤ known.if-d6-ne0.last = lvl2.if-last-ge5-then-last-ge4-2.is in
+                                              let hfalse : known.if-d6-ne0.last < 6 = lvl3.if-last-ge6-then-last-ge5-3.is in
+                                              let lval : known.if-d6-ne0.last ≡ 5 = omega only (hprev, hfalse) in
+                                              let tailLeaf : cond (leb 3 known.if-d6-ne0.last)
+                                                  (46 ∷ take (4 - (6 - known.if-d6-ne0.last)) (drop (2) (of_natural r))) [] ≡ 46 ∷ digit known.d3.result ∷ digit known.d4.result ∷ digit known.d5.result ∷ [] =
+                                                  rw (lval, ofn)
+                                                    (grind only (lval, ofn, known.d3.is, known.d4.is, known.d5.is, leb-eq-true_iff, cond)) in
+                                              simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, lvl1.out-is, lvl2.out-is, lvl3.out-is, way4.u64_text-wb-then-p-eq308.ensures.value, way4.deref-then-p-eq308.ensures.value, way4.extend_from_bytes-then-p-eq308.ensures.value, lvl0.push-then-last-ge3.ensures.value, lvl0.push_digit-then-last-ge3-2.ensures.value d3lt, lvl1.push_digit-then-last-ge4-3.ensures.value d4lt, lvl2.push_digit-then-last-ge5-4.ensures.value d5lt, negEq, specRel.0, specP, tailEq4, tailLeaf, append_assoc, append-nil) refl
+                                          ]
+                                        | inr lvl2 ↦
+                                          let hprev : 4 ≤ known.if-d6-ne0.last = lvl1.if-last-ge4-then-last-ge3.is in
+                                          let hfalse : known.if-d6-ne0.last < 5 = lvl2.if-last-ge5-then-last-ge4-2.is in
+                                          let lval : known.if-d6-ne0.last ≡ 4 = omega only (hprev, hfalse) in
+                                          let tailLeaf : cond (leb 3 known.if-d6-ne0.last)
+                                              (46 ∷ take (4 - (6 - known.if-d6-ne0.last)) (drop (2) (of_natural r))) [] ≡ 46 ∷ digit known.d3.result ∷ digit known.d4.result ∷ [] =
+                                              rw (lval, ofn)
+                                                (grind only (lval, ofn, known.d3.is, known.d4.is, leb-eq-true_iff, cond)) in
+                                          simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, lvl1.out-is, lvl2.out-is, way4.u64_text-wb-then-p-eq308.ensures.value, way4.deref-then-p-eq308.ensures.value, way4.extend_from_bytes-then-p-eq308.ensures.value, lvl0.push-then-last-ge3.ensures.value, lvl0.push_digit-then-last-ge3-2.ensures.value d3lt, lvl1.push_digit-then-last-ge4-3.ensures.value d4lt, negEq, specRel.0, specP, tailEq4, tailLeaf, append_assoc, append-nil) refl
+                                      ]
+                                    | inr lvl1 ↦
+                                      let hprev : 3 ≤ known.if-d6-ne0.last = lvl0.if-last-ge3-then-p-eq308.is in
+                                      let hfalse : known.if-d6-ne0.last < 4 = lvl1.if-last-ge4-then-last-ge3.is in
+                                      let lval : known.if-d6-ne0.last ≡ 3 = omega only (hprev, hfalse) in
+                                      let tailLeaf : cond (leb 3 known.if-d6-ne0.last)
+                                          (46 ∷ take (4 - (6 - known.if-d6-ne0.last)) (drop (2) (of_natural r))) [] ≡ 46 ∷ digit known.d3.result ∷ [] =
+                                          rw (lval, ofn)
+                                            (grind only (lval, ofn, known.d3.is, leb-eq-true_iff, cond)) in
+                                      simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, lvl1.out-is, way4.u64_text-wb-then-p-eq308.ensures.value, way4.deref-then-p-eq308.ensures.value, way4.extend_from_bytes-then-p-eq308.ensures.value, lvl0.push-then-last-ge3.ensures.value, lvl0.push_digit-then-last-ge3-2.ensures.value d3lt, negEq, specRel.0, specP, tailEq4, tailLeaf, append_assoc, append-nil) refl
+                                  ]
+                                | inr lvl0 ↦
+                                  let hlt : known.if-d6-ne0.last < 3 = lvl0.if-last-ge3-then-p-eq308.is in
+                                  let ln : leb 3 known.if-d6-ne0.last ≡ false = (leb-eq-false_iff 3 known.if-d6-ne0.last).1 hlt in
+                                  let tailLeaf : cond (leb 3 known.if-d6-ne0.last)
+                                      (46 ∷ take (4 - (6 - known.if-d6-ne0.last)) (drop (2) (of_natural r))) [] ≡ [] =
+                                      simp (ln, cond) refl in
+                                  simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, way4.u64_text-wb-then-p-eq308.ensures.value, way4.deref-then-p-eq308.ensures.value, way4.extend_from_bytes-then-p-eq308.ensures.value, negEq, specRel.0, specP, tailEq4, tailLeaf, append_assoc, append-nil) refl
+                              ]
+                          | inr way4 ↦
+                              let p309 : p ≡ 309 =
+                                    grind only (way.if-p-eq304.is, way1.if-p-eq305.is, way2.if-p-eq306.is,
+                                      way3.if-p-eq307.is, way4.if-p-eq308.is, specRel.1, known.if-p-le303.is, known.if-p-le309.is) in
+                              let specP : normP known.args.r_in known.args.p_in ≡ 309 = specRel.1 ∙ p309 in
+                              let tailEq5 : cond (eqb (r % 100000) 0) [] (46 ∷ fracDigits 5 (r % 100000))
+                                  ≡ cond (leb 2 known.if-d6-ne0.last)
+                                      (46 ∷ take (5 - (6 - known.if-d6-ne0.last)) (drop (1) (of_natural r))) [] =
+                                  rw (sym p10_5)
+                                    (tail_last 5 tv known.if-d6-ne0.last r (omega only) tlt6 lastEq h0t nzt lenNat) in
+                                                            elim way4.if-last-ge2-else-p-eq308.branch [
+                                | inl lvl0 ↦
+                                  elim lvl0.if-last-ge3-then-last-ge2.branch [
+                                    | inl lvl1 ↦
+                                      elim lvl1.if-last-ge4-then-last-ge3-2.branch [
+                                        | inl lvl2 ↦
+                                          elim lvl2.if-last-ge5-then-last-ge4-3.branch [
+                                            | inl lvl3 ↦
+                                              elim lvl3.if-last-ge6-then-last-ge5-4.branch [
+                                                | inl lvl4 ↦
+                                                  let htrue6 : 6 ≤ known.if-d6-ne0.last = lvl4.if-last-ge6-then-last-ge5-4.is in
+                                                  let lval : known.if-d6-ne0.last ≡ 6 = omega only (htrue6, lastLe6) in
+                                                  let tailLeaf : cond (leb 2 known.if-d6-ne0.last)
+                                                      (46 ∷ take (5 - (6 - known.if-d6-ne0.last)) (drop (1) (of_natural r))) [] ≡ 46 ∷ digit known.d2.result ∷ digit known.d3.result ∷ digit known.d4.result ∷ digit known.d5.result ∷ digit known.d6.result ∷ [] =
+                                                      rw (lval, ofn)
+                                                        (grind only (lval, ofn, known.d2.is, known.d3.is, known.d4.is, known.d5.is, known.d6.is, leb-eq-true_iff, cond)) in
+                                                  simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, lvl1.out-is, lvl2.out-is, lvl3.out-is, lvl4.out-is, way4.u64_text-wb-else-p-eq308.ensures.value, way4.deref-else-p-eq308.ensures.value, way4.extend_from_bytes-else-p-eq308.ensures.value, lvl0.push-then-last-ge2-2.ensures.value, lvl0.push_digit-then-last-ge2-2.ensures.value d2lt, lvl1.push_digit-then-last-ge3-3.ensures.value d3lt, lvl2.push_digit-then-last-ge4-4.ensures.value d4lt, lvl3.push_digit-then-last-ge5-5.ensures.value d5lt, lvl4.push_digit-then-last-ge6-6.ensures.value d6lt, negEq, specRel.0, specP, tailEq5, tailLeaf, append_assoc, append-nil) refl
+                                                | inr lvl4 ↦
+                                                  let hprev : 5 ≤ known.if-d6-ne0.last = lvl3.if-last-ge5-then-last-ge4-3.is in
+                                                  let hfalse : known.if-d6-ne0.last < 6 = lvl4.if-last-ge6-then-last-ge5-4.is in
+                                                  let lval : known.if-d6-ne0.last ≡ 5 = omega only (hprev, hfalse) in
+                                                  let tailLeaf : cond (leb 2 known.if-d6-ne0.last)
+                                                      (46 ∷ take (5 - (6 - known.if-d6-ne0.last)) (drop (1) (of_natural r))) [] ≡ 46 ∷ digit known.d2.result ∷ digit known.d3.result ∷ digit known.d4.result ∷ digit known.d5.result ∷ [] =
+                                                      rw (lval, ofn)
+                                                        (grind only (lval, ofn, known.d2.is, known.d3.is, known.d4.is, known.d5.is, leb-eq-true_iff, cond)) in
+                                                  simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, lvl1.out-is, lvl2.out-is, lvl3.out-is, lvl4.out-is, way4.u64_text-wb-else-p-eq308.ensures.value, way4.deref-else-p-eq308.ensures.value, way4.extend_from_bytes-else-p-eq308.ensures.value, lvl0.push-then-last-ge2-2.ensures.value, lvl0.push_digit-then-last-ge2-2.ensures.value d2lt, lvl1.push_digit-then-last-ge3-3.ensures.value d3lt, lvl2.push_digit-then-last-ge4-4.ensures.value d4lt, lvl3.push_digit-then-last-ge5-5.ensures.value d5lt, negEq, specRel.0, specP, tailEq5, tailLeaf, append_assoc, append-nil) refl
+                                              ]
+                                            | inr lvl3 ↦
+                                              let hprev : 4 ≤ known.if-d6-ne0.last = lvl2.if-last-ge4-then-last-ge3-2.is in
+                                              let hfalse : known.if-d6-ne0.last < 5 = lvl3.if-last-ge5-then-last-ge4-3.is in
+                                              let lval : known.if-d6-ne0.last ≡ 4 = omega only (hprev, hfalse) in
+                                              let tailLeaf : cond (leb 2 known.if-d6-ne0.last)
+                                                  (46 ∷ take (5 - (6 - known.if-d6-ne0.last)) (drop (1) (of_natural r))) [] ≡ 46 ∷ digit known.d2.result ∷ digit known.d3.result ∷ digit known.d4.result ∷ [] =
+                                                  rw (lval, ofn)
+                                                    (grind only (lval, ofn, known.d2.is, known.d3.is, known.d4.is, leb-eq-true_iff, cond)) in
+                                              simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, lvl1.out-is, lvl2.out-is, lvl3.out-is, way4.u64_text-wb-else-p-eq308.ensures.value, way4.deref-else-p-eq308.ensures.value, way4.extend_from_bytes-else-p-eq308.ensures.value, lvl0.push-then-last-ge2-2.ensures.value, lvl0.push_digit-then-last-ge2-2.ensures.value d2lt, lvl1.push_digit-then-last-ge3-3.ensures.value d3lt, lvl2.push_digit-then-last-ge4-4.ensures.value d4lt, negEq, specRel.0, specP, tailEq5, tailLeaf, append_assoc, append-nil) refl
+                                          ]
+                                        | inr lvl2 ↦
+                                          let hprev : 3 ≤ known.if-d6-ne0.last = lvl1.if-last-ge3-then-last-ge2.is in
+                                          let hfalse : known.if-d6-ne0.last < 4 = lvl2.if-last-ge4-then-last-ge3-2.is in
+                                          let lval : known.if-d6-ne0.last ≡ 3 = omega only (hprev, hfalse) in
+                                          let tailLeaf : cond (leb 2 known.if-d6-ne0.last)
+                                              (46 ∷ take (5 - (6 - known.if-d6-ne0.last)) (drop (1) (of_natural r))) [] ≡ 46 ∷ digit known.d2.result ∷ digit known.d3.result ∷ [] =
+                                              rw (lval, ofn)
+                                                (grind only (lval, ofn, known.d2.is, known.d3.is, leb-eq-true_iff, cond)) in
+                                          simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, lvl1.out-is, lvl2.out-is, way4.u64_text-wb-else-p-eq308.ensures.value, way4.deref-else-p-eq308.ensures.value, way4.extend_from_bytes-else-p-eq308.ensures.value, lvl0.push-then-last-ge2-2.ensures.value, lvl0.push_digit-then-last-ge2-2.ensures.value d2lt, lvl1.push_digit-then-last-ge3-3.ensures.value d3lt, negEq, specRel.0, specP, tailEq5, tailLeaf, append_assoc, append-nil) refl
+                                      ]
+                                    | inr lvl1 ↦
+                                      let hprev : 2 ≤ known.if-d6-ne0.last = lvl0.if-last-ge2-else-p-eq308.is in
+                                      let hfalse : known.if-d6-ne0.last < 3 = lvl1.if-last-ge3-then-last-ge2.is in
+                                      let lval : known.if-d6-ne0.last ≡ 2 = omega only (hprev, hfalse) in
+                                      let tailLeaf : cond (leb 2 known.if-d6-ne0.last)
+                                          (46 ∷ take (5 - (6 - known.if-d6-ne0.last)) (drop (1) (of_natural r))) [] ≡ 46 ∷ digit known.d2.result ∷ [] =
+                                          rw (lval, ofn)
+                                            (grind only (lval, ofn, known.d2.is, leb-eq-true_iff, cond)) in
+                                      simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, lvl1.out-is, way4.u64_text-wb-else-p-eq308.ensures.value, way4.deref-else-p-eq308.ensures.value, way4.extend_from_bytes-else-p-eq308.ensures.value, lvl0.push-then-last-ge2-2.ensures.value, lvl0.push_digit-then-last-ge2-2.ensures.value d2lt, negEq, specRel.0, specP, tailEq5, tailLeaf, append_assoc, append-nil) refl
+                                  ]
+                                | inr lvl0 ↦
+                                  let hlt : known.if-d6-ne0.last < 2 = lvl0.if-last-ge2-else-p-eq308.is in
+                                  let ln : leb 2 known.if-d6-ne0.last ≡ false = (leb-eq-false_iff 2 known.if-d6-ne0.last).1 hlt in
+                                  let tailLeaf : cond (leb 2 known.if-d6-ne0.last)
+                                      (46 ∷ take (5 - (6 - known.if-d6-ne0.last)) (drop (1) (of_natural r))) [] ≡ [] =
+                                      simp (ln, cond) refl in
+                                  simp (way.out-is, way1.out-is, way2.out-is, way3.out-is, way4.out-is, lvl0.out-is, way4.u64_text-wb-else-p-eq308.ensures.value, way4.deref-else-p-eq308.ensures.value, way4.extend_from_bytes-else-p-eq308.ensures.value, negEq, specRel.0, specP, tailEq5, tailLeaf, append_assoc, append-nil) refl
+                              ]
+                        ]
+                    ]
+                ]
+          ]
+    ]
+
