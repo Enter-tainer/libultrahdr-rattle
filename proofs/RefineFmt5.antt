@@ -1,0 +1,525 @@
+-- RefineFmt5: the `fmt_g6` return contract and its four branch goals.
+
+from RattleGenerated.Prelude use ThisTarget
+mod RefineFmt5 ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, ⊤, ◌≡◌, usize_bits
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌, min
+from RattleIeee.Float use Float, Format, binary32, binary64, fin, inf, nan, is_nan
+from RattleIeee.Round use odd
+from RattleIeee.Bits use hid, ones, of_bits, of_fields, to_bits, top
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits, to_bits-lt
+from RattleSep.Proofs.Ieee.Fields use pattern_of, InFields, to_bits-of_fields, fields_of
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Numbers use eqb-suc-zero, pow_mono, pow_pos, pow-add
+from Rattle.core.specs.Numbers.FloatPlaces use magnitude_of, rounded_at, IsFirstPlace, worth
+from Rattle.core.specs.Numbers.F64 use is_nan as spec_nan
+from Rattle.core.specs.Numbers.F64.Plain use is_infinite, is_finite
+from Rattle.core.specs.Numbers.Bits use of_f32
+from Rattle.core.specs.Numbers.Decimal use minus
+from Rattle.uhdr.specs.XmpFmt use magOfBits, firstPlaceOf, renderSix, fmtG6
+from Rattle.uhdr.crate.proofs.RefineFmt use wideQ, wideK, magSign, magField, magFrac
+from Rattle.uhdr.crate.proofs.RefineFmt2 use refineWideBits, refineMagnitude_of
+from Rattle.uhdr.crate.proofs.RefineFmt3 use
+    firstPlaceOf_of_core, firstPlace_lt_1400, rounded_at_bounds, saturating_add_small, magOfBits_pos
+from Rattle.uhdr.crate.proofs.RefineFmt4 use
+    converted_widen_result, finite_field_bounds, widenBits_of, magnitude_of_widen
+from RattleTyping.Scalars {0} use converted, exactly, floats
+from RattleOwnership.Values use plain
+from RattleTriples.Tests use T
+from Rattle.uhdr.crate.needs use
+    xmpfmt-fmt_g6-returns-then-is_nan-goal,
+    xmpfmt-fmt_g6-returns-then-is_infinite-goal,
+    xmpfmt-fmt_g6-returns-then-frac-eq0-goal,
+    xmpfmt-fmt_g6-returns-goal
+from native.Bool use
+    eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff,
+    ltb-eq-true_iff, ltb-eq-false_iff
+from native.Decide use dec_le
+from native.Nat use
+    eq-zero-or-pos, le_of_lt, lt_of_not-le, le_trans, mul-le-mul, mul-le-mul_left, mul-le-mul_right,
+    mul-lt-mul_of_pos_right, mul-pos, pow-zero, pow-suc, one-le-pow, mul-one, one-mul, zero-add
+from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true, true-and, false-and, and-false
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Logic use inl, inr
+from std.Option use some, none, some-ne-none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+
+-- ---- Small bits helpers
+
+pub not_true_false : (b : Bool) → (not b ≡ true) → b ≡ false
+not_true_false false _ = refl
+not_true_false true h = absurd (false≢true h)
+
+pub and_true_pair : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and_true_pair true b h = (refl, h)
+and_true_pair false b h = absurd (false≢true h)
+
+and_intro : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and_intro a b ha hb =
+    ap (λ x. x && b) ha ∙ true-and b ∙ hb
+
+pub cond_true : {A : Type 0} (x y : A) → cond true x y ≡ x
+unfolding cond
+cond_true x y = refl
+
+pub cond_false : {A : Type 0} (x y : A) → cond false x y ≡ y
+unfolding cond
+cond_false x y = refl
+
+cond_t : {A : Type 0} (P : Bool) (x y : A) → P ≡ true → cond P x y ≡ x
+cond_t P x y h = subst (λ b. cond b x y ≡ x) (sym h) (cond_true x y)
+
+cond_f : {A : Type 0} (P : Bool) (x y : A) → P ≡ false → cond P x y ≡ y
+cond_f P x y h = subst (λ b. cond b x y ≡ y) (sym h) (cond_false x y)
+
+pub pattern_bits :
+    (s : Bool) (xf t : ℕ) → xf ≤ 255 → t < 8388608 →
+    (leb 2147483648 (pattern_of binary32 s xf t) ≡ s)
+    × (pattern_of binary32 s xf t % 2147483648 / 8388608 ≡ xf)
+    × (pattern_of binary32 s xf t % 8388608 ≡ t)
+    × (pattern_of binary32 s xf t < 4294967296)
+unfolding pattern_of cond top hid ones
+pattern_bits true xf t le lt =
+    let rest = xf * 8388608 + t in
+    let small : rest < 2147483648 = omega only (le, lt) in
+    let btrue : leb 2147483648 (2147483648 + rest) ≡ true =
+      (leb-eq-true_iff 2147483648 (2147483648 + rest)).1 (omega only small) in
+    (btrue, omega only (small, le, lt), omega only (small, le, lt),
+      omega only (small, le, lt))
+pattern_bits false xf t le lt =
+    let rest = xf * 8388608 + t in
+    let small : rest < 2147483648 = omega only (le, lt) in
+    let bfalse : leb 2147483648 rest ≡ false =
+      (leb-eq-false_iff 2147483648 rest).1 small in
+    let bfalse' : leb 2147483648 (0 + rest) ≡ false =
+      subst (λ z. leb 2147483648 z ≡ false) (sym (zero-add rest)) bfalse in
+    (bfalse', omega only (small, le, lt), omega only (small, le, lt),
+      omega only (le, lt))
+
+pub bits_fields : (x : Float) → (good : T (fits binary32 x)) →
+    (leb 2147483648 (to_bits binary32 x) ≡ (fields_of binary32 x good).0)
+    × (to_bits binary32 x % 2147483648 / 8388608 ≡ (fields_of binary32 x good).1)
+    × (to_bits binary32 x % 8388608 ≡ (fields_of binary32 x good).2)
+    × InFields binary32 (fields_of binary32 x good).1 (fields_of binary32 x good).2
+bits_fields x good =
+    let f = fields_of binary32 x good in
+    let tb : to_bits binary32 x ≡ pattern_of binary32 f.0 f.1 f.2 =
+      rw (← f.4) (to_bits-of_fields binary32 f.0 f.1 f.2 f.3) in
+    let pb = pattern_bits f.0 f.1 f.2 f.3.0 f.3.1 in
+    (subst (λ z. leb 2147483648 z ≡ f.0) (sym tb) pb.0,
+      subst (λ z. z % 2147483648 / 8388608 ≡ f.1) (sym tb) pb.1,
+      subst (λ z. z % 8388608 ≡ f.2) (sym tb) pb.2,
+      f.3)
+
+odd_no_nan : (d : ℕ) (s : Bool) (q k l : ℕ) → is_nan (odd d s q k l) ≡ false
+unfolding odd
+odd_no_nan d s zero k l = refl
+odd_no_nan d s (suc q) k l = refl
+
+is_nan_fields : (s : Bool) (x t : ℕ) →
+    (eqb x 255 && not (eqb t 0)) ≡ is_nan (of_fields binary32 s x t)
+is_nan_fields s zero t = grind_qf (odd_no_nan 24 s t 0 149)
+is_nan_fields s (suc x) t = grind_qf (odd_no_nan 24 s (8388608 + t) x 149)
+
+pub nan_fields : (x : Float) → (good : T (fits binary32 x)) → is_nan x ≡ true →
+    (fields_of binary32 x good).1 ≡ 255
+    × (eqb (fields_of binary32 x good).2 0 ≡ false)
+nan_fields x good hn =
+    let f = fields_of binary32 x good in
+    let form : (eqb f.1 255 && not (eqb f.2 0)) ≡ is_nan (of_fields binary32 f.0 f.1 f.2) =
+      is_nan_fields f.0 f.1 f.2 in
+    let hof : is_nan (of_fields binary32 f.0 f.1 f.2) ≡ true =
+      subst (λ z. is_nan z ≡ true) (sym f.4) hn in
+    let both = and_true_pair (eqb f.1 255) (not (eqb f.2 0)) (form ∙ hof) in
+    ((eqb-eq-true_iff f.1 255).0 both.0, not_true_false (eqb f.2 0) both.1)
+
+pub mag_ge_52 : (b : ℕ) → b < 2 ^ 32 → magField b < 255
+    → ¬ (magField b ≡ 0 × magFrac b ≡ 0) → 2 ^ 52 ≤ magOfBits b
+unfolding magOfBits magField magFrac cond
+mag_ge_52 b within below nz =
+    let field = magField b in
+    let frac = magFrac b in
+    elim (eq-zero-or-pos field) [
+      | inl f0 ↦
+          let nf0 : ¬ (frac ≡ 0) = λ h. nz (f0, h) in
+          elim (eq-zero-or-pos frac) [
+            | inl r0 ↦ absurd (nf0 r0)
+            | inr rpos ↦
+                let ef : eqb field 0 ≡ true = (eqb-eq-true_iff field 0).1 f0 in
+                let magEq : magOfBits b ≡ frac * 2 ^ 925 = simp (ef, cond) refl in
+                let fracPos : 1 ≤ frac = omega only rpos in
+                let powBig : 2 ^ 52 ≤ 2 ^ 925 = pow_mono {i = 52} {j = 925} (omega only) in
+                let prod : 1 * 2 ^ 52 ≤ frac * 2 ^ 925 = mul-le-mul fracPos powBig in
+                let real : 2 ^ 52 ≤ frac * 2 ^ 925 =
+                  subst (λ z. z ≤ frac * 2 ^ 925) (one-mul (2 ^ 52)) prod in
+                subst (λ z. 2 ^ 52 ≤ z) (sym magEq) real
+          ]
+      | inr fpos ↦
+          let nf : eqb field 0 ≡ false =
+            (eqb-eq-false_iff field 0).1 (λ h. absurd (omega only (fpos, h))) in
+          let n255 : eqb field 255 ≡ false =
+            (eqb-eq-false_iff field 255).1
+              (λ h. absurd (omega only (below, h))) in
+          let magEq : magOfBits b ≡ (8388608 + frac) * 2 ^ (field + 924) =
+            simp (nf, n255, cond) refl in
+          let base : 8388608 ≤ 8388608 + frac = omega only in
+          let powBig : 2 ^ 925 ≤ 2 ^ (field + 924) =
+            pow_mono {i = 925} {j = field + 924} (omega only fpos) in
+          let prod : 8388608 * 2 ^ 925 ≤ (8388608 + frac) * 2 ^ (field + 924) =
+            mul-le-mul base powBig in
+          let p948 : 2 ^ 52 ≤ 2 ^ (23 + 925) =
+            pow_mono {i = 52} {j = 23 + 925} (omega only) in
+          let pprod : 2 ^ 52 ≤ 2 ^ 23 * 2 ^ 925 =
+            subst (λ z. 2 ^ 52 ≤ z) (sym (pow-add 2 23 925)) p948 in
+          let e8 : 2 ^ 23 ≡ 8388608 = omega only in
+          let p8 : 2 ^ 52 ≤ 8388608 * 2 ^ 925 =
+            subst (λ z. 2 ^ 52 ≤ z * 2 ^ 925) (sym e8) pprod in
+          let real : 2 ^ 52 ≤ (8388608 + frac) * 2 ^ (field + 924) =
+            le_trans p8 prod in
+          subst (λ z. 2 ^ 52 ≤ z) (sym magEq) real
+    ]
+
+pub fmtG6_finite_eq : (x : Float) →
+    let b = of_f32 x in
+    eqb (b % 2147483648 / 8388608) 255 ≡ false →
+    (eqb (b % 2147483648 / 8388608) 0 && eqb (b % 8388608) 0) ≡ false →
+    fmtG6 x ≡ renderSix (rounded_at (magOfBits b) (firstPlaceOf (magOfBits b) + 5))
+        (firstPlaceOf (magOfBits b)) (leb 2147483648 b)
+unfolding fmtG6 cond
+fmtG6_finite_eq x ef ez = simp (ef, ez, cond) refl
+
+pub fmtG6_nan_eq : (x : Float) →
+    let b = of_f32 x in
+    eqb (b % 2147483648 / 8388608) 255 ≡ true →
+    eqb (b % 8388608) 0 ≡ false →
+    fmtG6 x ≡ cond (leb 2147483648 b) [ minus ] [] ++ [ 110, 97, 110 ]
+unfolding fmtG6 cond
+fmtG6_nan_eq x ef er = simp (ef, er, cond) refl
+
+pub fmtG6_zero_eq : (x : Float) →
+    let b = of_f32 x in
+    eqb (b % 2147483648 / 8388608) 0 ≡ true →
+    eqb (b % 8388608) 0 ≡ true →
+    fmtG6 x ≡ cond (leb 2147483648 b) [ minus ] [] ++ [ 48 ]
+unfolding fmtG6 cond
+fmtG6_zero_eq x ef er =
+    let f0 : of_f32 x % 2147483648 / 8388608 ≡ 0 =
+      (eqb-eq-true_iff (of_f32 x % 2147483648 / 8388608) 0).0 ef in
+    let f255 : eqb (of_f32 x % 2147483648 / 8388608) 255 ≡ false =
+      subst (λ z. eqb z 255 ≡ false) (sym f0)
+        ((eqb-eq-false_iff 0 255).1 (λ h. absurd (omega only h))) in
+    let ez : (eqb (of_f32 x % 2147483648 / 8388608) 0 && eqb (of_f32 x % 8388608) 0) ≡ true =
+      and_intro (eqb (of_f32 x % 2147483648 / 8388608) 0) (eqb (of_f32 x % 8388608) 0) ef er in
+    simp (f255, ez, cond) refl
+
+pub inf_fields : (x : Float) → is_infinite x ≡ true →
+    (to_bits binary32 x % 2147483648 / 8388608 ≡ 255)
+    × (to_bits binary32 x % 8388608 ≡ 0)
+unfolding to_bits cond top hid ones
+inf_fields (nan s q p) h = absurd (false≢true h)
+inf_fields (fin s m e) h = absurd (false≢true h)
+inf_fields (inf true) _ = (omega only, omega only)
+inf_fields (inf false) _ = (omega only, omega only)
+
+pub fmtG6_inf_eq : (x : Float) →
+    let b = of_f32 x in
+    eqb (b % 2147483648 / 8388608) 255 ≡ true →
+    eqb (b % 8388608) 0 ≡ true →
+    fmtG6 x ≡ cond (leb 2147483648 b) [ minus ] [] ++ [ 105, 110, 102 ]
+unfolding fmtG6 cond
+fmtG6_inf_eq x ef er = simp (ef, er, cond) refl
+
+-- ---- NaN branch
+
+pub xmpfmt-fmt_g6-returns-then-is_nan {𝓁} :
+    xmpfmt-fmt_g6-returns-then-is_nan-goal {𝓁}
+unfolding fmtG6 cond
+xmpfmt-fmt_g6-returns-then-is_nan it =
+    let x = it.args.x in
+    let good = it.ranges.x.0 in
+    let b = it.to_bits-bits.result in
+    let bx : b ≡ to_bits binary32 x = it.to_bits-bits.ensures.value in
+    let f = fields_of binary32 x good in
+    let bf = bits_fields x good in
+    let fldEq : it.field.result ≡ f.1 =
+      it.field.is ∙ ap (λ z. z % 2147483648 / 8388608) bx ∙ bf.1 in
+    let hx : is_nan x ≡ true = sym it.is_nan.ensures.value ∙ it.if-is_nan.is in
+    let nf = nan_fields x good hx in
+    let sameFld : to_bits binary32 x % 2147483648 / 8388608 ≡ 255 = bf.1 ∙ nf.0 in
+    let ef : eqb (of_f32 x % 2147483648 / 8388608) 255 ≡ true =
+      (eqb-eq-true_iff _ 255).1 (omega only sameFld) in
+    let er : eqb (of_f32 x % 8388608) 0 ≡ false =
+      subst (λ z. eqb z 0 ≡ false) (sym bf.2) nf.1 in
+    let fmt : fmtG6 x ≡ cond (leb 2147483648 (of_f32 x)) [ minus ] [] ++ [ 110, 97, 110 ] =
+      fmtG6_nan_eq x ef er in
+    elim it.if-neg.branch [
+      | inl way ↦
+          let hneg : it.neg.result ≡ true = way.if-neg.is in
+          let negT : leb 2147483648 (of_f32 x) ≡ true =
+            sym (ap (λ z. leb 2147483648 z) bx) ∙ sym it.neg.is ∙ hneg in
+          let p0 : way.borrow-push.new ≡ it.new-out.result ++ [ 45 ] = way.push.ensures.value in
+          let p1 : way.borrow-push.new ≡ [ 45 ] =
+            p0 ∙ ap (λ l. l ++ [ 45 ]) it.new-out.ensures.value in
+          let outEq : it.if-neg.out ≡ [ 45 ] = way.out-is ∙ p1 in
+          let ext2 : it.borrow-extend_from_bytes.new ≡ [ 45 ] ++ [ 110, 97, 110 ] =
+            rw outEq at it.extend_from_bytes.ensures.value in
+          let fmtC : cond (leb 2147483648 (of_f32 x)) [ minus ] [] ≡ [ 45 ] =
+            cond_t (leb 2147483648 (of_f32 x)) [ minus ] [] negT in
+          let fmt1 : fmtG6 x ≡ [ 45 ] ++ [ 110, 97, 110 ] =
+            fmt ∙ ap (λ l. l ++ [ 110, 97, 110 ]) fmtC in
+          ext2 ∙ sym fmt1
+      | inr way ↦
+          let hneg : it.neg.result ≡ false = way.if-neg.is in
+          let negF : leb 2147483648 (of_f32 x) ≡ false =
+            sym (ap (λ z. leb 2147483648 z) bx) ∙ sym it.neg.is ∙ hneg in
+          let outEq : it.if-neg.out ≡ [] = way.out-is ∙ it.new-out.ensures.value in
+          let ext2 : it.borrow-extend_from_bytes.new ≡ [] ++ [ 110, 97, 110 ] =
+            rw outEq at it.extend_from_bytes.ensures.value in
+          let fmtC : cond (leb 2147483648 (of_f32 x)) [ minus ] [] ≡ [] =
+            cond_f (leb 2147483648 (of_f32 x)) [ minus ] [] negF in
+          let fmt1 : fmtG6 x ≡ [] ++ [ 110, 97, 110 ] =
+            fmt ∙ ap (λ l. l ++ [ 110, 97, 110 ]) fmtC in
+          ext2 ∙ sym fmt1
+    ]
+
+-- ---- Infinity branch
+
+pub xmpfmt-fmt_g6-returns-then-is_infinite {𝓁} :
+    xmpfmt-fmt_g6-returns-then-is_infinite-goal {𝓁}
+unfolding fmtG6 cond
+xmpfmt-fmt_g6-returns-then-is_infinite it =
+    let x = it.args.x in
+    let b = it.to_bits-bits.result in
+    let bx : b ≡ to_bits binary32 x = it.to_bits-bits.ensures.value in
+    let hinf : is_infinite x ≡ true = sym it.is_infinite.ensures.value ∙ it.if-is_infinite.is in
+    let ib = inf_fields x hinf in
+    let sameFld : to_bits binary32 x % 2147483648 / 8388608 ≡ 255 = ib.0 in
+    let ef : eqb (of_f32 x % 2147483648 / 8388608) 255 ≡ true =
+      (eqb-eq-true_iff _ 255).1 sameFld in
+    let er : eqb (of_f32 x % 8388608) 0 ≡ true =
+      (eqb-eq-true_iff _ 0).1 ib.1 in
+    let fmt : fmtG6 x ≡ cond (leb 2147483648 (of_f32 x)) [ minus ] [] ++ [ 105, 110, 102 ] =
+      fmtG6_inf_eq x ef er in
+    elim it.if-neg-then-is_infinite.branch [
+      | inl way ↦
+          let hneg : it.neg.result ≡ true = way.if-neg-then-is_infinite.is in
+          let negT : leb 2147483648 (of_f32 x) ≡ true =
+            sym (ap (λ z. leb 2147483648 z) bx) ∙ sym it.neg.is ∙ hneg in
+          let p0 : way.borrow-push-then-neg.new ≡ it.new-out.result ++ [ 45 ] =
+            way.push-then-neg.ensures.value in
+          let p1 : way.borrow-push-then-neg.new ≡ [ 45 ] =
+            p0 ∙ ap (λ l. l ++ [ 45 ]) it.new-out.ensures.value in
+          let outEq : it.if-neg-then-is_infinite.out ≡ [ 45 ] = way.out-is ∙ p1 in
+          let ext2 : it.borrow-extend_from_bytes-then-is_infinite.new
+              ≡ [ 45 ] ++ [ 105, 110, 102 ] =
+            rw outEq at it.extend_from_bytes-then-is_infinite.ensures.value in
+          let fmtC : cond (leb 2147483648 (of_f32 x)) [ minus ] [] ≡ [ 45 ] =
+            cond_t (leb 2147483648 (of_f32 x)) [ minus ] [] negT in
+          let fmt1 : fmtG6 x ≡ [ 45 ] ++ [ 105, 110, 102 ] =
+            fmt ∙ ap (λ l. l ++ [ 105, 110, 102 ]) fmtC in
+          ext2 ∙ sym fmt1
+      | inr way ↦
+          let hneg : it.neg.result ≡ false = way.if-neg-then-is_infinite.is in
+          let negF : leb 2147483648 (of_f32 x) ≡ false =
+            sym (ap (λ z. leb 2147483648 z) bx) ∙ sym it.neg.is ∙ hneg in
+          let outEq : it.if-neg-then-is_infinite.out ≡ [] =
+            way.out-is ∙ it.new-out.ensures.value in
+          let ext2 : it.borrow-extend_from_bytes-then-is_infinite.new
+              ≡ [] ++ [ 105, 110, 102 ] =
+            rw outEq at it.extend_from_bytes-then-is_infinite.ensures.value in
+          let fmtC : cond (leb 2147483648 (of_f32 x)) [ minus ] [] ≡ [] =
+            cond_f (leb 2147483648 (of_f32 x)) [ minus ] [] negF in
+          let fmt1 : fmtG6 x ≡ [] ++ [ 105, 110, 102 ] =
+            fmt ∙ ap (λ l. l ++ [ 105, 110, 102 ]) fmtC in
+          ext2 ∙ sym fmt1
+    ]
+
+-- ---- Zero branch
+
+pub xmpfmt-fmt_g6-returns-then-frac-eq0 {𝓁} :
+    xmpfmt-fmt_g6-returns-then-frac-eq0-goal {𝓁}
+unfolding fmtG6 cond
+xmpfmt-fmt_g6-returns-then-frac-eq0 it =
+    let x = it.args.x in
+    let b = it.to_bits-bits.result in
+    let bx : b ≡ to_bits binary32 x = it.to_bits-bits.ensures.value in
+    let fe : it.field.result ≡ to_bits binary32 x % 2147483648 / 8388608 =
+      it.field.is ∙ ap (λ z. z % 2147483648 / 8388608) bx in
+    let re : it.frac.result ≡ to_bits binary32 x % 8388608 =
+      it.frac.is ∙ ap (λ z. z % 8388608) bx in
+    let f0 : to_bits binary32 x % 2147483648 / 8388608 ≡ 0 =
+      sym fe ∙ it.if-field-eq0.is in
+    let r0 : to_bits binary32 x % 8388608 ≡ 0 = sym re ∙ it.if-frac-eq0.is in
+    let ef : eqb (of_f32 x % 2147483648 / 8388608) 0 ≡ true =
+      (eqb-eq-true_iff _ 0).1 f0 in
+    let er : eqb (of_f32 x % 8388608) 0 ≡ true =
+      (eqb-eq-true_iff _ 0).1 r0 in
+    let fmt : fmtG6 x ≡ cond (leb 2147483648 (of_f32 x)) [ minus ] [] ++ [ 48 ] =
+      fmtG6_zero_eq x ef er in
+    elim it.if-neg-then-frac-eq0.branch [
+      | inl way ↦
+          let hneg : it.neg.result ≡ true = way.if-neg-then-frac-eq0.is in
+          let negT : leb 2147483648 (of_f32 x) ≡ true =
+            sym (ap (λ z. leb 2147483648 z) bx) ∙ sym it.neg.is ∙ hneg in
+          let p0 : way.borrow-push-then-neg-2.new ≡ it.new-out.result ++ [ 45 ] =
+            way.push-then-neg-2.ensures.value in
+          let p1 : way.borrow-push-then-neg-2.new ≡ [ 45 ] =
+            p0 ∙ ap (λ l. l ++ [ 45 ]) it.new-out.ensures.value in
+          let outEq : it.if-neg-then-frac-eq0.out ≡ [ 45 ] = way.out-is ∙ p1 in
+          let ext2 : it.borrow-push-then-frac-eq0.new ≡ [ 45 ] ++ [ 48 ] =
+            rw outEq at it.push-then-frac-eq0.ensures.value in
+          let fmtC : cond (leb 2147483648 (of_f32 x)) [ minus ] [] ≡ [ 45 ] =
+            cond_t (leb 2147483648 (of_f32 x)) [ minus ] [] negT in
+          let fmt1 : fmtG6 x ≡ [ 45 ] ++ [ 48 ] =
+            fmt ∙ ap (λ l. l ++ [ 48 ]) fmtC in
+          ext2 ∙ sym fmt1
+      | inr way ↦
+          let hneg : it.neg.result ≡ false = way.if-neg-then-frac-eq0.is in
+          let negF : leb 2147483648 (of_f32 x) ≡ false =
+            sym (ap (λ z. leb 2147483648 z) bx) ∙ sym it.neg.is ∙ hneg in
+          let outEq : it.if-neg-then-frac-eq0.out ≡ [] =
+            way.out-is ∙ it.new-out.ensures.value in
+          let ext2 : it.borrow-push-then-frac-eq0.new ≡ [] ++ [ 48 ] =
+            rw outEq at it.push-then-frac-eq0.ensures.value in
+          let fmtC : cond (leb 2147483648 (of_f32 x)) [ minus ] [] ≡ [] =
+            cond_f (leb 2147483648 (of_f32 x)) [ minus ] [] negF in
+          let fmt1 : fmtG6 x ≡ [] ++ [ 48 ] =
+            fmt ∙ ap (λ l. l ++ [ 48 ]) fmtC in
+          ext2 ∙ sym fmt1
+    ]
+
+
+-- ---- Finite nonzero branch
+
+pub xmpfmt-fmt_g6-returns {𝓁} :
+    xmpfmt-fmt_g6-returns-goal {𝓁}
+xmpfmt-fmt_g6-returns it =
+    let x = it.args.x in
+    let good = it.ranges.x.0 in
+    let b = it.to_bits-bits.result in
+    let bx : b ≡ to_bits binary32 x = it.to_bits-bits.ensures.value in
+    let hnan : is_nan x ≡ false = sym it.is_nan.ensures.value ∙ it.if-is_nan.is in
+    let hinf : is_infinite x ≡ false = sym it.is_infinite.ensures.value ∙ it.if-is_infinite.is in
+    let fb = finite_field_bounds x good hnan hinf in
+    let bfieldLt : magField b < 255 = subst (λ z. magField z < 255) (sym bx) fb.0 in
+    let fe : it.field.result ≡ of_f32 x % 2147483648 / 8388608 =
+      it.field.is ∙ ap (λ z. z % 2147483648 / 8388608) bx in
+    let re : it.frac.result ≡ of_f32 x % 8388608 =
+      it.frac.is ∙ ap (λ z. z % 8388608) bx in
+    let f255 : eqb (of_f32 x % 2147483648 / 8388608) 255 ≡ false =
+      (eqb-eq-false_iff (of_f32 x % 2147483648 / 8388608) 255).1
+        (λ h. absurd (omega only (fb.0, h))) in
+    let wEq : it.wide.result ≡ x = it.wide.is ∙ converted_widen_result x in
+    let b64Eq : to_bits binary64 it.wide.result ≡ to_bits binary64 x =
+      ap (to_bits binary64) wEq in
+    let magW : magnitude_of (to_bits binary64 it.wide.result)
+        ≡ magnitude_of (to_bits binary64 x) = ap magnitude_of b64Eq in
+    let mw : magnitude_of (to_bits binary64 x) ≡ magOfBits (to_bits binary32 x) =
+      magnitude_of_widen x good hnan hinf in
+    let mval : it.of-mag.result ≡ magOfBits b =
+      it.of-mag.ensures.value ∙ magW ∙ mw ∙ sym (ap magOfBits bx) in
+    let p = it.first_place-p.result in
+    let firstCore : IsFirstPlace (magOfBits b) p =
+      subst (λ z. IsFirstPlace z p) mval it.first_place-p.ensures.value in
+    let q = it.saturating_add-q.result in
+    let finish = λ (nz : ¬ (magField b ≡ 0 × magFrac b ≡ 0))
+        (ez : (eqb (of_f32 x % 2147483648 / 8388608) 0 && eqb (of_f32 x % 8388608) 0) ≡ false).
+      let mpos : 0 < magOfBits b =
+        magOfBits_pos b it.to_bits-bits.range bfieldLt nz in
+      let pbound : p < 1400 = firstPlace_lt_1400 (magOfBits b) p mpos firstCore in
+      let powBits : 2 ^ usize_bits ≡ 2 ^ 64 =
+        sym it.target-width ∙ it.wide_words.address_space in
+      let qv : q ≡ min (p + 5) (2 ^ usize_bits - 1) =
+        it.saturating_add-q.ensures.value in
+      let qv64 : q ≡ min (p + 5) (2 ^ 64 - 1) =
+        subst (λ e. q ≡ min (p + 5) (e - 1)) powBits qv in
+      let qeq : q ≡ p + 5 = qv64 ∙ saturating_add_small p pbound in
+      let firstSpec : firstPlaceOf (magOfBits b) ≡ p =
+        firstPlaceOf_of_core (magOfBits b) p mpos firstCore in
+      let firstFP : IsFirstPlace (magOfBits b) (firstPlaceOf (magOfBits b)) =
+        subst (λ z. IsFirstPlace (magOfBits b) z) (sym firstSpec) firstCore in
+      let bounds = rounded_at_bounds (magOfBits b) (firstPlaceOf (magOfBits b)) mpos firstFP in
+      let mbig : 2 ^ 52 ≤ magOfBits b =
+        mag_ge_52 b it.to_bits-bits.range bfieldLt nz in
+      let large : 2 ^ 52 ≤ it.of-mag.result =
+        subst (λ z. 2 ^ 52 ≤ z) (sym mval) mbig in
+      let placeEq : q ≡ firstPlaceOf (magOfBits b) + 5 =
+        qeq ∙ ap (λ z. z + 5) (sym firstSpec) in
+      let close : q ≤ p + 16 =
+        subst (λ z. z ≤ p + 16) (sym qeq) (omega only) in
+      let someRes : it.rounded_word.result
+          ≡ some (rounded_at it.of-mag.result q) =
+        it.rounded_word.ensures.some p it.first_place-p.ensures.value large close in
+      let fmt0 : fmtG6 x ≡ renderSix (rounded_at (magOfBits (of_f32 x))
+          (firstPlaceOf (magOfBits (of_f32 x)) + 5))
+          (firstPlaceOf (magOfBits (of_f32 x))) (leb 2147483648 (of_f32 x)) =
+        fmtG6_finite_eq x f255 ez in
+      let mEq : magOfBits (of_f32 x) ≡ magOfBits b = ap magOfBits (sym bx) in
+      let wrap = λ (m : ℕ). renderSix (rounded_at m (firstPlaceOf m + 5)) (firstPlaceOf m)
+          (leb 2147483648 (of_f32 x)) in
+      let fmt : fmtG6 x ≡ renderSix (rounded_at (magOfBits b)
+          (firstPlaceOf (magOfBits b) + 5))
+          (firstPlaceOf (magOfBits b)) (leb 2147483648 (of_f32 x)) =
+        fmt0 ∙ ap wrap mEq in
+      let negEq : it.neg.result ≡ leb 2147483648 (of_f32 x) =
+        it.neg.is ∙ ap (λ z. leb 2147483648 z) bx in
+      let answer : it.match-rounded_word.value ≡ fmtG6 x =
+        elim it.match-rounded_word.branch [
+        | inl way ↦
+            let rd : way.in-Some.field-0 ≡ rounded_at it.of-mag.result q =
+              it.rounded_word.ensures.value way.in-Some.field-0 way.in-Some.is in
+            let rd1 : way.in-Some.field-0 ≡ rounded_at (magOfBits b) q =
+              rd ∙ ap (λ z. rounded_at z q) mval in
+            let rd2 : way.in-Some.field-0
+                ≡ rounded_at (magOfBits b) (firstPlaceOf (magOfBits b) + 5) =
+              rd1 ∙ ap (λ z. rounded_at (magOfBits b) z) placeEq in
+            let lo : 100000 ≤ way.in-Some.field-0 =
+              subst (λ z. 100000 ≤ z) (sym rd2) bounds.0 in
+            let hi : way.in-Some.field-0 ≤ 1000000 =
+              subst (λ z. z ≤ 1000000) (sym rd2) bounds.1 in
+            let rc : way.render_six.result
+                ≡ renderSix way.in-Some.field-0 p it.neg.result =
+              way.render_six.ensures.value lo hi in
+            let rc1 : way.render_six.result
+                ≡ renderSix (rounded_at (magOfBits b) (firstPlaceOf (magOfBits b) + 5))
+                    p it.neg.result =
+              rc ∙ ap (λ z. renderSix z p it.neg.result) rd2 in
+            let rc2 : way.render_six.result
+                ≡ renderSix (rounded_at (magOfBits b) (firstPlaceOf (magOfBits b) + 5))
+                    (firstPlaceOf (magOfBits b)) it.neg.result =
+              rc1 ∙ ap (λ z. renderSix (rounded_at (magOfBits b) (firstPlaceOf (magOfBits b) + 5)) z it.neg.result)
+                (sym firstSpec) in
+            let rc3 : way.render_six.result
+                ≡ renderSix (rounded_at (magOfBits b) (firstPlaceOf (magOfBits b) + 5))
+                    (firstPlaceOf (magOfBits b)) (leb 2147483648 (of_f32 x)) =
+              rc2 ∙ ap (λ z. renderSix (rounded_at (magOfBits b) (firstPlaceOf (magOfBits b) + 5))
+                  (firstPlaceOf (magOfBits b)) z) negEq in
+            way.value-is ∙ rc3 ∙ sym fmt
+        | inr way ↦
+            let conflict : some (rounded_at it.of-mag.result q) ≡ none =
+              sym someRes ∙ way.in-None.is in
+            absurd (some-ne-none (rounded_at it.of-mag.result q) conflict)
+        ] in
+      answer
+    in elim it.not-then-field-eq0.branch [
+  | inl way ↦
+      let nz : ¬ (magField b ≡ 0 × magFrac b ≡ 0) =
+        λ hz. way.if-field-eq0.is (it.field.is ∙ hz.0) in
+      let nff : eqb (of_f32 x % 2147483648 / 8388608) 0 ≡ false =
+        (eqb-eq-false_iff (of_f32 x % 2147483648 / 8388608) 0).1
+          (λ h. way.if-field-eq0.is (fe ∙ h)) in
+      let ez : (eqb (of_f32 x % 2147483648 / 8388608) 0 && eqb (of_f32 x % 8388608) 0) ≡ false =
+        ap (λ z. z && eqb (of_f32 x % 8388608) 0) nff ∙ false-and (eqb (of_f32 x % 8388608) 0) in
+      finish nz ez
+  | inr way ↦
+      let nz : ¬ (magField b ≡ 0 × magFrac b ≡ 0) =
+        λ hz. way.if-frac-eq0.is (it.frac.is ∙ hz.1) in
+      let nfr : eqb (of_f32 x % 8388608) 0 ≡ false =
+        (eqb-eq-false_iff (of_f32 x % 8388608) 0).1
+          (λ h. way.if-frac-eq0.is (re ∙ h)) in
+      let ez : (eqb (of_f32 x % 2147483648 / 8388608) 0 && eqb (of_f32 x % 8388608) 0) ≡ false =
+        ap (λ z. eqb (of_f32 x % 2147483648 / 8388608) 0 && z) nfr
+        ∙ and-false (eqb (of_f32 x % 2147483648 / 8388608) 0) in
+      finish nz ez
+]
