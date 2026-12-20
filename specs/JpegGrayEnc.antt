@@ -1,0 +1,188 @@
+-- Pure grayscale baseline JPEG encoder spec (ITU-T T.81).
+--
+-- Covers the header composition (SOI, APP0 JFIF 1.01, luminance DQT scaled
+-- with libjpeg `jpeg_set_quality` scaling, Annex K luminance DC/AC DHTs, SOF0
+-- single component 1x1 sampling table 0, SOS) and the entropy scan helpers:
+-- level-shifted edge-padded 8x8 blocks, FDCT coefficient quantisation in
+-- zigzag order, DC category/amplitude bits, AC run-length term list, and the
+-- output structural predicates (SOI prefix, EOI suffix, guard predicate).
+--
+-- Quantisation table scaling mirrors libjpeg `jpeg_quality_scaling`:
+--   scale = q < 50 ? 5000 / q : 200 - 2 * q
+--   entry = clamp((base * scale + 50) / 100, 1, 255)
+-- on the Annex K luminance table (already in zigzag order in JpegSeg).
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌, log2
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop, get_or, get_elem?
+from std.Option use Option, none, some
+from native.Bool use eqb, leb, ltb
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ⊤
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ℤ, pos, magnitude, ltb_ℤ, leb_ℤ, eqb_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from Rattle.uhdr.types use
+    jpegseg-SofComp as SofComp, jpegseg-SosComp as SosComp
+from Rattle.uhdr.specs.JpegSeg use
+    soiBytes, eoiBytes,
+    app0DefaultSegment, dqtSegmentZigzag, dhtSegment, kStdLumDcDhtSegment,
+    kStdLumQuant, kStdLumAcBits, kStdLumAcVals,
+    sof0Segment, sosSegment, kJpegZigzag, zigzagToNatural
+from Rattle.uhdr.specs.JpegColor use levelShiftF, quantCoeffF
+from Rattle.uhdr.specs.JpegDct use fdctF, kZeroF
+
+-- ---- Quality scaling and luminance quantization table ---------------------
+
+abbrev pub qualityScale : ℕ → ℕ
+qualityScale q = cond (ltb q 50) (5000 / q) (200 - 2 * q)
+
+abbrev pub quantEntry : ℕ → ℕ → ℕ
+quantEntry base q =
+    let sc = qualityScale q in
+    let v = (base * sc + 50) / 100 in
+    cond (ltb v 1) 1 (cond (ltb 255 v) 255 v)
+
+abbrev pub scaledLumFrom : ℕ → List ℕ → List ℕ
+scaledLumFrom q [] = []
+scaledLumFrom q (b ∷ rest) = quantEntry b q ∷ scaledLumFrom q rest
+
+abbrev pub scaledLum : ℕ → List ℕ
+scaledLum q = scaledLumFrom q kStdLumQuant
+
+-- ---- DC category and amplitude bits (T.81 F.1.2.1) -------------------------
+
+-- Bit length of |v|: 0 for v = 0, else floor(log2 |v|) + 1.
+abbrev pub dcCategoryF : ℤ → ℕ
+dcCategoryF z =
+    let n = magnitude z in
+    cond (eqb n 0) 0 (log2 n + 1)
+
+-- Additional bits for a value of category `cat`: positive values use the value
+-- itself; negative values use diff + (2^cat - 1) = 2^cat - 1 - |diff|.
+abbrev pub valueBitsF : ℤ → ℕ → ℕ
+valueBitsF z cat =
+    cond (ltb 31 cat) 0
+      (cond (ltb_ℤ z (pos 0))
+        ((2 ^ cat - 1) - magnitude z)
+        (magnitude z))
+
+-- Decoder EXTEND(v, cat) (T.81 F.2.2.1): low bits below 2^(cat-1) map to
+-- v - (2^cat - 1).
+abbrev pub extendBitsF : ℕ → ℕ → ℤ
+extendBitsF v cat =
+    cond (leb (2 ^ (cat - 1)) v)
+      (pos v)
+      (pos v -ℤ pos (2 ^ cat - 1))
+
+-- ---- Edge-replicated 8x8 block sampling -----------------------------------
+
+abbrev pub clampX : ℕ → ℕ → ℕ
+clampX x w = cond (ltb x w) x (w - 1)
+
+abbrev pub sampleAtF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+sampleAtF gray w h x y =
+    get_or gray (clampX y h * w + clampX x w) 0
+
+abbrev pub blockFloatFrom :
+    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
+blockFloatFrom gray w h x0 y0 i zero = []
+blockFloatFrom gray w h x0 y0 i (suc rem) =
+    levelShiftF (sampleAtF gray w h (x0 + i % 8) (y0 + i / 8))
+    ∷ blockFloatFrom gray w h x0 y0 (i + 1) rem
+
+abbrev pub blockFloatF : List ℕ → ℕ → ℕ → ℕ → ℕ → List Float
+blockFloatF gray w h x0 y0 = blockFloatFrom gray w h x0 y0 0 64
+
+abbrev pub fdctCoeffsF : List ℕ → ℕ → ℕ → ℕ → ℕ → List Float
+fdctCoeffsF gray w h x0 y0 = fdctF (blockFloatF gray w h x0 y0)
+
+-- ---- Quantized coefficient in zigzag position ------------------------------
+
+abbrev pub quantSafeF : Float → ℕ → ℤ
+quantSafeF coeff q = cond (eqb q 0) (pos 0) (quantCoeffF coeff q)
+
+abbrev pub quantAtF : List Float → List ℕ → ℕ → ℤ
+quantAtF coeffs qtab k =
+    quantSafeF (get_or coeffs (zigzagToNatural k) kZeroF) (get_or qtab k 0)
+
+-- ---- AC run-length term scan spec ------------------------------------------
+
+abbrev pub acSymbolF : ℕ → ℕ → ℕ
+acSymbolF run cat = (run * 16 + cat) % 256
+
+abbrev pub acTermsFrom : List ℤ → ℕ → List (ℕ × ℕ × ℕ)
+acTermsFrom [] run =
+    cond (leb 1 run) [ (0, 0, 0) ] []
+acTermsFrom (c ∷ rest) run =
+    cond (eqb_ℤ c (pos 0))
+      (cond (eqb run 15)
+        ((240, 0, 0) ∷ acTermsFrom rest 0)
+        (acTermsFrom rest (run + 1)))
+      (let cat = dcCategoryF c in
+       (acSymbolF run cat, valueBitsF c cat, cat) ∷ acTermsFrom rest 0)
+
+abbrev pub acRunTermsF : List ℤ → List (ℕ × ℕ × ℕ)
+acRunTermsF coeffs = acTermsFrom coeffs 0
+
+-- ---- Header bytes ----------------------------------------------------------
+
+abbrev pub graySofComp : SofComp
+graySofComp = record { id = 1; h = 1; v = 1; tq = 0 }
+
+abbrev pub graySosComp : SosComp
+graySosComp = record { cs = 1; td = 0; ta = 0 }
+
+abbrev pub grayHeaderF : ℕ → ℕ → List ℕ → List ℕ
+grayHeaderF w h qtab =
+    soiBytes
+  ++ app0DefaultSegment 0 1 1
+  ++ dqtSegmentZigzag 0 qtab
+  ++ kStdLumDcDhtSegment
+  ++ dhtSegment 1 0 kStdLumAcBits kStdLumAcVals
+  ++ sof0Segment 8 h w [ graySofComp ]
+  ++ sosSegment [ graySosComp ] 0 63 0 0
+
+abbrev pub mcuCountF : ℕ → ℕ
+mcuCountF n = (n + 7) / 8
+
+-- ---- Structural output predicates and guard predicate ----------------------
+
+abbrev pub soiPrefixOk : List ℕ → Bool
+soiPrefixOk xs =
+    leb 2 (length xs)
+  && eqb (get_or xs 0 0) 255
+  && eqb (get_or xs 1 0) 216
+
+abbrev pub eoiTailOk : List ℕ → Bool
+eoiTailOk xs =
+    cond (leb 2 (length xs))
+      (eqb (get_or xs (length xs - 2) 0) 255
+       && eqb (get_or xs (length xs - 1) 0) 217)
+      false
+
+abbrev pub grayEncPreOk : List ℕ → ℕ → ℕ → ℕ → Bool
+grayEncPreOk gray w h q =
+    cond (eqb w 0) false
+    (cond (ltb 65535 w) false
+    (cond (eqb h 0) false
+    (cond (ltb 65535 h) false
+    (cond (eqb q 0) false
+    (cond (ltb 100 q) false
+    (cond (not (eqb (length gray) (w * h))) false true))))))
+
+abbrev pub GrayEncSomeOut : List ℕ → Type 0
+GrayEncSomeOut out =
+    soiPrefixOk out ≡ true
+  × eoiTailOk out ≡ true
+  × 4 ≤ length out
+
+abbrev pub GrayEncOut :
+    List ℕ → ℕ → ℕ → ℕ → Option (List ℕ) → Type 0
+GrayEncOut gray w h q result =
+    cond (grayEncPreOk gray w h q)
+      (elim result [
+        | none ↦ ⊤
+        | some out ↦ GrayEncSomeOut out
+      ])
+      (result ≡ none)

@@ -1,0 +1,560 @@
+//! Pure-Rattle grayscale baseline JPEG encoder (full file: baseline segments
+//! plus entropy-coded scan).
+//!
+//! Header order: SOI, APP0 JFIF 1.01 (units 0, density 1x1), DQT table 0
+//! scaled from the Annex K luminance table with libjpeg `jpeg_set_quality`
+//! scaling (`scale = q < 50 ? 5000 / q : 200 - 2 * q`,
+//! `entry = clamp((base * scale + 50) / 100, 1, 255)`), DHT table class 0 id 0
+//! (Annex K luminance DC) and class 1 id 0 (Annex K luminance AC), SOF0
+//! (precision 8, one component id 1, sampling 1x1, Tq 0), SOS (Cs 1, Td 0,
+//! Ta 0, Ss 0, Se 63, Ah 0, Al 0).  Entropy scan loops over ceil(w/8) x
+//! ceil(h/8) blocks; partial blocks replicate the last row/column sample
+//! (edge clamp).  Per block: level shift `sample - 128`, FDCT, quantize in
+//! zigzag order, encode DC differential and AC run-length terms with the
+//! standard Huffman tables via the T.81 bit writer (MSB-first, 0xFF byte
+//! stuffing, 1-bit padding on flush).  EOI terminates the file.
+//!
+//! Guards return None: dims must be 1..=65535, quality 1..=100, and the gray
+//! slice length must equal width*height.
+
+ghost {
+  from Rattle.uhdr.specs.JpegGrayEnc use
+    qualityScale, quantEntry, scaledLum, scaledLumFrom,
+    dcCategoryF, valueBitsF, extendBitsF,
+    clampX, sampleAtF, blockFloatF, fdctCoeffsF,
+    quantSafeF, quantAtF, acSymbolF, acTermsFrom, acRunTermsF,
+    graySofComp, graySosComp, grayHeaderF, mcuCountF,
+    soiPrefixOk, eoiTailOk, grayEncPreOk, GrayEncSomeOut, GrayEncOut
+};
+ghost {
+  from Rattle.uhdr.specs.JpegSeg use
+    soiBytes, eoiBytes, kStdLumQuant, kStdLumDcDhtSegment,
+    kStdLumDcBits, kStdLumDcVals, kStdLumAcBits, kStdLumAcVals,
+    app0DefaultSegment, dqtSegmentZigzag, dhtSegment,
+    sof0Segment, sosSegment, zigzagToNatural
+};
+ghost { from Rattle.uhdr.specs.JpegDct use kZeroF };
+ghost { from Rattle.uhdr.specs.JpegColor use levelShiftF, quantCoeffF };
+ghost { from native.List use get_or };
+
+use crate::misc::clamp;
+use crate::jpegseg::{
+    SofComp, SosComp, std_lum_quant, std_lum_dc_bits, std_lum_dc_vals,
+    std_lum_ac_bits, std_lum_ac_vals, write_soi, write_eoi, write_app0_default,
+    write_dqt_zigzag, write_dht, write_std_lum_dc_dht, write_sof0, write_sos,
+    zigzag_to_natural,
+};
+use crate::jpegbits::{
+    put_bits, flush_bits, build_huff_table, huff_encode_symbol, HuffTable,
+};
+use crate::jpegdct::{fdct, JBlock};
+use crate::jpegcolor::{level_shift, quantize_coeff};
+
+/// Empty bit-writer state (bytes, bit buffer, pending bits).
+#[total]
+fn empty_state() -> (Vec<u8>, u32, u32)
+    ensures { result.0 ≡ [] × result.1 ≡ 0 × result.2 ≡ 0 }
+{
+    (Vec::new(), 0, 0)
+}
+
+// ---- Byte helpers ----------------------------------------------------------
+
+/// Safe slice byte access: byte at `i`, or 0 when out of range.
+#[total]
+pub fn gray_get_or(xs: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or xs.now i 0 }
+{
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+/// Safe 8x8 coefficient read: coefficient `i`, or 0.0 when out of range.
+#[total]
+fn block_get_or_block(c: &JBlock, i: usize) -> f32
+    ensures { result ≡ get_or c.now i kZeroF }
+{
+    if i < 64 { c[i] } else { 0.0 }
+}
+
+/// Safe quant-table read: entry `i`, or 0 when out of range.
+#[total]
+fn qtab_get_or(qtab: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or qtab.now i 0 }
+{
+    if i < qtab.len() { qtab[i] } else { 0 }
+}
+
+/// Zigzag position -> FDCT block coefficient index.  The T.81 natural raster
+/// index `n = row*8 + col` has row = vertical frequency and col = horizontal,
+/// while `JBlock` stores `F(u, v)` at `u*8 + v` (u horizontal, v vertical);
+/// transpose into the block layout.
+#[total]
+fn zigzag_nat(k: usize) -> usize
+    requires { k < 64 }
+{
+    let b: u8 = k as u8;
+    let n: u8 = zigzag_to_natural(b);
+    let col: usize = (n % 8) as usize;
+    let row: usize = (n / 8) as usize;
+    col * 8 + row
+}
+
+// ---- Huffman category and amplitude bits -----------------------------------
+
+/// Ceiling block count `(n + 7) / 8`.
+#[total]
+fn mcu_count(n: usize) -> usize
+    requires { n ≤ 65535 }
+    ensures { result ≡ mcuCountF n }
+{
+    (n + 7) / 8
+}
+
+/// Number of magnitude bits of a signed 32-bit value: 0 for 0, else
+/// floor(log2 |v|) + 1 (T.81 F.1.2.1).
+#[total]
+pub fn dc_category(v: i32) -> u32
+    ensures { result ≡ dcCategoryF v }
+{
+    let m: u32 = v.unsigned_abs();
+    let z: u32 = m.leading_zeros();
+    32 - z
+}
+
+/// Additional amplitude bits of `v` for a category `cat` (must be the
+/// category of `v`): `v` for v >= 0, else `2^cat - 1 - |v|` (T.81 F.1.2.1).
+#[total]
+pub fn value_bits(v: i32, cat: u32) -> u32
+    requires cat_ok { cat ≡ dcCategoryF v }
+    ensures { result ≡ valueBitsF v cat }
+{
+    if cat > 31 {
+        0
+    } else {
+        let m: u32 = v.unsigned_abs();
+        if v < 0 {
+            let mask: u32 = (1u32 << cat) - 1;
+            mask - m
+        } else {
+            m
+        }
+    }
+}
+
+// ---- Quality scaling and quantisation table --------------------------------
+
+/// One libjpeg-scaled quantization table entry from an Annex K base entry.
+#[total]
+fn quant_entry(base: u8, q: u32) -> u8
+    requires { 0 < q × q ≤ 100 }
+    ensures { result ≡ quantEntry base q }
+{
+    let b: u32 = base as u32;
+    let sc: u32 = if q < 50 { 5000 / q } else { 200 - 2 * q };
+    let v: u32 = (b * sc + 50) / 100;
+    let c: u32 = clamp(v, 1, 255);
+    c as u8
+}
+
+/// Append scaled luminance table entries for `base[i .. i+rem)` to `out`.
+#[total]
+fn build_qtable(base: &[u8], q: u32, i: usize, rem: usize, out: &mut Vec<u8>) -> ()
+    requires split { i + rem ≡ length base.now }
+    requires qok { 0 < q × q ≤ 100 }
+    ensures { out.new ≡ out.old ++ scaledLumFrom q (drop i base.now) }
+    ensures { length out.new ≡ length out.old + rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let b = base[i];
+    let e = quant_entry(b, q);
+    out.push(e);
+    build_qtable(base, q, i + 1, rem - 1, out);
+}
+
+// ---- Sample padding and 8x8 block ------------------------------------------
+
+/// Edge-replicated gray sample at pixel (x, y): positions past the right/bottom
+/// edge repeat the last column/row.  Returns the level-shifted value
+/// `gray - 128` as binary32.
+#[total]
+fn sample_at(gray: &[u8], width: usize, height: usize, x: usize, y: usize) -> f32
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    ensures { result ≡ levelShiftF (sampleAtF gray.now width height x y) }
+{
+    let sx: usize = if x < width { x } else { width - 1 };
+    let sy: usize = if y < height { y } else { height - 1 };
+    let idx: usize = sy * width + sx;
+    let v: u8 = gray_get_or(gray, idx);
+    level_shift(v)
+}
+
+/// 8x8 level-shifted sample block in row-major order (`y*8 + x`).
+#[total]
+fn sample_block(
+    gray: &[u8], width: usize, height: usize, x0: usize, y0: usize,
+) -> JBlock
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+{
+    [
+                sample_at(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(0)),
+        sample_at(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(0)),
+        sample_at(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(0)),
+        sample_at(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(0)),
+        sample_at(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(0)),
+        sample_at(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(0)),
+        sample_at(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(0)),
+        sample_at(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(0)),
+        sample_at(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(1)),
+        sample_at(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(1)),
+        sample_at(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(1)),
+        sample_at(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(1)),
+        sample_at(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(1)),
+        sample_at(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(1)),
+        sample_at(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(1)),
+        sample_at(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(1)),
+        sample_at(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(2)),
+        sample_at(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(2)),
+        sample_at(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(2)),
+        sample_at(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(2)),
+        sample_at(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(2)),
+        sample_at(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(2)),
+        sample_at(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(2)),
+        sample_at(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(2)),
+        sample_at(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(3)),
+        sample_at(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(3)),
+        sample_at(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(3)),
+        sample_at(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(3)),
+        sample_at(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(3)),
+        sample_at(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(3)),
+        sample_at(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(3)),
+        sample_at(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(3)),
+        sample_at(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(4)),
+        sample_at(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(4)),
+        sample_at(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(4)),
+        sample_at(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(4)),
+        sample_at(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(4)),
+        sample_at(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(4)),
+        sample_at(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(4)),
+        sample_at(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(4)),
+        sample_at(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(5)),
+        sample_at(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(5)),
+        sample_at(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(5)),
+        sample_at(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(5)),
+        sample_at(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(5)),
+        sample_at(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(5)),
+        sample_at(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(5)),
+        sample_at(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(5)),
+        sample_at(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(6)),
+        sample_at(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(6)),
+        sample_at(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(6)),
+        sample_at(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(6)),
+        sample_at(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(6)),
+        sample_at(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(6)),
+        sample_at(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(6)),
+        sample_at(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(6)),
+        sample_at(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(7)),
+        sample_at(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(7)),
+        sample_at(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(7)),
+        sample_at(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(7)),
+        sample_at(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(7)),
+        sample_at(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(7)),
+        sample_at(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(7)),
+        sample_at(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(7))
+    ]
+}
+
+// ---- Entropy coding helpers ------------------------------------------------
+
+/// Quantise a FDCT coefficient with qtable entry `q`, guarding q = 0.
+#[total]
+fn quantize_safe(coeff: f32, q: u8) -> i16
+    ensures { result ≡ quantSafeF coeff q }
+{
+    if q == 0 {
+        0i16
+    } else {
+        quantize_coeff(coeff, q)
+    }
+}
+
+/// Append the Huffman code of `sym` from `table` to the bit writer state.
+#[total]
+fn huff_put(
+    state: (Vec<u8>, u32, u32), table: &HuffTable, sym: u8,
+) -> (Vec<u8>, u32, u32)
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length table.now.codes ≡ length table.now.symbols }
+    requires { length table.now.lens ≡ length table.now.symbols }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    if let Some((code, len)) = huff_encode_symbol(table, sym) {
+        if len <= 32 {
+            let n: u32 = len as u32;
+            put_bits(state, code, n)
+        } else {
+            state
+        }
+    } else {
+        state
+    }
+}
+
+/// Append the `cat` additional amplitude bits of `v`.
+#[total]
+fn emit_value(
+    state: (Vec<u8>, u32, u32), v: i32, cat: u32,
+) -> (Vec<u8>, u32, u32)
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { cat ≡ dcCategoryF v }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    let bits = value_bits(v, cat);
+    if cat <= 32 {
+        put_bits(state, bits, cat)
+    } else {
+        state
+    }
+}
+
+/// AC scan recursion: process zigzag positions `k .. 63`, maintaining the
+/// current run of zeros (0..=15).  A 16th consecutive zero emits ZRL (0xF0);
+/// a nonzero coefficient emits `(run << 4) | cat` then the amplitude bits and
+/// resets the run; trailing zeros emit EOB (0x00); a nonzero at position 63
+/// ends the block without EOB.
+#[total]
+fn ac_run_terms(
+    k: usize,
+    run: u32,
+    coeffs: &JBlock,
+    qtab: &[u8],
+    table: &HuffTable,
+    state: (Vec<u8>, u32, u32),
+) -> (Vec<u8>, u32, u32)
+    requires { k ≤ 64 × run ≤ 15 }
+    requires { length coeffs.now ≡ 64 × length qtab.now ≡ 64 }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length table.now.codes ≡ length table.now.symbols }
+    requires { length table.now.lens ≡ length table.now.symbols }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    if k == 64 {
+        if run > 0 {
+            return huff_put(state, table, 0);
+        }
+        return state;
+    }
+    let nat: usize = zigzag_nat(k);
+    let q: u8 = qtab_get_or(qtab, k);
+    let coeff: f32 = block_get_or_block(coeffs, nat);
+    let qc: i16 = quantize_safe(coeff, q);
+    let c32: i32 = qc as i32;
+    if c32 == 0 {
+        if run == 15 {
+            let st1 = huff_put(state, table, 0xF0);
+            ac_run_terms(k + 1, 0, coeffs, qtab, table, st1)
+        } else {
+            ac_run_terms(k + 1, run + 1, coeffs, qtab, table, state)
+        }
+    } else {
+        let cat = dc_category(c32);
+        let sy: u32 = ((run << 4) | cat) & 0xFF;
+        let sym: u8 = sy as u8;
+        let st1 = huff_put(state, table, sym);
+        let st2 = emit_value(st1, c32, cat);
+        ac_run_terms(k + 1, 0, coeffs, qtab, table, st2)
+    }
+}
+
+/// Encode one 8x8 block at pixel origin (x0, y0): FDCT, DC differential from
+/// `prev_dc` (predicted DC), AC run terms.  Returns the updated bit writer
+/// state and this block's quantized DC coefficient.
+#[total]
+fn encode_block(
+    x0: usize,
+    y0: usize,
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    qtab: &[u8],
+    dc_table: &HuffTable,
+    ac_table: &HuffTable,
+    state: (Vec<u8>, u32, u32),
+    prev_dc: i32,
+) -> ((Vec<u8>, u32, u32), i32)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length gray.now ≡ width * height }
+    requires { length qtab.now ≡ 64 }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
+    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
+    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
+    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+{
+    let blk = sample_block(gray, width, height, x0, y0);
+    let coeffs = fdct(&blk);
+    let dc_q: i16 = quantize_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
+    let dc32: i32 = dc_q as i32;
+    let diff: i32 = dc32.wrapping_sub(prev_dc);
+    let cat = dc_category(diff);
+    let sy: u32 = cat & 0xFF;
+    let sym: u8 = sy as u8;
+    let st1 = huff_put(state, dc_table, sym);
+    let st2 = emit_value(st1, diff, cat);
+    let st3 = ac_run_terms(1, 0, &coeffs, qtab, ac_table, st2);
+    (st3, dc32)
+}
+
+/// Encode `rem` blocks in one MCU row starting at block column `bx`, row `by`.
+#[total]
+fn scan_row(
+    rem: usize,
+    bx: usize,
+    by: usize,
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    qtab: &[u8],
+    dc_table: &HuffTable,
+    ac_table: &HuffTable,
+    state: (Vec<u8>, u32, u32),
+    prev_dc: i32,
+) -> ((Vec<u8>, u32, u32), i32)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length gray.now ≡ width * height }
+    requires { length qtab.now ≡ 64 }
+    requires { bx + rem ≡ mcuCountF width }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
+    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
+    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
+    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+{
+    if rem == 0 {
+        return (state, prev_dc);
+    }
+    let x0: usize = bx.wrapping_mul(8);
+    let y0: usize = by.wrapping_mul(8);
+    let (st1, p1) = encode_block(
+        x0, y0, gray, width, height, qtab, dc_table, ac_table, state, prev_dc,
+    );
+    scan_row(rem - 1, bx + 1, by, gray, width, height, qtab, dc_table, ac_table, st1, p1)
+}
+
+/// Encode `rem_y` MCU rows starting at block row `by`.
+#[total]
+fn scan_rows(
+    rem_y: usize,
+    by: usize,
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    qtab: &[u8],
+    dc_table: &HuffTable,
+    ac_table: &HuffTable,
+    state: (Vec<u8>, u32, u32),
+    prev_dc: i32,
+) -> ((Vec<u8>, u32, u32), i32)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length gray.now ≡ width * height }
+    requires { length qtab.now ≡ 64 }
+    requires { by + rem_y ≡ mcuCountF height }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
+    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
+    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
+    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+{
+    if rem_y == 0 {
+        return (state, prev_dc);
+    }
+    let mcu_x: usize = mcu_count(width);
+    let (st1, p1) = scan_row(
+        mcu_x, 0, by, gray, width, height, qtab, dc_table, ac_table, state, prev_dc,
+    );
+    scan_rows(rem_y - 1, by + 1, gray, width, height, qtab, dc_table, ac_table, st1, p1)
+}
+
+// ---- Header assembly -------------------------------------------------------
+
+/// Append the full baseline grayscale header: SOI, APP0 JFIF 1.01, scaled DQT
+/// table 0, Annex K luminance DC and AC DHTs, SOF0 and SOS.
+#[total]
+fn write_headers(out: &mut Vec<u8>, width: usize, height: usize, qtab: &[u8]) -> ()
+    requires { 1 ≤ width × width ≤ 65535 × 1 ≤ height × height ≤ 65535 }
+    requires { length qtab.now ≡ 64 }
+    ensures { out.new ≡ out.old ++ grayHeaderF width height qtab.now }
+{
+    write_soi(out);
+    write_app0_default(out, 0, 1, 1);
+    write_dqt_zigzag(out, 0, qtab);
+    write_std_lum_dc_dht(out);
+    let ab = std_lum_ac_bits();
+    let av = std_lum_ac_vals();
+    write_dht(out, 1, 0, &ab, &av);
+    let comps = [SofComp { id: 1, h: 1, v: 1, tq: 0 }];
+    let h16: u16 = height as u16;
+    let w16: u16 = width as u16;
+    write_sof0(out, 8, h16, w16, &comps);
+    let scomps = [SosComp { cs: 1, td: 0, ta: 0 }];
+    write_sos(out, &scomps, 0, 63, 0, 0);
+}
+
+// ---- Public encoder --------------------------------------------------------
+
+/// Pure-Rattle baseline grayscale JPEG encoder.  Returns the full JPEG file
+/// bytes, or None when width/height are outside 1..=65535, quality is outside
+/// 1..=100, or `gray.len() != width * height`.
+#[total]
+pub fn encode_jpeg_gray_pure(
+    gray: &[u8], width: usize, height: usize, quality: u32,
+) -> Option<Vec<u8>>
+    ensures { GrayEncOut gray.now width height quality result }
+{
+    if width == 0 {
+        return None;
+    }
+    if width > 65535 {
+        return None;
+    }
+    if height == 0 {
+        return None;
+    }
+    if height > 65535 {
+        return None;
+    }
+    if quality == 0 {
+        return None;
+    }
+    if quality > 100 {
+        return None;
+    }
+    if gray.len() != width * height {
+        return None;
+    }
+    let base = std_lum_quant();
+    let mut qtab: Vec<u8> = Vec::new();
+    build_qtable(&base, quality, 0, 64, &mut qtab);
+    let dc_bits = std_lum_dc_bits();
+    let dc_vals = std_lum_dc_vals();
+    let dc_table = build_huff_table(dc_bits, &dc_vals);
+    let ac_bits = std_lum_ac_bits();
+    let ac_vals = std_lum_ac_vals();
+    let ac_table = build_huff_table(ac_bits, &ac_vals);
+    let mut state = empty_state();
+    let mut prev_dc: i32 = 0;
+    let mcu_y: usize = mcu_count(height);
+    let (st1, _) = scan_rows(
+        mcu_y, 0, gray, width, height, &qtab, &dc_table, &ac_table, state, prev_dc,
+    );
+    let (ent, _bn, _rem) = flush_bits(st1);
+    let mut out: Vec<u8> = Vec::new();
+    write_headers(&mut out, width, height, &qtab);
+    out.extend_from_bytes(&ent);
+    write_eoi(&mut out);
+    Some(out)
+}
