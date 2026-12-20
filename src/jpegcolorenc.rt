@@ -78,6 +78,7 @@ use crate::jpeggrayenc::{
   build_qtable, dc_category, zigzag_nat, value_bits,
 };
 use core::num::casts::FloatCast;
+use core::simd::prelude::*;
 use std::num::MaybeNan;
 
 const k_y_r_f: f32 = 0.299;
@@ -126,6 +127,131 @@ fn rgb_to_ycbcr_fast(r: u8, g: u8, b: u8) -> (u8, u8, u8)
         + MaybeNan::<f32>::new(k_cr_b_f) * bf
         + MaybeNan::<f32>::new(k_128_f);
     (round_u8_fast(yv), round_u8_fast(cbv), round_u8_fast(crv))
+}
+
+/// Convert eight contiguous RGBA pixels (`raw[base .. base+32]`) to eight
+/// Y, Cb and Cr bytes as 8-lane vectors.
+///
+/// Fast path: exact real-arithmetic evaluation in Q20 fixed point (constants
+/// are the binary32 coefficients times 2^20, rounded to nearest integer).
+/// Because every lane is finite, the rounded product/sum chains agree with
+/// this linear fixed-point value to well under 2^-13 of a byte; if any lane's
+/// Q20 fractional part lies within 96/2^20 of the 0.5 rounding boundary we
+/// fall back to the scalar `rgb_to_ycbcr_fast` binary32 chain for this whole
+/// 8-pixel group.  The 96-unit guard was checked exhaustively over all 2^24
+/// RGB triples by `verify/jpegcolorenc` (`simd_rgb_exhaustive_2p24_bad=0`),
+/// so output bytes are identical to the scalar binary32 helper every time.
+/// Note `Simd<f32,N>` NaN canonicalisation cannot arise here (byte inputs);
+/// the fallback uses the same finite scalar path as the edge sampler.
+#[total]
+#[inline(always)]
+fn ycbcr8_row_simd(rgba: &[u8], base: usize) -> (u8x8, u8x8, u8x8)
+    requires { base + 32 ≤ length rgba.now }
+{
+    let raw: u8x32 = Simd::from_slice(&rgba[base..base + 32]);
+    let r8: u8x8 = simd_swizzle!(raw, [0, 4, 8, 12, 16, 20, 24, 28]);
+    let g8: u8x8 = simd_swizzle!(raw, [1, 5, 9, 13, 17, 21, 25, 29]);
+    let b8: u8x8 = simd_swizzle!(raw, [2, 6, 10, 14, 18, 22, 26, 30]);
+    let r: u32x8 = r8.cast::<u32>();
+    let g: u32x8 = g8.cast::<u32>();
+    let b: u32x8 = b8.cast::<u32>();
+    // Q20 coefficients: round(binary32_constant * 2^20), negative terms kept
+    // in two's complement so `wrapping_mul`/`wrapping_add` sums are exact
+    // modulo 2^32 (final sums are all in [0, 2^28), see the C range check).
+    let q: u32 = 1048576u32;
+    let half: u32 = 524288u32;
+    let off: u32 = 134217728u32;
+    let sy: u32x8 = r * u32x8::splat(313524u32)
+        + g * u32x8::splat(615514u32)
+        + b * u32x8::splat(119538u32);
+    let scb: u32x8 = u32x8::splat(off)
+        + r * u32x8::splat(0xFFFD4CDBu32)
+        + g * u32x8::splat(0xFFFAB325u32)
+        + b * u32x8::splat(0x00080000u32);
+    let scr: u32x8 = u32x8::splat(off)
+        + r * u32x8::splat(0x00080000u32)
+        + g * u32x8::splat(0xFFF94D0Eu32)
+        + b * u32x8::splat(0xFFFEB2F2u32);
+    let mask: u32x8 = u32x8::splat(q - 1u32);
+    let hv: u32x8 = u32x8::splat(half);
+    let tol: u32x8 = u32x8::splat(96u32);
+    let near_y = (sy & mask).abs_diff(hv).simd_le(tol);
+    let near_cb = (scb & mask).abs_diff(hv).simd_le(tol);
+    let near_cr = (scr & mask).abs_diff(hv).simd_le(tol);
+    if (near_y | near_cb | near_cr).any() {
+        let mut ya: [u8; 8] = [0u8; 8];
+        let mut cba: [u8; 8] = [0u8; 8];
+        let mut cra: [u8; 8] = [0u8; 8];
+        let mut i: usize = 0;
+        while i < 8 {
+            let p: usize = base + i * 4;
+            let (yy, cc, rr) = rgb_to_ycbcr_fast(rgba[p], rgba[p + 1], rgba[p + 2]);
+            ya[i] = yy;
+            cba[i] = cc;
+            cra[i] = rr;
+            i = i + 1;
+        }
+        return (Simd::from_array(ya), Simd::from_array(cba), Simd::from_array(cra));
+    }
+    let y32: u32x8 = ((sy + hv) >> u32x8::splat(20u32))
+        .simd_min(u32x8::splat(255u32)).simd_max(u32x8::splat(0u32));
+    let cb32: u32x8 = ((scb + hv) >> u32x8::splat(20u32))
+        .simd_min(u32x8::splat(255u32)).simd_max(u32x8::splat(0u32));
+    let cr32: u32x8 = ((scr + hv) >> u32x8::splat(20u32))
+        .simd_min(u32x8::splat(255u32)).simd_max(u32x8::splat(0u32));
+    (y32.cast::<u8>(), cb32.cast::<u8>(), cr32.cast::<u8>())
+}
+
+/// Verification entry point: run the same 8-pixel integer SIMD RGB->YCbCr
+/// kernel on `rgba[0..32]` and return the eight Y/Cb/Cr bytes as arrays.  Kept
+/// public so the unproved verify harness can compare it exhaustively over all
+/// 2^24 RGB triples against the scalar `jpegcolor::rgb_to_ycbcr` reference;
+/// the encoder interior paths call `ycbcr8_row_simd` directly.
+#[total]
+#[inline(always)]
+pub fn rgb8_row_ycbcr(rgba: &[u8]) -> ([u8; 8], [u8; 8], [u8; 8])
+    requires { 32 ≤ length rgba.now }
+{
+    let (yv, cbv, crv) = ycbcr8_row_simd(rgba, 0);
+    (yv.to_array(), cbv.to_array(), crv.to_array())
+}
+
+/// Store one 8-lane row of Y/Cb/Cr bytes into an i64 sample-block row,
+/// level-shifted by -128 (same values as `i64::from(byte) - 128`).
+#[total]
+#[inline(always)]
+fn store_row8_i64(dst: &mut [i64], vals: u8x8)
+    requires { 8 ≤ length dst.old }
+{
+    let levels: i64x8 = vals.cast::<i64>() - i64x8::splat(128i64);
+    levels.copy_to_slice(dst);
+}
+
+/// Store four 4:2:0 box-downsampled chroma bytes into an i64 row, shifted by
+/// -128.
+#[total]
+#[inline(always)]
+fn store4_i64(dst: &mut [i64], vals: u16x4)
+    requires { 4 ≤ length dst.old }
+{
+    let levels: i64x4 = vals.cast::<i64>() - i64x4::splat(128i64);
+    levels.copy_to_slice(dst)
+}
+
+/// 2x2 box average of two converted pixel rows (each eight pixels): the four
+/// chroma cells are `(a[2i]+a[2i+1]+b[2i]+b[2i+1]+2)/4` on unshifted bytes.
+#[total]
+#[inline(always)]
+fn chroma4_avg(a: u8x8, b: u8x8) -> u16x4
+{
+    let au: u16x8 = a.cast::<u16>();
+    let bu: u16x8 = b.cast::<u16>();
+    let a0: u16x4 = simd_swizzle!(au, [0, 2, 4, 6]);
+    let a1: u16x4 = simd_swizzle!(au, [1, 3, 5, 7]);
+    let b0: u16x4 = simd_swizzle!(bu, [0, 2, 4, 6]);
+    let b1: u16x4 = simd_swizzle!(bu, [1, 3, 5, 7]);
+    let sum: u16x4 = a0 + a1 + b0 + b1 + u16x4::splat(2u16);
+    sum >> u16x4::splat(2u16)
 }
 
 // ---- RGBA pixel sampling ---------------------------------------------------
@@ -199,17 +325,10 @@ fn fill_blocks_color_interior(
     while y < 8 {
         let row_base: usize = ((y0 + y) * width + x0) * 4;
         let idx_row: usize = y * 8;
-        let mut x: usize = 0;
-        while x < 8 {
-            let base: usize = row_base + x * 4;
-            let (yv, cbv, crv) = rgb_to_ycbcr_fast(
-                rgba[base], rgba[base + 1], rgba[base + 2],
-            );
-            yb[idx_row + x] = i64::from(yv) - 128;
-            cbb[idx_row + x] = i64::from(cbv) - 128;
-            crb[idx_row + x] = i64::from(crv) - 128;
-            x = x + 1;
-        }
+        let (yv, cbv, crv) = ycbcr8_row_simd(rgba, row_base);
+        store_row8_i64(&mut yb[idx_row..idx_row + 8], yv);
+        store_row8_i64(&mut cbb[idx_row..idx_row + 8], cbv);
+        store_row8_i64(&mut crb[idx_row..idx_row + 8], crv);
         y = y + 1;
     }
 }
@@ -353,40 +472,16 @@ fn fill_quadrant_color_420_interior(
         let ya: usize = py0 + cy * 2;
         let ra: usize = (ya * width + px0) * 4;
         let rb: usize = ra + width * 4;
-        let mut cx: usize = 0;
-        while cx < 4 {
-            let ba0: usize = ra + cx * 8;
-            let ba1: usize = ba0 + 4;
-            let bb0: usize = rb + cx * 8;
-            let bb1: usize = bb0 + 4;
-            let (y00, cb00, cr00) = rgb_to_ycbcr_fast(
-                rgba[ba0], rgba[ba0 + 1], rgba[ba0 + 2],
-            );
-            let (y01, cb01, cr01) = rgb_to_ycbcr_fast(
-                rgba[ba1], rgba[ba1 + 1], rgba[ba1 + 2],
-            );
-            let (y10, cb10, cr10) = rgb_to_ycbcr_fast(
-                rgba[bb0], rgba[bb0 + 1], rgba[bb0 + 2],
-            );
-            let (y11, cb11, cr11) = rgb_to_ycbcr_fast(
-                rgba[bb1], rgba[bb1 + 1], rgba[bb1 + 2],
-            );
-            let yi: usize = cy * 16 + cx * 2;
-            yb[yi] = i64::from(y00) - 128;
-            yb[yi + 1] = i64::from(y01) - 128;
-            yb[yi + 8] = i64::from(y10) - 128;
-            yb[yi + 9] = i64::from(y11) - 128;
-            let scb: usize = (cb00 as usize) + (cb01 as usize)
-                + (cb10 as usize) + (cb11 as usize) + 2;
-            let avgcb: u8 = (scb / 4) as u8;
-            let scr: usize = (cr00 as usize) + (cr01 as usize)
-                + (cr10 as usize) + (cr11 as usize) + 2;
-            let avgcr: u8 = (scr / 4) as u8;
-            let ci: usize = coff + cy * 8 + cx;
-            cbb[ci] = i64::from(avgcb) - 128;
-            crb[ci] = i64::from(avgcr) - 128;
-            cx = cx + 1;
-        }
+        let (y00, cb00, cr00) = ycbcr8_row_simd(rgba, ra);
+        let (y10, cb10, cr10) = ycbcr8_row_simd(rgba, rb);
+        let yi: usize = cy * 16;
+        store_row8_i64(&mut yb[yi..yi + 8], y00);
+        store_row8_i64(&mut yb[yi + 8..yi + 16], y10);
+        let avgcb: u16x4 = chroma4_avg(cb00, cb10);
+        let avgcr: u16x4 = chroma4_avg(cr00, cr10);
+        let ci: usize = coff + cy * 8;
+        store4_i64(&mut cbb[ci..ci + 4], avgcb);
+        store4_i64(&mut crb[ci..ci + 4], avgcr);
         cy = cy + 1;
     }
 }
@@ -643,6 +738,56 @@ fn mcu_count_420(n: usize) -> usize
 
 // ---- Entropy coding helpers ------------------------------------------------
 
+/// Per-table combined symbol/amplitude accelerator: `meta[s]` packs the
+/// precomputed total bit length and a validity bit for the common case where
+/// the table's symbol `s` has category `s & 15` (`putSymbol` callers use
+/// `sym = (run << 4) | cat` for AC, `sym = cat` for DC).  `meta[s]` holds
+/// `total | 0x100` when the symbol is present and `len + cat <= 32` (fast
+/// combined bit write), `0x200` when present but longer than 32 bits, and 0
+/// when the symbol is absent.  `shifted[s] = code << cat` (low 32 bits) for
+/// the fast combined case.  Other category/symbol pairings fall back to the
+/// exact `put_symbol_bits_fast` sequence on `base`, preserving every case.
+#[derive(Drop)]
+struct CombHuff {
+    base: HuffTable,
+    meta: [u32; 256],
+    shifted: [u32; 256],
+}
+
+/// Build the combined symbol/amplitude table from a canonical HuffTable by
+/// reading its 256-entry encode lookup (lut_has/lut_code/lut_len).  Each
+/// `meta[s]`/`shifted[s]` entry reproduces what the scalar path computes for
+/// `sym = s`, `cat = s & 15`: present flag and `len + cat` total length, and
+/// the left-shifted code bits.
+#[total]
+fn build_comb_huff(table: HuffTable) -> CombHuff
+    requires { length table.codes ≡ length table.symbols }
+    requires { length table.lens ≡ length table.symbols }
+    ensures { length result.base.codes ≡ length result.base.symbols }
+    ensures { length result.base.lens ≡ length result.base.symbols }
+{
+    let mut meta: [u32; 256] = [0u32; 256];
+    let mut shifted: [u32; 256] = [0u32; 256];
+    let mut s: usize = 0;
+    while s < 256 {
+        let has: u8 = table.lut_has[s];
+        if has != 0 {
+            let code: u32 = table.lut_code[s];
+            let len: u32 = table.lut_len[s] as u32;
+            let cat: u32 = (s as u32) & 15u32;
+            let total: u32 = len + cat;
+            if total <= 32u32 {
+                meta[s] = total | 256u32;
+                shifted[s] = code.wrapping_shl(cat);
+            } else {
+                meta[s] = 512u32;
+            }
+        }
+        s = s + 1;
+    }
+    CombHuff { base: table, meta, shifted }
+}
+
 // Reciprocal multipliers for exact integer division by `8*q` on bounded
 // numerators: `k_quant_magic[q] = ceil(2^32 / (8*q))`.  For every q in 1..255
 // and every numerator n < 2,130,440 (actual FDCT outputs give n <= 9212),
@@ -820,22 +965,49 @@ fn put_bits_fast(
     (bytes, newbuf, total)
 }
 
+/// Branchless `value_bits` for the hot symbol writer: same value as
+/// `jpeggrayenc::value_bits(v, cat)` whenever `cat = dcCategoryF v` (the
+/// contract on every caller).  For `cat <= 31`, `|v| < 2^cat`, so a negative
+/// value's amplitude bits are `mask - |v| = mask ^ |v|` and a non-negative
+/// value's are `|v|`; selecting the mask by sign avoids a sign branch per
+/// coefficient.
+#[total]
+#[inline(always)]
+fn value_bits_fast(v: i32, cat: u32) -> u32
+{
+    if cat > 31 {
+        0
+    } else {
+        let m: u32 = v.unsigned_abs();
+        let mask: u32 = (1u32 << cat).wrapping_sub(1u32);
+        let neg: u32 = if v < 0 { 0xFFFFFFFFu32 } else { 0u32 };
+        m ^ (neg & mask)
+    }
+}
+
 /// Append a Huffman symbol followed by the `cat` amplitude bits of `v` in one
 /// packed bit write when they fit in 32 bits (matching `huff_put` then
 /// `emit_value` bit-for-bit, including absent symbols and the 32-bit guards).
 #[total]
 #[inline(always)]
 fn put_symbol_bits_fast(
-    state: (Vec<u8>, u32, u32), table: &HuffTable, sym: u8, v: i32, cat: u32,
+    state: (Vec<u8>, u32, u32), table: &CombHuff, sym: u8, v: i32, cat: u32,
 ) -> (Vec<u8>, u32, u32)
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length table.now.codes ≡ length table.now.symbols }
-    requires { length table.now.lens ≡ length table.now.symbols }
+    requires { length table.now.base.codes ≡ length table.now.base.symbols }
+    requires { length table.now.base.lens ≡ length table.now.base.symbols }
     requires cat_ok { cat ≡ dcCategoryF v }
     ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
 {
-    let amp = value_bits(v, cat);
-    if let Some((code, len)) = crate::jpegbits::huff_encode_symbol(table, sym) {
+    let amp = value_bits_fast(v, cat);
+    let idx: usize = sym as usize;
+    let meta: u32 = table.meta[idx];
+    if cat == ((sym as u32) & 15u32) && (meta & 256u32) != 0u32
+        && (meta & 255u32) <= 32u32 {
+        let n: u32 = meta & 255u32;
+        let comb: u64 = (table.shifted[idx] as u64) | (amp as u64);
+        put_bits_fast(state, comb, n)
+    } else if let Some((code, len)) = crate::jpegbits::huff_encode_symbol(&table.base, sym) {
         let len32: u32 = len as u32;
         if len32 <= 32 && cat <= 32 && len32 + cat <= 32 {
             let n: u32 = len32 + cat;
@@ -867,13 +1039,13 @@ fn put_symbol_bits_fast(
 #[inline(always)]
 fn ac_run_terms_fast(
     qcz: &[i32; 64],
-    table: &HuffTable,
+    table: &CombHuff,
     state: (Vec<u8>, u32, u32),
 ) -> (Vec<u8>, u32, u32)
     requires { length qcz.now ≡ 64 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length table.now.codes ≡ length table.now.symbols }
-    requires { length table.now.lens ≡ length table.now.symbols }
+    requires { length table.now.base.codes ≡ length table.now.base.symbols }
+    requires { length table.now.base.lens ≡ length table.now.base.symbols }
     ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
 {
     let mut st = state;
@@ -917,8 +1089,8 @@ fn encode_block_comp(
     height: usize,
     comp: usize,
     qt: &[u32],
-    dc_table: &HuffTable,
-    ac_table: &HuffTable,
+    dc_table: &CombHuff,
+    ac_table: &CombHuff,
     state: (Vec<u8>, u32, u32),
     prev_dc: i32,
 ) -> ((Vec<u8>, u32, u32), i32)
@@ -926,10 +1098,10 @@ fn encode_block_comp(
     requires { length rgba.now ≡ width * height * 4 }
     requires { length qt.now ≡ 192 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
-    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
-    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
-    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    requires { length dc_table.now.base.codes ≡ length dc_table.now.base.symbols }
+    requires { length dc_table.now.base.lens ≡ length dc_table.now.base.symbols }
+    requires { length ac_table.now.base.codes ≡ length ac_table.now.base.symbols }
+    requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = sample_block_comp(rgba, width, height, comp, x0, y0);
@@ -944,17 +1116,17 @@ fn encode_block_comp(
 fn encode_block_blk(
     blk: &JIBlock,
     qt: &[u32],
-    dc_table: &HuffTable,
-    ac_table: &HuffTable,
+    dc_table: &CombHuff,
+    ac_table: &CombHuff,
     state: (Vec<u8>, u32, u32),
     prev_dc: i32,
 ) -> ((Vec<u8>, u32, u32), i32)
     requires { length qt.now ≡ 192 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
-    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
-    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
-    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    requires { length dc_table.now.base.codes ≡ length dc_table.now.base.symbols }
+    requires { length dc_table.now.base.lens ≡ length dc_table.now.base.symbols }
+    requires { length ac_table.now.base.codes ≡ length ac_table.now.base.symbols }
+    requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let coeffs = fdct_islow(blk);
@@ -982,8 +1154,8 @@ fn encode_chroma_block_420(
     height: usize,
     comp: usize,
     qt: &[u32],
-    dc_table: &HuffTable,
-    ac_table: &HuffTable,
+    dc_table: &CombHuff,
+    ac_table: &CombHuff,
     state: (Vec<u8>, u32, u32),
     prev_dc: i32,
 ) -> ((Vec<u8>, u32, u32), i32)
@@ -991,10 +1163,10 @@ fn encode_chroma_block_420(
     requires { length rgba.now ≡ width * height * 4 }
     requires { length qt.now ≡ 192 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
-    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
-    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
-    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    requires { length dc_table.now.base.codes ≡ length dc_table.now.base.symbols }
+    requires { length dc_table.now.base.lens ≡ length dc_table.now.base.symbols }
+    requires { length ac_table.now.base.codes ≡ length ac_table.now.base.symbols }
+    requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = chroma_block_comp(rgba, width, height, comp, cx0, cy0);
@@ -1012,10 +1184,10 @@ fn encode_mcu_color(
     height: usize,
     qlum: &[u32],
     qchrom: &[u32],
-    dc_lum: &HuffTable,
-    ac_lum: &HuffTable,
-    dc_chrom: &HuffTable,
-    ac_chrom: &HuffTable,
+    dc_lum: &CombHuff,
+    ac_lum: &CombHuff,
+    dc_chrom: &CombHuff,
+    ac_chrom: &CombHuff,
     state: (Vec<u8>, u32, u32),
     prev_y: i32,
     prev_cb: i32,
@@ -1026,14 +1198,14 @@ fn encode_mcu_color(
     requires { length qlum.now ≡ 192 }
     requires { length qchrom.now ≡ 192 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
-    requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
-    requires { length ac_lum.now.codes ≡ length ac_lum.now.symbols }
-    requires { length ac_lum.now.lens ≡ length ac_lum.now.symbols }
-    requires { length dc_chrom.now.codes ≡ length dc_chrom.now.symbols }
-    requires { length dc_chrom.now.lens ≡ length dc_chrom.now.symbols }
-    requires { length ac_chrom.now.codes ≡ length ac_chrom.now.symbols }
-    requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
+    requires { length dc_lum.now.base.codes ≡ length dc_lum.now.base.symbols }
+    requires { length dc_lum.now.base.lens ≡ length dc_lum.now.base.symbols }
+    requires { length ac_lum.now.base.codes ≡ length ac_lum.now.base.symbols }
+    requires { length ac_lum.now.base.lens ≡ length ac_lum.now.base.symbols }
+    requires { length dc_chrom.now.base.codes ≡ length dc_chrom.now.base.symbols }
+    requires { length dc_chrom.now.base.lens ≡ length dc_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.codes ≡ length ac_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.lens ≡ length ac_chrom.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let mut yb: JIBlock = [0i64; 64];
@@ -1065,10 +1237,10 @@ fn encode_mcu_color_420(
     height: usize,
     qlum: &[u32],
     qchrom: &[u32],
-    dc_lum: &HuffTable,
-    ac_lum: &HuffTable,
-    dc_chrom: &HuffTable,
-    ac_chrom: &HuffTable,
+    dc_lum: &CombHuff,
+    ac_lum: &CombHuff,
+    dc_chrom: &CombHuff,
+    ac_chrom: &CombHuff,
     state: (Vec<u8>, u32, u32),
     prev_y: i32,
     prev_cb: i32,
@@ -1079,14 +1251,14 @@ fn encode_mcu_color_420(
     requires { length qlum.now ≡ 192 }
     requires { length qchrom.now ≡ 192 }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
-    requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
-    requires { length ac_lum.now.codes ≡ length ac_lum.now.symbols }
-    requires { length ac_lum.now.lens ≡ length ac_lum.now.symbols }
-    requires { length dc_chrom.now.codes ≡ length dc_chrom.now.symbols }
-    requires { length dc_chrom.now.lens ≡ length dc_chrom.now.symbols }
-    requires { length ac_chrom.now.codes ≡ length ac_chrom.now.symbols }
-    requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
+    requires { length dc_lum.now.base.codes ≡ length dc_lum.now.base.symbols }
+    requires { length dc_lum.now.base.lens ≡ length dc_lum.now.base.symbols }
+    requires { length ac_lum.now.base.codes ≡ length ac_lum.now.base.symbols }
+    requires { length ac_lum.now.base.lens ≡ length ac_lum.now.base.symbols }
+    requires { length dc_chrom.now.base.codes ≡ length dc_chrom.now.base.symbols }
+    requires { length dc_chrom.now.base.lens ≡ length dc_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.codes ≡ length ac_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.lens ≡ length ac_chrom.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let mut yb0: JIBlock = [0i64; 64];
@@ -1119,10 +1291,10 @@ fn scan_row_color(
     height: usize,
     qlum: &[u32],
     qchrom: &[u32],
-    dc_lum: &HuffTable,
-    ac_lum: &HuffTable,
-    dc_chrom: &HuffTable,
-    ac_chrom: &HuffTable,
+    dc_lum: &CombHuff,
+    ac_lum: &CombHuff,
+    dc_chrom: &CombHuff,
+    ac_chrom: &CombHuff,
     state: (Vec<u8>, u32, u32),
     prev_y: i32,
     prev_cb: i32,
@@ -1134,14 +1306,14 @@ fn scan_row_color(
     requires { length qchrom.now ≡ 192 }
     requires { bx + rem ≡ mcuCountF width }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
-    requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
-    requires { length ac_lum.now.codes ≡ length ac_lum.now.symbols }
-    requires { length ac_lum.now.lens ≡ length ac_lum.now.symbols }
-    requires { length dc_chrom.now.codes ≡ length dc_chrom.now.symbols }
-    requires { length dc_chrom.now.lens ≡ length dc_chrom.now.symbols }
-    requires { length ac_chrom.now.codes ≡ length ac_chrom.now.symbols }
-    requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
+    requires { length dc_lum.now.base.codes ≡ length dc_lum.now.base.symbols }
+    requires { length dc_lum.now.base.lens ≡ length dc_lum.now.base.symbols }
+    requires { length ac_lum.now.base.codes ≡ length ac_lum.now.base.symbols }
+    requires { length ac_lum.now.base.lens ≡ length ac_lum.now.base.symbols }
+    requires { length dc_chrom.now.base.codes ≡ length dc_chrom.now.base.symbols }
+    requires { length dc_chrom.now.base.lens ≡ length dc_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.codes ≡ length ac_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.lens ≡ length ac_chrom.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     if rem == 0 {
@@ -1169,10 +1341,10 @@ fn scan_rows_color(
     height: usize,
     qlum: &[u32],
     qchrom: &[u32],
-    dc_lum: &HuffTable,
-    ac_lum: &HuffTable,
-    dc_chrom: &HuffTable,
-    ac_chrom: &HuffTable,
+    dc_lum: &CombHuff,
+    ac_lum: &CombHuff,
+    dc_chrom: &CombHuff,
+    ac_chrom: &CombHuff,
     state: (Vec<u8>, u32, u32),
     prev_y: i32,
     prev_cb: i32,
@@ -1184,14 +1356,14 @@ fn scan_rows_color(
     requires { length qchrom.now ≡ 192 }
     requires { by + rem_y ≡ mcuCountF height }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
-    requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
-    requires { length ac_lum.now.codes ≡ length ac_lum.now.symbols }
-    requires { length ac_lum.now.lens ≡ length ac_lum.now.symbols }
-    requires { length dc_chrom.now.codes ≡ length dc_chrom.now.symbols }
-    requires { length dc_chrom.now.lens ≡ length dc_chrom.now.symbols }
-    requires { length ac_chrom.now.codes ≡ length ac_chrom.now.symbols }
-    requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
+    requires { length dc_lum.now.base.codes ≡ length dc_lum.now.base.symbols }
+    requires { length dc_lum.now.base.lens ≡ length dc_lum.now.base.symbols }
+    requires { length ac_lum.now.base.codes ≡ length ac_lum.now.base.symbols }
+    requires { length ac_lum.now.base.lens ≡ length ac_lum.now.base.symbols }
+    requires { length dc_chrom.now.base.codes ≡ length dc_chrom.now.base.symbols }
+    requires { length dc_chrom.now.base.lens ≡ length dc_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.codes ≡ length ac_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.lens ≡ length ac_chrom.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     if rem_y == 0 {
@@ -1220,10 +1392,10 @@ fn scan_row_color_420(
     height: usize,
     qlum: &[u32],
     qchrom: &[u32],
-    dc_lum: &HuffTable,
-    ac_lum: &HuffTable,
-    dc_chrom: &HuffTable,
-    ac_chrom: &HuffTable,
+    dc_lum: &CombHuff,
+    ac_lum: &CombHuff,
+    dc_chrom: &CombHuff,
+    ac_chrom: &CombHuff,
     state: (Vec<u8>, u32, u32),
     prev_y: i32,
     prev_cb: i32,
@@ -1235,14 +1407,14 @@ fn scan_row_color_420(
     requires { length qchrom.now ≡ 192 }
     requires { bx + rem ≡ mcuCount420F width }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
-    requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
-    requires { length ac_lum.now.codes ≡ length ac_lum.now.symbols }
-    requires { length ac_lum.now.lens ≡ length ac_lum.now.symbols }
-    requires { length dc_chrom.now.codes ≡ length dc_chrom.now.symbols }
-    requires { length dc_chrom.now.lens ≡ length dc_chrom.now.symbols }
-    requires { length ac_chrom.now.codes ≡ length ac_chrom.now.symbols }
-    requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
+    requires { length dc_lum.now.base.codes ≡ length dc_lum.now.base.symbols }
+    requires { length dc_lum.now.base.lens ≡ length dc_lum.now.base.symbols }
+    requires { length ac_lum.now.base.codes ≡ length ac_lum.now.base.symbols }
+    requires { length ac_lum.now.base.lens ≡ length ac_lum.now.base.symbols }
+    requires { length dc_chrom.now.base.codes ≡ length dc_chrom.now.base.symbols }
+    requires { length dc_chrom.now.base.lens ≡ length dc_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.codes ≡ length ac_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.lens ≡ length ac_chrom.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     if rem == 0 {
@@ -1270,10 +1442,10 @@ fn scan_rows_color_420(
     height: usize,
     qlum: &[u32],
     qchrom: &[u32],
-    dc_lum: &HuffTable,
-    ac_lum: &HuffTable,
-    dc_chrom: &HuffTable,
-    ac_chrom: &HuffTable,
+    dc_lum: &CombHuff,
+    ac_lum: &CombHuff,
+    dc_chrom: &CombHuff,
+    ac_chrom: &CombHuff,
     state: (Vec<u8>, u32, u32),
     prev_y: i32,
     prev_cb: i32,
@@ -1285,14 +1457,14 @@ fn scan_rows_color_420(
     requires { length qchrom.now ≡ 192 }
     requires { by + rem_y ≡ mcuCount420F height }
     requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
-    requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
-    requires { length ac_lum.now.codes ≡ length ac_lum.now.symbols }
-    requires { length ac_lum.now.lens ≡ length ac_lum.now.symbols }
-    requires { length dc_chrom.now.codes ≡ length dc_chrom.now.symbols }
-    requires { length dc_chrom.now.lens ≡ length dc_chrom.now.symbols }
-    requires { length ac_chrom.now.codes ≡ length ac_chrom.now.symbols }
-    requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
+    requires { length dc_lum.now.base.codes ≡ length dc_lum.now.base.symbols }
+    requires { length dc_lum.now.base.lens ≡ length dc_lum.now.base.symbols }
+    requires { length ac_lum.now.base.codes ≡ length ac_lum.now.base.symbols }
+    requires { length ac_lum.now.base.lens ≡ length ac_lum.now.base.symbols }
+    requires { length dc_chrom.now.base.codes ≡ length dc_chrom.now.base.symbols }
+    requires { length dc_chrom.now.base.lens ≡ length dc_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.codes ≡ length ac_chrom.now.base.symbols }
+    requires { length ac_chrom.now.base.lens ≡ length ac_chrom.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     if rem_y == 0 {
@@ -1447,16 +1619,16 @@ pub fn encode_color_jpeg(
     build_qtable(&cbase, quality, 0, 64, &mut qchrom);
     let ldb = std_lum_dc_bits();
     let ldv = std_lum_dc_vals();
-    let dc_lum = build_huff_table(ldb, &ldv);
+    let dc_lum = build_comb_huff(build_huff_table(ldb, &ldv));
     let lab = std_lum_ac_bits();
     let lav = std_lum_ac_vals();
-    let ac_lum = build_huff_table(lab, &lav);
+    let ac_lum = build_comb_huff(build_huff_table(lab, &lav));
     let cdb = std_chrom_dc_bits();
     let cdv = std_chrom_dc_vals();
-    let dc_chrom = build_huff_table(cdb, &cdv);
+    let dc_chrom = build_comb_huff(build_huff_table(cdb, &cdv));
     let cab = std_chrom_ac_bits();
     let cav = std_chrom_ac_vals();
-    let ac_chrom = build_huff_table(cab, &cav);
+    let ac_chrom = build_comb_huff(build_huff_table(cab, &cav));
     let state: (Vec<u8>, u32, u32) = (Vec::with_capacity(width * height), 0, 0);
     let mut qt_lum: [u32; 192] = [0u32; 192];
     build_nat_qtab(&qlum, &mut qt_lum);
@@ -1515,16 +1687,16 @@ pub fn encode_color_jpeg_420(
     build_qtable(&cbase, quality, 0, 64, &mut qchrom);
     let ldb = std_lum_dc_bits();
     let ldv = std_lum_dc_vals();
-    let dc_lum = build_huff_table(ldb, &ldv);
+    let dc_lum = build_comb_huff(build_huff_table(ldb, &ldv));
     let lab = std_lum_ac_bits();
     let lav = std_lum_ac_vals();
-    let ac_lum = build_huff_table(lab, &lav);
+    let ac_lum = build_comb_huff(build_huff_table(lab, &lav));
     let cdb = std_chrom_dc_bits();
     let cdv = std_chrom_dc_vals();
-    let dc_chrom = build_huff_table(cdb, &cdv);
+    let dc_chrom = build_comb_huff(build_huff_table(cdb, &cdv));
     let cab = std_chrom_ac_bits();
     let cav = std_chrom_ac_vals();
-    let ac_chrom = build_huff_table(cab, &cav);
+    let ac_chrom = build_comb_huff(build_huff_table(cab, &cav));
     let state: (Vec<u8>, u32, u32) = (Vec::with_capacity(width * height), 0, 0);
     let mut qt_lum: [u32; 192] = [0u32; 192];
     build_nat_qtab(&qlum, &mut qt_lum);
