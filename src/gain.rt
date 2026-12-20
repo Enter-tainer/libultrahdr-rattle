@@ -296,6 +296,118 @@ fn div_f32(x: f32, y: f32) -> f32
     canon_bits(xm / ym)
 }
 
+/// Unpack a `MaybeNan<f32>` without the per-operation NaN branch: the model
+/// value canonicalises NaNs, while the hardware bits are returned unchanged.
+#[total]
+#[inline(always)]
+fn raw_of(m: MaybeNan<f32>) -> f32
+    ensures { forgetNanBits result ≡ m }
+{
+    f32::from_bits(m.to_bits())
+}
+
+/// Canonicalise a plain f32 (NaN payloads to canonical NaN).
+#[total]
+#[inline(always)]
+pub fn canon_f32(x: f32) -> f32
+    ensures { result ≡ forgetNanBits x }
+{
+    let m: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    canon_bits(m)
+}
+
+/// `add binary32 x y` with no per-operation canonicalisation (raw bits).
+#[total]
+#[inline(always)]
+fn add_raw(x: f32, y: f32) -> f32
+    ensures { forgetNanBits result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    raw_of(xm + ym)
+}
+
+/// `sub binary32 x y` with no per-operation canonicalisation (raw bits).
+#[total]
+#[inline(always)]
+fn sub_raw(x: f32, y: f32) -> f32
+    ensures { forgetNanBits result ≡ sub binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    raw_of(xm - ym)
+}
+
+/// `mul binary32 x y` with no per-operation canonicalisation (raw bits).
+#[total]
+#[inline(always)]
+pub fn mul_raw(x: f32, y: f32) -> f32
+    ensures { forgetNanBits result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    raw_of(xm * ym)
+}
+
+/// `div binary32 x y` with no per-operation canonicalisation (raw bits).
+#[total]
+#[inline(always)]
+fn div_raw(x: f32, y: f32) -> f32
+    ensures { forgetNanBits result ≡ div binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    raw_of(xm / ym)
+}
+
+/// `encodeGain`'s float stages with precomputed log bounds, using raw
+/// intermediate arithmetic and canonicalising only the subtraction input and
+/// the final product.  Same exact binary32 chain and `EncodeGainScaledOut`.
+#[total]
+#[inline(always)]
+pub fn encode_gain_scaled_pre_fast(
+    y_sdr: f32, y_hdr: f32, min_b: f32, max_b: f32, gamma: f32,
+    pre: &EncodeGainPre,
+) -> f32
+    requires {
+        EncodeGainPreF min_b max_b pre.now.log_min pre.now.log_max pre.now.span
+    }
+    ensures { EncodeGainScaledOut y_sdr y_hdr min_b max_b gamma result }
+{
+    let w = encode_gain_with_pre_fast(y_sdr, y_hdr, min_b, max_b, gamma, pre);
+    let out = mul_raw(w, 255.0);
+    canon_f32(out)
+}
+
+/// Raw-arithmetic `encodeGain` with precomputed log bounds; same exact
+/// `EncodeGainOut` witnesses as `encode_gain_with_pre`.
+#[total]
+#[inline(always)]
+fn encode_gain_with_pre_fast(
+    y_sdr: f32, y_hdr: f32, min_b: f32, max_b: f32, gamma: f32,
+    pre: &EncodeGainPre,
+) -> f32
+    requires {
+        EncodeGainPreF min_b max_b pre.now.log_min pre.now.log_max pre.now.span
+    }
+    ensures { EncodeGainOut y_sdr y_hdr min_b max_b gamma result }
+{
+    let mut gain: f32 = 1.0;
+    if y_sdr > 0.0 {
+        gain = div_raw(y_hdr, y_sdr);
+    }
+    if gain < min_b {
+        gain = min_b;
+    }
+    if gain > max_b {
+        gain = max_b;
+    }
+    let log_gain = log2_f32(gain);
+    let diff = canon_f32(sub_raw(log_gain, pre.log_min));
+    let gn = div_raw(diff, pre.span);
+    powf_f32(gn, gamma)
+}
+
 /// `(ec + offset_sdr) * gainFactor - offset_hdr`.
 #[total]
 fn apply_factor(ec: f32, f: f32, off_sdr: f32, off_hdr: f32) -> f32
