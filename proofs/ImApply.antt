@@ -73,16 +73,17 @@ from Rattle.uhdr.specs.PixWrF use quantScaledF, clipF, scaleHalfF, k255F, kHalfF
 from Rattle.core.specs.Numbers.F64.Plain use least, greatest
 from Rattle.core.specs.Traits.Cmp use clamped, float_cmp, is_lt, is_gt
 from Rattle.uhdr.specs.ImApply use
-    BlockCanonOut, BlockBilinearOut, BlockGainFactorOut, BlockApplyFactorOut,
+    BlockCanonOut, BlockBilinearOut, BlockGainPowfOut, BlockGainFactorOut, BlockApplyFactorOut,
     BlockClampLinearOut, BlockQuantScaleOut,    BlockRowOut, BlockGamutOut, BlockApplyQuantOut, BlockClampQuantOut, BlockWordsOut,
     ApplyPixelWordOut, ApplyRowOut, ApplyRowAppendOut,
     ApplyMapOut, ApplyMapAppendOut, le32BytesF,
     SrgbLutOut, SrgbLutAppendOut, NormLutOut, NormLutAppendOut,
     XGeomOut, XTableOut, XTableAppendOut, GainGeomOut, GainRowOut, GainRowPreOut, SrgbWordOut, RowTapsOut, BlockXGeomOut, BlockPixelWordOut
-from native.List use get_elem?, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-map, length-zip_with, length-replicate, get_or-map_same, get_or-replicate, length
+from native.List use get_elem?, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-map, length-zip_with, length-replicate, get_or-map_same, get_or-replicate, length, drop, take, drop_left, length-append, take_of_length-le, take-append-drop, length-drop
 from std.Option use some, none, some-injective
 from Rattle.uhdr.crate.proofs.XmpParse use bool_true_false
 from Rattle.uhdr.crate.needs use
+    imapply-gain_powf8-returns-goal,
     imapply-canon8-returns-goal,
     imapply-bilinear8-returns-goal,
     imapply-gain_factor8-returns-goal,
@@ -103,6 +104,7 @@ from Rattle.uhdr.crate.needs use
     imapply-srgb_lut_at-returns-goal,
     imapply-norm_lut_at-returns-goal,
     imapply-apply_row_pre-returns-goal,
+    imapply-apply_row_tail-returns-goal,
     imapply-apply_rows_pre-returns-goal,
     imapply-apply_rows_pre-returns-clause-unnamed-2-goal,
     imapply-make_x_geom-returns-goal,
@@ -640,6 +642,68 @@ row_concat base gm width height gm_w gm_h y x (suc n) m meta src dst weight r r2
   let eqNM : suc n + m ≡ suc (n + m) = omega in
   subst (λ z. ApplyRowOut base gm width height gm_w gm_h y x z meta src dst weight (r ++ r2)) (sym eqNM) proofAt
 
+pub le32BytesF_len : (w : ℕ) → length (le32BytesF w) ≡ 4
+unfolding le32BytesF length
+le32BytesF_len w = refl
+
+pub rowOut_len :
+    (base gm : List ℕ) → (width height gm_w gm_h y x n : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (r : List ℕ)
+    → ApplyRowOut base gm width height gm_w gm_h y x n meta src dst weight r
+    → length r ≡ n * 4
+unfolding ApplyRowOut
+rowOut_len base gm width height gm_w gm_h y x zero meta src dst weight r h =
+    let eqr : r ≡ [] = h in
+    let lr : length r ≡ 0 = ap length eqr in
+    lr ∙ refl
+rowOut_len base gm width height gm_w gm_h y x (suc n) meta src dst weight r h =
+    let (w, rest, eqr, pw, rec) = h in
+    let el : length r ≡ length (le32BytesF w ++ rest) = ap length eqr in
+    let eA : length (le32BytesF w ++ rest) ≡ 4 + length rest =
+        length-append (le32BytesF w) rest
+        ∙ ap (λ z. z + length rest) (le32BytesF_len w) in
+    let eR : length rest ≡ n * 4 =
+        rowOut_len base gm width height gm_w gm_h y (x + 1) n meta src dst weight rest rec in
+    omega only (el, eA, eR)
+
+pub row_split :
+    (base gm : List ℕ) → (width height gm_w gm_h y x k m : ℕ)
+    → (meta : GainMapMetaReal) → (src dst : ℕ) → (weight : Float)
+    → (r : List ℕ)
+    → ApplyRowOut base gm width height gm_w gm_h y x (k + m) meta src dst weight r
+    → (p : List ℕ) × (q : List ℕ) × (r ≡ p ++ q)
+      × ApplyRowOut base gm width height gm_w gm_h y x k meta src dst weight p
+      × ApplyRowOut base gm width height gm_w gm_h y (x + k) m meta src dst weight q
+unfolding ApplyRowOut
+row_split base gm width height gm_w gm_h y x zero m meta src dst weight r h =
+    let eqm : 0 + m ≡ m = omega in
+    let pm : ApplyRowOut base gm width height gm_w gm_h y x m meta src dst weight r =
+        subst (λ z. ApplyRowOut base gm width height gm_w gm_h y x z meta src dst weight r) eqm h in
+    let eqx : x + 0 ≡ x = omega in
+    let pmx : ApplyRowOut base gm width height gm_w gm_h y (x + 0) m meta src dst weight r =
+        subst (λ z. ApplyRowOut base gm width height gm_w gm_h y z m meta src dst weight r) (sym eqx) pm in
+    ([], r, refl, refl, pmx)
+row_split base gm width height gm_w gm_h y x (suc j) m meta src dst weight r h =
+    let eqS : suc j + m ≡ suc (j + m) = omega in
+    let hS : ApplyRowOut base gm width height gm_w gm_h y x (suc (j + m)) meta src dst weight r =
+        subst (λ z. ApplyRowOut base gm width height gm_w gm_h y x z meta src dst weight r) eqS h in
+    let (w, rest, eqr0, pw, pRest) = hS in
+    let pRest' : ApplyRowOut base gm width height gm_w gm_h y (x + 1) (j + m) meta src dst weight rest =
+        pRest in
+    let sp = row_split base gm width height gm_w gm_h y (x + 1) j m meta src dst weight rest pRest' in
+    let (p1, q, eqRest, prow1, qrow) = sp in
+    let eqPref : r ≡ (le32BytesF w ++ p1) ++ q =
+        eqr0 ∙ ap (λ l. le32BytesF w ++ l) eqRest
+        ∙ sym (append_assoc (le32BytesF w) p1 q) in
+    let prefRow : ApplyRowOut base gm width height gm_w gm_h y x (suc j) meta src dst weight
+        (le32BytesF w ++ p1) =
+        (w, p1, refl, pw, prow1) in
+    let eqPos : x + suc j ≡ (x + 1) + j = omega in
+    let qrow' : ApplyRowOut base gm width height gm_w gm_h y (x + suc j) m meta src dst weight q =
+        subst (λ z. ApplyRowOut base gm width height gm_w gm_h y z m meta src dst weight q) (sym eqPos) qrow in
+    ((le32BytesF w ++ p1), q, eqPref, prefRow, qrow')
+
 pub imapply-apply_row_pre-returns {𝓁} : imapply-apply_row_pre-returns-goal {𝓁}
 unfolding ApplyRowAppendOut ApplyRowOut
 imapply-apply_row_pre-returns known =
@@ -692,38 +756,109 @@ imapply-apply_row_pre-returns known =
                     (row8 ++ rowR)) eqRem concat in
               (row8 ++ rowR, eqGoal, prowGoal)
           | inr way8 ↦
-              let rs : known.args.rem ≡ suc (known.args.rem - 1) =
-                  omega only way.if-rem-eq0.is in
-              let p : ApplyPixelWordOut known.args.base.now known.args.gm.now
-                  known.args.width known.args.height known.args.gm_w known.args.gm_h
-                  known.args.x known.args.y known.args.meta.now
-                  known.args.src_cg known.args.dst_cg known.args.weight
-                  way8.apply_pixel_pre-word.result =
-                  way8.apply_pixel_pre-word.ensures.value in
-              let pushEq : way8.borrow-push_le32.new ≡
-                  known.args.out.old ++ le32BytesF way8.apply_pixel_pre-word.result =
-                  way8.push_le32.ensures.value in
-              let recApp : ApplyRowAppendOut known.args.base.now known.args.gm.now
-                  known.args.width known.args.height known.args.gm_w known.args.gm_h
-                  known.args.y (known.args.x + 1) (known.args.rem - 1)
-                  known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
-                  way8.borrow-push_le32.new known.args.out.new =
-                  way8.apply_row_pre-else-rem-ge8.ensures.value in
-              let (row', eqr, prow') = recApp in
-              let eqGoal : known.args.out.new ≡ known.args.out.old ++
-                  (le32BytesF way8.apply_pixel_pre-word.result ++ row') =
-                  eqr ∙ ap (λ l. l ++ row') pushEq
-                      ∙ append_assoc known.args.out.old
-                          (le32BytesF way8.apply_pixel_pre-word.result) row' in
-              let prowGoal : ApplyRowOut known.args.base.now known.args.gm.now
-                  known.args.width known.args.height known.args.gm_w known.args.gm_h
-                  known.args.y known.args.x known.args.rem
-                  known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
-                  (le32BytesF way8.apply_pixel_pre-word.result ++ row') =
-                  rw rs (way8.apply_pixel_pre-word.result, row', refl, p, prow') in
-              (le32BytesF way8.apply_pixel_pre-word.result ++ row', eqGoal, prowGoal)
+              elim way8.if-width-ge8.branch [
+                | inl wW ↦
+                    let w8 : 8 ≤ known.args.width = wW.if-width-ge8.is in
+                    let tailApp : ApplyRowAppendOut known.args.base.now known.args.gm.now
+                        known.args.width known.args.height known.args.gm_w known.args.gm_h
+                        known.args.y known.args.x known.args.rem
+                        known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+                        known.args.out.old known.args.out.new =
+                        wW.apply_row_tail.ensures.value in
+                    tailApp
+                | inr wW ↦
+                    let rs : known.args.rem ≡ suc (known.args.rem - 1) =
+                        omega only way.if-rem-eq0.is in
+                    let p : ApplyPixelWordOut known.args.base.now known.args.gm.now
+                        known.args.width known.args.height known.args.gm_w known.args.gm_h
+                        known.args.x known.args.y known.args.meta.now
+                        known.args.src_cg known.args.dst_cg known.args.weight
+                        wW.apply_pixel_pre-word.result =
+                        wW.apply_pixel_pre-word.ensures.value in
+                    let pushEq : wW.borrow-push_le32.new ≡
+                        known.args.out.old ++ le32BytesF wW.apply_pixel_pre-word.result =
+                        wW.push_le32.ensures.value in
+                    let recApp : ApplyRowAppendOut known.args.base.now known.args.gm.now
+                        known.args.width known.args.height known.args.gm_w known.args.gm_h
+                        known.args.y (known.args.x + 1) (known.args.rem - 1)
+                        known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+                        wW.borrow-push_le32.new known.args.out.new =
+                        wW.apply_row_pre-else-width-ge8.ensures.value in
+                    let (row', eqr, prow') = recApp in
+                    let eqGoal : known.args.out.new ≡ known.args.out.old ++
+                        (le32BytesF wW.apply_pixel_pre-word.result ++ row') =
+                        eqr ∙ ap (λ l. l ++ row') pushEq
+                            ∙ append_assoc known.args.out.old
+                                (le32BytesF wW.apply_pixel_pre-word.result) row' in
+                    let prowGoal : ApplyRowOut known.args.base.now known.args.gm.now
+                        known.args.width known.args.height known.args.gm_w known.args.gm_h
+                        known.args.y known.args.x known.args.rem
+                        known.args.meta.now known.args.src_cg known.args.dst_cg known.args.weight
+                        (le32BytesF wW.apply_pixel_pre-word.result ++ row') =
+                        rw rs (wW.apply_pixel_pre-word.result, row', refl, p, prow') in
+                    (le32BytesF wW.apply_pixel_pre-word.result ++ row', eqGoal, prowGoal)
+              ]
         ]
   ]
+
+
+pub imapply-apply_row_tail-returns {𝓁} : imapply-apply_row_tail-returns-goal {𝓁}
+unfolding ApplyRowAppendOut ApplyRowOut
+imapply-apply_row_tail-returns known =
+  let args = known.args in
+  let xb = known.xb.result in
+  let xbEq : xb ≡ args.width - 8 = known.xb.is in
+  let mid0 = known.with_capacity-mid.result in
+  let mid0Eq : mid0 ≡ [] = known.with_capacity-mid.ensures.value in
+  let mid = known.borrow-apply_block8.new in
+  let blockApp : ApplyRowAppendOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+      args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight mid0 mid =
+      known.apply_block8.ensures.value in
+  let blockApp0 : ApplyRowAppendOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+      args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight [] mid =
+      subst (λ o. ApplyRowAppendOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+        args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight o mid) mid0Eq blockApp in
+  let (row8, eqMid0, prow8) = blockApp0 in
+  let eqMid : mid ≡ row8 = eqMid0 ∙ refl in
+  let kmEq : (8 - args.rem) + args.rem ≡ 8 = omega only known.requires.unnamed-11 in
+  let prow8' : ApplyRowOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+      args.y xb ((8 - args.rem) + args.rem) args.meta.now args.src_cg args.dst_cg args.weight row8 =
+      subst (λ z. ApplyRowOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+        args.y xb z args.meta.now args.src_cg args.dst_cg args.weight row8) (sym kmEq) prow8 in
+  let sp = row_split args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+      args.y xb (8 - args.rem) args.rem args.meta.now args.src_cg args.dst_cg args.weight row8 prow8' in
+  let (p, q, eqRow, prowP, prowQ) = sp in
+  let eqPos : xb + (8 - args.rem) ≡ args.x =
+      omega only (xbEq, known.requires.row_span, known.requires.unnamed-9, known.requires.unnamed-11) in
+  let qrow : ApplyRowOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+      args.y args.x args.rem args.meta.now args.src_cg args.dst_cg args.weight q =
+      subst (λ z. ApplyRowOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+        args.y z args.rem args.meta.now args.src_cg args.dst_cg args.weight q) eqPos prowQ in
+  let extEq : args.out.new ≡ args.out.old ++ known.index.result.now =
+      known.extend_from_bytes.ensures.value in
+  let lenEq0 : length mid ≡ length mid0 + 32 = known.apply_block8.ensures.unnamed-2 in
+  let lenMid0 : length mid0 ≡ 0 = ap length mid0Eq ∙ refl in
+  let lenEq : length mid ≡ 32 = lenEq0 ∙ ap (λ z. z + 32) lenMid0 in
+  let lenR8 : length row8 ≡ 8 * 4 =
+      rowOut_len args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+        args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight row8 prow8 in
+  let skipEq : known.skip.result ≡ (8 - args.rem) * 4 = known.skip.is in
+  let sliceEq : known.index.result.now ≡ drop known.skip.result (take 32 mid) =
+      grind only (known.index.ensures.value, known.deref.ensures.value) in
+  let takeEq : take 32 mid ≡ mid =
+      take_of_length-le mid {i = 32} (omega only (lenEq)) in
+  let hLenP : length p ≡ (8 - args.rem) * 4 =
+      rowOut_len args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+        args.y xb (8 - args.rem) args.meta.now args.src_cg args.dst_cg args.weight p prowP in
+  let midQ : mid ≡ p ++ q = eqMid ∙ eqRow in
+  let dropEq : drop known.skip.result mid ≡ q =
+      grind only (midQ, hLenP, skipEq, drop_left p q) in
+  let bytesEq : known.index.result.now ≡ q =
+      sliceEq ∙ ap (λ l. drop known.skip.result l) takeEq ∙ dropEq in
+  let eqGoal : args.out.new ≡ args.out.old ++ q = extEq ∙ ap (λ l. args.out.old ++ l) bytesEq in
+  let outModel : ApplyRowOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
+      args.y args.x args.rem args.meta.now args.src_cg args.dst_cg args.weight q = qrow in
+  (q, eqGoal, outModel)
 
 pub imapply-apply_rows_pre-returns {𝓁} : imapply-apply_rows_pre-returns-goal {𝓁}
 unfolding ApplyMapAppendOut ApplyMapOut
@@ -1581,11 +1716,7 @@ imapply-bilinear8-returns known =
   let a11 = known.args.s11 in
   let afx = known.args.fxs in
   let fy = known.args.fy in
-  let outAdd = known.add-out.result in
-  let outCanon = known.canon8.result in
-  let outEq : outCanon ≡ floats outAdd = known.canon8.ensures.value in
-  let outF : floats outCanon ≡ floats outAdd =
-      ap floats outEq ∙ floats_idem outAdd in
+  let outAdd = known.add.result in
   let la00 : length a00 ≡ 8 = known.ranges.s00-length in
   let la10 : length a10 ≡ 8 = known.ranges.s10-length in
   let la01 : length a01 ≡ 8 = known.ranges.s01-length in
@@ -1603,7 +1734,7 @@ imapply-bilinear8-returns known =
   let lOmFy : length known.sub-one_minus_fy.result ≡ 8 = known.sub-one_minus_fy.range-length in
   let lOutL : length known.mul-out_l.result ≡ 8 = known.mul-out_l.range-length in
   let lOutR : length known.mul-out_r.result ≡ 8 = known.mul-out_r.range-length in
-  let lAdd : length outAdd ≡ 8 = known.add-out.range-length in
+  let lAdd : length outAdd ≡ 8 = known.add.range-length in
   let eqSubFx : floats known.sub-one_minus_fx.result
       ≡ zip_with (sub binary32) known.splat-one.result afx =
       grind only (known.sub-one_minus_fx.ensures.value) in
@@ -1636,7 +1767,7 @@ imapply-bilinear8-returns known =
       grind only (known.mul-out_r.ensures.value) in
   let eqAddOut : floats outAdd
       ≡ zip_with (add binary32) known.mul-out_l.result known.mul-out_r.result =
-      grind only (known.add-out.ensures.value) in
+      grind only (known.add.ensures.value) in
   let eqSplatOne : floats known.splat-one.result
       ≡ replicate 8 (forget_nan_bits (of_bits binary32 1065353216)) =
       ap floats known.splat-one.ensures.value
@@ -1650,8 +1781,6 @@ imapply-bilinear8-returns known =
     let v01 = get_or (floats a01) k d in
     let v11 = get_or (floats a11) k d in
     let vfx = get_or (floats afx) k d in
-    let outAt : get_or (floats outCanon) k d ≡ get_or (floats outAdd) k d =
-        ap (λ l. get_or l k d) outF in
     let vOneEq : get_or (floats known.splat-one.result) k d ≡ gsOneF =
         simd_repl_at (forget_nan_bits (of_bits binary32 1065353216)) d
           known.splat-one.result k hk eqSplatOne
@@ -1766,7 +1895,7 @@ imapply-bilinear8-returns known =
             (mul binary32 (add binary32 (mul binary32 v01 (sub binary32 gsOneF vfx))
                 (mul binary32 v11 vfx)) fy) =
         rawAdd ∙ ap₂ (add binary32) vOutL vOutR in
-    outAt ∙ vOut
+    vOut
 
 
 pub applyFactor_ignore :
@@ -2388,6 +2517,12 @@ elemExp2_forget (inf false) = refl
 elemExp2_forget (inf true) = refl
 elemExp2_forget (fin s m e) = refl
 
+pub elemPowf_forget_left : (x y : Float) → elemPowf x y ≡ elemPowf (forget_nan_bits x) y
+unfolding elemPowf forget_nan_bits canonicalize
+elemPowf_forget_left (nan _ _ _) y = grind
+elemPowf_forget_left (inf s) y = refl
+elemPowf_forget_left (fin s m e) y = refl
+
 pub all_near_at :
     (outcome : Float → Outcome) (xs rs : List Float) (i : ℕ) (d : Float)
     → AllNear binary32 outcome xs rs
@@ -2433,6 +2568,24 @@ both_near_at outcome xs ys rs i d h hi lx ly lr =
         (get_or rs i f64Zero) =
         subst (λ z. Near32 (outcome (get_or xs i d) z) (get_or rs i f64Zero)) eY hX in
     subst (λ z. Near32 (outcome (get_or xs i d) (get_or ys i d)) z) eR hY
+
+pub imapply-gain_powf8-returns {𝓁} : imapply-gain_powf8-returns-goal {𝓁}
+unfolding BlockGainPowfOut
+imapply-gain_powf8-returns known =
+  let g = known.args.g in
+  let gi = known.args.gamma_inv in
+  let splat = known.splat.result in
+  let powRes = known.powf.result in
+  let lG : length g ≡ 8 = known.ranges.g-length in
+  let lSplat : length splat ≡ 8 = known.splat.range-length in
+  let lPow : length powRes ≡ 8 = known.powf.range-length in
+  λ k hk.
+    let d = gsZeroF in
+    let rawNear : Near32 (elemPowf (get_or g k d) (get_or splat k d)) (get_or powRes k d) =
+        both_near_at elemPowf g splat powRes k d known.powf.ensures.near hk lG lSplat lPow in
+    let vSplat : get_or splat k d ≡ gi =
+        ap (λ l. get_or l k d) known.splat.ensures.value ∙ get_or-replicate gi d 8 hk in
+    subst (λ z. Near32 (elemPowf (get_or g k d) z) (get_or powRes k d)) vSplat rawNear
 
 pub gain_arg_eq :
     (a b p w : Float)
@@ -2520,24 +2673,24 @@ imapply-gain_factor8-returns known =
   let ifP = known.if-gamma-ne.p in
   let splatOne = known.splat-one.result in
   let subOne = known.sub-one_minus_p.result in
-  let spLogMin = known.splat-2.result in
+  let spLogMin = known.splat.result in
   let mulLMin = known.mul-l_min.result in
-  let spLogMax = known.splat-3.result in
+  let spLogMax = known.splat-2.result in
   let mulLMax = known.mul-l_max.result in
   let addBoost = known.add-log_boost.result in
-  let spWeight = known.splat-4.result in
+  let spWeight = known.splat-3.result in
   let scaled = known.mul-scaled.result in
   let expRes = known.exp2.result in
   let lG : length g ≡ 8 = known.ranges.g-length in
   let lp : length ifP ≡ 8 = known.ranges-if-gamma-ne.p-length in
   let lOne : length splatOne ≡ 8 = known.splat-one.range-length in
   let lSub : length subOne ≡ 8 = known.sub-one_minus_p.range-length in
-  let lLogMin : length spLogMin ≡ 8 = known.splat-2.range-length in
+  let lLogMin : length spLogMin ≡ 8 = known.splat.range-length in
   let lMulMin : length mulLMin ≡ 8 = known.mul-l_min.range-length in
-  let lLogMax : length spLogMax ≡ 8 = known.splat-3.range-length in
+  let lLogMax : length spLogMax ≡ 8 = known.splat-2.range-length in
   let lMulMax : length mulLMax ≡ 8 = known.mul-l_max.range-length in
   let lAdd : length addBoost ≡ 8 = known.add-log_boost.range-length in
-  let lWeight : length spWeight ≡ 8 = known.splat-4.range-length in
+  let lWeight : length spWeight ≡ 8 = known.splat-3.range-length in
   let lScaled : length scaled ≡ 8 = known.mul-scaled.range-length in
   let lExp : length expRes ≡ 8 = known.exp2.range-length in
   let (rMin, rMax, gInv) = known.requires in
@@ -2559,11 +2712,11 @@ imapply-gain_factor8-returns known =
         simd_repl_canon_at (of_bits binary32 1065353216) d splatOne k hk
           known.splat-one.ensures.value in
     let vLogMin : get_or (floats spLogMin) k d ≡ forget_nan_bits log_min =
-        simd_repl_canon_at log_min d spLogMin k hk known.splat-2.ensures.value in
+        simd_repl_canon_at log_min d spLogMin k hk known.splat.ensures.value in
     let vLogMax : get_or (floats spLogMax) k d ≡ forget_nan_bits log_max =
-        simd_repl_canon_at log_max d spLogMax k hk known.splat-3.ensures.value in
+        simd_repl_canon_at log_max d spLogMax k hk known.splat-2.ensures.value in
     let vWeight : get_or (floats spWeight) k d ≡ forget_nan_bits weight =
-        simd_repl_canon_at weight d spWeight k hk known.splat-4.ensures.value in
+        simd_repl_canon_at weight d spWeight k hk known.splat-3.ensures.value in
     let rawSub : get_or (floats subOne) k d
         ≡ sub binary32 (get_or (floats splatOne) k d) vP =
         simd_bin_at (sub binary32) sub_blind32 splatOne ifP subOne k d lOne lp hk eqSub in
@@ -2611,23 +2764,16 @@ imapply-gain_factor8-returns known =
         all_near_at elemExp2 scaled expRes k d known.exp2.ensures.near hk lScaled lExp in
     elim known.if-gamma-ne.branch [
       | inl way ↦
-          let splatB = way.splat.result in
-          let powRes = way.powf-p.result in
-          let lSplatB : length splatB ≡ 8 = way.splat.range-length in
-          let lPow : length powRes ≡ 8 = way.powf-p.range-length in
-          let pW = get_or powRes k d in
-          let gLane = get_or g k d in
-          let condTrue : fne32 gamma gfOneF ≡ true =
-              ap not way.if-gamma-ne.is in
-          let nearPow0 : Near32 (elemPowf (get_or g k d) (get_or splatB k d)) pW =
-              both_near_at elemPowf g splatB powRes k d way.powf-p.ensures.near hk lG lSplatB lPow in
-          let rawSplat : get_or splatB k d ≡ gamma_inv =
-              ap (λ l. get_or l k d) way.splat.ensures.value
-              ∙ get_or-replicate gamma_inv d 8 hk in
-          let nearPow1 : Near32 (elemPowf gLane gamma_inv) pW =
-              subst (λ z. Near32 (elemPowf gLane z) pW) rawSplat nearPow0 in
-          let nearPow : Near32 (elemPowf gLane (div binary32 gfOneF gamma)) pW =
-              subst (λ z. Near32 (elemPowf gLane z) pW) gInv nearPow1 in
+        let powRes = way.gain_powf8-p.result in
+        let lPow : length powRes ≡ 8 = way.gain_powf8-p.range-length in
+        let pW = get_or powRes k d in
+        let gLane = get_or g k d in
+        let condTrue : fne32 gamma gfOneF ≡ true =
+            ap not way.if-gamma-ne.is in
+        let nearPow0 : Near32 (elemPowf gLane gamma_inv) pW =
+            way.gain_powf8-p.ensures.value k hk in
+        let nearPow : Near32 (elemPowf gLane (div binary32 gfOneF gamma)) pW =
+            subst (λ z. Near32 (elemPowf gLane z) pW) gInv nearPow0 in
           let branchW : cond (fne32 gamma gfOneF)
               ((q : Float) × Near32 (elemPowf gLane (div binary32 gfOneF gamma)) q × (pW ≡ q))
               (pW ≡ gLane) =
@@ -3714,232 +3860,390 @@ applyGain_canon ec f os oh = sub_canon (mul binary32 (add binary32 ec os) f) oh
 pub imapply-gamut_convert8-returns {𝓁} : imapply-gamut_convert8-returns-goal {𝓁}
 unfolding BlockGamutOut floats gamutConvertF canonColorF matApplyF rowF
 imapply-gamut_convert8-returns known =
-      let args = known.args in
-      let r = args.r in
-      let g = args.g in
-      let b = args.b in
-      let lr : length r ≡ 8 = known.ranges.r-length in
-      let lg : length g ≡ 8 = known.ranges.g-length in
-      let lb : length b ≡ 8 = known.ranges.b-length in
-      λ k hk.
-      elim known.if-src_cg-eq0.branch [
-      | inl wA ↦
-        let src0 : args.src_cg ≡ 0 = wA.if-src_cg-eq0.is in
-        let hs0 : eqb args.src_cg 0 ≡ true = grind only (src0) in
-        elim wA.if-dst_cg-eq0.branch [
-        | inl wB ↦
-          let dst0 : args.dst_cg ≡ 0 = wB.if-dst_cg-eq0.is in
-          let hd0 : eqb args.dst_cg 0 ≡ true = grind only (dst0) in
-    let tripleEq = wA.value-is ∙ wB.value-is in
-    let vecR : known.if-src_cg-eq0.value.0 ≡ args.r = ap (λ t. t.0) tripleEq in
-    let vecG : known.if-src_cg-eq0.value.1 ≡ args.g = ap (λ t. t.1) tripleEq in
-    let vecB : known.if-src_cg-eq0.value.2 ≡ args.b = ap (λ t. t.2) tripleEq in
-    let c : Color32 = record { r = get_or (floats args.r) k gsZeroF; g = get_or (floats args.g) k gsZeroF; b = get_or (floats args.b) k gsZeroF } in
-    let actR : get_or (floats known.if-src_cg-eq0.value.0) k gsZeroF ≡ get_or (floats args.r) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecR in
-    let actG : get_or (floats known.if-src_cg-eq0.value.1) k gsZeroF ≡ get_or (floats args.g) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecG in
-    let actB : get_or (floats known.if-src_cg-eq0.value.2) k gsZeroF ≡ get_or (floats args.b) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecB in
-    let canR = lane_canon args.r k gsZeroF hk lr in
-    let canG = lane_canon args.g k gsZeroF hk lg in
-    let canB = lane_canon args.b k gsZeroF hk lb in
-    let tgtR : (gamutConvertF args.src_cg args.dst_cg c).r ≡ forget_nan_bits (get_or (floats args.r) k gsZeroF) = grind only (hs0, hd0) in
-    let tgtG : (gamutConvertF args.src_cg args.dst_cg c).g ≡ forget_nan_bits (get_or (floats args.g) k gsZeroF) = grind only (hs0, hd0) in
-    let tgtB : (gamutConvertF args.src_cg args.dst_cg c).b ≡ forget_nan_bits (get_or (floats args.b) k gsZeroF) = grind only (hs0, hd0) in
-    (actR ∙ sym canR ∙ sym tgtR, actG ∙ sym canG ∙ sym tgtG, actB ∙ sym canB ∙ sym tgtB)
-        | inr wB ↦
-          let d0neg : ¬ (args.dst_cg ≡ 0) = wB.if-dst_cg-eq0.is in
-          let hd0 : eqb args.dst_cg 0 ≡ false = grind only (d0neg) in
-          elim wB.if-dst_cg-eq1.branch [
-          | inl wC ↦
-            let dst1 : args.dst_cg ≡ 1 = wC.if-dst_cg-eq1.is in
-            let hd1 : eqb args.dst_cg 1 ≡ true = grind only (dst1) in
-    let tripleEq = wA.value-is ∙ wB.value-is ∙ wC.value-is in
-    let vecR : known.if-src_cg-eq0.value.0 ≡ wC.row8.result = ap (λ t. t.0) tripleEq in
-    let vecG : known.if-src_cg-eq0.value.1 ≡ wC.row8-then-dst_cg-eq1.result = ap (λ t. t.1) tripleEq in
-    let vecB : known.if-src_cg-eq0.value.2 ≡ wC.row8-then-dst_cg-eq1-2.result = ap (λ t. t.2) tripleEq in
-    let vR = get_or (floats args.r) k gsZeroF in
-    let vG = get_or (floats args.g) k gsZeroF in
-    let vB = get_or (floats args.b) k gsZeroF in
+  let args = known.args in
+  let r = args.r in
+  let g = args.g in
+  let b = args.b in
+  let lr : length r ≡ 8 = known.ranges.r-length in
+  let lg : length g ≡ 8 = known.ranges.g-length in
+  let lb : length b ≡ 8 = known.ranges.b-length in
+  λ k hk.
+    let d = gsZeroF in
+    let vR = get_or (floats r) k d in
+    let vG = get_or (floats g) k d in
+    let vB = get_or (floats b) k d in
     let c : Color32 = record { r = vR; g = vG; b = vB } in
-    let rowR : get_or (floats wC.row8.result) k gsZeroF ≡ rowF matBt709P3F.m0 matBt709P3F.m1 matBt709P3F.m2 vR vG vB = grind only (wC.row8.ensures.value k hk, c_bt709_to_p3_0, c_bt709_to_p3_1, c_bt709_to_p3_2) in
-    let rowG : get_or (floats wC.row8-then-dst_cg-eq1.result) k gsZeroF ≡ rowF matBt709P3F.m3 matBt709P3F.m4 matBt709P3F.m5 vR vG vB = grind only (wC.row8-then-dst_cg-eq1.ensures.value k hk, c_bt709_to_p3_3, c_bt709_to_p3_4, c_bt709_to_p3_5) in
-    let rowB : get_or (floats wC.row8-then-dst_cg-eq1-2.result) k gsZeroF ≡ rowF matBt709P3F.m6 matBt709P3F.m7 matBt709P3F.m8 vR vG vB = grind only (wC.row8-then-dst_cg-eq1-2.ensures.value k hk, c_bt709_to_p3_6, c_bt709_to_p3_7, c_bt709_to_p3_8) in
-    let actR : get_or (floats known.if-src_cg-eq0.value.0) k gsZeroF ≡ get_or (floats wC.row8.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecR in
-    let actG : get_or (floats known.if-src_cg-eq0.value.1) k gsZeroF ≡ get_or (floats wC.row8-then-dst_cg-eq1.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecG in
-    let actB : get_or (floats known.if-src_cg-eq0.value.2) k gsZeroF ≡ get_or (floats wC.row8-then-dst_cg-eq1-2.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecB in
-    let tgtR : rowF matBt709P3F.m0 matBt709P3F.m1 matBt709P3F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (hs0, hd0, hd1) in
-    let tgtG : rowF matBt709P3F.m3 matBt709P3F.m4 matBt709P3F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (hs0, hd0, hd1) in
-    let tgtB : rowF matBt709P3F.m6 matBt709P3F.m7 matBt709P3F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (hs0, hd0, hd1) in
-    (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
-          | inr wC ↦
-            let d1neg : ¬ (args.dst_cg ≡ 1) = wC.if-dst_cg-eq1.is in
-            let hd1 : eqb args.dst_cg 1 ≡ false = grind only (d1neg) in
-    let tripleEq = wA.value-is ∙ wB.value-is ∙ wC.value-is in
-    let vecR : known.if-src_cg-eq0.value.0 ≡ wC.row8-else-dst_cg-eq1.result = ap (λ t. t.0) tripleEq in
-    let vecG : known.if-src_cg-eq0.value.1 ≡ wC.row8-else-dst_cg-eq1-2.result = ap (λ t. t.1) tripleEq in
-    let vecB : known.if-src_cg-eq0.value.2 ≡ wC.row8-else-dst_cg-eq1-3.result = ap (λ t. t.2) tripleEq in
-    let vR = get_or (floats args.r) k gsZeroF in
-    let vG = get_or (floats args.g) k gsZeroF in
-    let vB = get_or (floats args.b) k gsZeroF in
-    let c : Color32 = record { r = vR; g = vG; b = vB } in
-    let rowR : get_or (floats wC.row8-else-dst_cg-eq1.result) k gsZeroF ≡ rowF matBt709Bt2100F.m0 matBt709Bt2100F.m1 matBt709Bt2100F.m2 vR vG vB = grind only (wC.row8-else-dst_cg-eq1.ensures.value k hk, c_bt709_to_bt2100_0, c_bt709_to_bt2100_1, c_bt709_to_bt2100_2) in
-    let rowG : get_or (floats wC.row8-else-dst_cg-eq1-2.result) k gsZeroF ≡ rowF matBt709Bt2100F.m3 matBt709Bt2100F.m4 matBt709Bt2100F.m5 vR vG vB = grind only (wC.row8-else-dst_cg-eq1-2.ensures.value k hk, c_bt709_to_bt2100_3, c_bt709_to_bt2100_4, c_bt709_to_bt2100_5) in
-    let rowB : get_or (floats wC.row8-else-dst_cg-eq1-3.result) k gsZeroF ≡ rowF matBt709Bt2100F.m6 matBt709Bt2100F.m7 matBt709Bt2100F.m8 vR vG vB = grind only (wC.row8-else-dst_cg-eq1-3.ensures.value k hk, c_bt709_to_bt2100_6, c_bt709_to_bt2100_7, c_bt709_to_bt2100_8) in
-    let actR : get_or (floats known.if-src_cg-eq0.value.0) k gsZeroF ≡ get_or (floats wC.row8-else-dst_cg-eq1.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecR in
-    let actG : get_or (floats known.if-src_cg-eq0.value.1) k gsZeroF ≡ get_or (floats wC.row8-else-dst_cg-eq1-2.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecG in
-    let actB : get_or (floats known.if-src_cg-eq0.value.2) k gsZeroF ≡ get_or (floats wC.row8-else-dst_cg-eq1-3.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecB in
-    let tgtR : rowF matBt709Bt2100F.m0 matBt709Bt2100F.m1 matBt709Bt2100F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (hs0, hd0, hd1) in
-    let tgtG : rowF matBt709Bt2100F.m3 matBt709Bt2100F.m4 matBt709Bt2100F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (hs0, hd0, hd1) in
-    let tgtB : rowF matBt709Bt2100F.m6 matBt709Bt2100F.m7 matBt709Bt2100F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (hs0, hd0, hd1) in
-    (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
+    elim known.if-src_cg-dst_cg.branch [
+      | inl way ↦
+          let eqSD : args.src_cg ≡ args.dst_cg = way.if-src_cg-dst_cg.is in
+          let tripleEq = way.value-is in
+          let vecR : known.if-src_cg-dst_cg.value.0 ≡ r = ap (λ t. t.0) tripleEq in
+          let vecG : known.if-src_cg-dst_cg.value.1 ≡ g = ap (λ t. t.1) tripleEq in
+          let vecB : known.if-src_cg-dst_cg.value.2 ≡ b = ap (λ t. t.2) tripleEq in
+          let actR : get_or (floats known.if-src_cg-dst_cg.value.0) k d ≡ vR =
+              ap (λ v. get_or (floats v) k d) vecR in
+          let actG : get_or (floats known.if-src_cg-dst_cg.value.1) k d ≡ vG =
+              ap (λ v. get_or (floats v) k d) vecG in
+          let actB : get_or (floats known.if-src_cg-dst_cg.value.2) k d ≡ vB =
+              ap (λ v. get_or (floats v) k d) vecB in
+          let canR = lane_canon r k d hk lr in
+          let canG = lane_canon g k d hk lg in
+          let canB = lane_canon b k d hk lb in
+          let tgtR : (gamutConvertF args.src_cg args.dst_cg c).r ≡ forget_nan_bits vR = grind only (eqSD) in
+          let tgtG : (gamutConvertF args.src_cg args.dst_cg c).g ≡ forget_nan_bits vG = grind only (eqSD) in
+          let tgtB : (gamutConvertF args.src_cg args.dst_cg c).b ≡ forget_nan_bits vB = grind only (eqSD) in
+          (actR ∙ sym canR ∙ sym tgtR, actG ∙ sym canG ∙ sym tgtG, actB ∙ sym canB ∙ sym tgtB)
+      | inr way ↦
+          let neqSD = way.if-src_cg-dst_cg.is in
+          elim way.if-src_cg-eq0.branch [
+            | inl w ↦
+              let src0 : args.src_cg ≡ 0 = w.if-src_cg-eq0.is in
+              elim w.if-dst_cg-eq1.branch [
+                | inl u ↦
+                  let dst1 : args.dst_cg ≡ 1 = u.if-dst_cg-eq1.is in
+                  let m0eq : way.if-src_cg-eq0.value-field-0 ≡ (color-k_bt709_to_p3-value {𝓁}).m0 =
+                      w.value-field-0-is ∙ u.value-field-0-is in
+                  let fm0 : forget_nan_bits (way.if-src_cg-eq0.value-field-0) ≡ matBt709P3F.m0 =
+                      ap forget_nan_bits m0eq ∙ c_bt709_to_p3_0 {𝓁} in
+                  let m1eq : way.if-src_cg-eq0.value-field-1 ≡ (color-k_bt709_to_p3-value {𝓁}).m1 =
+                      w.value-field-1-is ∙ u.value-field-1-is in
+                  let fm1 : forget_nan_bits (way.if-src_cg-eq0.value-field-1) ≡ matBt709P3F.m1 =
+                      ap forget_nan_bits m1eq ∙ c_bt709_to_p3_1 {𝓁} in
+                  let m2eq : way.if-src_cg-eq0.value-field-2 ≡ (color-k_bt709_to_p3-value {𝓁}).m2 =
+                      w.value-field-2-is ∙ u.value-field-2-is in
+                  let fm2 : forget_nan_bits (way.if-src_cg-eq0.value-field-2) ≡ matBt709P3F.m2 =
+                      ap forget_nan_bits m2eq ∙ c_bt709_to_p3_2 {𝓁} in
+                  let m3eq : way.if-src_cg-eq0.value-field-3 ≡ (color-k_bt709_to_p3-value {𝓁}).m3 =
+                      w.value-field-3-is ∙ u.value-field-3-is in
+                  let fm3 : forget_nan_bits (way.if-src_cg-eq0.value-field-3) ≡ matBt709P3F.m3 =
+                      ap forget_nan_bits m3eq ∙ c_bt709_to_p3_3 {𝓁} in
+                  let m4eq : way.if-src_cg-eq0.value-field-4 ≡ (color-k_bt709_to_p3-value {𝓁}).m4 =
+                      w.value-field-4-is ∙ u.value-field-4-is in
+                  let fm4 : forget_nan_bits (way.if-src_cg-eq0.value-field-4) ≡ matBt709P3F.m4 =
+                      ap forget_nan_bits m4eq ∙ c_bt709_to_p3_4 {𝓁} in
+                  let m5eq : way.if-src_cg-eq0.value-field-5 ≡ (color-k_bt709_to_p3-value {𝓁}).m5 =
+                      w.value-field-5-is ∙ u.value-field-5-is in
+                  let fm5 : forget_nan_bits (way.if-src_cg-eq0.value-field-5) ≡ matBt709P3F.m5 =
+                      ap forget_nan_bits m5eq ∙ c_bt709_to_p3_5 {𝓁} in
+                  let m6eq : way.if-src_cg-eq0.value-field-6 ≡ (color-k_bt709_to_p3-value {𝓁}).m6 =
+                      w.value-field-6-is ∙ u.value-field-6-is in
+                  let fm6 : forget_nan_bits (way.if-src_cg-eq0.value-field-6) ≡ matBt709P3F.m6 =
+                      ap forget_nan_bits m6eq ∙ c_bt709_to_p3_6 {𝓁} in
+                  let m7eq : way.if-src_cg-eq0.value-field-7 ≡ (color-k_bt709_to_p3-value {𝓁}).m7 =
+                      w.value-field-7-is ∙ u.value-field-7-is in
+                  let fm7 : forget_nan_bits (way.if-src_cg-eq0.value-field-7) ≡ matBt709P3F.m7 =
+                      ap forget_nan_bits m7eq ∙ c_bt709_to_p3_7 {𝓁} in
+                  let m8eq : way.if-src_cg-eq0.value-field-8 ≡ (color-k_bt709_to_p3-value {𝓁}).m8 =
+                      w.value-field-8-is ∙ u.value-field-8-is in
+                  let fm8 : forget_nan_bits (way.if-src_cg-eq0.value-field-8) ≡ matBt709P3F.m8 =
+                      ap forget_nan_bits m8eq ∙ c_bt709_to_p3_8 {𝓁} in
+                  let tripleEq = way.value-is in
+                  let vecR : known.if-src_cg-dst_cg.value.0 ≡ way.row8.result = ap (λ t. t.0) tripleEq in
+                  let vecG : known.if-src_cg-dst_cg.value.1 ≡ way.row8-else-src_cg-dst_cg.result = ap (λ t. t.1) tripleEq in
+                  let vecB : known.if-src_cg-dst_cg.value.2 ≡ way.row8-else-src_cg-dst_cg-2.result = ap (λ t. t.2) tripleEq in
+                  let actR : get_or (floats known.if-src_cg-dst_cg.value.0) k d ≡ get_or (floats way.row8.result) k d = ap (λ v. get_or (floats v) k d) vecR in
+                  let actG : get_or (floats known.if-src_cg-dst_cg.value.1) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg.result) k d = ap (λ v. get_or (floats v) k d) vecG in
+                  let actB : get_or (floats known.if-src_cg-dst_cg.value.2) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d = ap (λ v. get_or (floats v) k d) vecB in
+                  let rowR : get_or (floats way.row8.result) k d ≡ rowF matBt709P3F.m0 matBt709P3F.m1 matBt709P3F.m2 vR vG vB =
+                      grind only (way.row8.ensures.value k hk, fm0, fm1, fm2) in
+                  let rowG : get_or (floats way.row8-else-src_cg-dst_cg.result) k d ≡ rowF matBt709P3F.m3 matBt709P3F.m4 matBt709P3F.m5 vR vG vB =
+                      grind only (way.row8-else-src_cg-dst_cg.ensures.value k hk, fm3, fm4, fm5) in
+                  let rowB : get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d ≡ rowF matBt709P3F.m6 matBt709P3F.m7 matBt709P3F.m8 vR vG vB =
+                      grind only (way.row8-else-src_cg-dst_cg-2.ensures.value k hk, fm6, fm7, fm8) in
+                  let tgtR : rowF matBt709P3F.m0 matBt709P3F.m1 matBt709P3F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (src0, dst1) in
+                  let tgtG : rowF matBt709P3F.m3 matBt709P3F.m4 matBt709P3F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (src0, dst1) in
+                  let tgtB : rowF matBt709P3F.m6 matBt709P3F.m7 matBt709P3F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (src0, dst1) in
+                  (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
+                | inr u ↦
+                  let dst1neg = u.if-dst_cg-eq1.is in
+                  let m0eq : way.if-src_cg-eq0.value-field-0 ≡ (color-k_bt709_to_bt2100-value {𝓁}).m0 =
+                      w.value-field-0-is ∙ u.value-field-0-is in
+                  let fm0 : forget_nan_bits (way.if-src_cg-eq0.value-field-0) ≡ matBt709Bt2100F.m0 =
+                      ap forget_nan_bits m0eq ∙ c_bt709_to_bt2100_0 {𝓁} in
+                  let m1eq : way.if-src_cg-eq0.value-field-1 ≡ (color-k_bt709_to_bt2100-value {𝓁}).m1 =
+                      w.value-field-1-is ∙ u.value-field-1-is in
+                  let fm1 : forget_nan_bits (way.if-src_cg-eq0.value-field-1) ≡ matBt709Bt2100F.m1 =
+                      ap forget_nan_bits m1eq ∙ c_bt709_to_bt2100_1 {𝓁} in
+                  let m2eq : way.if-src_cg-eq0.value-field-2 ≡ (color-k_bt709_to_bt2100-value {𝓁}).m2 =
+                      w.value-field-2-is ∙ u.value-field-2-is in
+                  let fm2 : forget_nan_bits (way.if-src_cg-eq0.value-field-2) ≡ matBt709Bt2100F.m2 =
+                      ap forget_nan_bits m2eq ∙ c_bt709_to_bt2100_2 {𝓁} in
+                  let m3eq : way.if-src_cg-eq0.value-field-3 ≡ (color-k_bt709_to_bt2100-value {𝓁}).m3 =
+                      w.value-field-3-is ∙ u.value-field-3-is in
+                  let fm3 : forget_nan_bits (way.if-src_cg-eq0.value-field-3) ≡ matBt709Bt2100F.m3 =
+                      ap forget_nan_bits m3eq ∙ c_bt709_to_bt2100_3 {𝓁} in
+                  let m4eq : way.if-src_cg-eq0.value-field-4 ≡ (color-k_bt709_to_bt2100-value {𝓁}).m4 =
+                      w.value-field-4-is ∙ u.value-field-4-is in
+                  let fm4 : forget_nan_bits (way.if-src_cg-eq0.value-field-4) ≡ matBt709Bt2100F.m4 =
+                      ap forget_nan_bits m4eq ∙ c_bt709_to_bt2100_4 {𝓁} in
+                  let m5eq : way.if-src_cg-eq0.value-field-5 ≡ (color-k_bt709_to_bt2100-value {𝓁}).m5 =
+                      w.value-field-5-is ∙ u.value-field-5-is in
+                  let fm5 : forget_nan_bits (way.if-src_cg-eq0.value-field-5) ≡ matBt709Bt2100F.m5 =
+                      ap forget_nan_bits m5eq ∙ c_bt709_to_bt2100_5 {𝓁} in
+                  let m6eq : way.if-src_cg-eq0.value-field-6 ≡ (color-k_bt709_to_bt2100-value {𝓁}).m6 =
+                      w.value-field-6-is ∙ u.value-field-6-is in
+                  let fm6 : forget_nan_bits (way.if-src_cg-eq0.value-field-6) ≡ matBt709Bt2100F.m6 =
+                      ap forget_nan_bits m6eq ∙ c_bt709_to_bt2100_6 {𝓁} in
+                  let m7eq : way.if-src_cg-eq0.value-field-7 ≡ (color-k_bt709_to_bt2100-value {𝓁}).m7 =
+                      w.value-field-7-is ∙ u.value-field-7-is in
+                  let fm7 : forget_nan_bits (way.if-src_cg-eq0.value-field-7) ≡ matBt709Bt2100F.m7 =
+                      ap forget_nan_bits m7eq ∙ c_bt709_to_bt2100_7 {𝓁} in
+                  let m8eq : way.if-src_cg-eq0.value-field-8 ≡ (color-k_bt709_to_bt2100-value {𝓁}).m8 =
+                      w.value-field-8-is ∙ u.value-field-8-is in
+                  let fm8 : forget_nan_bits (way.if-src_cg-eq0.value-field-8) ≡ matBt709Bt2100F.m8 =
+                      ap forget_nan_bits m8eq ∙ c_bt709_to_bt2100_8 {𝓁} in
+                  let tripleEq = way.value-is in
+                  let vecR : known.if-src_cg-dst_cg.value.0 ≡ way.row8.result = ap (λ t. t.0) tripleEq in
+                  let vecG : known.if-src_cg-dst_cg.value.1 ≡ way.row8-else-src_cg-dst_cg.result = ap (λ t. t.1) tripleEq in
+                  let vecB : known.if-src_cg-dst_cg.value.2 ≡ way.row8-else-src_cg-dst_cg-2.result = ap (λ t. t.2) tripleEq in
+                  let actR : get_or (floats known.if-src_cg-dst_cg.value.0) k d ≡ get_or (floats way.row8.result) k d = ap (λ v. get_or (floats v) k d) vecR in
+                  let actG : get_or (floats known.if-src_cg-dst_cg.value.1) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg.result) k d = ap (λ v. get_or (floats v) k d) vecG in
+                  let actB : get_or (floats known.if-src_cg-dst_cg.value.2) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d = ap (λ v. get_or (floats v) k d) vecB in
+                  let rowR : get_or (floats way.row8.result) k d ≡ rowF matBt709Bt2100F.m0 matBt709Bt2100F.m1 matBt709Bt2100F.m2 vR vG vB =
+                      grind only (way.row8.ensures.value k hk, fm0, fm1, fm2) in
+                  let rowG : get_or (floats way.row8-else-src_cg-dst_cg.result) k d ≡ rowF matBt709Bt2100F.m3 matBt709Bt2100F.m4 matBt709Bt2100F.m5 vR vG vB =
+                      grind only (way.row8-else-src_cg-dst_cg.ensures.value k hk, fm3, fm4, fm5) in
+                  let rowB : get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d ≡ rowF matBt709Bt2100F.m6 matBt709Bt2100F.m7 matBt709Bt2100F.m8 vR vG vB =
+                      grind only (way.row8-else-src_cg-dst_cg-2.ensures.value k hk, fm6, fm7, fm8) in
+                  let tgtR : rowF matBt709Bt2100F.m0 matBt709Bt2100F.m1 matBt709Bt2100F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (src0, dst1neg, neqSD, known.requires.unnamed-2) in
+                  let tgtG : rowF matBt709Bt2100F.m3 matBt709Bt2100F.m4 matBt709Bt2100F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (src0, dst1neg, neqSD, known.requires.unnamed-2) in
+                  let tgtB : rowF matBt709Bt2100F.m6 matBt709Bt2100F.m7 matBt709Bt2100F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (src0, dst1neg, neqSD, known.requires.unnamed-2) in
+                  (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
+              ]
+            | inr w ↦
+              let src0neg = w.if-src_cg-eq0.is in
+              elim w.if-src_cg-eq1.branch [
+                | inl w2 ↦
+                  let src1 : args.src_cg ≡ 1 = w2.if-src_cg-eq1.is in
+                  elim w2.if-dst_cg-eq0.branch [
+                    | inl u ↦
+                      let dst0 : args.dst_cg ≡ 0 = u.if-dst_cg-eq0.is in
+                      let m0eq : way.if-src_cg-eq0.value-field-0 ≡ (color-k_p3_to_bt709-value {𝓁}).m0 =
+                          w.value-field-0-is ∙ w2.value-field-0-is ∙ u.value-field-0-is in
+                      let fm0 : forget_nan_bits (way.if-src_cg-eq0.value-field-0) ≡ matP3Bt709F.m0 =
+                          ap forget_nan_bits m0eq ∙ c_p3_to_bt709_0 {𝓁} in
+                      let m1eq : way.if-src_cg-eq0.value-field-1 ≡ (color-k_p3_to_bt709-value {𝓁}).m1 =
+                          w.value-field-1-is ∙ w2.value-field-1-is ∙ u.value-field-1-is in
+                      let fm1 : forget_nan_bits (way.if-src_cg-eq0.value-field-1) ≡ matP3Bt709F.m1 =
+                          ap forget_nan_bits m1eq ∙ c_p3_to_bt709_1 {𝓁} in
+                      let m2eq : way.if-src_cg-eq0.value-field-2 ≡ (color-k_p3_to_bt709-value {𝓁}).m2 =
+                          w.value-field-2-is ∙ w2.value-field-2-is ∙ u.value-field-2-is in
+                      let fm2 : forget_nan_bits (way.if-src_cg-eq0.value-field-2) ≡ matP3Bt709F.m2 =
+                          ap forget_nan_bits m2eq ∙ c_p3_to_bt709_2 {𝓁} in
+                      let m3eq : way.if-src_cg-eq0.value-field-3 ≡ (color-k_p3_to_bt709-value {𝓁}).m3 =
+                          w.value-field-3-is ∙ w2.value-field-3-is ∙ u.value-field-3-is in
+                      let fm3 : forget_nan_bits (way.if-src_cg-eq0.value-field-3) ≡ matP3Bt709F.m3 =
+                          ap forget_nan_bits m3eq ∙ c_p3_to_bt709_3 {𝓁} in
+                      let m4eq : way.if-src_cg-eq0.value-field-4 ≡ (color-k_p3_to_bt709-value {𝓁}).m4 =
+                          w.value-field-4-is ∙ w2.value-field-4-is ∙ u.value-field-4-is in
+                      let fm4 : forget_nan_bits (way.if-src_cg-eq0.value-field-4) ≡ matP3Bt709F.m4 =
+                          ap forget_nan_bits m4eq ∙ c_p3_to_bt709_4 {𝓁} in
+                      let m5eq : way.if-src_cg-eq0.value-field-5 ≡ (color-k_p3_to_bt709-value {𝓁}).m5 =
+                          w.value-field-5-is ∙ w2.value-field-5-is ∙ u.value-field-5-is in
+                      let fm5 : forget_nan_bits (way.if-src_cg-eq0.value-field-5) ≡ matP3Bt709F.m5 =
+                          ap forget_nan_bits m5eq ∙ c_p3_to_bt709_5 {𝓁} in
+                      let m6eq : way.if-src_cg-eq0.value-field-6 ≡ (color-k_p3_to_bt709-value {𝓁}).m6 =
+                          w.value-field-6-is ∙ w2.value-field-6-is ∙ u.value-field-6-is in
+                      let fm6 : forget_nan_bits (way.if-src_cg-eq0.value-field-6) ≡ matP3Bt709F.m6 =
+                          ap forget_nan_bits m6eq ∙ c_p3_to_bt709_6 {𝓁} in
+                      let m7eq : way.if-src_cg-eq0.value-field-7 ≡ (color-k_p3_to_bt709-value {𝓁}).m7 =
+                          w.value-field-7-is ∙ w2.value-field-7-is ∙ u.value-field-7-is in
+                      let fm7 : forget_nan_bits (way.if-src_cg-eq0.value-field-7) ≡ matP3Bt709F.m7 =
+                          ap forget_nan_bits m7eq ∙ c_p3_to_bt709_7 {𝓁} in
+                      let m8eq : way.if-src_cg-eq0.value-field-8 ≡ (color-k_p3_to_bt709-value {𝓁}).m8 =
+                          w.value-field-8-is ∙ w2.value-field-8-is ∙ u.value-field-8-is in
+                      let fm8 : forget_nan_bits (way.if-src_cg-eq0.value-field-8) ≡ matP3Bt709F.m8 =
+                          ap forget_nan_bits m8eq ∙ c_p3_to_bt709_8 {𝓁} in
+                      let tripleEq = way.value-is in
+                      let vecR : known.if-src_cg-dst_cg.value.0 ≡ way.row8.result = ap (λ t. t.0) tripleEq in
+                      let vecG : known.if-src_cg-dst_cg.value.1 ≡ way.row8-else-src_cg-dst_cg.result = ap (λ t. t.1) tripleEq in
+                      let vecB : known.if-src_cg-dst_cg.value.2 ≡ way.row8-else-src_cg-dst_cg-2.result = ap (λ t. t.2) tripleEq in
+                      let actR : get_or (floats known.if-src_cg-dst_cg.value.0) k d ≡ get_or (floats way.row8.result) k d = ap (λ v. get_or (floats v) k d) vecR in
+                      let actG : get_or (floats known.if-src_cg-dst_cg.value.1) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg.result) k d = ap (λ v. get_or (floats v) k d) vecG in
+                      let actB : get_or (floats known.if-src_cg-dst_cg.value.2) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d = ap (λ v. get_or (floats v) k d) vecB in
+                      let rowR : get_or (floats way.row8.result) k d ≡ rowF matP3Bt709F.m0 matP3Bt709F.m1 matP3Bt709F.m2 vR vG vB =
+                          grind only (way.row8.ensures.value k hk, fm0, fm1, fm2) in
+                      let rowG : get_or (floats way.row8-else-src_cg-dst_cg.result) k d ≡ rowF matP3Bt709F.m3 matP3Bt709F.m4 matP3Bt709F.m5 vR vG vB =
+                          grind only (way.row8-else-src_cg-dst_cg.ensures.value k hk, fm3, fm4, fm5) in
+                      let rowB : get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d ≡ rowF matP3Bt709F.m6 matP3Bt709F.m7 matP3Bt709F.m8 vR vG vB =
+                          grind only (way.row8-else-src_cg-dst_cg-2.ensures.value k hk, fm6, fm7, fm8) in
+                      let tgtR : rowF matP3Bt709F.m0 matP3Bt709F.m1 matP3Bt709F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (src1, dst0) in
+                      let tgtG : rowF matP3Bt709F.m3 matP3Bt709F.m4 matP3Bt709F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (src1, dst0) in
+                      let tgtB : rowF matP3Bt709F.m6 matP3Bt709F.m7 matP3Bt709F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (src1, dst0) in
+                      (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
+                    | inr u ↦
+                      let dst0neg = u.if-dst_cg-eq0.is in
+                      let m0eq : way.if-src_cg-eq0.value-field-0 ≡ (color-k_p3_to_bt2100-value {𝓁}).m0 =
+                          w.value-field-0-is ∙ w2.value-field-0-is ∙ u.value-field-0-is in
+                      let fm0 : forget_nan_bits (way.if-src_cg-eq0.value-field-0) ≡ matP3Bt2100F.m0 =
+                          ap forget_nan_bits m0eq ∙ c_p3_to_bt2100_0 {𝓁} in
+                      let m1eq : way.if-src_cg-eq0.value-field-1 ≡ (color-k_p3_to_bt2100-value {𝓁}).m1 =
+                          w.value-field-1-is ∙ w2.value-field-1-is ∙ u.value-field-1-is in
+                      let fm1 : forget_nan_bits (way.if-src_cg-eq0.value-field-1) ≡ matP3Bt2100F.m1 =
+                          ap forget_nan_bits m1eq ∙ c_p3_to_bt2100_1 {𝓁} in
+                      let m2eq : way.if-src_cg-eq0.value-field-2 ≡ (color-k_p3_to_bt2100-value {𝓁}).m2 =
+                          w.value-field-2-is ∙ w2.value-field-2-is ∙ u.value-field-2-is in
+                      let fm2 : forget_nan_bits (way.if-src_cg-eq0.value-field-2) ≡ matP3Bt2100F.m2 =
+                          ap forget_nan_bits m2eq ∙ c_p3_to_bt2100_2 {𝓁} in
+                      let m3eq : way.if-src_cg-eq0.value-field-3 ≡ (color-k_p3_to_bt2100-value {𝓁}).m3 =
+                          w.value-field-3-is ∙ w2.value-field-3-is ∙ u.value-field-3-is in
+                      let fm3 : forget_nan_bits (way.if-src_cg-eq0.value-field-3) ≡ matP3Bt2100F.m3 =
+                          ap forget_nan_bits m3eq ∙ c_p3_to_bt2100_3 {𝓁} in
+                      let m4eq : way.if-src_cg-eq0.value-field-4 ≡ (color-k_p3_to_bt2100-value {𝓁}).m4 =
+                          w.value-field-4-is ∙ w2.value-field-4-is ∙ u.value-field-4-is in
+                      let fm4 : forget_nan_bits (way.if-src_cg-eq0.value-field-4) ≡ matP3Bt2100F.m4 =
+                          ap forget_nan_bits m4eq ∙ c_p3_to_bt2100_4 {𝓁} in
+                      let m5eq : way.if-src_cg-eq0.value-field-5 ≡ (color-k_p3_to_bt2100-value {𝓁}).m5 =
+                          w.value-field-5-is ∙ w2.value-field-5-is ∙ u.value-field-5-is in
+                      let fm5 : forget_nan_bits (way.if-src_cg-eq0.value-field-5) ≡ matP3Bt2100F.m5 =
+                          ap forget_nan_bits m5eq ∙ c_p3_to_bt2100_5 {𝓁} in
+                      let m6eq : way.if-src_cg-eq0.value-field-6 ≡ (color-k_p3_to_bt2100-value {𝓁}).m6 =
+                          w.value-field-6-is ∙ w2.value-field-6-is ∙ u.value-field-6-is in
+                      let fm6 : forget_nan_bits (way.if-src_cg-eq0.value-field-6) ≡ matP3Bt2100F.m6 =
+                          ap forget_nan_bits m6eq ∙ c_p3_to_bt2100_6 {𝓁} in
+                      let m7eq : way.if-src_cg-eq0.value-field-7 ≡ (color-k_p3_to_bt2100-value {𝓁}).m7 =
+                          w.value-field-7-is ∙ w2.value-field-7-is ∙ u.value-field-7-is in
+                      let fm7 : forget_nan_bits (way.if-src_cg-eq0.value-field-7) ≡ matP3Bt2100F.m7 =
+                          ap forget_nan_bits m7eq ∙ c_p3_to_bt2100_7 {𝓁} in
+                      let m8eq : way.if-src_cg-eq0.value-field-8 ≡ (color-k_p3_to_bt2100-value {𝓁}).m8 =
+                          w.value-field-8-is ∙ w2.value-field-8-is ∙ u.value-field-8-is in
+                      let fm8 : forget_nan_bits (way.if-src_cg-eq0.value-field-8) ≡ matP3Bt2100F.m8 =
+                          ap forget_nan_bits m8eq ∙ c_p3_to_bt2100_8 {𝓁} in
+                      let tripleEq = way.value-is in
+                      let vecR : known.if-src_cg-dst_cg.value.0 ≡ way.row8.result = ap (λ t. t.0) tripleEq in
+                      let vecG : known.if-src_cg-dst_cg.value.1 ≡ way.row8-else-src_cg-dst_cg.result = ap (λ t. t.1) tripleEq in
+                      let vecB : known.if-src_cg-dst_cg.value.2 ≡ way.row8-else-src_cg-dst_cg-2.result = ap (λ t. t.2) tripleEq in
+                      let actR : get_or (floats known.if-src_cg-dst_cg.value.0) k d ≡ get_or (floats way.row8.result) k d = ap (λ v. get_or (floats v) k d) vecR in
+                      let actG : get_or (floats known.if-src_cg-dst_cg.value.1) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg.result) k d = ap (λ v. get_or (floats v) k d) vecG in
+                      let actB : get_or (floats known.if-src_cg-dst_cg.value.2) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d = ap (λ v. get_or (floats v) k d) vecB in
+                      let rowR : get_or (floats way.row8.result) k d ≡ rowF matP3Bt2100F.m0 matP3Bt2100F.m1 matP3Bt2100F.m2 vR vG vB =
+                          grind only (way.row8.ensures.value k hk, fm0, fm1, fm2) in
+                      let rowG : get_or (floats way.row8-else-src_cg-dst_cg.result) k d ≡ rowF matP3Bt2100F.m3 matP3Bt2100F.m4 matP3Bt2100F.m5 vR vG vB =
+                          grind only (way.row8-else-src_cg-dst_cg.ensures.value k hk, fm3, fm4, fm5) in
+                      let rowB : get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d ≡ rowF matP3Bt2100F.m6 matP3Bt2100F.m7 matP3Bt2100F.m8 vR vG vB =
+                          grind only (way.row8-else-src_cg-dst_cg-2.ensures.value k hk, fm6, fm7, fm8) in
+                      let tgtR : rowF matP3Bt2100F.m0 matP3Bt2100F.m1 matP3Bt2100F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (src1, dst0neg, neqSD, known.requires.unnamed-2) in
+                      let tgtG : rowF matP3Bt2100F.m3 matP3Bt2100F.m4 matP3Bt2100F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (src1, dst0neg, neqSD, known.requires.unnamed-2) in
+                      let tgtB : rowF matP3Bt2100F.m6 matP3Bt2100F.m7 matP3Bt2100F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (src1, dst0neg, neqSD, known.requires.unnamed-2) in
+                      (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
+                  ]
+                | inr w2 ↦
+                  let src1neg = w2.if-src_cg-eq1.is in
+                  elim w2.if-dst_cg-eq0-else-src_cg-eq1.branch [
+                    | inl u ↦
+                      let dst0 : args.dst_cg ≡ 0 = u.if-dst_cg-eq0-else-src_cg-eq1.is in
+                      let m0eq : way.if-src_cg-eq0.value-field-0 ≡ (color-k_bt2100_to_bt709-value {𝓁}).m0 =
+                          w.value-field-0-is ∙ w2.value-field-0-is ∙ u.value-field-0-is in
+                      let fm0 : forget_nan_bits (way.if-src_cg-eq0.value-field-0) ≡ matBt2100Bt709F.m0 =
+                          ap forget_nan_bits m0eq ∙ c_bt2100_to_bt709_0 {𝓁} in
+                      let m1eq : way.if-src_cg-eq0.value-field-1 ≡ (color-k_bt2100_to_bt709-value {𝓁}).m1 =
+                          w.value-field-1-is ∙ w2.value-field-1-is ∙ u.value-field-1-is in
+                      let fm1 : forget_nan_bits (way.if-src_cg-eq0.value-field-1) ≡ matBt2100Bt709F.m1 =
+                          ap forget_nan_bits m1eq ∙ c_bt2100_to_bt709_1 {𝓁} in
+                      let m2eq : way.if-src_cg-eq0.value-field-2 ≡ (color-k_bt2100_to_bt709-value {𝓁}).m2 =
+                          w.value-field-2-is ∙ w2.value-field-2-is ∙ u.value-field-2-is in
+                      let fm2 : forget_nan_bits (way.if-src_cg-eq0.value-field-2) ≡ matBt2100Bt709F.m2 =
+                          ap forget_nan_bits m2eq ∙ c_bt2100_to_bt709_2 {𝓁} in
+                      let m3eq : way.if-src_cg-eq0.value-field-3 ≡ (color-k_bt2100_to_bt709-value {𝓁}).m3 =
+                          w.value-field-3-is ∙ w2.value-field-3-is ∙ u.value-field-3-is in
+                      let fm3 : forget_nan_bits (way.if-src_cg-eq0.value-field-3) ≡ matBt2100Bt709F.m3 =
+                          ap forget_nan_bits m3eq ∙ c_bt2100_to_bt709_3 {𝓁} in
+                      let m4eq : way.if-src_cg-eq0.value-field-4 ≡ (color-k_bt2100_to_bt709-value {𝓁}).m4 =
+                          w.value-field-4-is ∙ w2.value-field-4-is ∙ u.value-field-4-is in
+                      let fm4 : forget_nan_bits (way.if-src_cg-eq0.value-field-4) ≡ matBt2100Bt709F.m4 =
+                          ap forget_nan_bits m4eq ∙ c_bt2100_to_bt709_4 {𝓁} in
+                      let m5eq : way.if-src_cg-eq0.value-field-5 ≡ (color-k_bt2100_to_bt709-value {𝓁}).m5 =
+                          w.value-field-5-is ∙ w2.value-field-5-is ∙ u.value-field-5-is in
+                      let fm5 : forget_nan_bits (way.if-src_cg-eq0.value-field-5) ≡ matBt2100Bt709F.m5 =
+                          ap forget_nan_bits m5eq ∙ c_bt2100_to_bt709_5 {𝓁} in
+                      let m6eq : way.if-src_cg-eq0.value-field-6 ≡ (color-k_bt2100_to_bt709-value {𝓁}).m6 =
+                          w.value-field-6-is ∙ w2.value-field-6-is ∙ u.value-field-6-is in
+                      let fm6 : forget_nan_bits (way.if-src_cg-eq0.value-field-6) ≡ matBt2100Bt709F.m6 =
+                          ap forget_nan_bits m6eq ∙ c_bt2100_to_bt709_6 {𝓁} in
+                      let m7eq : way.if-src_cg-eq0.value-field-7 ≡ (color-k_bt2100_to_bt709-value {𝓁}).m7 =
+                          w.value-field-7-is ∙ w2.value-field-7-is ∙ u.value-field-7-is in
+                      let fm7 : forget_nan_bits (way.if-src_cg-eq0.value-field-7) ≡ matBt2100Bt709F.m7 =
+                          ap forget_nan_bits m7eq ∙ c_bt2100_to_bt709_7 {𝓁} in
+                      let m8eq : way.if-src_cg-eq0.value-field-8 ≡ (color-k_bt2100_to_bt709-value {𝓁}).m8 =
+                          w.value-field-8-is ∙ w2.value-field-8-is ∙ u.value-field-8-is in
+                      let fm8 : forget_nan_bits (way.if-src_cg-eq0.value-field-8) ≡ matBt2100Bt709F.m8 =
+                          ap forget_nan_bits m8eq ∙ c_bt2100_to_bt709_8 {𝓁} in
+                      let tripleEq = way.value-is in
+                      let vecR : known.if-src_cg-dst_cg.value.0 ≡ way.row8.result = ap (λ t. t.0) tripleEq in
+                      let vecG : known.if-src_cg-dst_cg.value.1 ≡ way.row8-else-src_cg-dst_cg.result = ap (λ t. t.1) tripleEq in
+                      let vecB : known.if-src_cg-dst_cg.value.2 ≡ way.row8-else-src_cg-dst_cg-2.result = ap (λ t. t.2) tripleEq in
+                      let actR : get_or (floats known.if-src_cg-dst_cg.value.0) k d ≡ get_or (floats way.row8.result) k d = ap (λ v. get_or (floats v) k d) vecR in
+                      let actG : get_or (floats known.if-src_cg-dst_cg.value.1) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg.result) k d = ap (λ v. get_or (floats v) k d) vecG in
+                      let actB : get_or (floats known.if-src_cg-dst_cg.value.2) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d = ap (λ v. get_or (floats v) k d) vecB in
+                      let rowR : get_or (floats way.row8.result) k d ≡ rowF matBt2100Bt709F.m0 matBt2100Bt709F.m1 matBt2100Bt709F.m2 vR vG vB =
+                          grind only (way.row8.ensures.value k hk, fm0, fm1, fm2) in
+                      let rowG : get_or (floats way.row8-else-src_cg-dst_cg.result) k d ≡ rowF matBt2100Bt709F.m3 matBt2100Bt709F.m4 matBt2100Bt709F.m5 vR vG vB =
+                          grind only (way.row8-else-src_cg-dst_cg.ensures.value k hk, fm3, fm4, fm5) in
+                      let rowB : get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d ≡ rowF matBt2100Bt709F.m6 matBt2100Bt709F.m7 matBt2100Bt709F.m8 vR vG vB =
+                          grind only (way.row8-else-src_cg-dst_cg-2.ensures.value k hk, fm6, fm7, fm8) in
+                      let tgtR : rowF matBt2100Bt709F.m0 matBt2100Bt709F.m1 matBt2100Bt709F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (src0neg, src1neg, dst0, neqSD, known.requires.unnamed-1) in
+                      let tgtG : rowF matBt2100Bt709F.m3 matBt2100Bt709F.m4 matBt2100Bt709F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (src0neg, src1neg, dst0, neqSD, known.requires.unnamed-1) in
+                      let tgtB : rowF matBt2100Bt709F.m6 matBt2100Bt709F.m7 matBt2100Bt709F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (src0neg, src1neg, dst0, neqSD, known.requires.unnamed-1) in
+                      (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
+                    | inr u ↦
+                      let dst0neg = u.if-dst_cg-eq0-else-src_cg-eq1.is in
+                      let m0eq : way.if-src_cg-eq0.value-field-0 ≡ (color-k_bt2100_to_p3-value {𝓁}).m0 =
+                          w.value-field-0-is ∙ w2.value-field-0-is ∙ u.value-field-0-is in
+                      let fm0 : forget_nan_bits (way.if-src_cg-eq0.value-field-0) ≡ matBt2100P3F.m0 =
+                          ap forget_nan_bits m0eq ∙ c_bt2100_to_p3_0 {𝓁} in
+                      let m1eq : way.if-src_cg-eq0.value-field-1 ≡ (color-k_bt2100_to_p3-value {𝓁}).m1 =
+                          w.value-field-1-is ∙ w2.value-field-1-is ∙ u.value-field-1-is in
+                      let fm1 : forget_nan_bits (way.if-src_cg-eq0.value-field-1) ≡ matBt2100P3F.m1 =
+                          ap forget_nan_bits m1eq ∙ c_bt2100_to_p3_1 {𝓁} in
+                      let m2eq : way.if-src_cg-eq0.value-field-2 ≡ (color-k_bt2100_to_p3-value {𝓁}).m2 =
+                          w.value-field-2-is ∙ w2.value-field-2-is ∙ u.value-field-2-is in
+                      let fm2 : forget_nan_bits (way.if-src_cg-eq0.value-field-2) ≡ matBt2100P3F.m2 =
+                          ap forget_nan_bits m2eq ∙ c_bt2100_to_p3_2 {𝓁} in
+                      let m3eq : way.if-src_cg-eq0.value-field-3 ≡ (color-k_bt2100_to_p3-value {𝓁}).m3 =
+                          w.value-field-3-is ∙ w2.value-field-3-is ∙ u.value-field-3-is in
+                      let fm3 : forget_nan_bits (way.if-src_cg-eq0.value-field-3) ≡ matBt2100P3F.m3 =
+                          ap forget_nan_bits m3eq ∙ c_bt2100_to_p3_3 {𝓁} in
+                      let m4eq : way.if-src_cg-eq0.value-field-4 ≡ (color-k_bt2100_to_p3-value {𝓁}).m4 =
+                          w.value-field-4-is ∙ w2.value-field-4-is ∙ u.value-field-4-is in
+                      let fm4 : forget_nan_bits (way.if-src_cg-eq0.value-field-4) ≡ matBt2100P3F.m4 =
+                          ap forget_nan_bits m4eq ∙ c_bt2100_to_p3_4 {𝓁} in
+                      let m5eq : way.if-src_cg-eq0.value-field-5 ≡ (color-k_bt2100_to_p3-value {𝓁}).m5 =
+                          w.value-field-5-is ∙ w2.value-field-5-is ∙ u.value-field-5-is in
+                      let fm5 : forget_nan_bits (way.if-src_cg-eq0.value-field-5) ≡ matBt2100P3F.m5 =
+                          ap forget_nan_bits m5eq ∙ c_bt2100_to_p3_5 {𝓁} in
+                      let m6eq : way.if-src_cg-eq0.value-field-6 ≡ (color-k_bt2100_to_p3-value {𝓁}).m6 =
+                          w.value-field-6-is ∙ w2.value-field-6-is ∙ u.value-field-6-is in
+                      let fm6 : forget_nan_bits (way.if-src_cg-eq0.value-field-6) ≡ matBt2100P3F.m6 =
+                          ap forget_nan_bits m6eq ∙ c_bt2100_to_p3_6 {𝓁} in
+                      let m7eq : way.if-src_cg-eq0.value-field-7 ≡ (color-k_bt2100_to_p3-value {𝓁}).m7 =
+                          w.value-field-7-is ∙ w2.value-field-7-is ∙ u.value-field-7-is in
+                      let fm7 : forget_nan_bits (way.if-src_cg-eq0.value-field-7) ≡ matBt2100P3F.m7 =
+                          ap forget_nan_bits m7eq ∙ c_bt2100_to_p3_7 {𝓁} in
+                      let m8eq : way.if-src_cg-eq0.value-field-8 ≡ (color-k_bt2100_to_p3-value {𝓁}).m8 =
+                          w.value-field-8-is ∙ w2.value-field-8-is ∙ u.value-field-8-is in
+                      let fm8 : forget_nan_bits (way.if-src_cg-eq0.value-field-8) ≡ matBt2100P3F.m8 =
+                          ap forget_nan_bits m8eq ∙ c_bt2100_to_p3_8 {𝓁} in
+                      let tripleEq = way.value-is in
+                      let vecR : known.if-src_cg-dst_cg.value.0 ≡ way.row8.result = ap (λ t. t.0) tripleEq in
+                      let vecG : known.if-src_cg-dst_cg.value.1 ≡ way.row8-else-src_cg-dst_cg.result = ap (λ t. t.1) tripleEq in
+                      let vecB : known.if-src_cg-dst_cg.value.2 ≡ way.row8-else-src_cg-dst_cg-2.result = ap (λ t. t.2) tripleEq in
+                      let actR : get_or (floats known.if-src_cg-dst_cg.value.0) k d ≡ get_or (floats way.row8.result) k d = ap (λ v. get_or (floats v) k d) vecR in
+                      let actG : get_or (floats known.if-src_cg-dst_cg.value.1) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg.result) k d = ap (λ v. get_or (floats v) k d) vecG in
+                      let actB : get_or (floats known.if-src_cg-dst_cg.value.2) k d ≡ get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d = ap (λ v. get_or (floats v) k d) vecB in
+                      let rowR : get_or (floats way.row8.result) k d ≡ rowF matBt2100P3F.m0 matBt2100P3F.m1 matBt2100P3F.m2 vR vG vB =
+                          grind only (way.row8.ensures.value k hk, fm0, fm1, fm2) in
+                      let rowG : get_or (floats way.row8-else-src_cg-dst_cg.result) k d ≡ rowF matBt2100P3F.m3 matBt2100P3F.m4 matBt2100P3F.m5 vR vG vB =
+                          grind only (way.row8-else-src_cg-dst_cg.ensures.value k hk, fm3, fm4, fm5) in
+                      let rowB : get_or (floats way.row8-else-src_cg-dst_cg-2.result) k d ≡ rowF matBt2100P3F.m6 matBt2100P3F.m7 matBt2100P3F.m8 vR vG vB =
+                          grind only (way.row8-else-src_cg-dst_cg-2.ensures.value k hk, fm6, fm7, fm8) in
+                      let tgtR : rowF matBt2100P3F.m0 matBt2100P3F.m1 matBt2100P3F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (src0neg, src1neg, dst0neg, neqSD, known.requires.unnamed-1, known.requires.unnamed-2) in
+                      let tgtG : rowF matBt2100P3F.m3 matBt2100P3F.m4 matBt2100P3F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (src0neg, src1neg, dst0neg, neqSD, known.requires.unnamed-1, known.requires.unnamed-2) in
+                      let tgtB : rowF matBt2100P3F.m6 matBt2100P3F.m7 matBt2100P3F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (src0neg, src1neg, dst0neg, neqSD, known.requires.unnamed-1, known.requires.unnamed-2) in
+                      (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
+                  ]
+              ]
           ]
-        ]
-      | inr wA ↦
-        let s0neg : ¬ (args.src_cg ≡ 0) = wA.if-src_cg-eq0.is in
-        let hs0 : eqb args.src_cg 0 ≡ false = grind only (s0neg) in
-        elim wA.if-src_cg-eq1.branch [
-        | inl wB ↦
-          let src1 : args.src_cg ≡ 1 = wB.if-src_cg-eq1.is in
-          let hs1 : eqb args.src_cg 1 ≡ true = grind only (src1) in
-          elim wB.if-dst_cg-eq0-then-src_cg-eq1.branch [
-          | inl wC ↦
-            let dst0 : args.dst_cg ≡ 0 = wC.if-dst_cg-eq0-then-src_cg-eq1.is in
-            let hd0 : eqb args.dst_cg 0 ≡ true = grind only (dst0) in
-    let tripleEq = wA.value-is ∙ wB.value-is ∙ wC.value-is in
-    let vecR : known.if-src_cg-eq0.value.0 ≡ wC.row8-then-dst_cg-eq0.result = ap (λ t. t.0) tripleEq in
-    let vecG : known.if-src_cg-eq0.value.1 ≡ wC.row8-then-dst_cg-eq0-2.result = ap (λ t. t.1) tripleEq in
-    let vecB : known.if-src_cg-eq0.value.2 ≡ wC.row8-then-dst_cg-eq0-3.result = ap (λ t. t.2) tripleEq in
-    let vR = get_or (floats args.r) k gsZeroF in
-    let vG = get_or (floats args.g) k gsZeroF in
-    let vB = get_or (floats args.b) k gsZeroF in
-    let c : Color32 = record { r = vR; g = vG; b = vB } in
-    let rowR : get_or (floats wC.row8-then-dst_cg-eq0.result) k gsZeroF ≡ rowF matP3Bt709F.m0 matP3Bt709F.m1 matP3Bt709F.m2 vR vG vB = grind only (wC.row8-then-dst_cg-eq0.ensures.value k hk, c_p3_to_bt709_0, c_p3_to_bt709_1, c_p3_to_bt709_2) in
-    let rowG : get_or (floats wC.row8-then-dst_cg-eq0-2.result) k gsZeroF ≡ rowF matP3Bt709F.m3 matP3Bt709F.m4 matP3Bt709F.m5 vR vG vB = grind only (wC.row8-then-dst_cg-eq0-2.ensures.value k hk, c_p3_to_bt709_3, c_p3_to_bt709_4, c_p3_to_bt709_5) in
-    let rowB : get_or (floats wC.row8-then-dst_cg-eq0-3.result) k gsZeroF ≡ rowF matP3Bt709F.m6 matP3Bt709F.m7 matP3Bt709F.m8 vR vG vB = grind only (wC.row8-then-dst_cg-eq0-3.ensures.value k hk, c_p3_to_bt709_6, c_p3_to_bt709_7, c_p3_to_bt709_8) in
-    let actR : get_or (floats known.if-src_cg-eq0.value.0) k gsZeroF ≡ get_or (floats wC.row8-then-dst_cg-eq0.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecR in
-    let actG : get_or (floats known.if-src_cg-eq0.value.1) k gsZeroF ≡ get_or (floats wC.row8-then-dst_cg-eq0-2.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecG in
-    let actB : get_or (floats known.if-src_cg-eq0.value.2) k gsZeroF ≡ get_or (floats wC.row8-then-dst_cg-eq0-3.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecB in
-    let tgtR : rowF matP3Bt709F.m0 matP3Bt709F.m1 matP3Bt709F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (hs0, hs1, hd0) in
-    let tgtG : rowF matP3Bt709F.m3 matP3Bt709F.m4 matP3Bt709F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (hs0, hs1, hd0) in
-    let tgtB : rowF matP3Bt709F.m6 matP3Bt709F.m7 matP3Bt709F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (hs0, hs1, hd0) in
-    (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
-          | inr wC ↦
-            let d0neg : ¬ (args.dst_cg ≡ 0) = wC.if-dst_cg-eq0-then-src_cg-eq1.is in
-            let hd0 : eqb args.dst_cg 0 ≡ false = grind only (d0neg) in
-            elim wC.if-dst_cg-eq1-else-dst_cg-eq0.branch [
-            | inl wD ↦
-              let dst1 : args.dst_cg ≡ 1 = wD.if-dst_cg-eq1-else-dst_cg-eq0.is in
-              let hd1 : eqb args.dst_cg 1 ≡ true = grind only (dst1) in
-    let tripleEq = wA.value-is ∙ wB.value-is ∙ wC.value-is ∙ wD.value-is in
-    let vecR : known.if-src_cg-eq0.value.0 ≡ args.r = ap (λ t. t.0) tripleEq in
-    let vecG : known.if-src_cg-eq0.value.1 ≡ args.g = ap (λ t. t.1) tripleEq in
-    let vecB : known.if-src_cg-eq0.value.2 ≡ args.b = ap (λ t. t.2) tripleEq in
-    let c : Color32 = record { r = get_or (floats args.r) k gsZeroF; g = get_or (floats args.g) k gsZeroF; b = get_or (floats args.b) k gsZeroF } in
-    let actR : get_or (floats known.if-src_cg-eq0.value.0) k gsZeroF ≡ get_or (floats args.r) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecR in
-    let actG : get_or (floats known.if-src_cg-eq0.value.1) k gsZeroF ≡ get_or (floats args.g) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecG in
-    let actB : get_or (floats known.if-src_cg-eq0.value.2) k gsZeroF ≡ get_or (floats args.b) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecB in
-    let canR = lane_canon args.r k gsZeroF hk lr in
-    let canG = lane_canon args.g k gsZeroF hk lg in
-    let canB = lane_canon args.b k gsZeroF hk lb in
-    let tgtR : (gamutConvertF args.src_cg args.dst_cg c).r ≡ forget_nan_bits (get_or (floats args.r) k gsZeroF) = grind only (hs0, hs1, hd0, hd1) in
-    let tgtG : (gamutConvertF args.src_cg args.dst_cg c).g ≡ forget_nan_bits (get_or (floats args.g) k gsZeroF) = grind only (hs0, hs1, hd0, hd1) in
-    let tgtB : (gamutConvertF args.src_cg args.dst_cg c).b ≡ forget_nan_bits (get_or (floats args.b) k gsZeroF) = grind only (hs0, hs1, hd0, hd1) in
-    (actR ∙ sym canR ∙ sym tgtR, actG ∙ sym canG ∙ sym tgtG, actB ∙ sym canB ∙ sym tgtB)
-            | inr wD ↦
-              let d1neg : ¬ (args.dst_cg ≡ 1) = wD.if-dst_cg-eq1-else-dst_cg-eq0.is in
-              let hd1 : eqb args.dst_cg 1 ≡ false = grind only (d1neg) in
-    let tripleEq = wA.value-is ∙ wB.value-is ∙ wC.value-is ∙ wD.value-is in
-    let vecR : known.if-src_cg-eq0.value.0 ≡ wD.row8-else-dst_cg-eq1-4.result = ap (λ t. t.0) tripleEq in
-    let vecG : known.if-src_cg-eq0.value.1 ≡ wD.row8-else-dst_cg-eq1-5.result = ap (λ t. t.1) tripleEq in
-    let vecB : known.if-src_cg-eq0.value.2 ≡ wD.row8-else-dst_cg-eq1-6.result = ap (λ t. t.2) tripleEq in
-    let vR = get_or (floats args.r) k gsZeroF in
-    let vG = get_or (floats args.g) k gsZeroF in
-    let vB = get_or (floats args.b) k gsZeroF in
-    let c : Color32 = record { r = vR; g = vG; b = vB } in
-    let rowR : get_or (floats wD.row8-else-dst_cg-eq1-4.result) k gsZeroF ≡ rowF matP3Bt2100F.m0 matP3Bt2100F.m1 matP3Bt2100F.m2 vR vG vB = grind only (wD.row8-else-dst_cg-eq1-4.ensures.value k hk, c_p3_to_bt2100_0, c_p3_to_bt2100_1, c_p3_to_bt2100_2) in
-    let rowG : get_or (floats wD.row8-else-dst_cg-eq1-5.result) k gsZeroF ≡ rowF matP3Bt2100F.m3 matP3Bt2100F.m4 matP3Bt2100F.m5 vR vG vB = grind only (wD.row8-else-dst_cg-eq1-5.ensures.value k hk, c_p3_to_bt2100_3, c_p3_to_bt2100_4, c_p3_to_bt2100_5) in
-    let rowB : get_or (floats wD.row8-else-dst_cg-eq1-6.result) k gsZeroF ≡ rowF matP3Bt2100F.m6 matP3Bt2100F.m7 matP3Bt2100F.m8 vR vG vB = grind only (wD.row8-else-dst_cg-eq1-6.ensures.value k hk, c_p3_to_bt2100_6, c_p3_to_bt2100_7, c_p3_to_bt2100_8) in
-    let actR : get_or (floats known.if-src_cg-eq0.value.0) k gsZeroF ≡ get_or (floats wD.row8-else-dst_cg-eq1-4.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecR in
-    let actG : get_or (floats known.if-src_cg-eq0.value.1) k gsZeroF ≡ get_or (floats wD.row8-else-dst_cg-eq1-5.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecG in
-    let actB : get_or (floats known.if-src_cg-eq0.value.2) k gsZeroF ≡ get_or (floats wD.row8-else-dst_cg-eq1-6.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecB in
-    let tgtR : rowF matP3Bt2100F.m0 matP3Bt2100F.m1 matP3Bt2100F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (hs0, hs1, hd0, hd1) in
-    let tgtG : rowF matP3Bt2100F.m3 matP3Bt2100F.m4 matP3Bt2100F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (hs0, hs1, hd0, hd1) in
-    let tgtB : rowF matP3Bt2100F.m6 matP3Bt2100F.m7 matP3Bt2100F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (hs0, hs1, hd0, hd1) in
-    (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
-            ]
-          ]
-        | inr wB ↦
-          let s1neg : ¬ (args.src_cg ≡ 1) = wB.if-src_cg-eq1.is in
-          let hs1 : eqb args.src_cg 1 ≡ false = grind only (s1neg) in
-          elim wB.if-dst_cg-eq0-else-src_cg-eq1.branch [
-          | inl wC ↦
-            let dst0 : args.dst_cg ≡ 0 = wC.if-dst_cg-eq0-else-src_cg-eq1.is in
-            let hd0 : eqb args.dst_cg 0 ≡ true = grind only (dst0) in
-    let tripleEq = wA.value-is ∙ wB.value-is ∙ wC.value-is in
-    let vecR : known.if-src_cg-eq0.value.0 ≡ wC.row8-then-dst_cg-eq0-4.result = ap (λ t. t.0) tripleEq in
-    let vecG : known.if-src_cg-eq0.value.1 ≡ wC.row8-then-dst_cg-eq0-5.result = ap (λ t. t.1) tripleEq in
-    let vecB : known.if-src_cg-eq0.value.2 ≡ wC.row8-then-dst_cg-eq0-6.result = ap (λ t. t.2) tripleEq in
-    let vR = get_or (floats args.r) k gsZeroF in
-    let vG = get_or (floats args.g) k gsZeroF in
-    let vB = get_or (floats args.b) k gsZeroF in
-    let c : Color32 = record { r = vR; g = vG; b = vB } in
-    let rowR : get_or (floats wC.row8-then-dst_cg-eq0-4.result) k gsZeroF ≡ rowF matBt2100Bt709F.m0 matBt2100Bt709F.m1 matBt2100Bt709F.m2 vR vG vB = grind only (wC.row8-then-dst_cg-eq0-4.ensures.value k hk, c_bt2100_to_bt709_0, c_bt2100_to_bt709_1, c_bt2100_to_bt709_2) in
-    let rowG : get_or (floats wC.row8-then-dst_cg-eq0-5.result) k gsZeroF ≡ rowF matBt2100Bt709F.m3 matBt2100Bt709F.m4 matBt2100Bt709F.m5 vR vG vB = grind only (wC.row8-then-dst_cg-eq0-5.ensures.value k hk, c_bt2100_to_bt709_3, c_bt2100_to_bt709_4, c_bt2100_to_bt709_5) in
-    let rowB : get_or (floats wC.row8-then-dst_cg-eq0-6.result) k gsZeroF ≡ rowF matBt2100Bt709F.m6 matBt2100Bt709F.m7 matBt2100Bt709F.m8 vR vG vB = grind only (wC.row8-then-dst_cg-eq0-6.ensures.value k hk, c_bt2100_to_bt709_6, c_bt2100_to_bt709_7, c_bt2100_to_bt709_8) in
-    let actR : get_or (floats known.if-src_cg-eq0.value.0) k gsZeroF ≡ get_or (floats wC.row8-then-dst_cg-eq0-4.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecR in
-    let actG : get_or (floats known.if-src_cg-eq0.value.1) k gsZeroF ≡ get_or (floats wC.row8-then-dst_cg-eq0-5.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecG in
-    let actB : get_or (floats known.if-src_cg-eq0.value.2) k gsZeroF ≡ get_or (floats wC.row8-then-dst_cg-eq0-6.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecB in
-    let tgtR : rowF matBt2100Bt709F.m0 matBt2100Bt709F.m1 matBt2100Bt709F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (hs0, hs1, hd0) in
-    let tgtG : rowF matBt2100Bt709F.m3 matBt2100Bt709F.m4 matBt2100Bt709F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (hs0, hs1, hd0) in
-    let tgtB : rowF matBt2100Bt709F.m6 matBt2100Bt709F.m7 matBt2100Bt709F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (hs0, hs1, hd0) in
-    (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
-          | inr wC ↦
-            let d0neg : ¬ (args.dst_cg ≡ 0) = wC.if-dst_cg-eq0-else-src_cg-eq1.is in
-            let hd0 : eqb args.dst_cg 0 ≡ false = grind only (d0neg) in
-            elim wC.if-dst_cg-eq1-else-dst_cg-eq0-2.branch [
-            | inl wD ↦
-              let dst1 : args.dst_cg ≡ 1 = wD.if-dst_cg-eq1-else-dst_cg-eq0-2.is in
-              let hd1 : eqb args.dst_cg 1 ≡ true = grind only (dst1) in
-    let tripleEq = wA.value-is ∙ wB.value-is ∙ wC.value-is ∙ wD.value-is in
-    let vecR : known.if-src_cg-eq0.value.0 ≡ wD.row8-then-dst_cg-eq1-3.result = ap (λ t. t.0) tripleEq in
-    let vecG : known.if-src_cg-eq0.value.1 ≡ wD.row8-then-dst_cg-eq1-4.result = ap (λ t. t.1) tripleEq in
-    let vecB : known.if-src_cg-eq0.value.2 ≡ wD.row8-then-dst_cg-eq1-5.result = ap (λ t. t.2) tripleEq in
-    let vR = get_or (floats args.r) k gsZeroF in
-    let vG = get_or (floats args.g) k gsZeroF in
-    let vB = get_or (floats args.b) k gsZeroF in
-    let c : Color32 = record { r = vR; g = vG; b = vB } in
-    let rowR : get_or (floats wD.row8-then-dst_cg-eq1-3.result) k gsZeroF ≡ rowF matBt2100P3F.m0 matBt2100P3F.m1 matBt2100P3F.m2 vR vG vB = grind only (wD.row8-then-dst_cg-eq1-3.ensures.value k hk, c_bt2100_to_p3_0, c_bt2100_to_p3_1, c_bt2100_to_p3_2) in
-    let rowG : get_or (floats wD.row8-then-dst_cg-eq1-4.result) k gsZeroF ≡ rowF matBt2100P3F.m3 matBt2100P3F.m4 matBt2100P3F.m5 vR vG vB = grind only (wD.row8-then-dst_cg-eq1-4.ensures.value k hk, c_bt2100_to_p3_3, c_bt2100_to_p3_4, c_bt2100_to_p3_5) in
-    let rowB : get_or (floats wD.row8-then-dst_cg-eq1-5.result) k gsZeroF ≡ rowF matBt2100P3F.m6 matBt2100P3F.m7 matBt2100P3F.m8 vR vG vB = grind only (wD.row8-then-dst_cg-eq1-5.ensures.value k hk, c_bt2100_to_p3_6, c_bt2100_to_p3_7, c_bt2100_to_p3_8) in
-    let actR : get_or (floats known.if-src_cg-eq0.value.0) k gsZeroF ≡ get_or (floats wD.row8-then-dst_cg-eq1-3.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecR in
-    let actG : get_or (floats known.if-src_cg-eq0.value.1) k gsZeroF ≡ get_or (floats wD.row8-then-dst_cg-eq1-4.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecG in
-    let actB : get_or (floats known.if-src_cg-eq0.value.2) k gsZeroF ≡ get_or (floats wD.row8-then-dst_cg-eq1-5.result) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecB in
-    let tgtR : rowF matBt2100P3F.m0 matBt2100P3F.m1 matBt2100P3F.m2 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).r = grind only (hs0, hs1, hd0, hd1) in
-    let tgtG : rowF matBt2100P3F.m3 matBt2100P3F.m4 matBt2100P3F.m5 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).g = grind only (hs0, hs1, hd0, hd1) in
-    let tgtB : rowF matBt2100P3F.m6 matBt2100P3F.m7 matBt2100P3F.m8 vR vG vB ≡ (gamutConvertF args.src_cg args.dst_cg c).b = grind only (hs0, hs1, hd0, hd1) in
-    (actR ∙ rowR ∙ tgtR, actG ∙ rowG ∙ tgtG, actB ∙ rowB ∙ tgtB)
-            | inr wD ↦
-              let d1neg : ¬ (args.dst_cg ≡ 1) = wD.if-dst_cg-eq1-else-dst_cg-eq0-2.is in
-              let hd1 : eqb args.dst_cg 1 ≡ false = grind only (d1neg) in
-    let tripleEq = wA.value-is ∙ wB.value-is ∙ wC.value-is ∙ wD.value-is in
-    let vecR : known.if-src_cg-eq0.value.0 ≡ args.r = ap (λ t. t.0) tripleEq in
-    let vecG : known.if-src_cg-eq0.value.1 ≡ args.g = ap (λ t. t.1) tripleEq in
-    let vecB : known.if-src_cg-eq0.value.2 ≡ args.b = ap (λ t. t.2) tripleEq in
-    let c : Color32 = record { r = get_or (floats args.r) k gsZeroF; g = get_or (floats args.g) k gsZeroF; b = get_or (floats args.b) k gsZeroF } in
-    let actR : get_or (floats known.if-src_cg-eq0.value.0) k gsZeroF ≡ get_or (floats args.r) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecR in
-    let actG : get_or (floats known.if-src_cg-eq0.value.1) k gsZeroF ≡ get_or (floats args.g) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecG in
-    let actB : get_or (floats known.if-src_cg-eq0.value.2) k gsZeroF ≡ get_or (floats args.b) k gsZeroF = ap (λ v. get_or (floats v) k gsZeroF) vecB in
-    let canR = lane_canon args.r k gsZeroF hk lr in
-    let canG = lane_canon args.g k gsZeroF hk lg in
-    let canB = lane_canon args.b k gsZeroF hk lb in
-    let tgtR : (gamutConvertF args.src_cg args.dst_cg c).r ≡ forget_nan_bits (get_or (floats args.r) k gsZeroF) = grind only (hs0, hs1, hd0, hd1) in
-    let tgtG : (gamutConvertF args.src_cg args.dst_cg c).g ≡ forget_nan_bits (get_or (floats args.g) k gsZeroF) = grind only (hs0, hs1, hd0, hd1) in
-    let tgtB : (gamutConvertF args.src_cg args.dst_cg c).b ≡ forget_nan_bits (get_or (floats args.b) k gsZeroF) = grind only (hs0, hs1, hd0, hd1) in
-    (actR ∙ sym canR ∙ sym tgtR, actG ∙ sym canG ∙ sym tgtG, actB ∙ sym canB ∙ sym tgtB)
-            ]
-          ]
-        ]
-      ]
-
+    ]
 
 pub unsigned_ignore_nan : (bits : ℕ) (x : Float)
     → float_as_unsigned bits x ≡ float_as_unsigned bits (forget_nan_bits x)
