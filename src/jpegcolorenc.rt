@@ -23,8 +23,19 @@
 //! component and AC run-length terms with the matching Annex K Huffman table
 //! through the T.81 bit writer (MSB-first, 0xFF stuffing, 1-bit flush pad).
 //!
-//! Limitation (honest partial): only 4:4:4 sampling is implemented; 4:2:0
-//! chroma subsampling and restart markers are out of scope for this module.
+//! 4:2:0 mode (`encode_color_jpeg_420`) is a second public entry point that
+//! keeps the existing 4:4:4 API unchanged.  Cb/Cr are box-downsampled 2x2:
+//! `chroma = (b00 + b01 + b10 + b11 + 2) / 4` on unshifted 0..255 bytes
+//! (round half up), with full-resolution pixel reads edge-clamped so odd
+//! widths/heights replicate the last real column/row like libjpeg's
+//! expand_right_edge/expand_bottom_edge before h2v2 downsampling.  SOF0 uses
+//! Y sampling factors 2x2 and Cb/Cr 1x1; each 16x16 MCU emits four Y 8x8
+//! blocks in raster order (top-left, top-right, bottom-left, bottom-right)
+//! then one Cb and one Cr block from the downsampled chroma plane.  Y and
+//! chroma block padding at odd edges uses the same per-sample edge clamp.
+//!
+//! Limitation (honest partial): only 4:4:4 and 4:2:0 sampling are implemented;
+//! 4:2:2/4:4:0 and restart markers are out of scope for this module.
 //!
 //! Guards return None: width/height must be 1..=65535, quality 1..=100, and
 //! `rgba.len() == width * height * 4`.
@@ -37,6 +48,9 @@ ghost {
 ghost {
   from Rattle.uhdr.specs.JpegColorEnc use
     colorChannelAtF, colorSampleAtF, colorHeaderF,
+    colorChroma420AtF, colorChroma420SampleF, colorChromaBlockFloat420F,
+    colorSofCompY420, colorSofCompCb420, colorSofCompCr420,
+    colorHeader420F, mcuCount420F,
     colorEncPreOk, ColorEncSomeOut, ColorEncOut
 };
 ghost {
@@ -182,6 +196,119 @@ fn sample_block_comp(
     ]
 }
 
+// ---- 4:2:0 chroma sampling -------------------------------------------------
+
+/// Box-downsampled chroma sample at chroma-plane coordinate (cx, cy): average
+/// the four full-resolution readings of component `comp` at pixels
+/// (2cx, 2cy), (2cx+1, 2cy), (2cx, 2cy+1), (2cx+1, 2cy+1) as
+/// `(b00 + b01 + b10 + b11 + 2) / 4` (round half up on unshifted bytes), then
+/// level-shift by -128.  `rgba_channel` clamps coordinates past the right or
+/// bottom image edge to the last real column/row, replicating the edge before
+/// box downsampling exactly like libjpeg on odd dimensions.
+#[total]
+fn chroma_at_420(
+    rgba: &[u8], width: usize, height: usize, comp: usize, cx: usize, cy: usize,
+) -> f32
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
+{
+    let x0: usize = cx.wrapping_mul(2);
+    let y0: usize = cy.wrapping_mul(2);
+    let b00: u8 = rgba_channel(rgba, width, height, comp, x0, y0);
+    let b01: u8 = rgba_channel(rgba, width, height, comp, x0.wrapping_add(1), y0);
+    let b10: u8 = rgba_channel(rgba, width, height, comp, x0, y0.wrapping_add(1));
+    let b11: u8 = rgba_channel(rgba, width, height, comp, x0.wrapping_add(1), y0.wrapping_add(1));
+    let sum: usize = (b00 as usize) + (b01 as usize) + (b10 as usize) + (b11 as usize) + 2;
+    let avg: usize = sum / 4;
+    let q: u8 = avg as u8;
+    level_shift(q)
+}
+
+/// 8x8 level-shifted chroma sample block for 4:2:0 in row-major order
+/// (`y*8 + x`), at chroma-plane origin (cx0, cy0); edge replication handles
+/// blocks whose samples lie beyond the true downsampled chroma plane.
+#[total]
+fn chroma_block_comp(
+    rgba: &[u8], width: usize, height: usize, comp: usize, cx0: usize, cy0: usize,
+) -> JBlock
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
+{
+    [
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(0), cy0.wrapping_add(0)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(1), cy0.wrapping_add(0)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(2), cy0.wrapping_add(0)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(3), cy0.wrapping_add(0)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(4), cy0.wrapping_add(0)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(5), cy0.wrapping_add(0)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(6), cy0.wrapping_add(0)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(7), cy0.wrapping_add(0)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(0), cy0.wrapping_add(1)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(1), cy0.wrapping_add(1)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(2), cy0.wrapping_add(1)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(3), cy0.wrapping_add(1)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(4), cy0.wrapping_add(1)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(5), cy0.wrapping_add(1)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(6), cy0.wrapping_add(1)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(7), cy0.wrapping_add(1)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(0), cy0.wrapping_add(2)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(1), cy0.wrapping_add(2)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(2), cy0.wrapping_add(2)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(3), cy0.wrapping_add(2)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(4), cy0.wrapping_add(2)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(5), cy0.wrapping_add(2)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(6), cy0.wrapping_add(2)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(7), cy0.wrapping_add(2)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(0), cy0.wrapping_add(3)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(1), cy0.wrapping_add(3)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(2), cy0.wrapping_add(3)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(3), cy0.wrapping_add(3)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(4), cy0.wrapping_add(3)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(5), cy0.wrapping_add(3)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(6), cy0.wrapping_add(3)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(7), cy0.wrapping_add(3)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(0), cy0.wrapping_add(4)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(1), cy0.wrapping_add(4)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(2), cy0.wrapping_add(4)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(3), cy0.wrapping_add(4)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(4), cy0.wrapping_add(4)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(5), cy0.wrapping_add(4)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(6), cy0.wrapping_add(4)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(7), cy0.wrapping_add(4)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(0), cy0.wrapping_add(5)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(1), cy0.wrapping_add(5)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(2), cy0.wrapping_add(5)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(3), cy0.wrapping_add(5)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(4), cy0.wrapping_add(5)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(5), cy0.wrapping_add(5)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(6), cy0.wrapping_add(5)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(7), cy0.wrapping_add(5)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(0), cy0.wrapping_add(6)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(1), cy0.wrapping_add(6)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(2), cy0.wrapping_add(6)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(3), cy0.wrapping_add(6)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(4), cy0.wrapping_add(6)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(5), cy0.wrapping_add(6)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(6), cy0.wrapping_add(6)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(7), cy0.wrapping_add(6)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(0), cy0.wrapping_add(7)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(1), cy0.wrapping_add(7)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(2), cy0.wrapping_add(7)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(3), cy0.wrapping_add(7)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(4), cy0.wrapping_add(7)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(5), cy0.wrapping_add(7)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(6), cy0.wrapping_add(7)),
+        chroma_at_420(rgba, width, height, comp, cx0.wrapping_add(7), cy0.wrapping_add(7))
+    ]
+}
+
+/// Number of 16x16 MCUs at 4:2:0 spanning an image of `n` pixels.
+#[total]
+fn mcu_count_420(n: usize) -> usize
+    requires { n ≤ 65535 }
+    ensures { result ≡ mcuCount420F n }
+{
+    (n + 15) / 16
+}
+
 // ---- Entropy coding helpers ------------------------------------------------
 
 /// Encode one 8x8 block for component `comp` at pixel origin (x0, y0): FDCT,
@@ -212,6 +339,47 @@ fn encode_block_comp(
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = sample_block_comp(rgba, width, height, comp, x0, y0);
+    let coeffs = fdct(&blk);
+    let dc_q: i16 = quantize_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
+    let dc32: i32 = dc_q as i32;
+    let diff: i32 = dc32.wrapping_sub(prev_dc);
+    let cat = dc_category(diff);
+    let sy: u32 = cat & 0xFF;
+    let sym: u8 = sy as u8;
+    let st1 = huff_put(state, dc_table, sym);
+    let st2 = emit_value(st1, diff, cat);
+    let st3 = ac_run_terms(1, 0, &coeffs, qtab, ac_table, st2);
+    (st3, dc32)
+}
+
+/// Encode one 8x8 chroma block for 4:2:0 component `comp` at chroma-plane
+/// origin (cx0, cy0): downsampled chroma block, FDCT, component quantization,
+/// DC differential and AC run terms.
+#[total]
+fn encode_chroma_block_420(
+    cx0: usize,
+    cy0: usize,
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    comp: usize,
+    qtab: &[u8],
+    dc_table: &HuffTable,
+    ac_table: &HuffTable,
+    state: (Vec<u8>, u32, u32),
+    prev_dc: i32,
+) -> ((Vec<u8>, u32, u32), i32)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { length qtab.now ≡ 64 }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
+    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
+    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
+    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+{
+    let blk = chroma_block_comp(rgba, width, height, comp, cx0, cy0);
     let coeffs = fdct(&blk);
     let dc_q: i16 = quantize_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
     let dc32: i32 = dc_q as i32;
@@ -270,6 +438,66 @@ fn encode_mcu_color(
         x0, y0, rgba, width, height, 2, qchrom, dc_chrom, ac_chrom, st2, prev_cr,
     );
     (st3, p1, p2, p3)
+}
+
+/// Encode one 4:2:0 MCU at 16x16 pixel origin (x0, y0): four Y 8x8 blocks in
+/// raster order (top-left, top-right, bottom-left, bottom-right), then one Cb
+/// and one Cr 8x8 block at chroma-plane origin (x0/2, y0/2), with separate DC
+/// predictors for the three components.
+#[total]
+fn encode_mcu_color_420(
+    x0: usize,
+    y0: usize,
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    qlum: &[u8],
+    qchrom: &[u8],
+    dc_lum: &HuffTable,
+    ac_lum: &HuffTable,
+    dc_chrom: &HuffTable,
+    ac_chrom: &HuffTable,
+    state: (Vec<u8>, u32, u32),
+    prev_y: i32,
+    prev_cb: i32,
+    prev_cr: i32,
+) -> ((Vec<u8>, u32, u32), i32, i32, i32)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { length qlum.now ≡ 64 }
+    requires { length qchrom.now ≡ 64 }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
+    requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
+    requires { length ac_lum.now.codes ≡ length ac_lum.now.symbols }
+    requires { length ac_lum.now.lens ≡ length ac_lum.now.symbols }
+    requires { length dc_chrom.now.codes ≡ length dc_chrom.now.symbols }
+    requires { length dc_chrom.now.lens ≡ length dc_chrom.now.symbols }
+    requires { length ac_chrom.now.codes ≡ length ac_chrom.now.symbols }
+    requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
+    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+{
+    let (st1, p1) = encode_block_comp(
+        x0, y0, rgba, width, height, 0, qlum, dc_lum, ac_lum, state, prev_y,
+    );
+    let (st2, p2) = encode_block_comp(
+        x0.wrapping_add(8), y0, rgba, width, height, 0, qlum, dc_lum, ac_lum, st1, p1,
+    );
+    let (st3, p3) = encode_block_comp(
+        x0, y0.wrapping_add(8), rgba, width, height, 0, qlum, dc_lum, ac_lum, st2, p2,
+    );
+    let (st4, p4) = encode_block_comp(
+        x0.wrapping_add(8), y0.wrapping_add(8), rgba, width, height, 0, qlum, dc_lum, ac_lum, st3, p3,
+    );
+    let cx0: usize = x0 / 2;
+    let cy0: usize = y0 / 2;
+    let (st5, p5) = encode_chroma_block_420(
+        cx0, cy0, rgba, width, height, 1, qchrom, dc_chrom, ac_chrom, st4, prev_cb,
+    );
+    let (st6, p6) = encode_chroma_block_420(
+        cx0, cy0, rgba, width, height, 2, qchrom, dc_chrom, ac_chrom, st5, prev_cr,
+    );
+    (st6, p4, p5, p6)
 }
 
 /// Encode `rem` MCUs in one MCU row starting at MCU column `bx`, row `by`.
@@ -372,6 +600,107 @@ fn scan_rows_color(
     )
 }
 
+/// Encode `rem` 4:2:0 MCUs in one MCU row starting at MCU column `bx`, row
+/// `by`; each MCU spans 16x16 pixels.
+#[total]
+fn scan_row_color_420(
+    rem: usize,
+    bx: usize,
+    by: usize,
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    qlum: &[u8],
+    qchrom: &[u8],
+    dc_lum: &HuffTable,
+    ac_lum: &HuffTable,
+    dc_chrom: &HuffTable,
+    ac_chrom: &HuffTable,
+    state: (Vec<u8>, u32, u32),
+    prev_y: i32,
+    prev_cb: i32,
+    prev_cr: i32,
+) -> ((Vec<u8>, u32, u32), i32, i32, i32)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { length qlum.now ≡ 64 }
+    requires { length qchrom.now ≡ 64 }
+    requires { bx + rem ≡ mcuCount420F width }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
+    requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
+    requires { length ac_lum.now.codes ≡ length ac_lum.now.symbols }
+    requires { length ac_lum.now.lens ≡ length ac_lum.now.symbols }
+    requires { length dc_chrom.now.codes ≡ length dc_chrom.now.symbols }
+    requires { length dc_chrom.now.lens ≡ length dc_chrom.now.symbols }
+    requires { length ac_chrom.now.codes ≡ length ac_chrom.now.symbols }
+    requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
+    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+{
+    if rem == 0 {
+        return (state, prev_y, prev_cb, prev_cr);
+    }
+    let x0: usize = bx.wrapping_mul(16);
+    let y0: usize = by.wrapping_mul(16);
+    let (st1, py, pcb, pcr) = encode_mcu_color_420(
+        x0, y0, rgba, width, height, qlum, qchrom,
+        dc_lum, ac_lum, dc_chrom, ac_chrom, state, prev_y, prev_cb, prev_cr,
+    );
+    scan_row_color_420(
+        rem - 1, bx + 1, by, rgba, width, height, qlum, qchrom,
+        dc_lum, ac_lum, dc_chrom, ac_chrom, st1, py, pcb, pcr,
+    )
+}
+
+/// Encode `rem_y` 4:2:0 MCU rows starting at MCU row `by`.
+#[total]
+fn scan_rows_color_420(
+    rem_y: usize,
+    by: usize,
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    qlum: &[u8],
+    qchrom: &[u8],
+    dc_lum: &HuffTable,
+    ac_lum: &HuffTable,
+    dc_chrom: &HuffTable,
+    ac_chrom: &HuffTable,
+    state: (Vec<u8>, u32, u32),
+    prev_y: i32,
+    prev_cb: i32,
+    prev_cr: i32,
+) -> ((Vec<u8>, u32, u32), i32, i32, i32)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { length qlum.now ≡ 64 }
+    requires { length qchrom.now ≡ 64 }
+    requires { by + rem_y ≡ mcuCount420F height }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length dc_lum.now.codes ≡ length dc_lum.now.symbols }
+    requires { length dc_lum.now.lens ≡ length dc_lum.now.symbols }
+    requires { length ac_lum.now.codes ≡ length ac_lum.now.symbols }
+    requires { length ac_lum.now.lens ≡ length ac_lum.now.symbols }
+    requires { length dc_chrom.now.codes ≡ length dc_chrom.now.symbols }
+    requires { length dc_chrom.now.lens ≡ length dc_chrom.now.symbols }
+    requires { length ac_chrom.now.codes ≡ length ac_chrom.now.symbols }
+    requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
+    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+{
+    if rem_y == 0 {
+        return (state, prev_y, prev_cb, prev_cr);
+    }
+    let mcu_x: usize = mcu_count_420(width);
+    let (st1, py, pcb, pcr) = scan_row_color_420(
+        mcu_x, 0, by, rgba, width, height, qlum, qchrom,
+        dc_lum, ac_lum, dc_chrom, ac_chrom, state, prev_y, prev_cb, prev_cr,
+    );
+    scan_rows_color_420(
+        rem_y - 1, by + 1, rgba, width, height, qlum, qchrom,
+        dc_lum, ac_lum, dc_chrom, ac_chrom, st1, py, pcb, pcr,
+    )
+}
+
 // ---- Header assembly -------------------------------------------------------
 
 /// Append the full baseline 4:4:4 color header: SOI, APP0 JFIF 1.01, scaled
@@ -420,6 +749,53 @@ fn write_headers_color(
         SosComp { cs: 3, td: 1, ta: 1 },
     ];
     write_sos(out, &scomps, 0, 63, 0, 0);
+}
+
+/// Append the full baseline header for 4:2:0: identical to the 4:4:4 header
+/// except SOF0 sampling factors are Y=2x2 and Cb/Cr=1x1 (component ids and SOS
+/// selectors unchanged).
+#[total]
+fn write_headers_color_420(
+    out: &mut Vec<u8>,
+    width: usize,
+    height: usize,
+    qlum: &[u8],
+    qchrom: &[u8],
+) -> ()
+    requires { 1 ≤ width × width ≤ 65535 × 1 ≤ height × height ≤ 65535 }
+    requires { length qlum.now ≡ 64 × length qchrom.now ≡ 64 }
+    ensures { out.new ≡ out.old ++ colorHeader420F width height qlum.now qchrom.now }
+{
+    write_soi(out);
+    write_app0_default(out, 0, 1, 1);
+    write_dqt_zigzag(out, 0, qlum);
+    write_dqt_zigzag(out, 1, qchrom);
+    let ldb = std_lum_dc_bits();
+    let ldv = std_lum_dc_vals();
+    write_dht(out, 0, 0, &ldb, &ldv);
+    let lab = std_lum_ac_bits();
+    let lav = std_lum_ac_vals();
+    write_dht(out, 1, 0, &lab, &lav);
+    let cdb = std_chrom_dc_bits();
+    let cdv = std_chrom_dc_vals();
+    write_dht(out, 0, 1, &cdb, &cdv);
+    let cab = std_chrom_ac_bits();
+    let cav = std_chrom_ac_vals();
+    write_dht(out, 1, 1, &cab, &cav);
+    let comps = [
+        SofComp { id: 1, h: 2, v: 2, tq: 0 },
+        SofComp { id: 2, h: 1, v: 1, tq: 1 },
+        SofComp { id: 3, h: 1, v: 1, tq: 1 },
+    ];
+    let h16: u16 = height as u16;
+    let w16: u16 = width as u16;
+    write_sof0(out, 8, h16, w16, &comps);
+    let scomps = [
+        SosComp { cs: 1, td: 0, ta: 0 },
+        SosComp { cs: 2, td: 1, ta: 1 },
+        SosComp { cs: 3, td: 1, ta: 1 },
+    ];
+    write_sos(out, &scomps, 0, 63, 0, 0)
 }
 
 // ---- Public encoder --------------------------------------------------------
@@ -486,3 +862,68 @@ pub fn encode_color_jpeg(
     write_eoi(&mut out);
     Some(out)
 }
+/// Pure-Rattle baseline color JPEG encoder with 4:2:0 chroma subsampling.
+/// `rgba` is RGBA8888 (alpha ignored); Cb/Cr are box-downsampled 2x2 with
+/// `(sum + 2) / 4` rounding and edge replication on odd dimensions, and each
+/// 16x16 MCU emits four Y blocks (raster order), then Cb, then Cr.  Returns
+/// the full JPEG file bytes, or None when width/height are outside 1..=65535,
+/// quality is outside 1..=100, or `rgba.len() != width * height * 4`.
+#[total]
+pub fn encode_color_jpeg_420(
+    rgba: &[u8], width: usize, height: usize, quality: u32,
+) -> Option<Vec<u8>>
+    ensures { ColorEncOut rgba.now width height quality result }
+{
+    if width == 0 {
+        return None;
+    }
+    if width > 65535 {
+        return None;
+    }
+    if height == 0 {
+        return None;
+    }
+    if height > 65535 {
+        return None;
+    }
+    if quality == 0 {
+        return None;
+    }
+    if quality > 100 {
+        return None;
+    }
+    if rgba.len() != width * height * 4 {
+        return None;
+    }
+    let lbase = std_lum_quant();
+    let cbase = std_chrom_quant();
+    let mut qlum: Vec<u8> = Vec::new();
+    build_qtable(&lbase, quality, 0, 64, &mut qlum);
+    let mut qchrom: Vec<u8> = Vec::new();
+    build_qtable(&cbase, quality, 0, 64, &mut qchrom);
+    let ldb = std_lum_dc_bits();
+    let ldv = std_lum_dc_vals();
+    let dc_lum = build_huff_table(ldb, &ldv);
+    let lab = std_lum_ac_bits();
+    let lav = std_lum_ac_vals();
+    let ac_lum = build_huff_table(lab, &lav);
+    let cdb = std_chrom_dc_bits();
+    let cdv = std_chrom_dc_vals();
+    let dc_chrom = build_huff_table(cdb, &cdv);
+    let cab = std_chrom_ac_bits();
+    let cav = std_chrom_ac_vals();
+    let ac_chrom = build_huff_table(cab, &cav);
+    let state = empty_state();
+    let mcu_y: usize = mcu_count_420(height);
+    let (st1, _py, _pcb, _pcr) = scan_rows_color_420(
+        mcu_y, 0, rgba, width, height, &qlum, &qchrom,
+        &dc_lum, &ac_lum, &dc_chrom, &ac_chrom, state, 0, 0, 0,
+    );
+    let (ent, _bn, _rem) = crate::jpegbits::flush_bits(st1);
+    let mut out: Vec<u8> = Vec::new();
+    write_headers_color_420(&mut out, width, height, &qlum, &qchrom);
+    out.extend_from_bytes(&ent);
+    write_eoi(&mut out);
+    Some(out)
+}
+

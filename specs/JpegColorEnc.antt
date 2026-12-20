@@ -79,6 +79,49 @@ colorBlockFloatF rgba w h comp x0 y0 =
 abbrev pub colorFdctCoeffsF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
 colorFdctCoeffsF rgba w h comp x0 y0 = fdctF (colorBlockFloatF rgba w h comp x0 y0)
 
+-- ---- 4:2:0 chroma box downsampling ------------------------------------------
+--
+-- A 4:2:0 chroma sample at chroma-plane coordinates (cx, cy) averages the
+-- 2x2 full-resolution block at pixels (2*cx, 2*cy), (2*cx+1, 2*cy),
+-- (2*cx, 2*cy+1), (2*cx+1, 2*cy+1).  `colorChannelAtF` already clamps past the
+-- right/bottom image edge to the last real pixel, which is exactly libjpeg's
+-- expand_right_edge/expand_bottom_edge replication before h2v2 box
+-- downsampling on odd dimensions.  The chosen integer rounding is
+-- `(b00 + b01 + b10 + b11 + 2) / 4` (round half up, i.e. `(sum + 2) >> 2`).
+
+abbrev pub colorChroma420AtF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+colorChroma420AtF rgba w h comp cx cy =
+    let b00 = colorChannelAtF rgba w h comp (2 * cx) (2 * cy) in
+    let b01 = colorChannelAtF rgba w h comp (2 * cx + 1) (2 * cy) in
+    let b10 = colorChannelAtF rgba w h comp (2 * cx) (2 * cy + 1) in
+    let b11 = colorChannelAtF rgba w h comp (2 * cx + 1) (2 * cy + 1) in
+    (b00 + b01 + b10 + b11 + 2) / 4
+
+abbrev pub colorChroma420SampleF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+colorChroma420SampleF rgba w h comp cx cy =
+    levelShiftF (colorChroma420AtF rgba w h comp cx cy)
+
+abbrev pub colorChromaBlockFloat420From :
+    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
+colorChromaBlockFloat420From rgba w h comp cx0 cy0 i zero = []
+colorChromaBlockFloat420From rgba w h comp cx0 cy0 i (suc rem) =
+    colorChroma420SampleF rgba w h comp (cx0 + i % 8) (cy0 + i / 8)
+    ∷ colorChromaBlockFloat420From rgba w h comp cx0 cy0 (i + 1) rem
+
+abbrev pub colorChromaBlockFloat420F :
+    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
+colorChromaBlockFloat420F rgba w h comp cx0 cy0 =
+    colorChromaBlockFloat420From rgba w h comp cx0 cy0 0 64
+
+abbrev pub colorChroma420FdctCoeffsF :
+    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
+colorChroma420FdctCoeffsF rgba w h comp cx0 cy0 =
+    fdctF (colorChromaBlockFloat420F rgba w h comp cx0 cy0)
+
+-- Number of 16x16 MCUs spanning `n` pixels at 4:2:0.
+abbrev pub mcuCount420F : ℕ → ℕ
+mcuCount420F n = (n + 15) / 16
+
 -- ---- Header bytes ----------------------------------------------------------
 
 abbrev pub colorSofCompY : SofComp
@@ -89,6 +132,15 @@ colorSofCompCb = record { id = 2; h = 1; v = 1; tq = 1 }
 
 abbrev pub colorSofCompCr : SofComp
 colorSofCompCr = record { id = 3; h = 1; v = 1; tq = 1 }
+
+abbrev pub colorSofCompY420 : SofComp
+colorSofCompY420 = record { id = 1; h = 2; v = 2; tq = 0 }
+
+abbrev pub colorSofCompCb420 : SofComp
+colorSofCompCb420 = record { id = 2; h = 1; v = 1; tq = 1 }
+
+abbrev pub colorSofCompCr420 : SofComp
+colorSofCompCr420 = record { id = 3; h = 1; v = 1; tq = 1 }
 
 abbrev pub colorSosCompY : SosComp
 colorSosCompY = record { cs = 1; td = 0; ta = 0 }
@@ -110,6 +162,22 @@ colorHeaderF w h qlum qchrom =
   ++ dhtSegment 0 1 kStdChromDcBits kStdChromDcVals
   ++ dhtSegment 1 1 kStdChromAcBits kStdChromAcVals
   ++ sof0Segment 8 h w [ colorSofCompY, colorSofCompCb, colorSofCompCr ]
+  ++ sosSegment [ colorSosCompY, colorSosCompCb, colorSosCompCr ] 0 63 0 0
+
+-- Full baseline 4:2:0 header: identical segments to the 4:4:4 header except
+-- SOF0 luminance sampling factors are 2x2 (chroma remains 1x1); the SOS
+-- component ids and table selectors are unchanged.
+abbrev pub colorHeader420F : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+colorHeader420F w h qlum qchrom =
+    soiBytes
+  ++ app0DefaultSegment 0 1 1
+  ++ dqtSegmentZigzag 0 qlum
+  ++ dqtSegmentZigzag 1 qchrom
+  ++ dhtSegment 0 0 kStdLumDcBits kStdLumDcVals
+  ++ dhtSegment 1 0 kStdLumAcBits kStdLumAcVals
+  ++ dhtSegment 0 1 kStdChromDcBits kStdChromDcVals
+  ++ dhtSegment 1 1 kStdChromAcBits kStdChromAcVals
+  ++ sof0Segment 8 h w [ colorSofCompY420, colorSofCompCb420, colorSofCompCr420 ]
   ++ sosSegment [ colorSosCompY, colorSosCompCb, colorSosCompCr ] 0 63 0 0
 
 -- ---- Guard and output predicates -------------------------------------------
