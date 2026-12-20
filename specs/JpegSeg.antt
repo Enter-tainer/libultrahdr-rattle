@@ -1,0 +1,430 @@
+-- JPEG baseline segment structures and standard tables (ITU T.81).
+--
+-- Covers the header-only baseline syntax: SOI/EOI standalone markers,
+-- DQT (8-bit, single table, length field 67), DHT (one table, length field
+-- 19 + symbol count), SOF0 (precision 8, one or more components), SOS header
+-- (entropy-coded data follows outside the segment length), APP0 JFIF 1.01
+-- minimal 16-byte length field, APP2 ICC chunk, and COM.  All multi-byte
+-- lengths are big-endian and include the two length bytes.  The 64-entry
+-- zigzag tables follow T.81 Figure A.6; the standard tables are Annex K.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, bit_and, ◌≤◌, ◌<◌, ◌^◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, replicate
+from native.List use length, take, drop, get_or, get_elem?
+from std.Option use Option, none, some
+from native.Bool use eqb, leb, ltb
+from std.Path use ◌≡◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.uhdr.types use jpegseg-SofComp as SofComp, jpegseg-SosComp as SosComp
+
+-- ── Marker codes ─────────────────────────────────────────────────────────────
+
+abbrev pub kJpegPrefix : ℕ
+kJpegPrefix = 255
+abbrev pub kJpegSoi : ℕ
+kJpegSoi = 216
+abbrev pub kJpegEoi : ℕ
+kJpegEoi = 217
+abbrev pub kJpegSof0 : ℕ
+kJpegSof0 = 192
+abbrev pub kJpegDqt : ℕ
+kJpegDqt = 219
+abbrev pub kJpegDht : ℕ
+kJpegDht = 196
+abbrev pub kJpegSos : ℕ
+kJpegSos = 218
+abbrev pub kJpegApp0 : ℕ
+kJpegApp0 = 224
+abbrev pub kJpegApp2 : ℕ
+kJpegApp2 = 226
+abbrev pub kJpegCom : ℕ
+kJpegCom = 254
+
+-- Big-endian two bytes (same spelling as specs/Container.antt be16).
+abbrev pub segBe16 : ℕ → List ℕ
+segBe16 x = [ bit_and (x / 256) 255, bit_and x 255 ]
+
+-- Byte reads over a list without bounds preconditions (guarded by parsers).
+abbrev pub rd8At : (bs : List ℕ) → (p : ℕ) → ℕ
+rd8At bs p = of_big_endian (take 1 (drop p bs))
+abbrev pub rd16At : (bs : List ℕ) → (p : ℕ) → ℕ
+rd16At bs p = of_big_endian (take 2 (drop p bs))
+
+-- Slice of `n` bytes at `p`.
+abbrev pub takeAt : (bs : List ℕ) → (p : ℕ) → (n : ℕ) → List ℕ
+takeAt bs p n = take n (drop p bs)
+
+-- ── Zigzag order over 8x8 blocks (T.81 Figure A.6) ───────────────────────────
+
+-- Natural-order raster index for each zigzag position 0..63.
+abbrev pub kJpegZigzag : List ℕ
+kJpegZigzag = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+
+-- Inverse map: zigzag position of each natural raster index 0..63.
+abbrev pub kJpegZigzagInv : List ℕ
+kJpegZigzagInv = [
+    0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42,
+    3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31, 40, 44, 53,
+    10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63
+]
+
+abbrev pub zigzagToNatural : ℕ → ℕ
+zigzagToNatural idx = get_or kJpegZigzag idx 0
+abbrev pub naturalToZigzag : ℕ → ℕ
+naturalToZigzag idx = get_or kJpegZigzagInv idx 0
+
+abbrev pub zigzagOkAt : ℕ → Bool
+zigzagOkAt idx =
+    eqb (naturalToZigzag (zigzagToNatural idx)) idx
+  && eqb (zigzagToNatural (naturalToZigzag idx)) idx
+
+-- A finite check over `from .. from + rem`.
+abbrev pub zigzagOkRange : (from : ℕ) → (rem : ℕ) → Bool
+zigzagOkRange from zero = true
+zigzagOkRange from (suc rem) = zigzagOkAt from && zigzagOkRange (from + 1) rem
+
+-- ── Standalone markers ───────────────────────────────────────────────────────
+
+abbrev pub soiBytes : List ℕ
+soiBytes = [ kJpegPrefix, kJpegSoi ]
+abbrev pub eoiBytes : List ℕ
+eoiBytes = [ kJpegPrefix, kJpegEoi ]
+
+-- ── DQT: 8-bit precision only, one table of 64 coefficients ──────────────────
+
+-- Serialise natural-order coefficients in zigzag order.
+abbrev pub dqtZigzagFrom : List ℕ → ℕ → ℕ → List ℕ
+dqtZigzagFrom xs k zero = []
+dqtZigzagFrom xs k (suc rem) =
+    get_or xs (zigzagToNatural k) 0 ∷ dqtZigzagFrom xs (k + 1) rem
+
+abbrev pub dqtZigzag : List ℕ → List ℕ
+dqtZigzag xs = dqtZigzagFrom xs 0 64
+
+abbrev pub dqtSegment : (tableId : ℕ) → (coeffsNat : List ℕ) → List ℕ
+dqtSegment tableId coeffsNat =
+    [ kJpegPrefix, kJpegDqt ] ++ segBe16 67 ++ [ tableId ] ++ dqtZigzag coeffsNat
+
+-- Serialise already-zigzag-ordered coefficients (for Annex K constants).
+abbrev pub dqtSegmentZigzag : (tableId : ℕ) → (coeffsZigzag : List ℕ) → List ℕ
+dqtSegmentZigzag tableId coeffsZigzag =
+    [ kJpegPrefix, kJpegDqt ] ++ segBe16 67 ++ [ tableId ] ++ coeffsZigzag
+
+-- Natural-order coefficients from serialised bytes starting at `off`.
+abbrev pub dqtNaturalAtFrom : (bs : List ℕ) → (off n rem : ℕ) → List ℕ
+dqtNaturalAtFrom bs off n zero = []
+dqtNaturalAtFrom bs off n (suc rem) =
+    get_or bs (off + naturalToZigzag n) 0 ∷ dqtNaturalAtFrom bs off (n + 1) rem
+abbrev pub dqtNaturalAt : (bs : List ℕ) → (off : ℕ) → List ℕ
+dqtNaturalAt bs off = dqtNaturalAtFrom bs off 0 64
+
+abbrev pub parseDqtAt : (bs : List ℕ) → (pos : ℕ) → Option (ℕ × List ℕ × ℕ)
+parseDqtAt bs pos =
+    cond (not (leb (pos + 69) (length bs))) none
+    (cond (not (eqb (rd8At bs pos) kJpegPrefix)) none
+    (cond (not (eqb (rd8At bs (pos + 1)) kJpegDqt)) none
+    (cond (not (eqb (rd16At bs (pos + 2)) 67)) none
+      (let pq = rd8At bs (pos + 4) in
+       cond (not (eqb (pq / 16) 0)) none
+         (some (pq % 16, dqtNaturalAt bs (pos + 5), pos + 69))))))
+
+-- ── DHT: one Huffman table ───────────────────────────────────────────────────
+
+abbrev pub dhtHeader : (cls : ℕ) → (id : ℕ) → ℕ
+dhtHeader cls id = bit_and (cls * 16 + id) 255
+
+abbrev pub dhtSegment :
+    (cls : ℕ) → (id : ℕ) → (counts : List ℕ) → (symbols : List ℕ) → List ℕ
+dhtSegment cls id counts symbols =
+    [ kJpegPrefix, kJpegDht ] ++ segBe16 (19 + length symbols)
+    ++ [ dhtHeader cls id ] ++ counts ++ symbols
+
+abbrev pub parseDhtAt :
+    (bs : List ℕ) → (pos : ℕ)
+    → Option (ℕ × ℕ × List ℕ × List ℕ × ℕ)
+parseDhtAt bs pos =
+    cond (not (leb (pos + 21) (length bs))) none
+    (cond (not (eqb (rd8At bs pos) kJpegPrefix)) none
+    (cond (not (eqb (rd8At bs (pos + 1)) kJpegDht)) none
+      (let seglen = rd16At bs (pos + 2) in
+       cond (not (leb 19 seglen)) none
+       (cond (not (leb (pos + 2 + seglen) (length bs))) none
+         (let hdr = rd8At bs (pos + 4) in
+          let nsym = seglen - 19 in
+          some (hdr / 16, hdr % 16,
+                takeAt bs (pos + 5) 16,
+                takeAt bs (pos + 21) nsym,
+                pos + 2 + seglen))))))
+
+-- ── SOF0: baseline frame header ──────────────────────────────────────────────
+
+abbrev pub sofCompHeader : SofComp → ℕ
+sofCompHeader c = bit_and (c.h * 16 + c.v) 255
+
+abbrev pub zeroSofComp : SofComp
+zeroSofComp = record { id = 0; h = 0; v = 0; tq = 0 }
+
+abbrev pub sofCompBytesFrom : List SofComp → ℕ → ℕ → List ℕ
+sofCompBytesFrom comps i zero = []
+sofCompBytesFrom comps i (suc rem) =
+    let c = get_or comps i zeroSofComp in
+    [ c.id, sofCompHeader c, c.tq ] ++ sofCompBytesFrom comps (i + 1) rem
+
+abbrev pub sofCompBytes : List SofComp → List ℕ
+sofCompBytes comps = sofCompBytesFrom comps 0 (length comps)
+
+abbrev pub sof0Segment :
+    (precision : ℕ) → (height : ℕ) → (width : ℕ) → (comps : List SofComp) → List ℕ
+sof0Segment precision height width comps =
+    [ kJpegPrefix, kJpegSof0 ] ++ segBe16 (8 + 3 * length comps)
+    ++ [ precision ] ++ segBe16 height ++ segBe16 width
+    ++ [ length comps ] ++ sofCompBytes comps
+
+abbrev pub sofCompsAtFrom :
+    (bs : List ℕ) → (off i rem : ℕ) → List SofComp
+sofCompsAtFrom bs off i zero = []
+sofCompsAtFrom bs off i (suc rem) =
+    let id = rd8At bs (off + 3 * i) in
+    let hv = rd8At bs (off + 3 * i + 1) in
+    let tq = rd8At bs (off + 3 * i + 2) in
+    record { id = id; h = hv / 16; v = hv % 16; tq = tq }
+    ∷ sofCompsAtFrom bs off (i + 1) rem
+
+abbrev pub sofCompsAt : (bs : List ℕ) → (off n : ℕ) → List SofComp
+sofCompsAt bs off n = sofCompsAtFrom bs off 0 n
+
+abbrev pub parseSof0At :
+    (bs : List ℕ) → (pos : ℕ)
+    → Option (ℕ × ℕ × ℕ × List SofComp × ℕ)
+parseSof0At bs pos =
+    cond (not (leb (pos + 4) (length bs))) none
+    (cond (not (eqb (rd8At bs pos) kJpegPrefix)) none
+    (cond (not (eqb (rd8At bs (pos + 1)) kJpegSof0)) none
+      (let lf = rd16At bs (pos + 2) in
+       cond (not (leb 11 lf)) none
+       (cond (not (leb (pos + 2 + lf) (length bs))) none
+         (let precision = rd8At bs (pos + 4) in
+          let height = rd16At bs (pos + 5) in
+          let width = rd16At bs (pos + 7) in
+          let nf = rd8At bs (pos + 9) in
+          cond (not (eqb lf (8 + 3 * nf))) none
+          (cond (not (eqb precision 8)) none
+           (cond (ltb height 1 || ltb width 1 || ltb nf 1) none
+             (some (precision, height, width, sofCompsAt bs (pos + 10) nf, pos + 2 + lf)))))))))
+
+-- ── SOS: scan header only (entropy data follows outside this length) ─────────
+
+abbrev pub sosCompHeader : SosComp → ℕ
+sosCompHeader c = bit_and (c.td * 16 + c.ta) 255
+
+abbrev pub zeroSosComp : SosComp
+zeroSosComp = record { cs = 0; td = 0; ta = 0 }
+
+abbrev pub sosCompBytesFrom : List SosComp → ℕ → ℕ → List ℕ
+sosCompBytesFrom comps i zero = []
+sosCompBytesFrom comps i (suc rem) =
+    let c = get_or comps i zeroSosComp in
+    [ c.cs, sosCompHeader c ] ++ sosCompBytesFrom comps (i + 1) rem
+
+abbrev pub sosCompBytes : List SosComp → List ℕ
+sosCompBytes comps = sosCompBytesFrom comps 0 (length comps)
+
+abbrev pub sosSegment :
+    (comps : List SosComp) → (ss : ℕ) → (se : ℕ) → (ah : ℕ) → (al : ℕ) → List ℕ
+sosSegment comps ss se ah al =
+    [ kJpegPrefix, kJpegSos ] ++ segBe16 (6 + 2 * length comps)
+    ++ [ length comps ] ++ sosCompBytes comps
+    ++ [ ss, se, bit_and (ah * 16 + al) 255 ]
+
+abbrev pub sosCompsAtFrom :
+    (bs : List ℕ) → (off i rem : ℕ) → List SosComp
+sosCompsAtFrom bs off i zero = []
+sosCompsAtFrom bs off i (suc rem) =
+    let cs = rd8At bs (off + 2 * i) in
+    let t = rd8At bs (off + 2 * i + 1) in
+    record { cs = cs; td = t / 16; ta = t % 16 }
+    ∷ sosCompsAtFrom bs off (i + 1) rem
+
+abbrev pub sosCompsAt : (bs : List ℕ) → (off n : ℕ) → List SosComp
+sosCompsAt bs off n = sosCompsAtFrom bs off 0 n
+
+abbrev pub parseSosAt :
+    (bs : List ℕ) → (pos : ℕ)
+    → Option (List SosComp × ℕ × ℕ × ℕ × ℕ × ℕ)
+parseSosAt bs pos =
+    cond (not (leb (pos + 4) (length bs))) none
+    (cond (not (eqb (rd8At bs pos) kJpegPrefix)) none
+    (cond (not (eqb (rd8At bs (pos + 1)) kJpegSos)) none
+      (let ls = rd16At bs (pos + 2) in
+       cond (not (leb 8 ls)) none
+       (cond (not (leb (pos + 2 + ls) (length bs))) none
+         (let ns = rd8At bs (pos + 4) in
+          cond (not (eqb ls (6 + 2 * ns))) none
+          (cond (ltb ns 1) none
+            (some (sosCompsAt bs (pos + 5) ns, rd8At bs (pos + 2 + ls - 3), rd8At bs (pos + 2 + ls - 2), rd8At bs (pos + 2 + ls - 1) / 16, rd8At bs (pos + 2 + ls - 1) % 16, pos + 2 + ls))))))))
+
+-- ── APP0 JFIF (minimal 1.01) ─────────────────────────────────────────────────
+
+abbrev pub kApp0Length : ℕ
+kApp0Length = 16
+
+abbrev pub app0JfifSegment :
+    (vmaj : ℕ) → (vmin : ℕ) → (units : ℕ) → (xd : ℕ) → (yd : ℕ)
+    → (thw : ℕ) → (thh : ℕ) → List ℕ
+app0JfifSegment vmaj vmin units xd yd thw thh =
+    [ kJpegPrefix, kJpegApp0 ] ++ segBe16 kApp0Length
+    ++ [ 74, 70, 73, 70, 0 ] ++ [ vmaj, vmin, units ]
+    ++ segBe16 xd ++ segBe16 yd ++ [ thw, thh ]
+
+abbrev pub app0DefaultSegment :
+    (units : ℕ) → (xd : ℕ) → (yd : ℕ) → List ℕ
+app0DefaultSegment units xd yd = app0JfifSegment 1 1 units xd yd 0 0
+
+abbrev pub parseApp0At :
+    (bs : List ℕ) → (pos : ℕ) → Option (ℕ × ℕ × ℕ × ℕ × ℕ × ℕ)
+parseApp0At bs pos =
+    cond (not (leb (pos + 18) (length bs))) none
+    (cond (not (eqb (rd8At bs pos) kJpegPrefix)) none
+    (cond (not (eqb (rd8At bs (pos + 1)) kJpegApp0)) none
+    (cond (not (eqb (rd16At bs (pos + 2)) kApp0Length)) none
+    (cond (not (eqb (rd8At bs (pos + 4)) 74
+                  && eqb (rd8At bs (pos + 5)) 70
+                  && eqb (rd8At bs (pos + 6)) 73
+                  && eqb (rd8At bs (pos + 7)) 70
+                  && eqb (rd8At bs (pos + 8)) 0)) none
+      (some (rd8At bs (pos + 9), rd8At bs (pos + 10), rd8At bs (pos + 11), rd16At bs (pos + 12), rd16At bs (pos + 14), pos + 18))))))
+
+-- ── COM ──────────────────────────────────────────────────────────────────────
+
+abbrev pub comSegment : List ℕ → List ℕ
+comSegment payload =
+    [ kJpegPrefix, kJpegCom ] ++ segBe16 (2 + length payload) ++ payload
+
+abbrev pub parseComAt : (bs : List ℕ) → (pos : ℕ) → Option (List ℕ × ℕ)
+parseComAt bs pos =
+    cond (not (leb (pos + 4) (length bs))) none
+    (cond (not (eqb (rd8At bs pos) kJpegPrefix)) none
+    (cond (not (eqb (rd8At bs (pos + 1)) kJpegCom)) none
+      (let l = rd16At bs (pos + 2) in
+       cond (not (leb 2 l)) none
+       (cond (not (leb (pos + 2 + l) (length bs))) none
+         (some (takeAt bs (pos + 4) (l - 2), pos + 2 + l))))))
+
+-- ── APP2 ICC_PROFILE chunk ───────────────────────────────────────────────────
+
+abbrev pub kIccProfileSig : List ℕ
+kIccProfileSig = [ 73, 67, 67, 95, 80, 82, 79, 70, 73, 76, 69, 0 ]
+
+abbrev pub app2IccSegment :
+    (seq : ℕ) → (total : ℕ) → (profile : List ℕ) → List ℕ
+app2IccSegment seq total profile =
+    [ kJpegPrefix, kJpegApp2 ] ++ segBe16 (16 + length profile)
+    ++ kIccProfileSig ++ [ seq, total ] ++ profile
+
+abbrev pub parseApp2IccAt :
+    (bs : List ℕ) → (pos : ℕ) → Option (ℕ × ℕ × List ℕ × ℕ)
+parseApp2IccAt bs pos =
+    cond (not (leb (pos + 18) (length bs))) none
+    (cond (not (eqb (rd8At bs pos) kJpegPrefix)) none
+    (cond (not (eqb (rd8At bs (pos + 1)) kJpegApp2)) none
+      (let l = rd16At bs (pos + 2) in
+       cond (not (leb 16 l)) none
+       (cond (not (leb (pos + 2 + l) (length bs))) none
+        (cond (not (eqb (rd8At bs (pos + 4)) 73
+                      && eqb (rd8At bs (pos + 5)) 67
+                      && eqb (rd8At bs (pos + 6)) 67
+                      && eqb (rd8At bs (pos + 7)) 95
+                      && eqb (rd8At bs (pos + 8)) 80
+                      && eqb (rd8At bs (pos + 9)) 82
+                      && eqb (rd8At bs (pos + 10)) 79
+                      && eqb (rd8At bs (pos + 11)) 70
+                      && eqb (rd8At bs (pos + 12)) 73
+                      && eqb (rd8At bs (pos + 13)) 76
+                      && eqb (rd8At bs (pos + 14)) 69
+                      && eqb (rd8At bs (pos + 15)) 0)) none
+          (some (rd8At bs (pos + 16), rd8At bs (pos + 17), takeAt bs (pos + 18) (l - 16), pos + 2 + l)))))))
+
+-- ── Annex K standard quantization tables (Table K.1, K.2; zigzag order) ──────
+
+abbrev pub kStdLumQuant : List ℕ
+kStdLumQuant = [
+    16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40,
+    26, 24, 22, 22, 24, 49, 35, 37, 29, 40, 58, 51, 61, 60, 57, 51,
+    56, 55, 64, 72, 92, 78, 64, 68, 87, 69, 55, 56, 80, 109, 81, 87,
+    95, 98, 103, 104, 103, 62, 77, 113, 121, 112, 100, 120, 92, 101, 103, 99
+]
+
+abbrev pub kStdChromQuant : List ℕ
+kStdChromQuant = [
+    17, 18, 18, 24, 21, 24, 47, 26, 26, 47, 99, 66, 56, 66, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99
+]
+
+abbrev pub kStdLumDqtSegment : List ℕ
+kStdLumDqtSegment = dqtSegmentZigzag 0 kStdLumQuant
+abbrev pub kStdChromDqtSegment : List ℕ
+kStdChromDqtSegment = dqtSegmentZigzag 1 kStdChromQuant
+
+-- ── Annex K standard Huffman tables (Table K.3; counts then symbols) ─────────
+
+abbrev pub kStdLumDcBits : List ℕ
+kStdLumDcBits = [ 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0 ]
+abbrev pub kStdLumDcVals : List ℕ
+kStdLumDcVals = [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 ]
+
+abbrev pub kStdLumAcBits : List ℕ
+kStdLumAcBits = [ 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125 ]
+abbrev pub kStdLumAcVals : List ℕ
+kStdLumAcVals = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+    0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+    0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA
+]
+
+abbrev pub kStdChromDcBits : List ℕ
+kStdChromDcBits = [ 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0 ]
+abbrev pub kStdChromDcVals : List ℕ
+kStdChromDcVals = [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 ]
+
+abbrev pub kStdChromAcBits : List ℕ
+kStdChromAcBits = [ 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119 ]
+abbrev pub kStdChromAcVals : List ℕ
+kStdChromAcVals = [
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0,
+    0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26,
+    0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5,
+    0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3,
+    0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA,
+    0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA
+]
+
+abbrev pub kStdLumDcDhtSegment : List ℕ
+kStdLumDcDhtSegment = dhtSegment 0 0 kStdLumDcBits kStdLumDcVals
+abbrev pub kStdLumAcDhtSegment : List ℕ
+kStdLumAcDhtSegment = dhtSegment 0 1 kStdLumAcBits kStdLumAcVals
+abbrev pub kStdChromDcDhtSegment : List ℕ
+kStdChromDcDhtSegment = dhtSegment 1 0 kStdChromDcBits kStdChromDcVals
+abbrev pub kStdChromAcDhtSegment : List ℕ
+kStdChromAcDhtSegment = dhtSegment 1 1 kStdChromAcBits kStdChromAcVals

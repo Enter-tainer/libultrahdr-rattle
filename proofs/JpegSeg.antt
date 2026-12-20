@@ -1,0 +1,454 @@
+from RattleGenerated.Prelude use ThisTarget
+mod JpegSeg ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, true, false, cond, inl, inr, ◌⊎◌
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌, suc, zero
+from std.Option use Option, some, none
+from std.List use append-nil, append_assoc
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from native.List use get_or, get_elem?, length, take, drop, get_elem?-eq-get_or, get_or-eq_default
+from Rattle.uhdr.specs.JpegSeg use
+    rd8At, soiBytes, eoiBytes, kJpegZigzag, kJpegZigzagInv, zigzagToNatural, naturalToZigzag,
+    zigzagOkAt, zigzagOkRange,
+    dqtSegment, dqtSegmentZigzag, dqtZigzag, dqtNaturalAt, dqtNaturalAtFrom, parseDqtAt,
+    dhtSegment, dhtHeader, parseDhtAt,
+    sof0Segment, sofCompBytes, sofCompBytesFrom, sofCompHeader, parseSof0At,
+    sofCompsAt, sofCompsAtFrom, zeroSofComp,
+    sosSegment, sosCompBytes, sosCompBytesFrom, sosCompHeader, parseSosAt,
+    sosCompsAt, sosCompsAtFrom, zeroSosComp,
+    app0JfifSegment, app0DefaultSegment, parseApp0At, kApp0Length,
+    comSegment, parseComAt, app2IccSegment, parseApp2IccAt,
+    kStdLumQuant, kStdChromQuant, kStdLumDqtSegment, kStdChromDqtSegment,
+    kStdLumDcBits, kStdLumDcVals, kStdLumAcBits, kStdLumAcVals,
+    kStdChromDcBits, kStdChromDcVals, kStdChromAcBits, kStdChromAcVals,
+    kStdLumDcDhtSegment, kStdLumAcDhtSegment, kStdChromDcDhtSegment, kStdChromAcDhtSegment
+from Rattle.uhdr.types use jpegseg-SofComp as SofComp, jpegseg-SosComp as SosComp
+from Rattle.uhdr.crate.proofs.XmpParse use sliceBetween_eq
+from std.Bool use Bool, ◌&&◌, and-eq-true_iff
+from native.Bool use eqb, eqb-eq-true_iff
+from native.Decide use dec_lt
+from Rattle.uhdr.crate.needs use
+    jpegseg-take_vec-returns-goal,
+    jpegseg-slice_get_or-returns-goal,
+    jpegseg-append_sof_comps-returns-goal,
+    jpegseg-append_sos_comps-returns-goal,
+    jpegseg-read_sof_comps-returns-goal,
+    jpegseg-read_sos_comps-returns-goal
+
+-- ---- Goal answers for the byte-level helpers ----
+
+pub jpegseg-slice_get_or-returns {𝓁} : jpegseg-slice_get_or-returns-goal {𝓁}
+jpegseg-slice_get_or-returns known =
+  let xs = known.args.xs.now in
+  let i = known.args.i in
+  let lenEq : known.len.result ≡ length xs = known.len.ensures.value in
+  elim known.if-i-len.branch [
+    | inl way ↦
+        let hlen : i < length xs = subst (λ n. i < n) lenEq way.if-i-len.is in
+        let geq : get_elem? xs i ≡ some (get_or xs i 0) =
+          get_elem?-eq-get_or xs 0 hlen in
+        let eq : some (get_or xs i 0) ≡ some way.element-xs.value =
+          sym geq ∙ way.element-xs.is in
+        let valEq : get_or xs i 0 ≡ way.element-xs.value =
+          grind_qf only eq in
+        way.value-is ∙ sym valEq
+    | inr way ↦
+        let hle : length xs ≤ i = subst (λ n. n ≤ i) lenEq way.if-i-len.is in
+        let def : get_or xs i 0 ≡ 0 = get_or-eq_default xs 0 hle in
+        way.value-is ∙ sym def
+  ]
+
+pub jpegseg-take_vec-returns {𝓁} : jpegseg-take_vec-returns-goal {𝓁}
+jpegseg-take_vec-returns known =
+  let b = known.args.bytes.now in
+  let p = known.args.p in
+  let n = known.args.n in
+  let h : p + n ≤ length b = known.requires.bound in
+  let idx : known.index.result.now ≡ drop p (take (p + n) b) =
+    known.index.ensures.value in
+  let emp : known.new-out.result ≡ [] = known.new-out.ensures.value in
+  let ext : known.borrow-extend_from_bytes.new ≡
+      known.new-out.result ++ known.index.result.now =
+    known.extend_from_bytes.ensures.value in
+  let e1 : known.borrow-extend_from_bytes.new ≡ [] ++ known.index.result.now =
+    ext ∙ ap (λ l. l ++ known.index.result.now) emp in
+  let e2 : known.borrow-extend_from_bytes.new ≡ known.index.result.now =
+    e1 in
+  e2 ∙ idx ∙ sliceBetween_eq b p n h
+
+pub get_or_sof_of_elem : (l : List SofComp) (i : ℕ) (c : SofComp)
+    → i < length l → get_elem? l i ≡ some c → get_or l i zeroSofComp ≡ c
+get_or_sof_of_elem l i c hi his =
+  let geq : get_elem? l i ≡ some (get_or l i zeroSofComp) =
+    get_elem?-eq-get_or l zeroSofComp hi in
+  let eq : some (get_or l i zeroSofComp) ≡ some c = sym geq ∙ his in
+  grind_qf only eq
+
+pub get_or_sos_of_elem : (l : List SosComp) (i : ℕ) (c : SosComp)
+    → i < length l → get_elem? l i ≡ some c → get_or l i zeroSosComp ≡ c
+get_or_sos_of_elem l i c hi his =
+  let geq : get_elem? l i ≡ some (get_or l i zeroSosComp) =
+    get_elem?-eq-get_or l zeroSosComp hi in
+  let eq : some (get_or l i zeroSosComp) ≡ some c = sym geq ∙ his in
+  grind_qf only eq
+
+pub jpegseg-append_sof_comps-returns {𝓁} : jpegseg-append_sof_comps-returns-goal {𝓁}
+jpegseg-append_sof_comps-returns known =
+  let comps = known.args.comps.now in
+  let i = known.args.i in
+  let rem = known.args.rem in
+  let hlen : i + rem ≡ length comps = known.requires.split in
+  let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
+  let hlt : i < length comps = omega only (hlen, rs) in
+  let c = known.element-comps.value in
+  let he : get_elem? comps i ≡ some c = known.element-comps.is in
+  let cEq : get_or comps i zeroSofComp ≡ c = get_or_sof_of_elem comps i c hlt he in
+  let hv = known.comp_hv.result in
+  let hvEq : hv ≡ sofCompHeader c = known.comp_hv.ensures.value in
+  let p1 : known.borrow-push.new ≡ known.args.out.old ++ [ c.id ] =
+    known.push.ensures.value in
+  let p2 : known.borrow-push-2.new ≡ known.borrow-push.new ++ [ hv ] =
+    known.push-2.ensures.value in
+  let p3 : known.borrow-push-3.new ≡ known.borrow-push-2.new ++ [ c.tq ] =
+    known.push-3.ensures.value in
+  let rec : known.args.out.new ≡ known.borrow-push-3.new ++
+      sofCompBytesFrom comps (i + 1) (rem - 1) =
+    known.append_sof_comps.ensures.value in
+  let rest = sofCompBytesFrom comps (i + 1) (rem - 1) in
+  let b2 : known.borrow-push-2.new ≡ known.args.out.old ++ ([ c.id ] ++ [ hv ]) =
+    p2 ∙ ap (λ l. l ++ [ hv ]) p1 ∙ append_assoc known.args.out.old [ c.id ] [ hv ] in
+  let b3 : known.borrow-push-3.new ≡ known.args.out.old ++ ([ c.id, hv, c.tq ]) =
+    p3 ∙ ap (λ l. l ++ [ c.tq ]) b2 ∙ append_assoc known.args.out.old ([ c.id ] ++ [ hv ]) [ c.tq ] in
+  let step : known.args.out.new ≡ known.args.out.old ++ ([ c.id, hv, c.tq ] ++ rest) =
+    rec ∙ ap (λ l. l ++ rest) b3 ∙ append_assoc known.args.out.old [ c.id, hv, c.tq ] rest in
+  let headEq : sofCompBytesFrom comps i (suc (rem - 1)) ≡ ([ c.id, hv, c.tq ] ++ rest) =
+    rw (cEq, hvEq) refl in
+  let rhs : sofCompBytesFrom comps i rem ≡ ([ c.id, hv, c.tq ] ++ rest) =
+    ap (λ r. sofCompBytesFrom comps i r) rs ∙ headEq in
+  step ∙ ap (λ l. known.args.out.old ++ l) (sym rhs)
+
+pub jpegseg-append_sos_comps-returns {𝓁} : jpegseg-append_sos_comps-returns-goal {𝓁}
+jpegseg-append_sos_comps-returns known =
+  let comps = known.args.comps.now in
+  let i = known.args.i in
+  let rem = known.args.rem in
+  let hlen : i + rem ≡ length comps = known.requires.split in
+  let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
+  let hlt : i < length comps = omega only (hlen, rs) in
+  let c = known.element-comps.value in
+  let he : get_elem? comps i ≡ some c = known.element-comps.is in
+  let cEq : get_or comps i zeroSosComp ≡ c = get_or_sos_of_elem comps i c hlt he in
+  let hv = known.comp_sel.result in
+  let hvEq : hv ≡ sosCompHeader c = known.comp_sel.ensures.value in
+  let p1 : known.borrow-push.new ≡ known.args.out.old ++ [ c.cs ] =
+    known.push.ensures.value in
+  let p2 : known.borrow-push-2.new ≡ known.borrow-push.new ++ [ hv ] =
+    known.push-2.ensures.value in
+  let rec : known.args.out.new ≡ known.borrow-push-2.new ++
+      sosCompBytesFrom comps (i + 1) (rem - 1) =
+    known.append_sos_comps.ensures.value in
+  let rest = sosCompBytesFrom comps (i + 1) (rem - 1) in
+  let b2 : known.borrow-push-2.new ≡ known.args.out.old ++ ([ c.cs, hv ]) =
+    p2 ∙ ap (λ l. l ++ [ hv ]) p1 ∙ append_assoc known.args.out.old [ c.cs ] [ hv ] in
+  let step : known.args.out.new ≡ known.args.out.old ++ ([ c.cs, hv ] ++ rest) =
+    rec ∙ ap (λ l. l ++ rest) b2 ∙ append_assoc known.args.out.old [ c.cs, hv ] rest in
+  let headEq : sosCompBytesFrom comps i (suc (rem - 1)) ≡ ([ c.cs, hv ] ++ rest) =
+    rw (cEq, hvEq) refl in
+  let rhs : sosCompBytesFrom comps i rem ≡ ([ c.cs, hv ] ++ rest) =
+    ap (λ r. sosCompBytesFrom comps i r) rs ∙ headEq in
+  step ∙ ap (λ l. known.args.out.old ++ l) (sym rhs)
+
+pub jpegseg-read_sof_comps-returns {𝓁} : jpegseg-read_sof_comps-returns-goal {𝓁}
+jpegseg-read_sof_comps-returns known =
+  let bytes = known.args.bytes.now in
+  let off = known.args.off in
+  let i = known.args.i in
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
+  let id = known.byte_at-id.result in
+  let hv = known.byte_at-hv.result in
+  let tq = known.byte_at-tq.result in
+  let idEq : id ≡ rd8At bytes (off + 3 * i) = known.byte_at-id.ensures.value in
+  let hvEq : hv ≡ rd8At bytes (off + 3 * i + 1) = known.byte_at-hv.ensures.value in
+  let tqEq : tq ≡ rd8At bytes (off + 3 * i + 2) = known.byte_at-tq.ensures.value in
+  let rec = known.read_sof_comps.ensures.value in
+  let rest = sofCompsAtFrom bytes off (i + 1) (rem - 1) in
+  let cval : SofComp = record { id = id; h = hv / 16; v = hv % 16; tq = tq } in
+  let cspec : SofComp = record { id = rd8At bytes (off + 3 * i); h = rd8At bytes (off + 3 * i + 1) / 16; v = rd8At bytes (off + 3 * i + 1) % 16; tq = rd8At bytes (off + 3 * i + 2) } in
+  let cEq : cval ≡ cspec = grind only (idEq, hvEq, tqEq) in
+  let p1 : known.borrow-push.new ≡ known.args.out.old ++ [ cval ] =
+    known.push.ensures.value in
+  let step : known.args.out.new ≡ known.args.out.old ++ (cval ∷ rest) =
+    rec ∙ ap (λ l. l ++ rest) p1 ∙ append_assoc known.args.out.old [ cval ] rest in
+  let headEq : sofCompsAtFrom bytes off i (suc (rem - 1)) ≡ (cspec ∷ rest) = refl in
+  let cvalEq : (cspec ∷ rest) ≡ (cval ∷ rest) = ap (λ c. c ∷ rest) (sym cEq) in
+  let rhs : sofCompsAtFrom bytes off i rem ≡ (cval ∷ rest) =
+    ap (λ r. sofCompsAtFrom bytes off i r) rs ∙ headEq ∙ cvalEq in
+  step ∙ ap (λ l. known.args.out.old ++ l) (sym rhs)
+
+pub jpegseg-read_sos_comps-returns {𝓁} : jpegseg-read_sos_comps-returns-goal {𝓁}
+jpegseg-read_sos_comps-returns known =
+  let bytes = known.args.bytes.now in
+  let off = known.args.off in
+  let i = known.args.i in
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
+  let cs = known.byte_at-cs.result in
+  let t = known.byte_at-t.result in
+  let csEq : cs ≡ rd8At bytes (off + 2 * i) = known.byte_at-cs.ensures.value in
+  let tEq : t ≡ rd8At bytes (off + 2 * i + 1) = known.byte_at-t.ensures.value in
+  let rec = known.read_sos_comps.ensures.value in
+  let rest = sosCompsAtFrom bytes off (i + 1) (rem - 1) in
+  let cval : SosComp = record { cs = cs; td = t / 16; ta = t % 16 } in
+  let cspec : SosComp = record { cs = rd8At bytes (off + 2 * i); td = rd8At bytes (off + 2 * i + 1) / 16; ta = rd8At bytes (off + 2 * i + 1) % 16 } in
+  let cEq : cval ≡ cspec = grind only (csEq, tEq) in
+  let p1 : known.borrow-push.new ≡ known.args.out.old ++ [ cval ] =
+    known.push.ensures.value in
+  let step : known.args.out.new ≡ known.args.out.old ++ (cval ∷ rest) =
+    rec ∙ ap (λ l. l ++ rest) p1 ∙ append_assoc known.args.out.old [ cval ] rest in
+  let headEq : sosCompsAtFrom bytes off i (suc (rem - 1)) ≡ (cspec ∷ rest) = refl in
+  let cvalEq : (cspec ∷ rest) ≡ (cval ∷ rest) = ap (λ c. c ∷ rest) (sym cEq) in
+  let rhs : sosCompsAtFrom bytes off i rem ≡ (cval ∷ rest) =
+    ap (λ r. sosCompsAtFrom bytes off i r) rs ∙ headEq ∙ cvalEq in
+  step ∙ ap (λ l. known.args.out.old ++ l) (sym rhs)
+
+-- ---- Concrete byte-layout vectors ----
+
+-- SOI / EOI markers.
+pub soiBytes_vector : soiBytes ≡ [ 0xFF, 0xD8 ]
+soiBytes_vector = refl
+pub eoiBytes_vector : eoiBytes ≡ [ 0xFF, 0xD9 ]
+eoiBytes_vector = refl
+
+-- ---- Zigzag inverse proof ----
+
+
+-- The full 64-entry check computes to true.
+pub zigzagCheck : zigzagOkRange 0 64 ≡ true
+zigzagCheck = refl
+
+-- If the whole range `from .. from + rem` passes, then every index in it passes.
+pub zigzagRangeAll : (from i rem : ℕ) → from ≤ i → i < from + rem
+    → zigzagOkRange from rem ≡ true → zigzagOkAt i ≡ true
+unfolding zigzagOkRange
+zigzagRangeAll from i zero hle hlt h =
+  absurd (omega only (hle, hlt))
+zigzagRangeAll from i (suc r) hle hlt h =
+  let both : (zigzagOkAt from ≡ true) × (zigzagOkRange (from + 1) r ≡ true) =
+    (and-eq-true_iff (zigzagOkAt from) (zigzagOkRange (from + 1) r)).0 h in
+  elim (dec_lt i (from + 1)) [
+    | yes hlt1 ↦
+        let ieq : i ≡ from = omega only (hle, hlt1) in
+        subst (λ x. zigzagOkAt x ≡ true) (sym ieq) both.0
+    | no hge ↦
+        let hle1 : from + 1 ≤ i = omega only hge in
+        let hlt1 : i < (from + 1) + r = omega only hlt in
+        zigzagRangeAll (from + 1) i r hle1 hlt1 both.1
+  ]
+
+pub zigzagAllOk : (i : ℕ) → i < 64 → zigzagOkAt i ≡ true
+zigzagAllOk i h = zigzagRangeAll 0 i 64 (omega only) h zigzagCheck
+
+pub zigzag_to_natural_inv : (i : ℕ) → i < 64 → naturalToZigzag (zigzagToNatural i) ≡ i
+zigzag_to_natural_inv i h =
+  let both : (eqb (naturalToZigzag (zigzagToNatural i)) i ≡ true)
+      × (eqb (zigzagToNatural (naturalToZigzag i)) i ≡ true) =
+    (and-eq-true_iff (eqb (naturalToZigzag (zigzagToNatural i)) i)
+      (eqb (zigzagToNatural (naturalToZigzag i)) i)).0 (zigzagAllOk i h) in
+  (eqb-eq-true_iff (naturalToZigzag (zigzagToNatural i)) i).0 both.0
+
+pub natural_to_zigzag_inv : (i : ℕ) → i < 64 → zigzagToNatural (naturalToZigzag i) ≡ i
+natural_to_zigzag_inv i h =
+  let both : (eqb (naturalToZigzag (zigzagToNatural i)) i ≡ true)
+      × (eqb (zigzagToNatural (naturalToZigzag i)) i ≡ true) =
+    (and-eq-true_iff (eqb (naturalToZigzag (zigzagToNatural i)) i)
+      (eqb (zigzagToNatural (naturalToZigzag i)) i)).0 (zigzagAllOk i h) in
+  (eqb-eq-true_iff (zigzagToNatural (naturalToZigzag i)) i).0 both.1
+
+-- Concrete zigzag vectors (T.81 Figure A.6).
+pub zigzag_vec_0 : zigzagToNatural 0 ≡ 0
+zigzag_vec_0 = refl
+pub zigzag_vec_1 : zigzagToNatural 1 ≡ 1
+zigzag_vec_1 = refl
+pub zigzag_vec_2 : zigzagToNatural 2 ≡ 8
+zigzag_vec_2 = refl
+pub zigzag_vec_5 : zigzagToNatural 5 ≡ 2
+zigzag_vec_5 = refl
+pub zigzag_vec_8 : zigzagToNatural 8 ≡ 17
+zigzag_vec_8 = refl
+pub zigzag_vec_63 : zigzagToNatural 63 ≡ 63
+zigzag_vec_63 = refl
+pub invzigzag_vec_8 : naturalToZigzag 8 ≡ 2
+invzigzag_vec_8 = refl
+pub invzigzag_vec_63 : naturalToZigzag 63 ≡ 63
+invzigzag_vec_63 = refl
+
+-- ---- Segment concrete vectors ----
+
+abbrev pub coeffsIota : List ℕ
+coeffsIota = [
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+      32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+      48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
+]
+
+pub dqtSegment_vector :
+    dqtSegment 0 coeffsIota ≡ [
+      255, 219, 0, 67, 0, 0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32,
+      25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,
+      6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15,
+      23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61,
+      54, 47, 55, 62, 63
+]
+dqtSegment_vector = refl
+
+abbrev pub dhtCountsVec : List ℕ
+dhtCountsVec = [ 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+abbrev pub dhtSymsVec : List ℕ
+dhtSymsVec = [ 17, 34 ]
+
+pub dhtSegment_vector :
+    dhtSegment 0 1 dhtCountsVec dhtSymsVec ≡ [
+      255, 196, 0, 21, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 34
+    ]
+dhtSegment_vector = refl
+
+abbrev pub sofCompVec : List SofComp
+sofCompVec = [ record { id = 1; h = 1; v = 1; tq = 0 } ]
+
+pub sof0Segment_vector :
+    sof0Segment 8 2 3 sofCompVec ≡ [
+      255, 192, 0, 11, 8, 0, 2, 0, 3, 1, 1, 17, 0
+    ]
+sof0Segment_vector = refl
+
+abbrev pub sosCompVec : List SosComp
+sosCompVec = [
+    record { cs = 1; td = 0; ta = 0 },
+    record { cs = 2; td = 1; ta = 1 },
+    record { cs = 3; td = 1; ta = 1 }
+]
+
+pub sosSegment_vector :
+    sosSegment sosCompVec 0 63 0 0 ≡ [
+      255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0
+    ]
+sosSegment_vector = refl
+
+pub app0Vector :
+    app0DefaultSegment 0 1 1 ≡ [
+      255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0
+    ]
+app0Vector = refl
+
+pub comVector :
+    comSegment [ 104, 105 ] ≡ [ 255, 254, 0, 4, 104, 105 ]
+comVector = refl
+
+pub app2IccVector :
+    app2IccSegment 1 1 [ 1, 2, 3 ] ≡ [
+      255, 226, 0, 19, 73, 67, 67, 95, 80, 82, 79, 70,
+      73, 76, 69, 0, 1, 1, 1, 2, 3
+    ]
+app2IccVector = refl
+
+-- ---- Round trips parse(write(x)) ----
+
+pub dqtRoundTrip :
+    parseDqtAt (dqtSegment 0 coeffsIota) 0 ≡ some (0, coeffsIota, 69)
+dqtRoundTrip = refl
+
+pub dhtRoundTrip :
+    parseDhtAt (dhtSegment 0 1 dhtCountsVec dhtSymsVec) 0
+      ≡ some (0, 1, dhtCountsVec, dhtSymsVec, 23)
+dhtRoundTrip = refl
+
+pub sof0RoundTrip :
+    parseSof0At (sof0Segment 8 2 3 sofCompVec) 0
+      ≡ some (8, 2, 3, sofCompVec, 13)
+sof0RoundTrip = refl
+
+pub sosRoundTrip :
+    parseSosAt (sosSegment sosCompVec 0 63 0 0) 0
+      ≡ some (sosCompVec, 0, 63, 0, 0, 14)
+sosRoundTrip = refl
+
+pub app0RoundTrip :
+    parseApp0At (app0DefaultSegment 0 1 1) 0 ≡ some (1, 1, 0, 1, 1, 18)
+app0RoundTrip = refl
+
+pub comRoundTrip :
+    parseComAt (comSegment [ 104, 105 ]) 0 ≡ some ([ 104, 105 ], 6)
+comRoundTrip = refl
+
+pub app2IccRoundTrip :
+    parseApp2IccAt (app2IccSegment 1 1 [ 1, 2, 3 ]) 0
+      ≡ some (1, 1, [ 1, 2, 3 ], 21)
+app2IccRoundTrip = refl
+
+-- Bounds-safe failure cases: truncated / malformed inputs return none.
+pub dqtParse_empty : parseDqtAt [] 0 ≡ none
+dqtParse_empty = refl
+pub dhtParse_truncated : parseDhtAt [ 255, 196, 0, 21 ] 0 ≡ none
+dhtParse_truncated = refl
+pub sof0Parse_truncated : parseSof0At [ 255, 192, 0, 11, 8 ] 0 ≡ none
+sof0Parse_truncated = refl
+pub sosParse_short : parseSosAt [ 255, 218, 0, 12 ] 0 ≡ none
+sosParse_short = refl
+pub app0Parse_wrong_marker :
+    parseApp0At (app0DefaultSegment 0 1 1) 1 ≡ none
+app0Parse_wrong_marker = refl
+
+-- ---- Annex K standard table lengths and vectors ----
+
+pub kStdQuantLen_lum : length kStdLumQuant ≡ 64
+kStdQuantLen_lum = refl
+pub kStdQuantLen_chrom : length kStdChromQuant ≡ 64
+kStdQuantLen_chrom = refl
+pub kStdLumDcBitsLen : length kStdLumDcBits ≡ 16
+kStdLumDcBitsLen = refl
+pub kStdLumDcValsLen : length kStdLumDcVals ≡ 12
+kStdLumDcValsLen = refl
+pub kStdLumAcBitsLen : length kStdLumAcBits ≡ 16
+kStdLumAcBitsLen = refl
+pub kStdLumAcValsLen : length kStdLumAcVals ≡ 162
+kStdLumAcValsLen = refl
+pub kStdChromDcBitsLen : length kStdChromDcBits ≡ 16
+kStdChromDcBitsLen = refl
+pub kStdChromDcValsLen : length kStdChromDcVals ≡ 12
+kStdChromDcValsLen = refl
+pub kStdChromAcBitsLen : length kStdChromAcBits ≡ 16
+kStdChromAcBitsLen = refl
+pub kStdChromAcValsLen : length kStdChromAcVals ≡ 162
+kStdChromAcValsLen = refl
+
+pub kStdLumDqtLen : length kStdLumDqtSegment ≡ 69
+kStdLumDqtLen = refl
+pub kStdChromDqtLen : length kStdChromDqtSegment ≡ 69
+kStdChromDqtLen = refl
+pub kStdLumDcDhtLen : length kStdLumDcDhtSegment ≡ 33
+kStdLumDcDhtLen = refl
+pub kStdLumAcDhtLen : length kStdLumAcDhtSegment ≡ 183
+kStdLumAcDhtLen = refl
+pub kStdChromDcDhtLen : length kStdChromDcDhtSegment ≡ 33
+kStdChromDcDhtLen = refl
+pub kStdChromAcDhtLen : length kStdChromAcDhtSegment ≡ 183
+kStdChromAcDhtLen = refl
+
+pub kStdLumDqt_vector :
+    kStdLumDqtSegment ≡ [
+      255, 219, 0, 67, 0, 16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18,
+      17, 16, 19, 24, 40, 26, 24, 22, 22, 24, 49, 35, 37, 29, 40, 58,
+      51, 61, 60, 57, 51, 56, 55, 64, 72, 92, 78, 64, 68, 87, 69, 55,
+      56, 80, 109, 81, 87, 95, 98, 103, 104, 103, 62, 77, 113, 121, 112, 100,
+      120, 92, 101, 103, 99
+]
+kStdLumDqt_vector = refl
+
+pub kStdLumDcDht_vector :
+    kStdLumDcDhtSegment ≡ [
+      255, 196, 0, 31, 0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0,
+      0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      11
+]
+kStdLumDcDht_vector = refl
