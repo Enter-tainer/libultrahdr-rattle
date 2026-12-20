@@ -19,7 +19,7 @@
 //! contracts (composing GainF/ColorF/ToneF predicates and the Near32 witnesses).
 
 use crate::color::{Color, srgb_luminance};
-use crate::gain::{affine_map_gain, apply_gain_channel, apply_gain_scalar, compute_gain_log2, encode_gain_scaled};
+use crate::gain::{affine_map_gain, apply_gain_channel, apply_gain_scalar, compute_gain_log2, encode_gain_scaled, encode_gain_scaled_pre, EncodeGainPre};
 use crate::GainMapMetaReal;
 use core::num::MaybeNan;
 
@@ -29,6 +29,7 @@ ghost {
         GenerateGainLog2Out, GenerateGainScalarOut, GenerateGainEncodedOut,
         ApplyGainPixelOut, ApplyGainColorOut
 };
+ghost { from Rattle.uhdr.specs.GainF use EncodeGainPreF };
 ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits } ;
 ghost { from RattleIeee.Arithmetic use mul } ;
 ghost { from RattleIeee.Float use binary32 } ;
@@ -141,6 +142,31 @@ pub fn generate_gain_encoded_scalar(
     let hdr_y_nits = mul_f32(luma_value(hdr, use_luminance), hdr_sample_nits);
     encode_gain_scaled(
         sdr_y_nits, hdr_y_nits, min_content_boost, max_content_boost, gamma,
+    )
+}
+
+/// One-pass realtime scalar per-pixel gain-map value with precomputed
+/// per-image encode log bounds (`EncodeGainPre`).  Same nits luma and
+/// `encodeGain` chain as `generate_gain_encoded_scalar`, but the two log2
+/// metadata calls and their span come from `pre`.
+#[total]
+pub fn generate_gain_encoded_scalar_pre(
+    sdr: Color, hdr: Color, use_luminance: bool,
+    min_b: f32, max_b: f32, gamma: f32,
+    hdr_sample_nits: f32, pre: &EncodeGainPre,
+) -> f32
+    requires {
+        EncodeGainPreF min_b max_b pre.now.log_min pre.now.log_max pre.now.span
+    }
+    ensures {
+        GenerateGainEncodedOut sdr hdr use_luminance
+            min_b max_b gamma hdr_sample_nits result
+    }
+{
+    let sdr_y_nits = mul_f32(luma_value(sdr, use_luminance), 203.0);
+    let hdr_y_nits = mul_f32(luma_value(hdr, use_luminance), hdr_sample_nits);
+    encode_gain_scaled_pre(
+        sdr_y_nits, hdr_y_nits, min_b, max_b, gamma, pre,
     )
 }
 

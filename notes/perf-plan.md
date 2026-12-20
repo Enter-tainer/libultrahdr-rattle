@@ -354,3 +354,23 @@ internal header `ultrahdr/gainmapmath.h`, which transitively includes `jpeglib.h
    (`Simd<T,N>`, AVX2) for row loops; avoid scalar libm `pow/ln/exp` in per-pixel code; then
    multithreading (Rattle `std::thread` with proved IO/effects contracts or first unproved bench
    to measure scaling).
+
+## 8. ImgGen one-pass loop hoisting (branch `optgen`)
+
+Measured with the unproved scratch harness (`rattle build --unproved -O3 --whole-program`),
+512x512 RGBA8888 inputs, s=8 (64x64 = 4096 map pixels per call), 5 iterations/call,
+little-endian synthetic bytes `(i*37+11) mod 256`, `use_luminance=true`,
+min=1.0, max=1000/203, gamma=1, hdr_sample_nits=1000. Min/median of 20 interleaved
+runs pinned to core 5 under a busy ~22-load host:
+
+| Implementation | min ns per map px | median ns per map px | checksum (5 iters) |
+|---|---:|---:|---:|
+| baseline | 381.430 | 388.294 | 5222400 |
+| optgen (hoisted log bounds) | 376.718 | 385.005 | 5222400 |
+
+The six-byte-per-pixel `sample_rgba8888` work dominates (~340 ns/map px); the scalar
+encode path was ~17 ns/map px. `make_encode_gain_pre` computes `log2(min_b)`,
+`log2(max_b)` and their span once per image; `encode_gain_with_pre` reuses them,
+fuses `sub`+`div` into one maybe-NaN chain, and keeps bit-identical results.
+Also verified bit-identical output hashes vs the baseline across 8 metadata/size
+cases (gamma 1/2.2/0.5/1.3/2, luminance on/off, s=1/3/4/8).

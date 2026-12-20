@@ -9,7 +9,7 @@
 use crate::color::Color;
 use core::num::MaybeNan;
 
-ghost { from Rattle.uhdr.specs.GainF use kZeroF, kHalfF, kOneF, kTwoPoint3F, k255F, kThreshF, encodeGainPre, EncodeGainOut, EncodeGainScaledOut, computeGainRatioF, ComputeGainOut, affineMapPre, AffineMapOut, GainFactorOut, applyGainWithFactorF, ApplyGainChannelOut, ApplyGainScalarOut, displayBoostF, DisplayWeightOut };
+ghost { from Rattle.uhdr.specs.GainF use kZeroF, kHalfF, kOneF, kTwoPoint3F, k255F, kThreshF, encodeGainPre, EncodeGainOut, EncodeGainPreF, EncodeGainScaledOut, computeGainRatioF, ComputeGainOut, affineMapPre, AffineMapOut, GainFactorOut, applyGainWithFactorF, ApplyGainChannelOut, ApplyGainScalarOut, displayBoostF, DisplayWeightOut };
 ghost { from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2, exp2 as elemExp2, powf as elemPowf };
 ghost { from Rattle.core.specs.Numbers.Elementary.Models.Log use log2 as elemLog2Model };
 ghost { from Rattle.core.specs.Numbers.Elementary.Models.Exp use exp2 as elemExp2Model };
@@ -50,6 +50,83 @@ pub fn powf_f32(x: f32, y: f32) -> f32
 }
 
 // ---- encodeGain / encodeGainScaled (gainmapmath.cpp:777-795) --------------
+
+/// Precomputed per-image `encodeGain` log bounds and `logMax - logMin` span.
+/// Holding these in a value lets an image loop call the per-pixel encode
+/// without repeating `log2(min_b)` / `log2(max_b)` / the subtraction.
+#[derive(Drop)]
+pub struct EncodeGainPre {
+    pub log_min: f32,
+    pub log_max: f32,
+    pub span: f32,
+}
+
+/// Compute the per-image `encodeGain` log bounds once:
+/// `log_min = log2(min_b)`, `log_max = log2(max_b)`,
+/// `span = log_max - log_min` (exact binary32 operations).
+#[total]
+pub fn make_encode_gain_pre(min_b: f32, max_b: f32) -> EncodeGainPre
+    ensures { EncodeGainPreF min_b max_b result.log_min result.log_max result.span }
+{
+    let log_min = log2_f32(min_b);
+    let log_max = log2_f32(max_b);
+    let span = sub_f32(log_max, log_min);
+    EncodeGainPre { log_min, log_max, span }
+}
+
+/// `(x - y) / z` through one `MaybeNan` chain and one canonical unpack:
+/// exact `div binary32 (sub binary32 x y) z` with one NaN-payload check.
+#[total]
+fn sub_then_div_f32(x: f32, y: f32, z: f32) -> f32
+    ensures { result ≡ div binary32 (sub binary32 x y) z }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    let zm: MaybeNan<f32> = MaybeNan::<f32>::new(z);
+    canon_bits((xm - ym) / zm)
+}
+
+/// `encodeGain`'s float stages with precomputed `log2(min_b)`, `log2(max_b)`
+/// and their span: ratio clamp, one per-pixel `log2`, normalisation by the
+/// precomputed span, then `powf(., gamma)`.
+#[total]
+pub fn encode_gain_with_pre(
+    y_sdr: f32, y_hdr: f32, min_b: f32, max_b: f32, gamma: f32,
+    pre: &EncodeGainPre,
+) -> f32
+    requires {
+        EncodeGainPreF min_b max_b pre.now.log_min pre.now.log_max pre.now.span
+    }
+    ensures { EncodeGainOut y_sdr y_hdr min_b max_b gamma result }
+{
+    let mut gain: f32 = 1.0;
+    if y_sdr > 0.0 {
+        gain = div_f32(y_hdr, y_sdr);
+    }
+    if gain < min_b {
+        gain = min_b;
+    }
+    if gain > max_b {
+        gain = max_b;
+    }
+    let log_gain = log2_f32(gain);
+    let gn = sub_then_div_f32(log_gain, pre.log_min, pre.span);
+    powf_f32(gn, gamma)
+}
+
+/// `gain_normalized_gamma * 255.0f` with precomputed log bounds.
+#[total]
+pub fn encode_gain_scaled_pre(
+    y_sdr: f32, y_hdr: f32, min_b: f32, max_b: f32, gamma: f32,
+    pre: &EncodeGainPre,
+) -> f32
+    requires {
+        EncodeGainPreF min_b max_b pre.now.log_min pre.now.log_max pre.now.span
+    }
+    ensures { EncodeGainScaledOut y_sdr y_hdr min_b max_b gamma result }
+{
+    mul_f32(encode_gain_with_pre(y_sdr, y_hdr, min_b, max_b, gamma, pre), 255.0)
+}
 
 /// `encodeGain`'s float stages before the final `* 255.0f`:
 /// ratio (1 when y_sdr <= 0), clamp to [min_b, max_b], log2 normalisation,
