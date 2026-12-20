@@ -287,3 +287,47 @@ tactic.  Verdict axioms file: 12545 bytes.
   remains outside the fixed `JpegHeaderInfo` layout.  Codec correctness, C
   memory safety, layout/ABI and linkage remain trusted/test-level, proofs
   conditional on the foreign axioms.
+
+
+## Planar raw_data_in/out + differential addendum (branch `shimplanar`, base `8decc5a`)
+
+Adds true planar raw-data kernel paths and differential coverage under the
+existing FFI boundary (`amendments/004-planar-yuv-raw.md`; `SPEC.md`/lock and
+all existing specs/proofs untouched).
+
+### New C / Rattle exports
+
+- `shim_jpeg_encode_ycbcr420` (and `jpeg_encode_ycbcr420` wrapper): libjpeg
+  `JCS_YCbCr`, `raw_data_in=TRUE`, luma 2x2 / chroma 1x1.  Input planes are padded
+  MCU layout matching pure decoder planes: Y stride `align16(w)`, rows
+  `align16(h)`, chroma stride `align8(ceil(w/2))`, rows `align8(ceil(h/2))`.
+  C checks padded lengths before reading (short -> status 3); row pointer
+  arrays live in the per-call heap context; status/capacity semantics match
+  other encoders.
+- `shim_jpeg_decode_ycbcr_planar` (and `jpeg_decode_ycbcr_planar` wrapper):
+  libjpeg `JCS_YCbCr`, `raw_data_out=TRUE`, no upsampling.  Accepts 4:2:0/4:2:2/
+  4:4:4 sources (component 0 max, 1/2 at 1x1) and reports `out_fmt` 1/7/6 plus
+  a new `#[repr(C)] JpegPlanarDims` (52 bytes; C `ShimJpegPlanarDims` static
+  asserts): width/height/components/out_fmt, per-plane stride/rows
+  (`width_in_blocks*8`, `height_in_blocks*8`, the DCT-block region libjpeg
+  actually writes) and per-plane byte counts.  Status 4 when any plane slice
+  is shorter; dummy block rows beyond the image are not written into caller
+  buffers (clamped row pointers for ignored dummy rows).
+- Verdict now lists **14** shim foreign axioms (12 previous + these two) plus
+  `Prim.Axiom.lem`/`Prim.Axiom.ac`; axioms file 15,549 bytes; `//:uhdr` green
+  proved library.
+- Pure `decode_color_jpeg_ycc` already provided planar padded output; no new
+  pure parser ffns were needed for ICC/COM (existing `parse_app2_icc_at` /
+  `parse_com_at` used by the differential driver).
+
+### Differential results (`verify/planardiff`, unproved, exits 0)
+
+96 colour cases + 4 ICC/COM fixtures: A420 and A444 pure-vs-shim planar decode
+byte-exact 96/96 each (`diffbytes=0`); pure 4:2:0/4:4:4 encode streams planar
+exact 96/96 each; `raw_data_in` 420 encode valid 96/96 with probe sampling 420
+and re-decode exact 96/96 (max sample error 7; bytes equal to original RGBA
+encode 8/96 due to lossy re-encode non-idempotence); libjpeg header probe vs
+pure `parse_basic_jpeg` 484/484 and C marker probe vs libjpeg 196/196; metadata
+4/4 ok with 24-byte ICC, 70,000-byte 2-chunk ICC, and COM (9/33 bytes) exact
+readback plus status-4 capacity probes.  Details in
+`notes/planar-diff-report.md`.

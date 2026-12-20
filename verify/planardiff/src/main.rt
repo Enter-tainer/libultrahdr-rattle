@@ -1,0 +1,623 @@
+//! Differential test driver for goal #9 planar YUV / ICC / COM coverage.
+//!
+//! Unproved Rust-dialect binary (`proved = False`); observations only.
+//! For deterministic (size, pattern, quality) colour cases:
+//!   PLANAR420: shim 4:2:0 RGBA encode -> shim raw_data_out planar decode
+//!              (out_fmt=1) vs pure `decode_color_jpeg_ycc` padded planes.
+//!              Compared over libjpeg's actual DCT-block padded region
+//!              (dims.y_stride x dims.y_rows etc.), expect byte-exact.
+//!   PLANAR444: shim 4:4:4 YCbCr encode -> shim raw_data_out planar decode
+//!              (out_fmt=6) vs pure packed-region planes, expect byte-exact.
+//!   PURE420 / PURE444: pure `encode_color_jpeg_420` / `encode_color_jpeg`
+//!              stream -> pure planar decode vs shim raw_data_out planar
+//!              decode, expect byte-exact.
+//!   ENC420: pure decoded padded 4:2:0 planes -> shim `jpeg_encode_ycbcr420`
+//!              raw_data_in encode; checks status/envelope/probe sampling and
+//!              byte equality against the original shim 4:2:0 encode.
+//!   HDR: libjpeg header probe fields vs pure `parse_basic_jpeg` fields on
+//!              every stream (expect all match).
+//! Fixed metadata cases: shim RGBA encode with ICC APP2 (small and >70 KiB
+//! multi-chunk) and COM markers -> shim `jpeg_read_icc`/`jpeg_read_com` vs
+//! pure `parse_app2_icc_at`/`parse_com_at` header-marker scan (exact bytes),
+//! plus capacity status 4 probes.
+
+#![dialect(Rust)]
+
+use uhdr::codeciface::{JpegHeaderInfo, JpegPlanarDims};
+use uhdr::codecshim::{
+    jpeg_decode_ycbcr_planar, jpeg_encode_rgba, jpeg_encode_rgba_meta,
+    jpeg_encode_ycbcr420, jpeg_encode_ycbcr444, jpeg_probe_libjpeg,
+    jpeg_read_com, jpeg_read_icc,
+};
+use uhdr::jpegcolordec::{decode_color_jpeg_ycc, YccImage};
+use uhdr::jpegcolor::rgb_to_ycbcr;
+use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
+use uhdr::jpegmulti::parse_basic_jpeg;
+use uhdr::jpegseg::{parse_app2_icc_at, parse_com_at};
+
+struct Totals {
+    total: u64,
+    unchecked: u64,
+    enc_shim420_ok: u64,
+    enc_shim444_ok: u64,
+    dec_planar420_ok: u64,
+    dec_planar444_ok: u64,
+    a420_pure_ok: u64,
+    a420_cmp: u64,
+    a420_exact: u64,
+    a420_diffbytes: u64,
+    a444_pure_ok: u64,
+    a444_cmp: u64,
+    a444_exact: u64,
+    a444_diffbytes: u64,
+    pure420_enc_ok: u64,
+    pure444_enc_ok: u64,
+    p420_cmp: u64,
+    p420_exact: u64,
+    p420_diffbytes: u64,
+    p444_cmp: u64,
+    p444_exact: u64,
+    p444_diffbytes: u64,
+    enc420_ok: u64,
+    enc420_same_bytes: u64,
+    enc420_probe420: u64,
+    enc420_dec_ok: u64,
+    enc420_dec_exact: u64,
+    enc420_dec_maxdiff: u64,
+    hdr_pure_ok: u64,
+    hdr_c_ok: u64,
+    meta_cases: u64,
+    meta_ok: u64,
+    icc_exact: u64,
+    icc_multichunk: u64,
+    com_exact: u64,
+    icc_cap4_ok: u64,
+    com_cap4_ok: u64,
+    enc_cap4_ok: u64,
+    tolerance_bad: u64,
+}
+
+fn empty_totals() -> Totals {
+    Totals {
+        total: 0, unchecked: 0,
+        enc_shim420_ok: 0, enc_shim444_ok: 0,
+        dec_planar420_ok: 0, dec_planar444_ok: 0,
+        a420_pure_ok: 0, a420_cmp: 0, a420_exact: 0, a420_diffbytes: 0,
+        a444_pure_ok: 0, a444_cmp: 0, a444_exact: 0, a444_diffbytes: 0,
+        pure420_enc_ok: 0, pure444_enc_ok: 0,
+        p420_cmp: 0, p420_exact: 0, p420_diffbytes: 0,
+        p444_cmp: 0, p444_exact: 0, p444_diffbytes: 0,
+        enc420_ok: 0, enc420_same_bytes: 0, enc420_probe420: 0,
+        enc420_dec_ok: 0, enc420_dec_exact: 0, enc420_dec_maxdiff: 0,
+        hdr_pure_ok: 0, hdr_c_ok: 0,
+        meta_cases: 0, meta_ok: 0,
+        icc_exact: 0, icc_multichunk: 0, com_exact: 0,
+        icc_cap4_ok: 0, com_cap4_ok: 0, enc_cap4_ok: 0,
+        tolerance_bad: 0,
+    }
+}
+
+fn pat_name(p: usize) -> &'static str {
+    if p == 0 { "gradient" } else if p == 1 { "checker" } else if p == 2 { "noise" } else { "colorbars" }
+}
+
+fn make_rgba(pat: usize, w: usize, h: usize) -> Vec<u8> {
+    let mut rgba: Vec<u8> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let mut r: usize = 0;
+            let mut g: usize = 0;
+            let mut b: usize = 0;
+            if pat == 0 {
+                let gx = if w > 1 { (x * 255) / (w - 1) } else { 0 };
+                let gy = if h > 1 { (y * 255) / (h - 1) } else { 0 };
+                let gs = if (w + h) > 2 { ((x + y) * 255) / (w + h - 2) } else { 0 };
+                r = gx; g = gy; b = gs;
+            } else if pat == 1 {
+                let k = ((x / 4) + (y / 4)) % 4;
+                if k == 0 { r = 255; g = 0; b = 0; }
+                else if k == 1 { r = 0; g = 255; b = 0; }
+                else if k == 2 { r = 0; g = 0; b = 255; }
+                else { r = 255; g = 255; b = 255; }
+            } else if pat == 2 {
+                r = (x * 73 + y * 151 + x * y * 17 + 91) % 256;
+                g = (x * 41 + y * 97 + x * y * 13 + 37) % 256;
+                b = (x * 29 + y * 193 + x * y * 7 + 203) % 256;
+            } else {
+                let band = if w > 0 { (x * 8) / w } else { 0 };
+                if band == 0 { r = 255; g = 255; b = 255; }
+                else if band == 1 { r = 255; g = 255; b = 0; }
+                else if band == 2 { r = 0; g = 255; b = 255; }
+                else if band == 3 { r = 0; g = 255; b = 0; }
+                else if band == 4 { r = 255; g = 0; b = 255; }
+                else if band == 5 { r = 255; g = 0; b = 0; }
+                else if band == 6 { r = 0; g = 0; b = 255; }
+                else { r = 0; g = 0; b = 0; }
+            }
+            rgba.push(r as u8);
+            rgba.push(g as u8);
+            rgba.push(b as u8);
+            rgba.push(255);
+        }
+    }
+    rgba
+}
+
+// Compare shim raw_data_out planar planes (dims region) with pure YccImage
+// padded planes.  Returns (plane_count_checked, exact, diffbytes).
+fn cmp_planar(dims: &JpegPlanarDims, sy: &[u8], su: &[u8], sv: &[u8], ycc: &YccImage) -> (u32, bool, u64) {
+    let mut planes: u32 = 0;
+    let mut exact = true;
+    let mut diff: u64 = 0;
+    if (dims.y_stride as usize) <= ycc.stride_y
+        && (dims.y_rows as usize) * (dims.y_stride as usize) <= ycc.y.len()
+        && dims.y_bytes as usize <= sy.len()
+    {
+        planes += 1;
+        for r in 0..(dims.y_rows as usize) {
+            for c in 0..(dims.y_stride as usize) {
+                if sy[r * (dims.y_stride as usize) + c] != ycc.y[r * ycc.stride_y + c] {
+                    exact = false;
+                    diff += 1;
+                }
+            }
+        }
+    } else { exact = false; }
+    if (dims.u_stride as usize) <= ycc.stride_c
+        && (dims.u_rows as usize) * (dims.u_stride as usize) <= ycc.cb.len()
+        && dims.u_bytes as usize <= su.len()
+    {
+        planes += 1;
+        for r in 0..(dims.u_rows as usize) {
+            for c in 0..(dims.u_stride as usize) {
+                if su[r * (dims.u_stride as usize) + c] != ycc.cb[r * ycc.stride_c + c] {
+                    exact = false; diff += 1;
+                }
+            }
+        }
+    } else { exact = false; }
+    if (dims.v_stride as usize) <= ycc.stride_c
+        && (dims.v_rows as usize) * (dims.v_stride as usize) <= ycc.cr.len()
+        && dims.v_bytes as usize <= sv.len()
+    {
+        planes += 1;
+        for r in 0..(dims.v_rows as usize) {
+            for c in 0..(dims.v_stride as usize) {
+                if sv[r * (dims.v_stride as usize) + c] != ycc.cr[r * ycc.stride_c + c] {
+                    exact = false; diff += 1;
+                }
+            }
+        }
+    } else { exact = false; }
+    (planes, exact, diff)
+}
+
+fn decode_planar_call(jpeg: &[u8]) -> (u32, JpegPlanarDims, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut dims = JpegPlanarDims {
+        width: 0, height: 0, num_components: 0, out_fmt: 0,
+        y_stride: 0, y_rows: 0, u_stride: 0, u_rows: 0,
+        v_stride: 0, v_rows: 0, y_bytes: 0, u_bytes: 0, v_bytes: 0,
+    };
+    let mut y: Vec<u8> = vec![0u8; 65536];
+    let mut u: Vec<u8> = vec![0u8; 65536];
+    let mut v: Vec<u8> = vec![0u8; 65536];
+    let code = jpeg_decode_ycbcr_planar(jpeg, &mut dims, &mut y[..], &mut u[..], &mut v[..]);
+    (code, dims, y, u, v)
+}
+
+// Pure header parse vs libjpeg probe field parity on a complete stream.
+fn pure_header_matches(stream: &[u8]) -> bool {
+    let probe = match jpeg_probe_libjpeg(stream) { Some(p) => p, None => return false };
+    let basic = match parse_basic_jpeg(stream) { Some(b) => b, None => return false };
+    let fr = match basic.frame.as_ref() { Some(f) => f, None => return false };
+    if (fr.width as u32) != probe.width || (fr.height as u32) != probe.height { return false; }
+    if (fr.num_comps as u32) != probe.num_components || fr.num_comps != 3 { return false; }
+    if fr.comps.len() != 3 { return false; }
+    let mut maxh: u32 = 0;
+    let mut maxv: u32 = 0;
+    for i in 0..3usize {
+        let hh = fr.comps[i].h as u32;
+        let vv = fr.comps[i].v as u32;
+        if hh > maxh { maxh = hh; }
+        if vv > maxv { maxv = vv; }
+    }
+    if maxh != probe.max_h_samp || maxv != probe.max_v_samp { return false; }
+    for i in 0..3usize {
+        let hh = fr.comps[i].h as u32;
+        let vv = fr.comps[i].v as u32;
+        if hh != probe.h_samp[i] || vv != probe.v_samp[i] { return false; }
+        let pw = (probe.width * hh + maxh - 1) / maxh;
+        let ph = (probe.height * vv + maxv - 1) / maxv;
+        if pw != probe.plane_width[i] || ph != probe.plane_height[i] { return false; }
+    }
+    if probe.color_space != 3 { return false; }
+    true
+}
+
+// C marker probe (`jpeg_parse` wrapper) vs libjpeg probe on the same stream.
+fn c_header_matches(stream: &[u8]) -> bool {
+    let probe = match uhdr::codecshim::jpeg_probe(stream) { Some(p) => p, None => return false };
+    let lj = match jpeg_probe_libjpeg(stream) { Some(p) => p, None => return false };
+    probe.width == lj.width
+        && probe.height == lj.height
+        && probe.num_components == lj.num_components
+        && probe.max_h_samp == lj.max_h_samp
+        && probe.max_v_samp == lj.max_v_samp
+        && probe.color_space == lj.color_space
+        && probe.h_samp[0] == lj.h_samp[0] && probe.h_samp[1] == lj.h_samp[1] && probe.h_samp[2] == lj.h_samp[2]
+        && probe.v_samp[0] == lj.v_samp[0] && probe.v_samp[1] == lj.v_samp[1] && probe.v_samp[2] == lj.v_samp[2]
+        && probe.plane_width[0] == lj.plane_width[0] && probe.plane_width[1] == lj.plane_width[1]
+        && probe.plane_width[2] == lj.plane_width[2]
+        && probe.plane_height[0] == lj.plane_height[0] && probe.plane_height[1] == lj.plane_height[1]
+        && probe.plane_height[2] == lj.plane_height[2]
+}
+
+struct PureMeta {
+    icc: Vec<u8>,
+    icc_count: u32,
+    icc_total: u32,
+    com: Vec<u8>,
+    com_count: u32,
+    ok: bool,
+}
+
+// Pure header marker walk before SOS extracting APP2 ICC_PROFILE chunks
+// (concatenated in seq order) and the last COM payload (matching libjpeg's
+// newest-first saved-marker list selection).
+fn pure_scan_icc_com(bytes: &[u8]) -> PureMeta {
+    let mut icc: Vec<u8> = Vec::new();
+    let mut icc_count: u32 = 0;
+    let mut icc_total: u32 = 0;
+    let mut com: Vec<u8> = Vec::new();
+    let mut com_count: u32 = 0;
+    let mut ok = true;
+    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return PureMeta { icc, icc_count, icc_total, com, com_count, ok: false };
+    }
+    let mut pos: usize = 2;
+    while pos + 2 <= bytes.len() {
+        if bytes[pos] != 0xFF { ok = false; break; }
+        let ffpos = pos;
+        while pos < bytes.len() && bytes[pos] == 0xFF { pos += 1; }
+        if pos >= bytes.len() { ok = false; break; }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+            continue;
+        }
+        if pos + 2 > bytes.len() { ok = false; break; }
+        let seglen = ((bytes[pos] as usize) << 8) | (bytes[pos + 1] as usize);
+        if seglen < 2 || pos + seglen > bytes.len() { ok = false; break; }
+        if marker == 0xE2 {
+            match parse_app2_icc_at(bytes, ffpos) {
+                Some((seq, total, payload, next)) => {
+                    if seq == 0 || total == 0 || seq > total { ok = false; }
+                    if icc_total == 0 { icc_total = total as u32; }
+                    else if icc_total != total as u32 { ok = false; }
+                    if (seq as u32) != icc_count + 1 { ok = false; }
+                    icc_count += 1;
+                    for i in 0..payload.len() { icc.push(payload[i]); }
+                    pos = next;
+                }
+                None => { pos += seglen; }
+            }
+        } else if marker == 0xFE {
+            match parse_com_at(bytes, ffpos) {
+                Some((payload, next)) => {
+                    com = Vec::new();
+                    for i in 0..payload.len() { com.push(payload[i]); }
+                    com_count += 1;
+                    pos = next;
+                }
+                None => { ok = false; pos += seglen; }
+            }
+        } else {
+            pos += seglen;
+        }
+    }
+    if icc_count != icc_total { ok = false; }
+    PureMeta { icc, icc_count, icc_total, com, com_count, ok }
+}
+
+fn check_case(t: &mut Totals, id: usize, rgba: &[u8], w: usize, h: usize, pat: usize, q: u32) {
+    let n = w * h;
+    t.total += 1;
+    let mut buf420: Vec<u8> = vec![0u8; 65536];
+    let mut len420: usize = 0;
+    let c420 = jpeg_encode_rgba(rgba, w as u32, h as u32, q, &mut buf420[..], &mut len420);
+    if c420 != 0 || len420 < 4 || len420 > 65536 { t.unchecked += 1; return; }
+    t.enc_shim420_ok += 1;
+    let j420 = &buf420[..len420];
+
+    // ---- A420: shim 420 stream -> shim planar decode vs pure Ycc ----
+    let (dc, dims, sy, su, sv) = decode_planar_call(j420);
+    let p420_ok = dc == 0 && dims.width == w as u32 && dims.height == h as u32
+        && dims.num_components == 3 && dims.out_fmt == 1;
+    if p420_ok { t.dec_planar420_ok += 1; }
+    match decode_color_jpeg_ycc(j420) {
+        Some(ycc) => {
+            t.a420_pure_ok += 1;
+            let (planes, exact, diff) = cmp_planar(&dims, &sy[..], &su[..], &sv[..], &ycc);
+            if p420_ok && planes == 3 { t.a420_cmp += 1; }
+            if p420_ok && planes == 3 && exact { t.a420_exact += 1; } else { t.a420_diffbytes += diff; }
+        }
+        None => { t.a420_diffbytes += 1; }
+    }
+    if pure_header_matches(j420) { t.hdr_pure_ok += 1; } else { t.tolerance_bad += 1; }
+    if c_header_matches(j420) { t.hdr_c_ok += 1; } else { t.tolerance_bad += 1; }
+
+    // ---- A444: shim 444 stream -> shim planar decode vs pure Ycc ----
+    let mut yp: Vec<u8> = Vec::new();
+    let mut up: Vec<u8> = Vec::new();
+    let mut vp: Vec<u8> = Vec::new();
+    for p in 0..n {
+        let (yy, cb, cr) = rgb_to_ycbcr(rgba[p * 4], rgba[p * 4 + 1], rgba[p * 4 + 2]);
+        yp.push(yy); up.push(cb); vp.push(cr);
+    }
+    let mut buf444: Vec<u8> = vec![0u8; 65536];
+    let mut len444: usize = 0;
+    let c444 = jpeg_encode_ycbcr444(&yp[..], &up[..], &vp[..], w as u32, h as u32, q, &mut buf444[..], &mut len444);
+    if c444 != 0 || len444 < 4 || len444 > 65536 { t.tolerance_bad += 1; return; }
+    t.enc_shim444_ok += 1;
+    let j444 = &buf444[..len444];
+    let (dc4, dims4, sy4, su4, sv4) = decode_planar_call(j444);
+    let p444_ok = dc4 == 0 && dims4.width == w as u32 && dims4.height == h as u32
+        && dims4.num_components == 3 && dims4.out_fmt == 6;
+    if p444_ok { t.dec_planar444_ok += 1; }
+    match decode_color_jpeg_ycc(j444) {
+        Some(ycc) => {
+            t.a444_pure_ok += 1;
+            let (planes, exact, diff) = cmp_planar(&dims4, &sy4[..], &su4[..], &sv4[..], &ycc);
+            if p444_ok && planes == 3 { t.a444_cmp += 1; }
+            if p444_ok && planes == 3 && exact { t.a444_exact += 1; } else { t.a444_diffbytes += diff; }
+        }
+        None => { t.a444_diffbytes += 1; }
+    }
+    if pure_header_matches(j444) { t.hdr_pure_ok += 1; } else { t.tolerance_bad += 1; }
+    if c_header_matches(j444) { t.hdr_c_ok += 1; } else { t.tolerance_bad += 1; }
+
+    // ---- Pure 4:2:0 encoder stream -> pure planar vs shim planar ----
+    match encode_color_jpeg_420(rgba, w, h, q) {
+        Some(pj420) => {
+            t.pure420_enc_ok += 1;
+            let (dpc, pdims, py, pu, pv) = decode_planar_call(&pj420[..]);
+            match decode_color_jpeg_ycc(&pj420[..]) {
+                Some(ycc) => {
+                    let (planes, exact, diff) = cmp_planar(&pdims, &py[..], &pu[..], &pv[..], &ycc);
+                    let ok = dpc == 0 && pdims.out_fmt == 1 && pdims.width == w as u32 && pdims.height == h as u32;
+                    if ok && planes == 3 { t.p420_cmp += 1; }
+                    if ok && planes == 3 && exact { t.p420_exact += 1; } else { t.p420_diffbytes += diff; }
+                    if pure_header_matches(&pj420[..]) { t.hdr_pure_ok += 1; } else { t.tolerance_bad += 1; }
+                    // ---- ENC420: feed pure padded 420 planes to shim raw_data_in ----
+                    let mut ebuf: Vec<u8> = vec![0u8; 65536];
+                    let mut elen: usize = 0;
+                    let ec = jpeg_encode_ycbcr420(&ycc.y[..], &ycc.cb[..], &ycc.cr[..], w as u32, h as u32, q, &mut ebuf[..], &mut elen);
+                    if ec == 0 && elen >= 4 && elen <= 65536 {
+                        t.enc420_ok += 1;
+                        let mut same = elen == len420;
+                        if same {
+                            for i in 0..elen { if ebuf[i] != j420[i] { same = false; break; } }
+                        }
+                        if same { t.enc420_same_bytes += 1; }
+                        match jpeg_probe_libjpeg(&ebuf[..elen]) {
+                            Some(pr) => {
+                                if pr.max_h_samp == 2 && pr.max_v_samp == 2 && pr.num_components == 3
+                                    && pr.width == w as u32 && pr.height == h as u32
+                                { t.enc420_probe420 += 1; } else { t.tolerance_bad += 1; }
+                            }
+                            None => { t.tolerance_bad += 1; }
+                        }
+                        if pure_header_matches(&ebuf[..elen]) { t.hdr_pure_ok += 1; } else { t.tolerance_bad += 1; }
+                        // Re-encoded stream decodes back: shim planar vs pure ycc exact,
+                        // and max sample error vs the input pure planes bounded (lossy).
+                        let (edc, edims, esy, esu, esv) = decode_planar_call(&ebuf[..elen]);
+                        if edc == 0 && edims.out_fmt == 1 && edims.width == w as u32
+                            && edims.height == h as u32 && edims.num_components == 3 {
+                            t.enc420_dec_ok += 1;
+                            match decode_color_jpeg_ycc(&ebuf[..elen]) {
+                                Some(eycc) => {
+                                    let (eplanes, eexact, _ediff) = cmp_planar(&edims, &esy[..], &esu[..], &esv[..], &eycc);
+                                    if eplanes == 3 && eexact { t.enc420_dec_exact += 1; }
+                                    let mut md: u64 = 0;
+                                    for r in 0..(edims.y_rows as usize) {
+                                        for c in 0..(edims.y_stride as usize) {
+                                            let a = esy[r * (edims.y_stride as usize) + c] as u64;
+                                            let b = ycc.y[r * ycc.stride_y + c] as u64;
+                                            let dd = if a >= b { a - b } else { b - a };
+                                            if dd > md { md = dd; }
+                                        }
+                                    }
+                                    for r in 0..(edims.u_rows as usize) {
+                                        for c in 0..(edims.u_stride as usize) {
+                                            let a = esu[r * (edims.u_stride as usize) + c] as u64;
+                                            let b = ycc.cb[r * ycc.stride_c + c] as u64;
+                                            let dd = if a >= b { a - b } else { b - a };
+                                            if dd > md { md = dd; }
+                                            let a2 = esv[r * (edims.v_stride as usize) + c] as u64;
+                                            let b2 = ycc.cr[r * ycc.stride_c + c] as u64;
+                                            let dd2 = if a2 >= b2 { a2 - b2 } else { b2 - a2 };
+                                            if dd2 > md { md = dd2; }
+                                        }
+                                    }
+                                    if md > t.enc420_dec_maxdiff { t.enc420_dec_maxdiff = md; }
+                                }
+                                None => { t.tolerance_bad += 1; }
+                            }
+                        } else { t.tolerance_bad += 1; }
+                    } else { t.tolerance_bad += 1; }
+                }
+                None => { t.p420_diffbytes += 1; }
+            }
+        }
+        None => { t.unchecked += 1; }
+    }
+
+    // ---- Pure 4:4:4 encoder stream -> pure planar vs shim planar ----
+    match encode_color_jpeg(rgba, w, h, q) {
+        Some(pj444) => {
+            t.pure444_enc_ok += 1;
+            let (dpc4, pdims4, py4, pu4, pv4) = decode_planar_call(&pj444[..]);
+            match decode_color_jpeg_ycc(&pj444[..]) {
+                Some(ycc) => {
+                    let (planes, exact, diff) = cmp_planar(&pdims4, &py4[..], &pu4[..], &pv4[..], &ycc);
+                    let ok = dpc4 == 0 && pdims4.out_fmt == 6 && pdims4.width == w as u32 && pdims4.height == h as u32;
+                    if ok && planes == 3 { t.p444_cmp += 1; }
+                    if ok && planes == 3 && exact { t.p444_exact += 1; } else { t.p444_diffbytes += diff; }
+                    if pure_header_matches(&pj444[..]) { t.hdr_pure_ok += 1; } else { t.tolerance_bad += 1; }
+                }
+                None => { t.p444_diffbytes += 1; }
+            }
+        }
+        None => { t.unchecked += 1; }
+    }
+    let _ = pat;
+}
+
+fn make_bytes(len: usize, seed: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for i in 0..len { v.push(((i * seed + 11) % 256) as u8); }
+    v
+}
+
+fn check_meta_case(t: &mut Totals, id: usize, w: usize, h: usize, q: u32,
+                   icc_len: usize, com: &[u8], label: &'static str) {
+    t.meta_cases += 1;
+    let rgba = make_rgba(1, w, h);
+    let icc = make_bytes(icc_len, 37);
+    let mut out: Vec<u8> = vec![0u8; 140000];
+    let mut olen: usize = 0;
+    let code = jpeg_encode_rgba_meta(&rgba[..], w as u32, h as u32, q,
+                                     &icc[..], com, &mut out[..], &mut olen);
+    if code != 0 || olen < 4 || olen > 140000 {
+        t.tolerance_bad += 1;
+        return;
+    }
+    let jpeg = &out[..olen];
+    let meta = pure_scan_icc_com(jpeg);
+    let mut ok = meta.ok;
+    // ICC readback
+    let mut icc_out: Vec<u8> = vec![0u8; 140000];
+    let mut ilen: u32 = 0;
+    let ic = jpeg_read_icc(jpeg, &mut icc_out[..], &mut ilen);
+    if icc_len == 0 {
+        if ic != 1 || ilen != 0 || meta.icc_count != 0 { ok = false; }
+    } else {
+        if ic != 0 || ilen as usize != icc_len || meta.icc_count == 0 { ok = false; }
+        if meta.icc.len() != icc_len || ilen as usize != meta.icc.len() { ok = false; }
+        if ok {
+            for i in 0..icc_len {
+                if icc_out[i] != icc[i] || meta.icc[i] != icc[i] { ok = false; }
+            }
+            t.icc_exact += 1;
+        }
+        if meta.icc_count > 1 && meta.icc_total == meta.icc_count { t.icc_multichunk += 1; }
+    }
+    // COM readback
+    let mut com_out: Vec<u8> = vec![0u8; 1024];
+    let mut clen: u32 = 0;
+    let cc = jpeg_read_com(jpeg, &mut com_out[..], &mut clen);
+    if com.len() == 0 {
+        if cc != 1 || clen != 0 || meta.com_count != 0 { ok = false; }
+    } else {
+        if cc != 0 || clen as usize != com.len() || meta.com_count == 0 { ok = false; }
+        if meta.com.len() != com.len() { ok = false; }
+        if cc == 0 && clen as usize == com.len() {
+            for i in 0..com.len() {
+                if com_out[i] != com[i] || meta.com[i] != com[i] { ok = false; }
+            }
+            t.com_exact += 1;
+        }
+    }
+    // Capacity status 4 probes on marker reads
+    if icc_len > 4 {
+        let mut small: Vec<u8> = vec![0u8; 4];
+        let mut need: u32 = 0;
+        let sc = jpeg_read_icc(jpeg, &mut small[..], &mut need);
+        if sc == 4 && need as usize > 4 { t.icc_cap4_ok += 1; } else { ok = false; }
+    }
+    if com.len() > 2 {
+        let mut small: Vec<u8> = vec![0u8; 2];
+        let mut need: u32 = 0;
+        let sc = jpeg_read_com(jpeg, &mut small[..], &mut need);
+        if sc == 4 && need as usize > 2 { t.com_cap4_ok += 1; } else { ok = false; }
+    }
+    // Capacity status 4 probe on encode
+    {
+        let mut small: Vec<u8> = vec![0u8; 8];
+        let mut need: usize = 0;
+        let ec = jpeg_encode_rgba_meta(&rgba[..], w as u32, h as u32, q,
+                                       &icc[..], com, &mut small[..], &mut need);
+        if ec == 4 && need > 8 { t.enc_cap4_ok += 1; } else { ok = false; }
+    }
+    if pure_header_matches(jpeg) { t.hdr_pure_ok += 1; } else { ok = false; }
+    if c_header_matches(jpeg) { t.hdr_c_ok += 1; } else { ok = false; }
+    if ok { t.meta_ok += 1; }
+    println!("META id={} {} icc={} com={} ok={} chunks={} total={}",
+             id, label, icc_len, com.len(), ok as u32, meta.icc_count, meta.icc_total);
+}
+
+fn main() -> u8 {
+    let mut t = empty_totals();
+    let ws = [8usize, 13, 16, 17, 23, 64];
+    let hs = [8usize, 9, 16, 13, 19, 48];
+    let qs = [75u32, 85, 90, 95];
+    let mut id: usize = 0;
+    for si in 0..6usize {
+        let w = ws[si];
+        let h = hs[si];
+        for pat in 0..4usize {
+            let rgba = make_rgba(pat, w, h);
+            for qi in 0..4usize {
+                check_case(&mut t, id, &rgba[..], w, h, pat, qs[qi]);
+                id += 1;
+            }
+        }
+    }
+    let com_small = make_bytes(9, 53);
+    check_meta_case(&mut t, id, 16, 16, 85, 24, &com_small[..], "small-icc-com");
+    id += 1;
+    let com_big = make_bytes(5, 91);
+    check_meta_case(&mut t, id, 16, 16, 75, 70000, &com_big[..], "multi-icc-com");
+    id += 1;
+    check_meta_case(&mut t, id, 8, 8, 85, 0, &[], "no-markers");
+    id += 1;
+    let com_bin = make_bytes(33, 71);
+    check_meta_case(&mut t, id, 8, 8, 95, 24, &com_bin[..], "binary-com");
+
+    println!("SUMMARY cases={} unchecked={} shim420_ok={} shim444_ok={}",
+             t.total, t.unchecked, t.enc_shim420_ok, t.enc_shim444_ok);
+    println!("SUMMARY planar dec420_ok={} dec444_ok={} A420 pure_ok={} cmp={} exact={} diffbytes={} A444 pure_ok={} cmp={} exact={} diffbytes={}",
+             t.dec_planar420_ok, t.dec_planar444_ok,
+             t.a420_pure_ok, t.a420_cmp, t.a420_exact, t.a420_diffbytes,
+             t.a444_pure_ok, t.a444_cmp, t.a444_exact, t.a444_diffbytes);
+    println!("SUMMARY pure streams p420_ok={} p420_cmp={} p420_exact={} p420_diff={} p444_ok={} p444_cmp={} p444_exact={} p444_diff={} enc420_ok={} enc420_same={} enc420_probe420={} enc420_dec_ok={} enc420_dec_exact={} enc420_dec_maxdiff={}",
+             t.pure420_enc_ok, t.p420_cmp, t.p420_exact, t.p420_diffbytes,
+             t.pure444_enc_ok, t.p444_cmp, t.p444_exact, t.p444_diffbytes,
+             t.enc420_ok, t.enc420_same_bytes, t.enc420_probe420,
+             t.enc420_dec_ok, t.enc420_dec_exact, t.enc420_dec_maxdiff);
+    println!("SUMMARY header hdr_pure_ok={} hdr_c_ok={} tolerance_bad={}",
+             t.hdr_pure_ok, t.hdr_c_ok, t.tolerance_bad);
+    println!("SUMMARY meta cases={} ok={} icc_exact={} icc_multichunk={} com_exact={} icc_cap4={} com_cap4={} enc_cap4={}",
+             t.meta_cases, t.meta_ok, t.icc_exact, t.icc_multichunk, t.com_exact,
+             t.icc_cap4_ok, t.com_cap4_ok, t.enc_cap4_ok);
+
+    let ok = t.total > 0 && t.unchecked == 0
+        && t.enc_shim420_ok == t.total && t.enc_shim444_ok == t.total
+        && t.dec_planar420_ok == t.total && t.dec_planar444_ok == t.total
+        && t.a420_pure_ok == t.total && t.a420_cmp == t.total && t.a420_exact == t.total
+        && t.a444_pure_ok == t.total && t.a444_cmp == t.total && t.a444_exact == t.total
+        && t.pure420_enc_ok == t.total && t.pure444_enc_ok == t.total
+        && t.p420_cmp == t.total && t.p420_exact == t.total
+        && t.p444_cmp == t.total && t.p444_exact == t.total
+        && t.enc420_ok == t.total && t.enc420_probe420 == t.total
+        && t.enc420_dec_ok == t.total && t.enc420_dec_exact == t.total
+        && t.enc420_dec_maxdiff <= 64
+        && t.hdr_pure_ok == 484 && t.hdr_c_ok == 196 && t.tolerance_bad == 0
+        && t.meta_cases == 4 && t.meta_ok == 4
+        && t.icc_exact >= 2 && t.icc_multichunk >= 1 && t.com_exact >= 2
+        && t.icc_cap4_ok >= 2 && t.com_cap4_ok >= 2 && t.enc_cap4_ok == 4;
+    if ok { 0 } else { 1 }
+}

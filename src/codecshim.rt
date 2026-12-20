@@ -37,6 +37,14 @@
 //!                                                on 0 out_len ≤ out.len; on 4 out.len < out_len.
 //!   uhdr::codecshim::shim_jpeg_read_com         — status ∈ {0,1,3,4}, requires len ≥ 2;
 //!                                                on 0 out_len ≤ out.len; on 4 out.len < out_len.
+//!   uhdr::codecshim::shim_jpeg_encode_ycbcr420 — status ∈ {0,1,3,4}, requires valid dims/
+//!                                                q≤100/planes cover w*h (C checks padded
+//!                                                MCU layout); on 0 4 ≤ out_len ≤ cap;
+//!                                                on 4 out_len > cap.
+//!   uhdr::codecshim::shim_jpeg_decode_ycbcr_planar — status ∈ {0,1,3,4}, requires len ≥ 2;
+//!                                                on 0 dims valid/out_fmt ∈ {1,6,7},
+//!                                                y/u/v bytes ≤ each plane cap; on 4 a
+//!                                                plane cap is short of its bytes.
 //! Every other proof remains pure Rattle (conditional on these axioms); header
 //! field validation is proved by `jpeg_header_ok`/`jpegProbeDimsOk` over the
 //! raw values the shim returns.
@@ -45,7 +53,7 @@ ghost {
     from Rattle.uhdr.specs.CodecShim use jpegProbeDimsOk
 };
 
-use crate::codeciface::{JpegDecodeDims, JpegHeaderInfo, jpeg_header_ok};
+use crate::codeciface::{JpegDecodeDims, JpegHeaderInfo, JpegPlanarDims, jpeg_header_ok};
 
 unsafe extern "C" {
     /// 1 iff the slice starts with JPEG SOI (FF D8), else 0.
@@ -245,6 +253,70 @@ unsafe extern "C" {
                  ⊎ (length u.old < out_written.new)
                  ⊎ (length v.old < out_written.new))
                 × (dims.new.out_fmt ≡ 6)
+        };
+
+    /// Real libjpeg-turbo padded planar YCbCr 4:2:0 encode via raw_data_in
+    /// (Y stride align16(w), rows align16(h); Cb/Cr stride align8(ceil(w/2)),
+    /// rows align8(ceil(h/2))).  C validates the padded plane sizes and returns
+    /// 3 when short; `out_len` receives bytes written (0) or required capacity
+    /// (4); writes never leave `out.old`.
+    #[total]
+    pub safe fn shim_jpeg_encode_ycbcr420(
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        width: u32,
+        height: u32,
+        quality: u32,
+        out: &mut [u8],
+        out_len: &mut usize,
+    ) -> u32
+        requires {
+            1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+            × quality ≤ 100
+            × width * height ≤ length y.now
+            × width * height ≤ length u.now
+            × width * height ≤ length v.now
+        }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+        }
+        ensures need {
+            result ≡ 4 → length out.old < out_len.new
+        };
+
+    /// Real libjpeg-turbo planar YCbCr decode via raw_data_out (native source
+    /// sampling 4:2:0/4:2:2/4:4:4) into tightly packed DCT-block padded planes.
+    /// `dims` receives geometry, `out_fmt` (1/7/6) and per-plane required bytes
+    /// on status 0 or 4; no byte outside the three `old` slices is written and
+    /// no pointer escapes.
+    #[total]
+    pub safe fn shim_jpeg_decode_ycbcr_planar(
+        input: &[u8],
+        dims: &mut JpegPlanarDims,
+        y: &mut [u8],
+        u: &mut [u8],
+        v: &mut [u8],
+    ) -> u32
+        requires { 2 ≤ length input.now }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 →
+                (dims.new.width ≥ 1) × (dims.new.width ≤ 8192)
+                × (dims.new.height ≥ 1) × (dims.new.height ≤ 8192)
+                × (dims.new.num_components ≡ 3)
+                × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7)
+                × (dims.new.y_bytes ≤ length y.old)
+                × (dims.new.u_bytes ≤ length u.old)
+                × (dims.new.v_bytes ≤ length v.old)
+        }
+        ensures need {
+            result ≡ 4 →
+                ((length y.old < dims.new.y_bytes)
+                 ⊎ (length u.old < dims.new.u_bytes)
+                 ⊎ (length v.old < dims.new.v_bytes))
+                × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7)
         };
 
     /// Real libjpeg-turbo RGBA8888 encode with optional ICC APP2 ICC_PROFILE
@@ -643,6 +715,73 @@ pub fn jpeg_decode_ycbcr444(
     }
 {
     shim_jpeg_decode_ycbcr444(input, dims, y, u, v, out_written)
+}
+
+/// Proved wrapper around the libjpeg-turbo padded planar YCbCr 4:2:0 encoder.
+/// Status/capacity facts are conditional on the foreign
+/// `shim_jpeg_encode_ycbcr420` axiom; short padded planes return status 3.
+#[total]
+pub fn jpeg_encode_ycbcr420(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    width: u32,
+    height: u32,
+    quality: u32,
+    out: &mut [u8],
+    out_len: &mut usize,
+) -> u32
+    requires {
+        1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+        × quality ≤ 100
+        × width * height ≤ length y.now
+        × width * height ≤ length u.now
+        × width * height ≤ length v.now
+    }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+    }
+    ensures need {
+        result ≡ 4 → length out.old < out_len.new
+    }
+{
+    shim_jpeg_encode_ycbcr420(y, u, v, width, height, quality, out, out_len)
+}
+
+/// Proved wrapper around the libjpeg-turbo raw_data_out planar YCbCr decoder.
+/// Geometry/status/plane-capacity facts are conditional on the foreign
+/// `shim_jpeg_decode_ycbcr_planar` axiom; `out_fmt` is 1 (420), 7 (422) or
+/// 6 (444) and `*_bytes` are the per-plane required/written byte counts.
+#[total]
+pub fn jpeg_decode_ycbcr_planar(
+    input: &[u8],
+    dims: &mut JpegPlanarDims,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+) -> u32
+    requires { 2 ≤ length input.now }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 →
+            (dims.new.width ≥ 1) × (dims.new.width ≤ 8192)
+            × (dims.new.height ≥ 1) × (dims.new.height ≤ 8192)
+            × (dims.new.num_components ≡ 3)
+            × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7)
+            × (dims.new.y_bytes ≤ length y.old)
+            × (dims.new.u_bytes ≤ length u.old)
+            × (dims.new.v_bytes ≤ length v.old)
+    }
+    ensures need {
+        result ≡ 4 →
+            ((length y.old < dims.new.y_bytes)
+             ⊎ (length u.old < dims.new.u_bytes)
+             ⊎ (length v.old < dims.new.v_bytes))
+            × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7)
+    }
+{
+    shim_jpeg_decode_ycbcr_planar(input, dims, y, u, v)
 }
 
 /// Proved wrapper around the libjpeg-turbo RGBA8888 encoder with optional ICC
