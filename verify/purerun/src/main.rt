@@ -1,18 +1,23 @@
 //! Runtime observation for the pure-Rattle end-to-end drivers in
 //! src/purerun.rt.  Unproved Rust-dialect driver: builds synthetic 16x16 and
-//! 17x13 SDR/HDR RGBA8888 gradients, encodes them with
+//! 17x13 SDR/HDR RGBA8888 gradients, encodes them with both the default
+//! 4:2:0 driver `encode_jpegr_full_pure_420` and the 4:4:4 regression driver
 //! `encode_jpegr_full_pure`, decodes the result with both the pure path
 //! `decode_render_full_pure` and the libjpeg-shim path
 //! `decrun::decode_render_full`, and prints lengths, probe stage and RGB /
 //! pure-vs-shim difference statistics.  Exit 0 iff both encoders/decoders
-//! succeed with the expected output lengths, the lossy diff against the SDR
-//! source is moderate, guard failures return None, and all cases finish.
+//! succeed with the expected output lengths, pure and shim decodes are
+//! byte-exact on every case, the lossy diff against the SDR source is
+//! moderate, guard failures return None for both encoders, and all cases
+//! finish.
 
 #![dialect(Rust)]
 
 use uhdr::decplan::probe_plan;
 use uhdr::decrun::decode_render_full;
-use uhdr::purerun::{decode_render_full_pure, encode_jpegr_full_pure};
+use uhdr::purerun::{
+    decode_render_full_pure, encode_jpegr_full_pure, encode_jpegr_full_pure_420,
+};
 
 fn make_rgba(w: usize, h: usize, bright: bool) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
@@ -77,16 +82,28 @@ fn buf_diff(a: &[u8], b: &[u8]) -> (u64, u64, u64, u64) {
     (total, maxd, mean, exact)
 }
 
-fn run_case(name: &str, w: usize, h: usize, s: usize, rq: u32, gq: u32) -> u8 {
+fn run_case(name: &str, w: usize, h: usize, s: usize, rq: u32, gq: u32, use_420: bool) -> u8 {
     let sdr = make_rgba(w, h, false);
     let hdr = make_rgba(w, h, true);
-    let Some(enc) = encode_jpegr_full_pure(
-        &sdr, &hdr, w, h, s,
-        true, 0.0, 8.0, 1.0, 1000.0, 1.0, 1000.0, -1.0,
-        false, false, true, true, rq, gq,
-    ) else {
-        println!("PURERUN {} encode=None", name);
-        return 1;
+    let enc = if use_420 {
+        encode_jpegr_full_pure_420(
+            &sdr, &hdr, w, h, s,
+            true, 0.0, 8.0, 1.0, 1000.0, 1.0, 1000.0, -1.0,
+            false, false, true, true, rq, gq,
+        )
+    } else {
+        encode_jpegr_full_pure(
+            &sdr, &hdr, w, h, s,
+            true, 0.0, 8.0, 1.0, 1000.0, 1.0, 1000.0, -1.0,
+            false, false, true, true, rq, gq,
+        )
+    };
+    let enc = match enc {
+        Some(v) => v,
+        None => {
+            println!("PURERUN {} encode=None", name);
+            return 1;
+        }
     };
     let enc_len = enc.len();
     let plan = probe_plan(&enc);
@@ -115,13 +132,17 @@ fn run_case(name: &str, w: usize, h: usize, s: usize, rq: u32, gq: u32) -> u8 {
     let ok = pstage == 0
         && pure_len == exp_len
         && shim_len == exp_len
+        && c_total == 0
+        && c_exact == (exp_len as u64)
         && mean <= 60;
     if ok { 0 } else { 4 }
 }
 
 fn main() -> u8 {
-    let r1 = run_case("16x16", 16, 16, 2, 90, 90);
-    let r2 = run_case("17x13", 17, 13, 2, 85, 85);
+    let r1 = run_case("420-16x16", 16, 16, 2, 90, 90, true);
+    let r2 = run_case("420-17x13", 17, 13, 2, 85, 85, true);
+    let r3 = run_case("444-16x16", 16, 16, 2, 90, 90, false);
+    let r4 = run_case("444-17x13", 17, 13, 2, 85, 85, false);
 
     let sdr = make_rgba(16, 16, false);
     let hdr = make_rgba(16, 16, true);
@@ -135,10 +156,22 @@ fn main() -> u8 {
         true, 0.0, 8.0, 1.0, 1000.0, 1.0, 1000.0, -1.0,
         false, false, true, true, 101, 90,
     );
+    let bad420_dim = encode_jpegr_full_pure_420(
+        &sdr, &hdr, 0, 16, 2,
+        true, 0.0, 8.0, 1.0, 1000.0, 1.0, 1000.0, -1.0,
+        false, false, true, true, 90, 90,
+    );
+    let bad420_q = encode_jpegr_full_pure_420(
+        &sdr, &hdr, 16, 16, 2,
+        true, 0.0, 8.0, 1.0, 1000.0, 1.0, 1000.0, -1.0,
+        false, false, true, true, 101, 90,
+    );
     let bad_decode = decode_render_full_pure(&[0xFF, 0xD8], 0, 0, 0);
     let guards = match bad_dim { None => true, Some(_) => false }
         && match bad_q { None => true, Some(_) => false }
+        && match bad420_dim { None => true, Some(_) => false }
+        && match bad420_q { None => true, Some(_) => false }
         && match bad_decode { None => true, Some(_) => false };
     println!("PURERUN guards_ok={}", guards);
-    if r1 == 0 && r2 == 0 && guards { 0 } else { 5 }
+    if r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && guards { 0 } else { 5 }
 }

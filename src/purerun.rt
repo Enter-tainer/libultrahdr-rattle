@@ -1,9 +1,10 @@
 //! End-to-end JPEGR encode/decode drivers over the pure-Rattle JPEG codecs (no
 //! FFI shim).
 //!
-//! Encode flow: `prepare_encode` (`src/encstage.rt`) -> pure baseline 4:4:4
-//! colour encoder `encode_color_jpeg` (`src/jpegcolorenc.rt`) for the SDR
-//! primary RGBA8888 image -> pure baseline grayscale encoder
+//! Encode flow: `prepare_encode` (`src/encstage.rt`) -> pure baseline colour
+//! encoder for the SDR primary RGBA8888 image (`encode_color_jpeg_420` 4:2:0,
+//! the pipeline default, or `encode_color_jpeg` 4:4:4) -> pure baseline
+//! grayscale encoder
 //! `encode_jpeg_gray_pure` (`src/jpeggrayenc.rt`) for the scalar gain map
 //! (`stage.map_bytes`, `(w/s) x (h/s)`) -> `finalize_encode`
 //! (`src/encfinalize.rt`) for rationalisation + XMP/ISO assembly.
@@ -22,9 +23,10 @@
 //! assembled JPEGR stream (encode) or `width * height * 4` rendered bytes
 //! (decode).
 //!
-//! Remaining / out of scope: the pure colour encoder is baseline 4:4:4 only
-//! (no 4:2:0/4:2:2 chroma subsampling yet), and no encoder format options
-//! beyond the pure codecs' fixed baseline profile.
+//! Remaining / out of scope: 4:2:2 chroma subsampling, and no encoder format
+//! options beyond the pure codecs' fixed baseline profile (4:2:0 and 4:4:4
+//! primary colour are supported; `encode_jpegr_full_pure_420` is the default
+//! pipeline driver and `encode_jpegr_full_pure` keeps the 4:4:4 variant).
 
 ghost { from Rattle.uhdr.specs.Purerun use purEncOut, purDecOut };
 
@@ -33,7 +35,7 @@ use crate::decplan::probe_plan;
 use crate::encfinalize::finalize_encode;
 use crate::encstage::prepare_encode;
 use crate::jpegcolordec::decode_color_jpeg;
-use crate::jpegcolorenc::encode_color_jpeg;
+use crate::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
 use crate::jpeggraydec::decode_jpeg_gray_pure;
 use crate::jpeggrayenc::encode_jpeg_gray_pure;
 
@@ -107,6 +109,68 @@ pub fn encode_jpegr_full_pure(
         return None;
     };
     let Some(primary) = encode_color_jpeg(sdr_rgba, width, height, rgb_quality) else {
+        return None;
+    };
+    let mw = width / s;
+    let mh = height / s;
+    let Some(gainmap) = encode_jpeg_gray_pure(&stage.map_bytes, mw, mh, gm_quality) else {
+        return None;
+    };
+    finalize_encode(&primary, &gainmap, &stage)
+}
+
+/// Encode an SDR/HDR RGBA8888 pair into a full JPEGR stream using only the
+/// pure-Rattle JPEG codecs, with a baseline 4:2:0 primary (the default
+/// pipeline).  Same composition, guards and bounds as
+/// `encode_jpegr_full_pure`; only the primary colour encoder differs
+/// (`encode_color_jpeg_420`).  Total and bounds-safe; `None` on any guard or
+/// encode/finalize failure.
+#[total]
+pub fn encode_jpegr_full_pure_420(
+    sdr_rgba: &[u8],
+    hdr_rgba: &[u8],
+    width: usize,
+    height: usize,
+    s: usize,
+    realtime: bool,
+    min_log2: f32,
+    max_log2: f32,
+    min_boost_req: f32,
+    max_boost_req: f32,
+    gamma: f32,
+    hdr_white_nits: f32,
+    target_disp_peak: f32,
+    write_xmp: bool,
+    hdr_is_linear: bool,
+    use_luminance: bool,
+    use_base_cg: bool,
+    rgb_quality: u32,
+    gm_quality: u32,
+) -> Option<Vec<u8>>
+    ensures {
+        purEncOut sdr_rgba.now hdr_rgba.now width height s
+            rgb_quality gm_quality realtime
+            min_log2 max_log2 min_boost_req max_boost_req gamma
+            hdr_white_nits target_disp_peak write_xmp hdr_is_linear
+            use_luminance use_base_cg result
+    }
+{
+    if width < 1 || width > 8192 || height < 1 || height > 8192 {
+        return None;
+    }
+    if rgb_quality > 100 || gm_quality > 100 {
+        return None;
+    }
+    let Some(stage) = prepare_encode(
+        sdr_rgba, hdr_rgba, width, height, s,
+        realtime, min_log2, max_log2,
+        min_boost_req, max_boost_req, gamma,
+        hdr_white_nits, target_disp_peak,
+        write_xmp, hdr_is_linear, use_luminance, use_base_cg,
+    ) else {
+        return None;
+    };
+    let Some(primary) = encode_color_jpeg_420(sdr_rgba, width, height, rgb_quality) else {
         return None;
     };
     let mw = width / s;
