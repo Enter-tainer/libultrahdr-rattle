@@ -1,20 +1,25 @@
 //! Runtime observation for the pure-Rattle color baseline JPEG encoder in
 //! src/jpegcolorenc.rt.  Unproved Rust-dialect driver: encodes synthetic RGBA
-//! gradients at several sizes/qualities with `encode_color_jpeg`, decodes the
-//! produced JPEG through the real libjpeg-turbo shim (`jpeg_decode_rgba`) and
-//! prints output byte length, decoded dims/components/format/status and the
-//! mean/max absolute RGB-channel difference against the input.  It also
-//! encodes the same RGB->YCbCr samples with libjpeg's own 4:4:4 encoder as a
-//! reference mean for the same quality.  Exit 0 iff all pure decodes report
-//! status 0, dims match, 3 source components, written bytes match
-//! 4*width*height, mean diff <= reference mean + 3, and guard failures return
-//! None.
+//! gradients at several sizes/qualities with `encode_color_jpeg` (4:4:4) and
+//! `encode_color_jpeg_420` (4:2:0), decodes the produced JPEG through the real
+//! libjpeg-turbo shim (`jpeg_decode_rgba`) and prints output byte length,
+//! decoded dims/components/format/status and the mean/max absolute RGB-channel
+//! difference against the input.  It also encodes the same input with libjpeg's
+//! own 4:4:4 planar encoder (`jpeg_encode_ycbcr444`) and default 4:2:0 RGBA
+//! encoder (`jpeg_encode_rgba`) as reference means for the same quality, and
+//! decodes the pure 4:2:0 output bytes with the pure-Rattle decoder
+//! `decode_color_jpeg` comparing byte-exactly against the libjpeg decode.
+//! Exit 0 iff all pure decodes report status 0, dims match, 3 source
+//! components, written bytes match 4*width*height, mean diff <= reference
+//! mean + 3, pure 4:2:0 decode is byte-exact vs libjpeg, and guard failures
+//! return None.
 
 #![dialect(Rust)]
 
 use uhdr::codeciface::JpegDecodeDims;
-use uhdr::codecshim::{jpeg_decode_rgba, jpeg_encode_ycbcr444};
-use uhdr::jpegcolorenc::encode_color_jpeg;
+use uhdr::codecshim::{jpeg_decode_rgba, jpeg_encode_ycbcr444, jpeg_encode_rgba};
+use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
+use uhdr::jpegcolordec::decode_color_jpeg;
 use uhdr::jpegcolor::rgb_to_ycbcr;
 
 fn decode_and_diff(
@@ -114,6 +119,106 @@ fn check_case(name: &str, rgba: &[u8], w: usize, h: usize, q: u32) -> u8 {
     if ok { 0 } else { 2 }
 }
 
+fn check_case_420(name: &str, rgba: &[u8], w: usize, h: usize, q: u32) -> u8 {
+    let Some(out) = encode_color_jpeg_420(rgba, w, h, q) else {
+        println!("COLORENC420 {} encode=None", name);
+        return 1;
+    };
+    let enc_len = out.len();
+    let mut dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut decoded: [u8; 4096] = [0u8; 4096];
+    let (status, written, total, maxd, mean) =
+        decode_and_diff(&out, rgba, w, h, &mut dims, &mut decoded);
+    let npix = w * h;
+
+    // libjpeg-turbo default RGBA encoder (4:2:0 sampling) reference.
+    let mut ref_buf: [u8; 4096] = [0u8; 4096];
+    let mut ref_len: usize = 0;
+    let ref_status = jpeg_encode_rgba(
+        rgba, w as u32, h as u32, q, &mut ref_buf, &mut ref_len,
+    );
+    let mut ref_dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut ref_decoded: [u8; 4096] = [0u8; 4096];
+    let (ref_dec_status, ref_written, ref_total, ref_max, ref_mean) = if ref_status == 0 {
+        decode_and_diff(
+            &ref_buf[..ref_len], rgba, w, h, &mut ref_dims, &mut ref_decoded,
+        )
+    } else {
+        (1, 0, 0, 0, 0)
+    };
+
+    // Pure-Rattle 4:2:0 decoder on the pure encoder's bytes vs libjpeg decode.
+    let mut pure_ok = false;
+    let mut pure_len: usize = 0;
+    let mut pure_diff_bytes: u32 = 0;
+    let mut pure_max_diff: u32 = 0;
+    match decode_color_jpeg(&out) {
+        Some(img) => {
+            pure_len = img.pixels.len();
+            pure_ok = img.width == w && img.height == h && pure_len == npix * 4;
+            if pure_ok {
+                for i in 0..npix * 4 {
+                    let a = img.pixels[i] as i32;
+                    let b = decoded[i] as i32;
+                    let d = (a - b).abs() as u32;
+                    if d != 0 {
+                        pure_diff_bytes += 1;
+                        if d > pure_max_diff {
+                            pure_max_diff = d;
+                        }
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+
+    println!(
+        "LIBJPEG420 {} q={} enc_status={} enc_len={} dec_status={} dims={}x{} comps={} fmt={} written={} total_diff_ref={} max_diff_ref={} mean_diff_ref={}",
+        name, q, ref_status, ref_len, ref_dec_status, ref_dims.width, ref_dims.height,
+        ref_dims.num_components, ref_dims.out_fmt, ref_written, ref_total, ref_max,
+        ref_mean
+    );
+    println!(
+        "COLORENC420 {} q={} enc_len={} status={} dims={}x{} comps={} fmt={} written={} total_diff={} max_diff={} mean_diff={}",
+        name, q, enc_len, status, dims.width, dims.height, dims.num_components,
+        dims.out_fmt, written, total, maxd, mean
+    );
+    println!(
+        "PUREDEC420 {} q={} decode_ok={} pure_len={} diff_bytes={} max_diff={} lib_dims={}x{} lib_comps={} lib_fmt={} lib_written={}",
+        name, q, pure_ok, pure_len, pure_diff_bytes, pure_max_diff,
+        dims.width, dims.height, dims.num_components, dims.out_fmt, written
+    );
+    let ok = status == 0
+        && dims.width == (w as u32)
+        && dims.height == (h as u32)
+        && dims.num_components == 3
+        && dims.out_fmt == 3
+        && written == ((npix * 4) as u32)
+        && ref_status == 0
+        && ref_dec_status == 0
+        && ref_dims.width == (w as u32)
+        && ref_dims.height == (h as u32)
+        && ref_dims.num_components == 3
+        && ref_dims.out_fmt == 3
+        && ref_written == ((npix * 4) as u32)
+        && mean <= ref_mean + 3
+        && pure_ok
+        && pure_diff_bytes == 0
+        && pure_max_diff == 0;
+    if ok { 0 } else { 2 }
+}
+
 fn make_rgba(w: usize, h: usize) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
     for y in 0..h {
@@ -131,9 +236,16 @@ fn main() -> u8 {
     let img8 = make_rgba(8, 8);
     let img17 = make_rgba(17, 13);
     let img23 = make_rgba(23, 11);
+    let img5 = make_rgba(5, 3);
+    let img1 = make_rgba(1, 1);
     let r1 = check_case("8x8", &img8, 8, 8, 90);
     let r2 = check_case("17x13", &img17, 17, 13, 90);
     let r3 = check_case("23x11", &img23, 23, 11, 50);
+    let r4 = check_case_420("8x8", &img8, 8, 8, 90);
+    let r5 = check_case_420("17x13", &img17, 17, 13, 90);
+    let r6 = check_case_420("23x11", &img23, 23, 11, 50);
+    let r7 = check_case_420("5x3", &img5, 5, 3, 75);
+    let r8 = check_case_420("1x1", &img1, 1, 1, 90);
     let bad_dim = encode_color_jpeg(&img8, 0, 8, 90);
     let bad_hdim = encode_color_jpeg(&img8, 8, 0, 90);
     let bad_q = encode_color_jpeg(&img8, 8, 8, 0);
@@ -145,6 +257,19 @@ fn main() -> u8 {
         && match bad_q { None => true, Some(_) => false }
         && match bad_qhi { None => true, Some(_) => false }
         && match bad_len { None => true, Some(_) => false };
+    let b420_w = encode_color_jpeg_420(&img8, 0, 8, 90);
+    let b420_h = encode_color_jpeg_420(&img8, 8, 0, 90);
+    let b420_q = encode_color_jpeg_420(&img8, 8, 8, 0);
+    let b420_qhi = encode_color_jpeg_420(&img8, 8, 8, 101);
+    let b420_len = encode_color_jpeg_420(&bad_short, 8, 8, 90);
+    let guards420 = match b420_w { None => true, Some(_) => false }
+        && match b420_h { None => true, Some(_) => false }
+        && match b420_q { None => true, Some(_) => false }
+        && match b420_qhi { None => true, Some(_) => false }
+        && match b420_len { None => true, Some(_) => false };
     println!("COLORENC guards_ok={}", guards);
-    if r1 == 0 && r2 == 0 && r3 == 0 && guards { 0 } else { 3 }
+    println!("COLORENC420 guards_ok={}", guards420);
+    if r1 == 0 && r2 == 0 && r3 == 0
+        && r4 == 0 && r5 == 0 && r6 == 0 && r7 == 0 && r8 == 0
+        && guards && guards420 { 0 } else { 3 }
 }

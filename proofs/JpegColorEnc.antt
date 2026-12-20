@@ -30,9 +30,10 @@ from Rattle.uhdr.specs.JpegGrayEnc use
     soiPrefixOk, eoiTailOk, mcuCountF
 from Rattle.uhdr.specs.JpegColor use levelShiftF, rgbToYcbcrF
 from Rattle.uhdr.specs.JpegColorEnc use
-    colorChannelAtF, colorSampleAtF, colorHeaderF,
+    colorChannelAtF, colorSampleAtF, colorHeaderF, colorHeader420F,
     colorEncPreOk, ColorEncSomeOut, ColorEncOut,
     colorSofCompY, colorSofCompCb, colorSofCompCr,
+    colorSofCompY420, colorSofCompCb420, colorSofCompCr420,
     colorSosCompY, colorSosCompCb, colorSosCompCr
 from Rattle.uhdr.specs.JpegSeg use
     soiBytes, eoiBytes, kStdLumDcBits, kStdLumDcVals,
@@ -42,7 +43,8 @@ from Rattle.uhdr.specs.JpegSeg use
     app0DefaultSegment, dqtSegmentZigzag, dhtSegment, sof0Segment, sosSegment
 from Rattle.uhdr.crate.needs use
     jpegcolorenc-rgba_channel-returns-goal,
-    jpegcolorenc-encode_color_jpeg-returns-goal
+    jpegcolorenc-encode_color_jpeg-returns-goal,
+    jpegcolorenc-encode_color_jpeg_420-returns-goal
 
 pub ruleset default_tactic = (auto, append-nil, append_assoc)
 
@@ -274,6 +276,22 @@ colorHeaderF_soiPrefix w h qlum qchrom =
      ++ sosSegment [ colorSosCompY, colorSosCompCb, colorSosCompCr ] 0 63 0 0)
     soiPrefixOk_soi
 
+pub colorHeader420F_soiPrefix : (w h : ℕ) (qlum qchrom : List ℕ)
+    → soiPrefixOk (colorHeader420F w h qlum qchrom) ≡ true
+unfolding colorHeader420F
+colorHeader420F_soiPrefix w h qlum qchrom =
+  soiPrefixOk_append soiBytes
+    (app0DefaultSegment 0 1 1
+     ++ dqtSegmentZigzag 0 qlum
+     ++ dqtSegmentZigzag 1 qchrom
+     ++ dhtSegment 0 0 kStdLumDcBits kStdLumDcVals
+     ++ dhtSegment 1 0 kStdLumAcBits kStdLumAcVals
+     ++ dhtSegment 0 1 kStdChromDcBits kStdChromDcVals
+     ++ dhtSegment 1 1 kStdChromAcBits kStdChromAcVals
+     ++ sof0Segment 8 h w [ colorSofCompY420, colorSofCompCb420, colorSofCompCr420 ]
+     ++ sosSegment [ colorSosCompY, colorSosCompCb, colorSosCompCr ] 0 63 0 0)
+    soiPrefixOk_soi
+
 pub eoiTailOk_append : (pre : List ℕ)
     → eoiTailOk (pre ++ eoiBytes) ≡ true
 unfolding eoiTailOk eoiBytes
@@ -382,6 +400,82 @@ jpegcolorenc-encode_color_jpeg-returns known =
   let hdrLen : 2 ≤ length (colorHeaderF w h qlumNow qchromNow) =
     soiPrefixOk_len (colorHeaderF w h qlumNow qchromNow)
       (colorHeaderF_soiPrefix w h qlumNow qchromNow) in
+  let outHLen : 2 ≤ length outH =
+    subst (λ l. 2 ≤ length l) (sym hHead) hdrLen in
+  let eLen : length outE ≡ length outH + length known.deref-5.result.now =
+    ap length eEq ∙ length-append outH known.deref-5.result.now in
+  let eLen2 : 2 ≤ length outE = omega only (eLen, outHLen) in
+  let eoiLen : length eoiBytes ≡ 2 = refl in
+  let fLen : length out ≡ length outE + 2 =
+    ap length fEq ∙ length-append outE eoiBytes
+      ∙ subst (λ k. length outE + k ≡ length outE + 2) eoiLen refl in
+  let outLen : 4 ≤ length out = omega only (fLen, eLen2) in
+  let someOut : ColorEncSomeOut out = (soiF, eoiF, outLen) in
+  rw pre someOut
+
+pub jpegcolorenc-encode_color_jpeg_420-returns {𝓁} :
+    jpegcolorenc-encode_color_jpeg_420-returns-goal {𝓁}
+unfolding colorEncPreOk ColorEncOut ColorEncSomeOut soiPrefixOk eoiTailOk
+jpegcolorenc-encode_color_jpeg_420-returns known =
+  let w = known.args.width in
+  let h = known.args.height in
+  let q = known.args.quality in
+  let rgba = known.args.rgba.now in
+  let len = known.len.result in
+  let e_w0 : eqb w 0 ≡ false =
+    (eqb-eq-false_iff w 0).1 known.if-width-eq0.is in
+  let e_wgt : ltb 65535 w ≡ false =
+    (ltb-eq-false_iff 65535 w).1 known.if-width-gt65535.is in
+  let e_h0 : eqb h 0 ≡ false =
+    (eqb-eq-false_iff h 0).1 known.if-height-eq0.is in
+  let e_hgt : ltb 65535 h ≡ false =
+    (ltb-eq-false_iff 65535 h).1 known.if-height-gt65535.is in
+  let e_q0 : eqb q 0 ≡ false =
+    (eqb-eq-false_iff q 0).1 known.if-quality-eq0.is in
+  let e_qgt : ltb 100 q ≡ false =
+    (ltb-eq-false_iff 100 q).1 known.if-quality-gt100.is in
+  let lenG : len ≡ length rgba = known.len.ensures.value in
+  let e_lenEq : len ≡ (w * h) * 4 = known.if-len-width.is in
+  let e_lenEqG : length rgba ≡ w * h * 4 = sym lenG ∙ e_lenEq in
+  let e_eqlen : eqb (length rgba) (w * h * 4) ≡ true =
+    (eqb-eq-true_iff (length rgba) (w * h * 4)).1 e_lenEqG in
+  let e_notlen : not (eqb (length rgba) (w * h * 4)) ≡ false = ap not e_eqlen in
+  let pre : colorEncPreOk rgba w h q ≡ true =
+    rw (e_w0, e_wgt, e_h0, e_hgt, e_q0, e_qgt, e_notlen) refl in
+  let qlumNow = known.deref-3.result.now in
+  let qlumVec = known.borrow-build_qtable.new in
+  let qlumEq : qlumNow ≡ qlumVec = known.deref-3.ensures.value in
+  let qchromNow = known.deref-4.result.now in
+  let qchromVec = known.borrow-build_qtable-2.new in
+  let qchromEq : qchromNow ≡ qchromVec = known.deref-4.ensures.value in
+  let out = known.borrow-write_eoi.new in
+  let outH = known.borrow-write_headers_color_420.new in
+  let hEq : outH ≡ known.new-out.result
+      ++ colorHeader420F w h qlumNow qchromNow =
+    known.write_headers_color_420.ensures.value in
+  let hEmpty : known.new-out.result ≡ [] = known.new-out.ensures.value in
+  let hHead : outH ≡ colorHeader420F w h qlumNow qchromNow =
+    hEq ∙ ap (λ l. l ++ colorHeader420F w h qlumNow qchromNow) hEmpty in
+  let soiH : soiPrefixOk outH ≡ true =
+    subst (λ l. soiPrefixOk l ≡ true) (sym hHead)
+      (colorHeader420F_soiPrefix w h qlumNow qchromNow) in
+  let outE = known.borrow-extend_from_bytes.new in
+  let eEq : outE ≡ outH ++ known.deref-5.result.now =
+    known.extend_from_bytes.ensures.value in
+  let soiEbase : soiPrefixOk (outH ++ known.deref-5.result.now) ≡ true =
+    soiPrefixOk_append outH known.deref-5.result.now soiH in
+  let soiE : soiPrefixOk outE ≡ true =
+    subst (λ l. soiPrefixOk l ≡ true) (sym eEq) soiEbase in
+  let fEq : out ≡ outE ++ eoiBytes = known.write_eoi.ensures.value in
+  let soiEoi : soiPrefixOk (outE ++ eoiBytes) ≡ true =
+    soiPrefixOk_append outE eoiBytes soiE in
+  let soiF : soiPrefixOk out ≡ true =
+    subst (λ l. soiPrefixOk l ≡ true) (sym fEq) soiEoi in
+  let eoiF : eoiTailOk out ≡ true =
+    subst (λ l. eoiTailOk l ≡ true) (sym fEq) (eoiTailOk_append outE) in
+  let hdrLen : 2 ≤ length (colorHeader420F w h qlumNow qchromNow) =
+    soiPrefixOk_len (colorHeader420F w h qlumNow qchromNow)
+      (colorHeader420F_soiPrefix w h qlumNow qchromNow) in
   let outHLen : 2 ≤ length outH =
     subst (λ l. 2 ≤ length l) (sym hHead) hdrLen in
   let eLen : length outE ≡ length outH + length known.deref-5.result.now =
