@@ -1,0 +1,930 @@
+//! JPEG baseline segment model: markers, headers, parsers and standard tables.
+//!
+//! ITU T.81 baseline header structures (markers/lengths big-endian, lengths
+//! include their two bytes): SOI/EOI, DQT (8-bit precision, single table,
+//! length field 67), DHT (single table, length field 19 + symbols),
+//! SOF0 (precision 8), SOS header (entropy data follows outside length),
+//! APP0 JFIF minimal 1.01 (length field 16), APP2 ICC_PROFILE chunk, COM.
+//! Pure data-layer module: no entropy coding.
+
+ghost { from native.List use get_or };
+ghost {
+  from Rattle.uhdr.specs.JpegSeg use
+    kJpegZigzag, kJpegZigzagInv, zigzagToNatural, naturalToZigzag,
+    soiBytes, eoiBytes,
+    dqtSegment, dqtSegmentZigzag, dqtZigzagFrom, dqtNaturalAt, dqtNaturalAtFrom,
+    parseDqtAt, dhtSegment, dhtHeader, parseDhtAt,
+    sof0Segment, sofCompBytes, sofCompBytesFrom, sofCompHeader, parseSof0At,
+    sofCompsAt, sofCompsAtFrom,
+    sosSegment, sosCompBytes, sosCompBytesFrom, sosCompHeader, parseSosAt,
+    sosCompsAt, sosCompsAtFrom,
+    app0JfifSegment, app0DefaultSegment, parseApp0At, kApp0Length,
+    comSegment, parseComAt, app2IccSegment, parseApp2IccAt,
+    kStdLumQuant, kStdChromQuant, kStdLumDqtSegment, kStdChromDqtSegment,
+    kStdLumDcBits, kStdLumDcVals, kStdLumAcBits, kStdLumAcVals,
+    kStdChromDcBits, kStdChromDcVals, kStdChromAcBits, kStdChromAcVals,
+    kStdLumDcDhtSegment, kStdLumAcDhtSegment, kStdChromDcDhtSegment, kStdChromAcDhtSegment
+};
+
+use crate::misc::{byte_at, rd16_be};
+
+// ---- JPEG component records ----
+
+/// One SOF0 component specification: identifier, sampling factors H/V, quant table.
+#[derive(Clone, Copy)]
+pub struct SofComp {
+    pub id: u8,
+    pub h: u8,
+    pub v: u8,
+    pub tq: u8,
+}
+
+/// One SOS scan component selector: component id, DC table, AC table.
+#[derive(Clone, Copy)]
+pub struct SosComp {
+    pub cs: u8,
+    pub td: u8,
+    pub ta: u8,
+}
+
+/// SOF0 component constructor.
+pub fn sof_comp(id: u8, h: u8, v: u8, tq: u8) -> SofComp {
+    SofComp { id, h, v, tq }
+}
+
+/// SOS component constructor.
+pub fn sos_comp(cs: u8, td: u8, ta: u8) -> SosComp {
+    SosComp { cs, td, ta }
+}
+
+// ---- Zigzag tables ----
+
+#[total]
+fn zigzag_table() -> [u8; 64]
+    ensures { result ≡ kJpegZigzag }
+{
+    [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+        12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+    ]
+}
+
+#[total]
+fn zigzag_inv_table() -> [u8; 64]
+    ensures { result ≡ kJpegZigzagInv }
+{
+    [
+        0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42,
+        3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31, 40, 44, 53,
+        10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+        21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63
+    ]
+}
+
+/// Zigzag position -> natural raster index (0..63).
+#[total]
+pub fn zigzag_to_natural(idx: u8) -> u8
+    requires { idx < 64 }
+    ensures { result ≡ zigzagToNatural idx }
+{
+    let arr = zigzag_table();
+    let i: usize = idx as usize;
+    arr[i]
+}
+
+/// Natural raster index -> zigzag position (0..63).
+#[total]
+pub fn natural_to_zigzag(idx: u8) -> u8
+    requires { idx < 64 }
+    ensures { result ≡ naturalToZigzag idx }
+{
+    let arr = zigzag_inv_table();
+    let i: usize = idx as usize;
+    arr[i]
+}
+
+// ---- Small byte helpers ----
+
+/// Safe slice byte access: byte at `i`, or 0 when out of range.
+#[total]
+fn slice_get_or(xs: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or xs.now i 0 }
+{
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+/// Append the big-endian two-byte encoding of a usize length.
+#[total]
+fn push_len(out: &mut Vec<u8>, l: usize)
+    ensures { out.new ≡ out.old ++ [ bit_and (l / 256) 255, bit_and l 255 ] }
+{
+    out.push(((l / 256) & 0xFF) as u8);
+    out.push((l & 0xFF) as u8);
+}
+
+/// Append the big-endian two-byte encoding of a u16.
+#[total]
+fn push_u16_be(out: &mut Vec<u8>, x: u16)
+    ensures { out.new ≡ out.old ++ [ bit_and (x / 256) 255, bit_and x 255 ] }
+{
+    let l: usize = x as usize;
+    push_len(out, l);
+}
+
+/// Copy `n` bytes starting at `p` into a fresh Vec.
+#[total]
+fn take_vec(bytes: &[u8], p: usize, n: usize) -> Vec<u8>
+    requires bound { p + n ≤ length bytes.now }
+    ensures { result ≡ take n (drop p bytes.now) }
+{
+    let mut out = Vec::new();
+    out.extend_from_bytes(&bytes[p..p + n]);
+    out
+}
+
+// ---- Standalone markers ----
+
+/// Append SOI (FF D8).
+#[total]
+pub fn write_soi(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ soiBytes }
+{
+    out.push(0xFF);
+    out.push(0xD8);
+}
+
+/// Append EOI (FF D9).
+#[total]
+pub fn write_eoi(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ eoiBytes }
+{
+    out.push(0xFF);
+    out.push(0xD9);
+}
+
+// ---- DQT ----
+
+/// Append one DQT segment from 64 natural-order coefficients.
+/// Length field is 67 (2 length bytes + 1 Pq/Tq byte + 64 entries).
+#[total]
+pub fn write_dqt(out: &mut Vec<u8>, table_id: u8, coeffs: &[u8])
+    requires { table_id < 16 }
+    requires { length coeffs.now ≡ 64 }
+    ensures { out.new ≡ out.old ++ dqtSegment table_id coeffs.now }
+{
+    let arr: [u8; 64] = [
+        slice_get_or(coeffs, 0), slice_get_or(coeffs, 1), slice_get_or(coeffs, 8), slice_get_or(coeffs, 16),
+        slice_get_or(coeffs, 9), slice_get_or(coeffs, 2), slice_get_or(coeffs, 3), slice_get_or(coeffs, 10),
+        slice_get_or(coeffs, 17), slice_get_or(coeffs, 24), slice_get_or(coeffs, 32), slice_get_or(coeffs, 25),
+        slice_get_or(coeffs, 18), slice_get_or(coeffs, 11), slice_get_or(coeffs, 4), slice_get_or(coeffs, 5),
+        slice_get_or(coeffs, 12), slice_get_or(coeffs, 19), slice_get_or(coeffs, 26), slice_get_or(coeffs, 33),
+        slice_get_or(coeffs, 40), slice_get_or(coeffs, 48), slice_get_or(coeffs, 41), slice_get_or(coeffs, 34),
+        slice_get_or(coeffs, 27), slice_get_or(coeffs, 20), slice_get_or(coeffs, 13), slice_get_or(coeffs, 6),
+        slice_get_or(coeffs, 7), slice_get_or(coeffs, 14), slice_get_or(coeffs, 21), slice_get_or(coeffs, 28),
+        slice_get_or(coeffs, 35), slice_get_or(coeffs, 42), slice_get_or(coeffs, 49), slice_get_or(coeffs, 56),
+        slice_get_or(coeffs, 57), slice_get_or(coeffs, 50), slice_get_or(coeffs, 43), slice_get_or(coeffs, 36),
+        slice_get_or(coeffs, 29), slice_get_or(coeffs, 22), slice_get_or(coeffs, 15), slice_get_or(coeffs, 23),
+        slice_get_or(coeffs, 30), slice_get_or(coeffs, 37), slice_get_or(coeffs, 44), slice_get_or(coeffs, 51),
+        slice_get_or(coeffs, 58), slice_get_or(coeffs, 59), slice_get_or(coeffs, 52), slice_get_or(coeffs, 45),
+        slice_get_or(coeffs, 38), slice_get_or(coeffs, 31), slice_get_or(coeffs, 39), slice_get_or(coeffs, 46),
+        slice_get_or(coeffs, 53), slice_get_or(coeffs, 60), slice_get_or(coeffs, 61), slice_get_or(coeffs, 54),
+        slice_get_or(coeffs, 47), slice_get_or(coeffs, 55), slice_get_or(coeffs, 62), slice_get_or(coeffs, 63)
+    ];
+    out.push(0xFF);
+    out.push(0xDB);
+    push_len(out, 67);
+    out.push(table_id);
+    out.extend_from_bytes(&arr);
+}
+
+/// Append one DQT segment from 64 already-zigzag-ordered coefficients.
+#[total]
+pub fn write_dqt_zigzag(out: &mut Vec<u8>, table_id: u8, coeffs: &[u8])
+    requires { table_id < 16 }
+    requires { length coeffs.now ≡ 64 }
+    ensures { out.new ≡ out.old ++ dqtSegmentZigzag table_id coeffs.now }
+{
+    out.push(0xFF);
+    out.push(0xDB);
+    push_len(out, 67);
+    out.push(table_id);
+    out.extend_from_bytes(coeffs);
+}
+
+/// Parse a DQT segment at `pos`; returns (table_id, natural-order coefficients, next).
+#[total]
+pub fn parse_dqt_at(bytes: &[u8], pos: usize) -> Option<(u8, Vec<u8>, usize)>
+    ensures { result ≡ parseDqtAt bytes.now pos }
+{
+    if pos > bytes.len() {
+        return None;
+    }
+    if bytes.len() - pos < 69 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, pos + 1) != 0xDB {
+        return None;
+    }
+    if rd16_be(bytes, pos + 2) != 67 {
+        return None;
+    }
+    let pq = byte_at(bytes, pos + 4);
+    if pq / 16 != 0 {
+        return None;
+    }
+    let off = pos + 5;
+    let arr: [u8; 64] = [
+        slice_get_or(bytes, off + 0), slice_get_or(bytes, off + 1), slice_get_or(bytes, off + 5), slice_get_or(bytes, off + 6),
+        slice_get_or(bytes, off + 14), slice_get_or(bytes, off + 15), slice_get_or(bytes, off + 27), slice_get_or(bytes, off + 28),
+        slice_get_or(bytes, off + 2), slice_get_or(bytes, off + 4), slice_get_or(bytes, off + 7), slice_get_or(bytes, off + 13),
+        slice_get_or(bytes, off + 16), slice_get_or(bytes, off + 26), slice_get_or(bytes, off + 29), slice_get_or(bytes, off + 42),
+        slice_get_or(bytes, off + 3), slice_get_or(bytes, off + 8), slice_get_or(bytes, off + 12), slice_get_or(bytes, off + 17),
+        slice_get_or(bytes, off + 25), slice_get_or(bytes, off + 30), slice_get_or(bytes, off + 41), slice_get_or(bytes, off + 43),
+        slice_get_or(bytes, off + 9), slice_get_or(bytes, off + 11), slice_get_or(bytes, off + 18), slice_get_or(bytes, off + 24),
+        slice_get_or(bytes, off + 31), slice_get_or(bytes, off + 40), slice_get_or(bytes, off + 44), slice_get_or(bytes, off + 53),
+        slice_get_or(bytes, off + 10), slice_get_or(bytes, off + 19), slice_get_or(bytes, off + 23), slice_get_or(bytes, off + 32),
+        slice_get_or(bytes, off + 39), slice_get_or(bytes, off + 45), slice_get_or(bytes, off + 52), slice_get_or(bytes, off + 54),
+        slice_get_or(bytes, off + 20), slice_get_or(bytes, off + 22), slice_get_or(bytes, off + 33), slice_get_or(bytes, off + 38),
+        slice_get_or(bytes, off + 46), slice_get_or(bytes, off + 51), slice_get_or(bytes, off + 55), slice_get_or(bytes, off + 60),
+        slice_get_or(bytes, off + 21), slice_get_or(bytes, off + 34), slice_get_or(bytes, off + 37), slice_get_or(bytes, off + 47),
+        slice_get_or(bytes, off + 50), slice_get_or(bytes, off + 56), slice_get_or(bytes, off + 59), slice_get_or(bytes, off + 61),
+        slice_get_or(bytes, off + 35), slice_get_or(bytes, off + 36), slice_get_or(bytes, off + 48), slice_get_or(bytes, off + 49),
+        slice_get_or(bytes, off + 57), slice_get_or(bytes, off + 58), slice_get_or(bytes, off + 62), slice_get_or(bytes, off + 63)
+    ];
+    let mut coeffs = Vec::new();
+    coeffs.extend_from_bytes(&arr);
+    Some((pq % 16, coeffs, pos + 69))
+}
+
+// ---- DHT ----
+
+/// Append one DHT segment (single table): header byte, 16 code-length counts,
+/// then symbols; length field = 2 + 1 + 16 + symbols.
+#[total]
+pub fn write_dht(
+    out: &mut Vec<u8>,
+    class: u8,
+    id: u8,
+    counts: &[u8],
+    symbols: &[u8],
+)
+    requires { class < 16 }
+    requires { id < 16 }
+    requires { length counts.now ≡ 16 }
+    ensures { out.new ≡ out.old ++ dhtSegment class id counts.now symbols.now }
+{
+    let l = 19usize + symbols.len();
+    out.push(0xFF);
+    out.push(0xC4);
+    push_len(out, l);
+    let hdr16: u16 = (class as u16) * 16 + (id as u16);
+    let hdr: u8 = (hdr16 & 0xFF) as u8;
+    out.push(hdr);
+    out.extend_from_bytes(counts);
+    out.extend_from_bytes(symbols);
+}
+
+/// Parse a DHT segment at `pos`; returns (class, id, counts, symbols, next).
+#[total]
+pub fn parse_dht_at(
+    bytes: &[u8],
+    pos: usize,
+) -> Option<(u8, u8, Vec<u8>, Vec<u8>, usize)>
+    ensures { result ≡ parseDhtAt bytes.now pos }
+{
+    if pos > bytes.len() {
+        return None;
+    }
+    if bytes.len() - pos < 21 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, pos + 1) != 0xC4 {
+        return None;
+    }
+    let seglen = rd16_be(bytes, pos + 2) as usize;
+    if seglen < 19 {
+        return None;
+    }
+    if bytes.len() - pos < 2 + seglen {
+        return None;
+    }
+    let hdr = byte_at(bytes, pos + 4);
+    let nsym = seglen - 19;
+    let counts = take_vec(bytes, pos + 5, 16);
+    let symbols = take_vec(bytes, pos + 21, nsym);
+    Some((hdr / 16, hdr % 16, counts, symbols, pos + 2 + seglen))
+}
+
+// ---- SOF0 ----
+
+/// Header byte H*16+V masked to u8.
+#[total]
+fn comp_hv(c: &SofComp) -> u8
+    ensures { result ≡ sofCompHeader c.now }
+{
+    let x: u16 = (c.h as u16) * 16 + (c.v as u16);
+    (x & 0xFF) as u8
+}
+
+/// Append SOF0 component records.
+#[total]
+fn append_sof_comps(out: &mut Vec<u8>, comps: &[SofComp], i: usize, rem: usize)
+    requires split { i + rem ≡ length comps.now }
+    ensures { out.new ≡ out.old ++ sofCompBytesFrom comps.now i rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let c = &comps[i];
+    out.push(c.id);
+    out.push(comp_hv(c));
+    out.push(c.tq);
+    append_sof_comps(out, comps, i + 1, rem - 1);
+}
+
+/// Append one SOF0 frame header.
+#[total]
+pub fn write_sof0(
+    out: &mut Vec<u8>,
+    precision: u8,
+    height: u16,
+    width: u16,
+    comps: &[SofComp],
+)
+    requires { precision ≡ 8 }
+    requires { height ≥ 1 }
+    requires { width ≥ 1 }
+    requires { length comps.now ≥ 1 }
+    requires { length comps.now < 256 }
+    ensures { out.new ≡ out.old ++ sof0Segment precision height width comps.now }
+{
+    let nf = comps.len();
+    let lf = 8usize + 3 * nf;
+    let nf8: u8 = nf as u8;
+    out.push(0xFF);
+    out.push(0xC0);
+    push_len(out, lf);
+    out.push(precision);
+    push_u16_be(out, height);
+    push_u16_be(out, width);
+    out.push(nf8);
+    append_sof_comps(out, comps, 0, nf);
+}
+
+/// Parse SOF0 components at `off`.
+#[total]
+fn read_sof_comps(
+    out: &mut Vec<SofComp>,
+    bytes: &[u8],
+    off: usize,
+    i: usize,
+    rem: usize,
+)
+    requires { off + 3 * (i + rem) ≤ length bytes.now }
+    ensures { out.new ≡ out.old ++ sofCompsAtFrom bytes.now off i rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let id = byte_at(bytes, off + 3 * i);
+    let hv = byte_at(bytes, off + 3 * i + 1);
+    let tq = byte_at(bytes, off + 3 * i + 2);
+    out.push(SofComp { id, h: hv / 16, v: hv % 16, tq });
+    read_sof_comps(out, bytes, off, i + 1, rem - 1);
+}
+
+/// Parse a SOF0 segment at `pos`; returns (precision, height, width, comps, next).
+#[total]
+pub fn parse_sof0_at(
+    bytes: &[u8],
+    pos: usize,
+) -> Option<(u8, u16, u16, Vec<SofComp>, usize)>
+    ensures { result ≡ parseSof0At bytes.now pos }
+{
+    if pos > bytes.len() {
+        return None;
+    }
+    if bytes.len() - pos < 4 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, pos + 1) != 0xC0 {
+        return None;
+    }
+    let lf = rd16_be(bytes, pos + 2) as usize;
+    if lf < 11 {
+        return None;
+    }
+    if bytes.len() - pos < 2 + lf {
+        return None;
+    }
+    let precision = byte_at(bytes, pos + 4);
+    let height = rd16_be(bytes, pos + 5);
+    let width = rd16_be(bytes, pos + 7);
+    let nf = byte_at(bytes, pos + 9) as usize;
+    if lf != 8 + 3 * nf {
+        return None;
+    }
+    if precision != 8 {
+        return None;
+    }
+    if height == 0 || width == 0 || nf == 0 {
+        return None;
+    }
+    let mut comps = Vec::new();
+    read_sof_comps(&mut comps, bytes, pos + 10, 0, nf);
+    Some((precision, height, width, comps, pos + 2 + lf))
+}
+
+// ---- SOS ----
+
+/// Header byte Td*16+Ta masked to u8.
+#[total]
+fn comp_sel(c: &SosComp) -> u8
+    ensures { result ≡ sosCompHeader c.now }
+{
+    let x: u16 = (c.td as u16) * 16 + (c.ta as u16);
+    (x & 0xFF) as u8
+}
+
+/// Append SOS component selectors.
+#[total]
+fn append_sos_comps(out: &mut Vec<u8>, comps: &[SosComp], i: usize, rem: usize)
+    requires split { i + rem ≡ length comps.now }
+    ensures { out.new ≡ out.old ++ sosCompBytesFrom comps.now i rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let c = &comps[i];
+    out.push(c.cs);
+    out.push(comp_sel(c));
+    append_sos_comps(out, comps, i + 1, rem - 1);
+}
+
+/// Append one baseline SOS header (entropy data follows outside this segment).
+#[total]
+pub fn write_sos(
+    out: &mut Vec<u8>,
+    comps: &[SosComp],
+    ss: u8,
+    se: u8,
+    ah: u8,
+    al: u8,
+)
+    requires { length comps.now ≥ 1 }
+    requires { length comps.now < 256 }
+    requires { ah < 16 }
+    requires { al < 16 }
+    ensures { out.new ≡ out.old ++ sosSegment comps.now ss se ah al }
+{
+    let ns = comps.len();
+    let ls = 6usize + 2 * ns;
+    let mut out2 = out;
+    out2.push(0xFF);
+    out2.push(0xDA);
+    push_len(out2, ls);
+    out2.push(ns as u8);
+    append_sos_comps(out2, comps, 0, ns);
+    out2.push(ss);
+    out2.push(se);
+    let ahal16: u16 = (ah as u16) * 16 + (al as u16);
+    out2.push((ahal16 & 0xFF) as u8);
+}
+
+/// Baseline SOS helper with Ss=0, Se=63, Ah=0, Al=0.
+#[total]
+pub fn write_sos_baseline(out: &mut Vec<u8>, comps: &[SosComp])
+    requires { length comps.now ≥ 1 }
+    requires { length comps.now < 256 }
+    ensures { out.new ≡ out.old ++ sosSegment comps.now 0 63 0 0 }
+{
+    write_sos(out, comps, 0, 63, 0, 0);
+}
+
+/// Parse SOS components at `off`.
+#[total]
+fn read_sos_comps(
+    out: &mut Vec<SosComp>,
+    bytes: &[u8],
+    off: usize,
+    i: usize,
+    rem: usize,
+)
+    requires { off + 2 * (i + rem) ≤ length bytes.now }
+    ensures { out.new ≡ out.old ++ sosCompsAtFrom bytes.now off i rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let cs = byte_at(bytes, off + 2 * i);
+    let t = byte_at(bytes, off + 2 * i + 1);
+    out.push(SosComp { cs, td: t / 16, ta: t % 16 });
+    read_sos_comps(out, bytes, off, i + 1, rem - 1);
+}
+
+/// Parse one SOS header at `pos`; returns (comps, Ss, Se, Ah, Al, next).
+#[total]
+pub fn parse_sos_at(
+    bytes: &[u8],
+    pos: usize,
+) -> Option<(Vec<SosComp>, u8, u8, u8, u8, usize)>
+    ensures { result ≡ parseSosAt bytes.now pos }
+{
+    if pos > bytes.len() {
+        return None;
+    }
+    if bytes.len() - pos < 4 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, pos + 1) != 0xDA {
+        return None;
+    }
+    let ls = rd16_be(bytes, pos + 2) as usize;
+    if ls < 8 {
+        return None;
+    }
+    if bytes.len() - pos < 2 + ls {
+        return None;
+    }
+    let ns = byte_at(bytes, pos + 4) as usize;
+    if ls != 6 + 2 * ns {
+        return None;
+    }
+    if ns == 0 {
+        return None;
+    }
+    let mut comps = Vec::new();
+    read_sos_comps(&mut comps, bytes, pos + 5, 0, ns);
+    let end = pos + 2 + ls;
+    let ss = byte_at(bytes, end - 3);
+    let se = byte_at(bytes, end - 2);
+    let ahal = byte_at(bytes, end - 1);
+    Some((comps, ss, se, ahal / 16, ahal % 16, end))
+}
+
+// ---- APP0 JFIF ----
+
+/// Append an APP0 JFIF segment (handler length field 16; thumbnail dims 0,0).
+#[total]
+pub fn write_app0_jfif(
+    out: &mut Vec<u8>,
+    version_major: u8,
+    version_minor: u8,
+    units: u8,
+    xdensity: u16,
+    ydensity: u16,
+)
+    ensures {
+        out.new ≡ out.old ++
+            app0JfifSegment version_major version_minor units xdensity ydensity 0 0
+    }
+{
+    out.push(0xFF);
+    out.push(0xE0);
+    push_len(out, 16);
+    out.push(74);
+    out.push(70);
+    out.push(73);
+    out.push(70);
+    out.push(0);
+    out.push(version_major);
+    out.push(version_minor);
+    out.push(units);
+    push_u16_be(out, xdensity);
+    push_u16_be(out, ydensity);
+    out.push(0);
+    out.push(0);
+}
+
+/// Append the minimal JFIF 1.01 APP0 segment (version 1.1, no thumbnail).
+#[total]
+pub fn write_app0_default(out: &mut Vec<u8>, units: u8, xdensity: u16, ydensity: u16)
+    ensures { out.new ≡ out.old ++ app0DefaultSegment units xdensity ydensity }
+{
+    write_app0_jfif(out, 1, 1, units, xdensity, ydensity);
+}
+
+/// Parse APP0 JFIF at `pos`; returns (major, minor, units, Xdensity, Ydensity, next).
+#[total]
+pub fn parse_app0_at(
+    bytes: &[u8],
+    pos: usize,
+) -> Option<(u8, u8, u8, u16, u16, usize)>
+    ensures { result ≡ parseApp0At bytes.now pos }
+{
+    if pos > bytes.len() {
+        return None;
+    }
+    if bytes.len() - pos < 18 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, pos + 1) != 0xE0 {
+        return None;
+    }
+    if rd16_be(bytes, pos + 2) != 16 {
+        return None;
+    }
+    if byte_at(bytes, pos + 4) != 74
+        || byte_at(bytes, pos + 5) != 70
+        || byte_at(bytes, pos + 6) != 73
+        || byte_at(bytes, pos + 7) != 70
+        || byte_at(bytes, pos + 8) != 0
+    {
+        return None;
+    }
+    Some((
+        byte_at(bytes, pos + 9),
+        byte_at(bytes, pos + 10),
+        byte_at(bytes, pos + 11),
+        rd16_be(bytes, pos + 12),
+        rd16_be(bytes, pos + 14),
+        pos + 18,
+    ))
+}
+
+// ---- COM ----
+
+/// Append a COM segment.
+#[total]
+pub fn write_com(out: &mut Vec<u8>, payload: &[u8])
+    ensures { out.new ≡ out.old ++ comSegment payload.now }
+{
+    let l = payload.len().wrapping_add(2);
+    out.push(0xFF);
+    out.push(0xFE);
+    push_len(out, l);
+    out.extend_from_bytes(payload);
+}
+
+/// Parse one COM segment at `pos`; returns (payload, next).
+#[total]
+pub fn parse_com_at(bytes: &[u8], pos: usize) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ parseComAt bytes.now pos }
+{
+    if pos > bytes.len() {
+        return None;
+    }
+    if bytes.len() - pos < 4 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, pos + 1) != 0xFE {
+        return None;
+    }
+    let l = rd16_be(bytes, pos + 2) as usize;
+    if l < 2 {
+        return None;
+    }
+    if bytes.len() - pos < 2 + l {
+        return None;
+    }
+    let payload = take_vec(bytes, pos + 4, l - 2);
+    Some((payload, pos + 2 + l))
+}
+
+// ---- APP2 ICC_PROFILE chunk ----
+
+/// Append an APP2 ICC_PROFILE chunk segment.
+#[total]
+pub fn write_app2_icc(out: &mut Vec<u8>, seq: u8, total: u8, profile: &[u8])
+    ensures { out.new ≡ out.old ++ app2IccSegment seq total profile.now }
+{
+    let l = 16usize + profile.len();
+    out.push(0xFF);
+    out.push(0xE2);
+    push_len(out, l);
+    out.push(73);
+    out.push(67);
+    out.push(67);
+    out.push(95);
+    out.push(80);
+    out.push(82);
+    out.push(79);
+    out.push(70);
+    out.push(73);
+    out.push(76);
+    out.push(69);
+    out.push(0);
+    out.push(seq);
+    out.push(total);
+    out.extend_from_bytes(profile);
+}
+
+/// Parse an APP2 ICC_PROFILE chunk at `pos`.
+#[total]
+pub fn parse_app2_icc_at(
+    bytes: &[u8],
+    pos: usize,
+) -> Option<(u8, u8, Vec<u8>, usize)>
+    ensures { result ≡ parseApp2IccAt bytes.now pos }
+{
+    if pos > bytes.len() {
+        return None;
+    }
+    if bytes.len() - pos < 18 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    if byte_at(bytes, pos + 1) != 0xE2 {
+        return None;
+    }
+    let l = rd16_be(bytes, pos + 2) as usize;
+    if l < 16 {
+        return None;
+    }
+    if bytes.len() - pos < 2 + l {
+        return None;
+    }
+    if byte_at(bytes, pos + 4) != 73
+        || byte_at(bytes, pos + 5) != 67
+        || byte_at(bytes, pos + 6) != 67
+        || byte_at(bytes, pos + 7) != 95
+        || byte_at(bytes, pos + 8) != 80
+        || byte_at(bytes, pos + 9) != 82
+        || byte_at(bytes, pos + 10) != 79
+        || byte_at(bytes, pos + 11) != 70
+        || byte_at(bytes, pos + 12) != 73
+        || byte_at(bytes, pos + 13) != 76
+        || byte_at(bytes, pos + 14) != 69
+        || byte_at(bytes, pos + 15) != 0
+    {
+        return None;
+    }
+    let profile = take_vec(bytes, pos + 18, l - 16);
+    Some((byte_at(bytes, pos + 16), byte_at(bytes, pos + 17), profile, pos + 2 + l))
+}
+
+// ---- Annex K standard tables ----
+
+#[total]
+fn std_lum_quant() -> [u8; 64]
+    ensures { result ≡ kStdLumQuant }
+{
+    [
+        16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40,
+        26, 24, 22, 22, 24, 49, 35, 37, 29, 40, 58, 51, 61, 60, 57, 51,
+        56, 55, 64, 72, 92, 78, 64, 68, 87, 69, 55, 56, 80, 109, 81, 87,
+        95, 98, 103, 104, 103, 62, 77, 113, 121, 112, 100, 120, 92, 101, 103, 99
+    ]
+}
+
+#[total]
+fn std_chrom_quant() -> [u8; 64]
+    ensures { result ≡ kStdChromQuant }
+{
+    [
+        17, 18, 18, 24, 21, 24, 47, 26, 26, 47, 99, 66, 56, 66, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99
+    ]
+}
+
+#[total]
+fn std_lum_dc_bits() -> [u8; 16]
+    ensures { result ≡ kStdLumDcBits }
+{ [ 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0 ] }
+
+#[total]
+fn std_lum_dc_vals() -> [u8; 12]
+    ensures { result ≡ kStdLumDcVals }
+{ [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 ] }
+
+#[total]
+fn std_lum_ac_bits() -> [u8; 16]
+    ensures { result ≡ kStdLumAcBits }
+{ [ 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125 ] }
+
+#[total]
+fn std_lum_ac_vals() -> [u8; 162]
+    ensures { result ≡ kStdLumAcVals }
+{
+    [
+        1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7,
+        34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240,
+        36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40,
+        41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73,
+        74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105,
+        106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137,
+        138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167,
+        168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197,
+        198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226,
+        227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248,
+        249, 250
+    ]
+}
+
+#[total]
+fn std_chrom_dc_bits() -> [u8; 16]
+    ensures { result ≡ kStdChromDcBits }
+{ [ 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0 ] }
+
+#[total]
+fn std_chrom_dc_vals() -> [u8; 12]
+    ensures { result ≡ kStdChromDcVals }
+{ [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 ] }
+
+#[total]
+fn std_chrom_ac_bits() -> [u8; 16]
+    ensures { result ≡ kStdChromAcBits }
+{ [ 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119 ] }
+
+#[total]
+fn std_chrom_ac_vals() -> [u8; 162]
+    ensures { result ≡ kStdChromAcVals }
+{
+    [
+        0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113,
+        19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240,
+        21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38,
+        39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72,
+        73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104,
+        105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135,
+        136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165,
+        166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195,
+        196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218,
+        226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248,
+        249, 250
+    ]
+}
+
+/// Emit the Annex K luminance quantization table DQT (table id 0).
+#[total]
+pub fn write_std_lum_dqt(out: &mut Vec<u8>, table_id: u8)
+    requires { table_id < 16 }
+    ensures { out.new ≡ out.old ++ dqtSegmentZigzag table_id kStdLumQuant }
+{
+    let a = std_lum_quant();
+    write_dqt_zigzag(out, table_id, &a);
+}
+
+/// Emit the Annex K chrominance quantization table DQT (table id 1).
+#[total]
+pub fn write_std_chrom_dqt(out: &mut Vec<u8>, table_id: u8)
+    requires { table_id < 16 }
+    ensures { out.new ≡ out.old ++ dqtSegmentZigzag table_id kStdChromQuant }
+{
+    let a = std_chrom_quant();
+    write_dqt_zigzag(out, table_id, &a);
+}
+
+/// Emit the Annex K luminance DC Huffman table DHT (class 0, id 0).
+#[total]
+pub fn write_std_lum_dc_dht(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ kStdLumDcDhtSegment }
+{
+    let b = std_lum_dc_bits();
+    let v = std_lum_dc_vals();
+    write_dht(out, 0, 0, &b, &v);
+}
+
+/// Emit the Annex K luminance AC Huffman table DHT (class 0, id 1).
+#[total]
+pub fn write_std_lum_ac_dht(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ kStdLumAcDhtSegment }
+{
+    let b = std_lum_ac_bits();
+    let v = std_lum_ac_vals();
+    write_dht(out, 0, 1, &b, &v);
+}
+
+/// Emit the Annex K chrominance DC Huffman table DHT (class 1, id 0).
+#[total]
+pub fn write_std_chrom_dc_dht(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ kStdChromDcDhtSegment }
+{
+    let b = std_chrom_dc_bits();
+    let v = std_chrom_dc_vals();
+    write_dht(out, 1, 0, &b, &v);
+}
+
+/// Emit the Annex K chrominance AC Huffman table DHT (class 1, id 1).
+#[total]
+pub fn write_std_chrom_ac_dht(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ kStdChromAcDhtSegment }
+{
+    let b = std_chrom_ac_bits();
+    let v = std_chrom_ac_vals();
+    write_dht(out, 1, 1, &b, &v);
+}
