@@ -34,7 +34,7 @@ a C++ libultrahdr v2.0.2 baseline.
 
 ```bash
 systemd-run --user --scope --collect --unit=b-purerunbench -p MemoryMin=10G \
-  bash -c 'cd /home/mgt/projects/libultrahdr-benchpure3 && \
+  bash -c 'cd /home/mgt/projects/libultrahdr-benchpure4 && \
     bazel build //bench/purepipeline:purepipeline_perf --jobs=1'
 SKIP_BUILD=1 ./bench/purepipeline/run.sh /home/mgt/.hermes/cache/scratch/purepipeline_raw.txt
 ```
@@ -57,13 +57,14 @@ encode/encode-components but trace-trapped (SIGTRAP) in 512x512 pure colour
 decode (likely unoptimised recursion stack/table exhaustion), so dev numbers
 are not reported.
 
-Latest measurement on master `60967ca` (2026-12-20, 15 interleaved pinned-core
-rounds): `enc_pure` median 34.144 ns/px (8.951 ms/img; 1.53x faster vs section
-12's 52.361 ns/px, **1.04x faster than C++** (35.375 ns/px), still 4.12x
-shim); `dec_pure` median 39.736 ns/px (10.417 ms/img; 1.77x faster vs section
-12's 70.315 ns/px, **1.75x faster than C++** (69.516 ns/px), still 2.06x
-shim).  See `notes/perf-plan.md` section 10 for the pre-optimization run,
-section 12 for the earlier after-wave run, section 13 for the linear apply
-path, and section 14 for the current numbers, component breakdown (pure
-colour encode 90.8% of pure encode, pure colour decode 68.7% / apply 30.2% of
-pure decode) and caveats.
+Latest measurement on master `bfce08a` (2026-12-20, 15 interleaved pinned-core
+rounds, includes #108 fused 8-lane apply and #109 batched 64-bit bit-writer):
+`enc_pure` median 31.064 ns/px (8.143 ms/img; 1.10x faster vs section 14's
+34.144 ns/px, **1.13x faster than C++** (35.187 ns/px), still 3.76x shim);
+`dec_pure` median 38.077 ns/px (9.982 ms/img; 1.04x faster vs section 14's
+39.736 ns/px, **1.84x faster than C++** (70.172 ns/px), still 2.14x shim).
+See `notes/perf-plan.md` section 10 for the pre-optimization run, section 12
+for the earlier after-wave run, section 13 for the linear apply path, section
+14 for the preceding measurement, and section 15 for the current numbers,
+component breakdown (pure colour encode 89.9% of pure encode, pure colour
+decode 71.9% / apply 27.3% of pure decode) and caveats.
