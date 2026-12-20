@@ -1,0 +1,226 @@
+-- Proofs and concrete vectors for the decoded-buffers apply dispatcher
+-- (specs/DecApply.antt, src/decapply.rt): the 1x1 linear mono vector
+-- (base [0,0,0,255], gainmap [0], channels 1 tf 0 -> output [0,0,0,255]) and
+-- the None cases for each input guard.
+
+from RattleGenerated.Prelude use ThisTarget
+mod DecApply ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, true, false, cond
+from Prim.Native.Nat use ◌+◌, ◌*◌, ◌/◌, zero, suc
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.List use append-nil, append_assoc
+from std.Option use none, some
+from std.Path use refl, ap, sym, ◌∙◌
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
+from Rattle.uhdr.specs.DecApply use decApplyPreOk, DecApplySomeOut, DecApplyOut
+from Rattle.uhdr.specs.ApiValid use
+    metaDescriptorOk, metaDescriptorCode, kValErrOk, kValErrInvalidParam
+from Rattle.uhdr.specs.ImApply use
+    ApplyPixelWordOut, ApplyRowOut, ApplyMapOut
+from Rattle.uhdr.crate.proofs.ApplyFull use
+    vecBase, vecGm, zeroF, oneF, cZero,
+    probe_le32, probe_pack0, probe_output_lin, probe_srgb_inv, probe_sample,
+    probe_baseColor, vec_apply_gain
+from Rattle.uhdr.crate.proofs.ApiValid use vecMinZero
+
+-- ---- Valid metadata vector (min=max=1, gamma=1, offsets 0, cap 1..4) ------
+
+abbrev pub decMeta : GainMapMetaReal
+decMeta = record {
+    max_content_boost = (oneF, oneF, oneF);
+    min_content_boost = (oneF, oneF, oneF);
+    gamma = (oneF, oneF, oneF);
+    offset_sdr = (zeroF, zeroF, zeroF);
+    offset_hdr = (zeroF, zeroF, zeroF);
+    hdr_capacity_max = of_bits binary32 1082130432;
+    hdr_capacity_min = oneF;
+    use_base_cg = true
+}
+
+pub decMeta_ok : metaDescriptorOk decMeta ≡ true
+decMeta_ok = refl
+
+pub decMeta_code : metaDescriptorCode decMeta ≡ kValErrOk
+decMeta_code = refl
+
+-- ---- Apply-pixel witness for the 1x1 linear mono vector --------------------
+
+pub dec_vec_pixel :
+    ApplyPixelWordOut vecBase vecGm 1 1 1 1 0 0 decMeta 0 0 oneF 4278190080
+unfolding ApplyPixelWordOut
+dec_vec_pixel =
+  (cZero, zeroF, cZero, cZero,
+   (probe_srgb_inv, probe_sample, vec_apply_gain,
+    refl, refl, refl, probe_pack0))
+
+pub dec_vec_row :
+    ApplyRowOut vecBase vecGm 1 1 1 1 0 0 1 decMeta 0 0 oneF [ 0, 0, 0, 255 ]
+unfolding ApplyRowOut
+dec_vec_row =
+  (4278190080, [],
+   probe_le32 ∙ sym (append-nil [ 0, 0, 0, 255 ]),
+   dec_vec_pixel, refl)
+
+pub dec_vec_map :
+    ApplyMapOut vecBase vecGm 1 1 1 1 0 1 decMeta 0 0 oneF [ 0, 0, 0, 255 ]
+unfolding ApplyMapOut
+dec_vec_map =
+  ([ 0, 0, 0, 255 ], [], sym (append-nil [ 0, 0, 0, 255 ]),
+   dec_vec_row, refl)
+
+-- ---- 1x1 linear mono vector: pre-ok and dispatcher output ----------------
+
+pub dec_vec_pre :
+    decApplyPreOk vecBase vecGm 1 1 1 1 1 0 0 0 decMeta ≡ true
+dec_vec_pre = refl
+
+pub dec_vec_out :
+    DecApplyOut vecBase vecGm 1 1 1 1 1 0 0 0 decMeta (some [ 0, 0, 0, 255 ])
+unfolding DecApplyOut DecApplySomeOut
+dec_vec_out = ([ 0, 0, 0, 255 ], refl, (dec_vec_map, refl))
+
+-- ---- None cases: each input guard rejects ---------------------------------
+
+-- Invalid metadata descriptor (min content boost 0 -> INVALID_PARAM).
+pub dec_bad_meta_pre :
+    decApplyPreOk vecBase vecGm 1 1 1 1 1 0 0 0 vecMinZero ≡ false
+dec_bad_meta_pre = refl
+
+pub dec_bad_meta_out :
+    DecApplyOut vecBase vecGm 1 1 1 1 1 0 0 0 vecMinZero none
+unfolding DecApplyOut
+dec_bad_meta_out = refl
+
+-- Channel count not 1 or 3.
+pub dec_bad_channels_pre :
+    decApplyPreOk vecBase vecGm 1 1 1 1 2 0 0 0 decMeta ≡ false
+dec_bad_channels_pre = refl
+
+pub dec_bad_channels_out :
+    DecApplyOut vecBase vecGm 1 1 1 1 2 0 0 0 decMeta none
+unfolding DecApplyOut
+dec_bad_channels_out = refl
+
+-- Output transfer code out of range.
+pub dec_bad_tf_pre :
+    decApplyPreOk vecBase vecGm 1 1 1 1 1 4 0 0 decMeta ≡ false
+dec_bad_tf_pre = refl
+
+pub dec_bad_tf_out :
+    DecApplyOut vecBase vecGm 1 1 1 1 1 4 0 0 decMeta none
+unfolding DecApplyOut
+dec_bad_tf_out = refl
+
+-- Source gamut code out of range.
+pub dec_bad_src_pre :
+    decApplyPreOk vecBase vecGm 1 1 1 1 1 0 3 0 decMeta ≡ false
+dec_bad_src_pre = refl
+
+pub dec_bad_src_out :
+    DecApplyOut vecBase vecGm 1 1 1 1 1 0 3 0 decMeta none
+unfolding DecApplyOut
+dec_bad_src_out = refl
+
+-- Destination gamut code out of range.
+pub dec_bad_dst_pre :
+    decApplyPreOk vecBase vecGm 1 1 1 1 1 0 0 3 decMeta ≡ false
+dec_bad_dst_pre = refl
+
+pub dec_bad_dst_out :
+    DecApplyOut vecBase vecGm 1 1 1 1 1 0 0 3 decMeta none
+unfolding DecApplyOut
+dec_bad_dst_out = refl
+
+-- Zero image width.
+pub dec_zero_width_pre :
+    decApplyPreOk vecBase vecGm 0 1 1 1 1 0 0 0 decMeta ≡ false
+dec_zero_width_pre = refl
+
+pub dec_zero_width_out :
+    DecApplyOut vecBase vecGm 0 1 1 1 1 0 0 0 decMeta none
+unfolding DecApplyOut
+dec_zero_width_out = refl
+
+-- Zero gain-map height.
+pub dec_zero_gmh_pre :
+    decApplyPreOk vecBase vecGm 1 1 1 0 1 0 0 0 decMeta ≡ false
+dec_zero_gmh_pre = refl
+
+pub dec_zero_gmh_out :
+    DecApplyOut vecBase vecGm 1 1 1 0 1 0 0 0 decMeta none
+unfolding DecApplyOut
+dec_zero_gmh_out = refl
+
+-- Image dimension at 2^32 (out of 32-bit range).
+pub dec_big_width_pre :
+    decApplyPreOk vecBase vecGm 4294967296 1 1 1 1 0 0 0 decMeta ≡ false
+dec_big_width_pre = refl
+
+pub dec_big_width_out :
+    DecApplyOut vecBase vecGm 4294967296 1 1 1 1 0 0 0 decMeta none
+unfolding DecApplyOut
+dec_big_width_out = refl
+
+-- Pixel count at 2^62 (large-bound guard).
+pub dec_many_pixels_pre :
+    decApplyPreOk vecBase vecGm 2147483648 2147483648 1 1 1 0 0 0 decMeta ≡ false
+dec_many_pixels_pre = refl
+
+pub dec_many_pixels_out :
+    DecApplyOut vecBase vecGm 2147483648 2147483648 1 1 1 0 0 0 decMeta none
+unfolding DecApplyOut
+dec_many_pixels_out = refl
+
+-- Base slice too short for 1x1 (empty base).
+pub dec_short_base_pre :
+    decApplyPreOk [] vecGm 1 1 1 1 1 0 0 0 decMeta ≡ false
+dec_short_base_pre = refl
+
+pub dec_short_base_out :
+    DecApplyOut [] vecGm 1 1 1 1 1 0 0 0 decMeta none
+unfolding DecApplyOut
+dec_short_base_out = refl
+
+-- Mono gain-map slice too short for 1x1 (empty gainmap).
+pub dec_short_gm1_pre :
+    decApplyPreOk vecBase [] 1 1 1 1 1 0 0 0 decMeta ≡ false
+dec_short_gm1_pre = refl
+
+pub dec_short_gm1_out :
+    DecApplyOut vecBase [] 1 1 1 1 1 0 0 0 decMeta none
+unfolding DecApplyOut
+dec_short_gm1_out = refl
+
+-- 3-channel gain-map slice too short for 1x1 (needs 3 bytes, only 1 given).
+pub dec_short_gm3_pre :
+    decApplyPreOk vecBase [ 0 ] 1 1 1 1 3 0 0 0 decMeta ≡ false
+dec_short_gm3_pre = refl
+
+pub dec_short_gm3_out :
+    DecApplyOut vecBase [ 0 ] 1 1 1 1 3 0 0 0 decMeta none
+unfolding DecApplyOut
+dec_short_gm3_out = refl
+
+-- ---- Other valid branch selectors pass the same validation -----------------
+
+-- 3-channel gain map needs 3 bytes per map pixel: the 3-byte slice is enough.
+pub dec_vec_3ch_pre :
+    decApplyPreOk vecBase [ 0, 0, 0 ] 1 1 1 1 3 0 0 0 decMeta ≡ true
+dec_vec_3ch_pre = refl
+
+-- Selectable output transfer branches (1 and 3) pass validation.
+pub dec_vec_tf1_pre :
+    decApplyPreOk vecBase vecGm 1 1 1 1 1 1 0 0 decMeta ≡ true
+dec_vec_tf1_pre = refl
+
+pub dec_vec_tf3_pre :
+    decApplyPreOk vecBase vecGm 1 1 1 1 1 3 0 0 decMeta ≡ true
+dec_vec_tf3_pre = refl
+
+-- Valid gamut conversion codes pass validation.
+pub dec_vec_gamut_pre :
+    decApplyPreOk vecBase vecGm 1 1 1 1 1 0 1 0 decMeta ≡ true
+dec_vec_gamut_pre = refl

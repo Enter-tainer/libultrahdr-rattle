@@ -1,0 +1,85 @@
+-- Decoded-buffers -> rendered output dispatcher: validate the gain-map
+-- metadata descriptor (`metaDescriptorCode`, specs/ApiValid.antt), the
+-- channel count (1 or 3), output transfer (0..3), gamut codes (< 3), image and
+-- gain-map dimensions, and slice coverage, then dispatch to the optimised
+-- image-level apply loops:
+--   * channels == 1, out_tf == 0: linear output loop (`ApplyMapOut`,
+--     specs/ImApply.antt, src/imapply.rt);
+--   * channels == 1, out_tf != 0: selectable-transfer mono loop
+--     (`ApplyFullMapOut`, specs/ApplyFull.antt, src/imapply2.rt);
+--   * channels == 3: multi-channel RGB loop (`ApplyMultiMapOut`,
+--     specs/ApplyMulti.antt, src/imapply3.rt).
+-- All branches use display weight 1.0f (`kOneF`) and pass the resolved gamut
+-- codes through to the loop's `outputLinearPre`/`outputHlgPre`/`outputPqPre`
+-- conversion.  Every successful branch emits a row-major output byte list of
+-- length `width * height * 4`.  Invalid inputs yield `none`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from RattleIeee.Float use Float
+from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
+from Rattle.uhdr.specs.ApiValid use metaDescriptorCode, kValErrOk
+from Rattle.uhdr.specs.GainSample use kOneF
+from Rattle.uhdr.specs.ImApply use ApplyMapOut
+from Rattle.uhdr.specs.ApplyFull use ApplyFullMapOut
+from Rattle.uhdr.specs.ApplyMulti use ApplyMultiMapOut
+
+-- Input validation predicate.  Every conjunct mirrors one guard in
+-- `apply_decoded`:
+--   * descriptor validated OK by `validate_meta_real` (code 0);
+--   * channel count 1 or 3; output transfer < 4; gamut codes < 3;
+--   * positive dimensions below 2^32, and pixel counts `width*height` and
+--     `gmW*gmH` below 2^62 (so `width*height*4` and `gmW*gmH*3` fit in 64-bit
+--     and the loop `requires` large-bound clauses hold);
+--   * base slice covers `width * height * 4` bytes;
+--   * gain-map slice covers `gmW * gmH` bytes for one channel or
+--     `gmW * gmH * 3` bytes for three channels.
+abbrev pub decApplyPreOk :
+    (base gm : List ℕ) → (width height gmW gmH ch tf src dst : ℕ)
+    → (meta : GainMapMetaReal) → Bool
+decApplyPreOk base gm width height gmW gmH ch tf src dst meta =
+    eqb (metaDescriptorCode meta) kValErrOk
+  && (eqb ch 1 || eqb ch 3)
+  && ltb tf 4
+  && ltb src 3 && ltb dst 3
+  && ltb 0 width && ltb 0 height && ltb 0 gmW && ltb 0 gmH
+  && ltb width 4294967296 && ltb height 4294967296
+  && ltb gmW 4294967296 && ltb gmH 4294967296
+  && ltb (width * height) 4611686018427387904
+  && ltb (gmW * gmH) 4611686018427387904
+  && leb (width * height * 4) (length base)
+  && cond (eqb ch 3)
+       (leb (gmW * gmH * 3) (length gm))
+       (leb (gmW * gmH) (length gm))
+
+-- Successful-branch output relation for the dispatched apply loop, with the
+-- common 4-bytes-per-pixel output length.
+abbrev pub DecApplySomeOut :
+    (base gm : List ℕ) → (width height gmW gmH ch tf src dst : ℕ)
+    → (meta : GainMapMetaReal) → (out : List ℕ) → Type 0
+DecApplySomeOut base gm width height gmW gmH ch tf src dst meta out =
+    cond (eqb ch 1)
+      (cond (eqb tf 0)
+        (  ApplyMapOut base gm width height gmW gmH 0 height meta src dst kOneF out
+         × (length out ≡ width * height * 4) )
+        (  ApplyFullMapOut base gm width height gmW gmH 0 height meta src dst kOneF tf out
+         × (length out ≡ width * height * 4) ))
+      (  ApplyMultiMapOut base gm width height gmW gmH 0 height meta src dst kOneF tf out
+       × (length out ≡ width * height * 4) )
+
+-- Complete dispatcher predicate: `none` exactly when the input validation
+-- fails; otherwise `some out` with the selected loop's output relation and
+-- length `width * height * 4`.
+abbrev pub DecApplyOut :
+    (base gm : List ℕ) → (width height gmW gmH ch tf src dst : ℕ)
+    → (meta : GainMapMetaReal) → (result : Option (List ℕ)) → Type 0
+DecApplyOut base gm width height gmW gmH ch tf src dst meta result =
+    cond (decApplyPreOk base gm width height gmW gmH ch tf src dst meta)
+      ((out : List ℕ) × (result ≡ some out)
+        × DecApplySomeOut base gm width height gmW gmH ch tf src dst meta out)
+      (result ≡ none)
