@@ -300,6 +300,64 @@ fn transpose8_i32(v: [i32x8; 8]) -> [i32x8; 8]
     [o0, o1, o2, o3, o4, o5, o6, o7]
 }
 
+/// Shared forward LL&M butterfly on eight i32x4 half vectors (4 lanes).
+#[total]
+#[inline(always)]
+fn fwd_kernel_v4(
+    d0: i32x4, d1: i32x4, d2: i32x4, d3: i32x4,
+    d4: i32x4, d5: i32x4, d6: i32x4, d7: i32x4,
+) -> (i32x4, i32x4, i32x4, i32x4, i32x4, i32x4, i32x4, i32x4)
+{
+    let tmp0 = d0 + d7;
+    let tmp7 = d0 - d7;
+    let tmp1 = d1 + d6;
+    let tmp6 = d1 - d6;
+    let tmp2 = d2 + d5;
+    let tmp5 = d2 - d5;
+    let tmp3 = d3 + d4;
+    let tmp4 = d3 - d4;
+    let tmp10 = tmp0 + tmp3;
+    let tmp13 = tmp0 - tmp3;
+    let tmp11 = tmp1 + tmp2;
+    let tmp12 = tmp1 - tmp2;
+    let ze = (tmp12 + tmp13) * i32x4::splat(4433i32);
+    let out2 = ze + tmp13 * i32x4::splat(6270i32);
+    let out6 = ze + tmp12 * i32x4::splat(-15137i32);
+    let o0 = tmp4;
+    let o1 = tmp5;
+    let o2 = tmp6;
+    let o3 = tmp7;
+    let z1 = o0 + o3;
+    let z2 = o1 + o2;
+    let z3 = o0 + o2;
+    let z4 = o1 + o3;
+    let z5 = (z3 + z4) * i32x4::splat(9633i32);
+    let t0 = o0 * i32x4::splat(2446i32);
+    let t1 = o1 * i32x4::splat(16819i32);
+    let t2 = o2 * i32x4::splat(25172i32);
+    let t3 = o3 * i32x4::splat(12299i32);
+    let z1m = z1 * i32x4::splat(-7373i32);
+    let z2m = z2 * i32x4::splat(-20995i32);
+    let z3m = z3 * i32x4::splat(-16069i32) + z5;
+    let z4m = z4 * i32x4::splat(-3196i32) + z5;
+    let out7 = t0 + (z1m + z3m);
+    let out5 = t1 + (z2m + z4m);
+    let out3 = t2 + (z2m + z3m);
+    let out1 = t3 + (z1m + z4m);
+    (
+        tmp10 + tmp11, out1, out2, out3,
+        tmp10 - tmp11, out5, out6, out7,
+    )
+}
+
+/// Concatenate two i32x4 halves into one i32x8 vector (low then high).
+#[total]
+#[inline(always)]
+fn join4_i32(lo: i32x4, hi: i32x4) -> i32x8
+{
+    lo.shuffle(hi, [0, 1, 2, 3, 4, 5, 6, 7])
+}
+
 /// Shared forward LL&M butterfly on eight i32x8 column vectors (8 lanes).
 #[total]
 #[inline(always)]
@@ -349,6 +407,11 @@ fn fwd_kernel_v(
         tmp10 - tmp11, out5, out6, out7,
     )
 }
+
+/// Centered 8x8 block stored directly in 32-bit lanes (`sample - 128`).
+/// The color encoder fills these instead of `JIBlock` so the fast FDCT loads
+/// eight native i32x8 rows with no widening/cast shuffle or 512-byte block.
+pub type JIBlock32 = [i32; 64];
 
 /// Cold fallback for `fdct_islow_fast_into` on out-of-range samples: run the
 /// exact 64-bit path and keep each lane's low 32 bits in `out` (legal 8-bit
@@ -442,6 +505,107 @@ pub fn fdct_islow_fast_into(block: &JIBlock, out: &mut [i32; 64])
         rows[0], rows[1], rows[2], rows[3],
         rows[4], rows[5], rows[6], rows[7],
     );
+    let d2 = i32x8::splat(2i32);
+    let d16384 = i32x8::splat(16384i32);
+    let sh15 = i32x8::splat(15i32);
+    let c0: i32x8 = (kc.0 + d2) >> sh2;
+    let c1: i32x8 = (kc.1 + d16384) >> sh15;
+    let c2: i32x8 = (kc.2 + d16384) >> sh15;
+    let c3: i32x8 = (kc.3 + d16384) >> sh15;
+    let c4: i32x8 = (kc.4 + d2) >> sh2;
+    let c5: i32x8 = (kc.5 + d16384) >> sh15;
+    let c6: i32x8 = (kc.6 + d16384) >> sh15;
+    let c7: i32x8 = (kc.7 + d16384) >> sh15;
+    c0.copy_to_slice(&mut out[0..8]);
+    c1.copy_to_slice(&mut out[8..16]);
+    c2.copy_to_slice(&mut out[16..24]);
+    c3.copy_to_slice(&mut out[24..32]);
+    c4.copy_to_slice(&mut out[32..40]);
+    c5.copy_to_slice(&mut out[40..48]);
+    c6.copy_to_slice(&mut out[48..56]);
+    c7.copy_to_slice(&mut out[56..64]);
+}
+
+/// Cold exact fallback for `fdct_islow_fast_i32_into`: widen each i32 sample
+/// back to the i64 block and run the exact 64-bit `fdct_islow` path (low 32
+/// bits stored in `out`).  Legal encoder blocks never reach this path.
+#[total]
+#[inline(never)]
+fn fdct_islow_i32_slow_into(block: &JIBlock32, out: &mut [i32; 64])
+{
+    let mut blk: JIBlock = [0i64; 64];
+    let mut i: usize = 0;
+    while i < 64 {
+        blk[i] = i64::from(block[i]);
+        i = i + 1;
+    }
+    fdct_islow_slow_into(&blk, out);
+}
+
+/// Fast ISLOW FDCT on a `JIBlock32` (centered 8-bit samples in i32 lanes):
+/// the range guard and both LL&M butterfly passes stay in native i32x8 (one
+/// ymm load per row, no i64x8 widening/cast), so pass 1 keeps full 256-bit
+/// lanes instead of lowering as two 128-bit chains.  Samples outside
+/// [-128, 127] take the exact i64 fallback.  Writes directly to `out`.
+#[total]
+#[inline(never)]
+pub fn fdct_islow_fast_i32_into(block: &JIBlock32, out: &mut [i32; 64])
+{
+    let bias = i32x8::splat(128i32);
+    let mask = i32x8::splat(-256i32);
+    let r0: i32x8 = Simd::from_slice(&block[0..8]);
+    let r1: i32x8 = Simd::from_slice(&block[8..16]);
+    let r2: i32x8 = Simd::from_slice(&block[16..24]);
+    let r3: i32x8 = Simd::from_slice(&block[24..32]);
+    let r4: i32x8 = Simd::from_slice(&block[32..40]);
+    let r5: i32x8 = Simd::from_slice(&block[40..48]);
+    let r6: i32x8 = Simd::from_slice(&block[48..56]);
+    let r7: i32x8 = Simd::from_slice(&block[56..64]);
+    let bad: i32x8 = ((r0 + bias) & mask)
+        | ((r1 + bias) & mask)
+        | ((r2 + bias) & mask)
+        | ((r3 + bias) & mask)
+        | ((r4 + bias) & mask)
+        | ((r5 + bias) & mask)
+        | ((r6 + bias) & mask)
+        | ((r7 + bias) & mask);
+    if bad.simd_ne(i32x8::splat(0i32)).any() {
+        fdct_islow_i32_slow_into(block, out);
+        return;
+    }
+    let r = [r0, r1, r2, r3, r4, r5, r6, r7];
+    let cols = transpose8_i32(r);
+    let kl = fwd_kernel_v4(
+        cols[0].extract::<0, 4>(), cols[1].extract::<0, 4>(),
+        cols[2].extract::<0, 4>(), cols[3].extract::<0, 4>(),
+        cols[4].extract::<0, 4>(), cols[5].extract::<0, 4>(),
+        cols[6].extract::<0, 4>(), cols[7].extract::<0, 4>(),
+    );
+    let kh = fwd_kernel_v4(
+        cols[0].extract::<4, 4>(), cols[1].extract::<4, 4>(),
+        cols[2].extract::<4, 4>(), cols[3].extract::<4, 4>(),
+        cols[4].extract::<4, 4>(), cols[5].extract::<4, 4>(),
+        cols[6].extract::<4, 4>(), cols[7].extract::<4, 4>(),
+    );
+    let sh2_4 = i32x4::splat(2i32);
+    let d1024_4 = i32x4::splat(1024i32);
+    let sh11_4 = i32x4::splat(11i32);
+    let ro = [
+        join4_i32(kl.0 << sh2_4, kh.0 << sh2_4),
+        join4_i32((kl.1 + d1024_4) >> sh11_4, (kh.1 + d1024_4) >> sh11_4),
+        join4_i32((kl.2 + d1024_4) >> sh11_4, (kh.2 + d1024_4) >> sh11_4),
+        join4_i32((kl.3 + d1024_4) >> sh11_4, (kh.3 + d1024_4) >> sh11_4),
+        join4_i32(kl.4 << sh2_4, kh.4 << sh2_4),
+        join4_i32((kl.5 + d1024_4) >> sh11_4, (kh.5 + d1024_4) >> sh11_4),
+        join4_i32((kl.6 + d1024_4) >> sh11_4, (kh.6 + d1024_4) >> sh11_4),
+        join4_i32((kl.7 + d1024_4) >> sh11_4, (kh.7 + d1024_4) >> sh11_4),
+    ];
+    let rows = transpose8_i32(ro);
+    let kc = fwd_kernel_v(
+        rows[0], rows[1], rows[2], rows[3],
+        rows[4], rows[5], rows[6], rows[7],
+    );
+    let sh2 = i32x8::splat(2i32);
     let d2 = i32x8::splat(2i32);
     let d16384 = i32x8::splat(16384i32);
     let sh15 = i32x8::splat(15i32);

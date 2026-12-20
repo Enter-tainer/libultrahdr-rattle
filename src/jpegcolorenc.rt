@@ -72,13 +72,17 @@ use crate::jpegseg::{
   write_sof0, write_sos,
 };
 use crate::jpegbits::{ build_huff_table, HuffTable };
-use crate::jpegifdct::{ fdct_islow_fast_into, quantize_islow_safe, JIBlock };
+use crate::jpegifdct::{
+  fdct_islow_fast_into, fdct_islow_fast_i32_into, quantize_islow_safe,
+  JIBlock, JIBlock32,
+};
 use crate::jpeggrayenc::{
   gray_get_or, block_get_or_block, qtab_get_or, mcu_count,
   build_qtable, dc_category, zigzag_nat, value_bits,
 };
 use core::num::casts::FloatCast;
 use core::simd::prelude::*;
+use core::simd::ToBytes;
 use std::num::MaybeNan;
 
 const k_y_r_f: f32 = 0.299;
@@ -153,32 +157,22 @@ fn ycbcr8_row_fallback(rgba: &[u8], base: usize) -> (u32x8, u32x8, u32x8)
     (Simd::from_array(ya), Simd::from_array(cba), Simd::from_array(cra))
 }
 
-/// Convert eight contiguous RGBA pixels (`raw[base .. base+32]`) to eight
-/// Y, Cb and Cr bytes as 8-lane vectors.
-///
-/// Fast path: exact real-arithmetic evaluation in Q20 fixed point (constants
-/// are the binary32 coefficients times 2^20, rounded to nearest integer).
-/// Because every lane is finite, the rounded product/sum chains agree with
-/// this linear fixed-point value to well under 2^-13 of a byte; if any lane's
-/// Q20 fractional part lies within 96/2^20 of the 0.5 rounding boundary we
-/// fall back to the scalar `rgb_to_ycbcr_fast` binary32 chain for this whole
-/// 8-pixel group.  The 96-unit guard was checked exhaustively over all 2^24
-/// RGB triples by `verify/jpegcolorenc` (`simd_rgb_exhaustive_2p24_bad=0`),
-/// so output bytes are identical to the scalar binary32 helper every time.
-/// Note `Simd<f32,N>` NaN canonicalisation cannot arise here (byte inputs);
-/// the fallback uses the same finite scalar path as the edge sampler.
+/// Fast-only eight-pixel RGB->YCbCr Q20 converter: same arithmetic as
+/// `ycbcr8_row_simd` but returns the lanes that need the exact scalar fallback
+/// as a u64 bitmask (bit k set for lane k within guard tolerance) instead of
+/// branching.  Callers can batch all rows' masks and take one cold fallback
+/// path, keeping constants/hoists in the hot conversion sequence.
 #[total]
 #[inline(always)]
-fn ycbcr8_row_simd(rgba: &[u8], base: usize) -> (u32x8, u32x8, u32x8)
+fn ycbcr8_row_fast_only(rgba: &[u8], base: usize) -> (u32x8, u32x8, u32x8, u64)
     requires { base + 32 ≤ length rgba.now }
 {
     let raw: u8x32 = Simd::from_slice(&rgba[base..base + 32]);
-    let r8: u8x8 = simd_swizzle!(raw, [0, 4, 8, 12, 16, 20, 24, 28]);
-    let g8: u8x8 = simd_swizzle!(raw, [1, 5, 9, 13, 17, 21, 25, 29]);
-    let b8: u8x8 = simd_swizzle!(raw, [2, 6, 10, 14, 18, 22, 26, 30]);
-    let r: u32x8 = r8.cast::<u32>();
-    let g: u32x8 = g8.cast::<u32>();
-    let b: u32x8 = b8.cast::<u32>();
+    let px: u32x8 = u32x8::from_le_bytes(raw);
+    let m8: u32x8 = u32x8::splat(0xFFu32);
+    let r: u32x8 = px & m8;
+    let g: u32x8 = (px >> u32x8::splat(8u32)) & m8;
+    let b: u32x8 = (px >> u32x8::splat(16u32)) & m8;
     // Q20 coefficients: round(binary32_constant * 2^20), negative terms kept
     // in two's complement so `wrapping_mul`/`wrapping_add` sums are exact
     // modulo 2^32 (final sums are all in [0, 2^28), see the C range check).
@@ -211,17 +205,29 @@ fn ycbcr8_row_simd(rgba: &[u8], base: usize) -> (u32x8, u32x8, u32x8)
     // |frac - 2^19| <= 96 iff (frac + 96 - 2^19) mod 2^32 <= 192 (unsigned),
     // with |frac - 2^19| computed without abs_diff's min/max pair.
     let near_y = ((sy & mask) + tol_v - hv).simd_le(span);
-    let near_cb = ((scb & mask) + tol_v - hv).simd_le(span);
-    let near_cr = ((scr & mask) + tol_v - hv).simd_le(span);
-    if (near_y | near_cb | near_cr).any() {
+    let near_bits: u64 = near_y.to_bitmask();
+    // Y is a convex combination (Q20 weights sum to 2^20), so raw Y is always
+    // in [0, 255]; Cb/Cr Q20 sums are in [1, 256], so only the 256 -> 255
+    // saturating upper clamp is needed.
+    let y32: u32x8 = (sy + hv) >> u32x8::splat(20u32);
+    let cb32: u32x8 = ((scb + hv) >> u32x8::splat(20u32)).simd_min(u32x8::splat(255u32));
+    let cr32: u32x8 = ((scr + hv) >> u32x8::splat(20u32)).simd_min(u32x8::splat(255u32));
+    (y32, cb32, cr32, near_bits)
+}
+
+
+
+/// Convert eight contiguous RGBA pixels (`raw[base .. base+32]`) to eight
+/// Y, Cb and Cr bytes as 8-lane vectors (exact scalar fallback on near lanes).
+#[total]
+#[inline(always)]
+fn ycbcr8_row_simd(rgba: &[u8], base: usize) -> (u32x8, u32x8, u32x8)
+    requires { base + 32 ≤ length rgba.now }
+{
+    let (y32, cb32, cr32, near_bits) = ycbcr8_row_fast_only(rgba, base);
+    if near_bits != 0u64 {
         return ycbcr8_row_fallback(rgba, base);
     }
-    let y32: u32x8 = ((sy + hv) >> u32x8::splat(20u32))
-        .simd_min(u32x8::splat(255u32)).simd_max(u32x8::splat(0u32));
-    let cb32: u32x8 = ((scb + hv) >> u32x8::splat(20u32))
-        .simd_min(u32x8::splat(255u32)).simd_max(u32x8::splat(0u32));
-    let cr32: u32x8 = ((scr + hv) >> u32x8::splat(20u32))
-        .simd_min(u32x8::splat(255u32)).simd_max(u32x8::splat(0u32));
     (y32, cb32, cr32)
 }
 
@@ -260,6 +266,29 @@ fn store4_i64(dst: &mut [i64], vals: u32x4)
     requires { 4 ≤ length dst.old }
 {
     let levels: i64x4 = vals.cast::<i64>() - i64x4::splat(128i64);
+    levels.copy_to_slice(dst)
+}
+
+/// Store one 8-lane row of Y/Cb/Cr bytes into an i32 sample-block row,
+/// level-shifted by -128 (same values as `i32::from(byte) - 128`).  One ymm
+/// subtract and one 32-byte store per block row.
+#[total]
+#[inline(always)]
+fn store_row8_i32(dst: &mut [i32], vals: u32x8)
+    requires { 8 ≤ length dst.old }
+{
+    let levels: i32x8 = vals.cast::<i32>() - i32x8::splat(128i32);
+    levels.copy_to_slice(dst);
+}
+
+/// Store four 4:2:0 box-downsampled chroma bytes into an i32 row, shifted by
+/// -128.
+#[total]
+#[inline(always)]
+fn store4_i32(dst: &mut [i32], vals: u32x4)
+    requires { 4 ≤ length dst.old }
+{
+    let levels: i32x4 = vals.cast::<i32>() - i32x4::splat(128i32);
     levels.copy_to_slice(dst)
 }
 
@@ -332,58 +361,99 @@ fn pixel_ycbcr_at(
     rgb_to_ycbcr_fast(rgba[base], rgba[base + 1], rgba[base + 2])
 }
 
-/// Interior fast path: blocks fully inside the image need no edge clamp.
+/// Cold correction for the 4:4:4 interior fill: `row_mask` has a nonzero byte
+/// for each row whose fast conversion had a lane within the guard band; those
+/// rows are recomputed with the exact scalar row fallback and written back.
 #[total]
-#[inline(always)]
-fn fill_blocks_color_interior(
+#[inline(never)]
+fn fill_blocks_color_fix_rows(
     rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
-    yb: &mut JIBlock, cbb: &mut JIBlock, crb: &mut JIBlock,
+    yb: &mut JIBlock32, cbb: &mut JIBlock32, crb: &mut JIBlock32,
+    row_mask: u64,
 ) -> ()
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { x0 + 8 ≤ width × y0 + 8 ≤ height }
 {
+    let mut y: usize = 0;
+    while y < 8 {
+        let shifted: u64 = row_mask >> (y as u32 * 8u32);
+        if (shifted & 0xFFu64) != 0u64 {
+            let rb: usize = ((y0 + y) * width + x0) * 4;
+            let (yv, cbv, crv) = ycbcr8_row_fallback(rgba, rb);
+            let yi: usize = y * 8;
+            store_row8_i32(&mut yb[yi..yi + 8], yv);
+            store_row8_i32(&mut cbb[yi..yi + 8], cbv);
+            store_row8_i32(&mut crb[yi..yi + 8], crv);
+        }
+        y = y + 1;
+    }
+}
+
+/// Interior fast path: blocks fully inside the image need no edge clamp.
+#[total]
+#[inline(always)]
+fn fill_blocks_color_interior(
+    rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
+    yb: &mut JIBlock32, cbb: &mut JIBlock32, crb: &mut JIBlock32,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { x0 + 8 ≤ width × y0 + 8 ≤ height }
+{
+    let mut near_bits: u64 = 0u64;
     let rb0: usize = (y0 * width + x0) * 4;
     let rstep: usize = width * 4;
-    let (yv0, cbv0, crv0) = ycbcr8_row_simd(rgba, rb0);
-    store_row8_i64(&mut yb[0..8], yv0);
-    store_row8_i64(&mut cbb[0..8], cbv0);
-    store_row8_i64(&mut crb[0..8], crv0);
+    let (yv0, cbv0, crv0, nm0) = ycbcr8_row_fast_only(rgba, rb0);
+    near_bits = near_bits | ((nm0 & 0xFFu64) << 0u32);
+    store_row8_i32(&mut yb[0..8], yv0);
+    store_row8_i32(&mut cbb[0..8], cbv0);
+    store_row8_i32(&mut crb[0..8], crv0);
     let rb1: usize = rb0 + rstep;
-    let (yv1, cbv1, crv1) = ycbcr8_row_simd(rgba, rb1);
-    store_row8_i64(&mut yb[8..16], yv1);
-    store_row8_i64(&mut cbb[8..16], cbv1);
-    store_row8_i64(&mut crb[8..16], crv1);
+    let (yv1, cbv1, crv1, nm1) = ycbcr8_row_fast_only(rgba, rb1);
+    near_bits = near_bits | ((nm1 & 0xFFu64) << 8u32);
+    store_row8_i32(&mut yb[8..16], yv1);
+    store_row8_i32(&mut cbb[8..16], cbv1);
+    store_row8_i32(&mut crb[8..16], crv1);
     let rb2: usize = rb1 + rstep;
-    let (yv2, cbv2, crv2) = ycbcr8_row_simd(rgba, rb2);
-    store_row8_i64(&mut yb[16..24], yv2);
-    store_row8_i64(&mut cbb[16..24], cbv2);
-    store_row8_i64(&mut crb[16..24], crv2);
+    let (yv2, cbv2, crv2, nm2) = ycbcr8_row_fast_only(rgba, rb2);
+    near_bits = near_bits | ((nm2 & 0xFFu64) << 16u32);
+    store_row8_i32(&mut yb[16..24], yv2);
+    store_row8_i32(&mut cbb[16..24], cbv2);
+    store_row8_i32(&mut crb[16..24], crv2);
     let rb3: usize = rb2 + rstep;
-    let (yv3, cbv3, crv3) = ycbcr8_row_simd(rgba, rb3);
-    store_row8_i64(&mut yb[24..32], yv3);
-    store_row8_i64(&mut cbb[24..32], cbv3);
-    store_row8_i64(&mut crb[24..32], crv3);
+    let (yv3, cbv3, crv3, nm3) = ycbcr8_row_fast_only(rgba, rb3);
+    near_bits = near_bits | ((nm3 & 0xFFu64) << 24u32);
+    store_row8_i32(&mut yb[24..32], yv3);
+    store_row8_i32(&mut cbb[24..32], cbv3);
+    store_row8_i32(&mut crb[24..32], crv3);
     let rb4: usize = rb3 + rstep;
-    let (yv4, cbv4, crv4) = ycbcr8_row_simd(rgba, rb4);
-    store_row8_i64(&mut yb[32..40], yv4);
-    store_row8_i64(&mut cbb[32..40], cbv4);
-    store_row8_i64(&mut crb[32..40], crv4);
+    let (yv4, cbv4, crv4, nm4) = ycbcr8_row_fast_only(rgba, rb4);
+    near_bits = near_bits | ((nm4 & 0xFFu64) << 32u32);
+    store_row8_i32(&mut yb[32..40], yv4);
+    store_row8_i32(&mut cbb[32..40], cbv4);
+    store_row8_i32(&mut crb[32..40], crv4);
     let rb5: usize = rb4 + rstep;
-    let (yv5, cbv5, crv5) = ycbcr8_row_simd(rgba, rb5);
-    store_row8_i64(&mut yb[40..48], yv5);
-    store_row8_i64(&mut cbb[40..48], cbv5);
-    store_row8_i64(&mut crb[40..48], crv5);
+    let (yv5, cbv5, crv5, nm5) = ycbcr8_row_fast_only(rgba, rb5);
+    near_bits = near_bits | ((nm5 & 0xFFu64) << 40u32);
+    store_row8_i32(&mut yb[40..48], yv5);
+    store_row8_i32(&mut cbb[40..48], cbv5);
+    store_row8_i32(&mut crb[40..48], crv5);
     let rb6: usize = rb5 + rstep;
-    let (yv6, cbv6, crv6) = ycbcr8_row_simd(rgba, rb6);
-    store_row8_i64(&mut yb[48..56], yv6);
-    store_row8_i64(&mut cbb[48..56], cbv6);
-    store_row8_i64(&mut crb[48..56], crv6);
+    let (yv6, cbv6, crv6, nm6) = ycbcr8_row_fast_only(rgba, rb6);
+    near_bits = near_bits | ((nm6 & 0xFFu64) << 48u32);
+    store_row8_i32(&mut yb[48..56], yv6);
+    store_row8_i32(&mut cbb[48..56], cbv6);
+    store_row8_i32(&mut crb[48..56], crv6);
     let rb7: usize = rb6 + rstep;
-    let (yv7, cbv7, crv7) = ycbcr8_row_simd(rgba, rb7);
-    store_row8_i64(&mut yb[56..64], yv7);
-    store_row8_i64(&mut cbb[56..64], cbv7);
-    store_row8_i64(&mut crb[56..64], crv7);
+    let (yv7, cbv7, crv7, nm7) = ycbcr8_row_fast_only(rgba, rb7);
+    near_bits = near_bits | ((nm7 & 0xFFu64) << 56u32);
+    store_row8_i32(&mut yb[56..64], yv7);
+    store_row8_i32(&mut cbb[56..64], cbv7);
+    store_row8_i32(&mut crb[56..64], crv7);
+    if near_bits != 0u64 {
+        fill_blocks_color_fix_rows(rgba, width, height, x0, y0, yb, cbb, crb, near_bits);
+    }
 }
 
 /// Fill 8x8 level-shifted Y/Cb/Cr sample blocks at pixel origin (x0, y0), in
@@ -393,7 +463,7 @@ fn fill_blocks_color_interior(
 #[inline(always)]
 fn fill_blocks_color(
     rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
-    yb: &mut JIBlock, cbb: &mut JIBlock, crb: &mut JIBlock,
+    yb: &mut JIBlock32, cbb: &mut JIBlock32, crb: &mut JIBlock32,
 ) -> ()
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
@@ -415,9 +485,9 @@ fn fill_blocks_color(
         let (yv, cbv, crv) = pixel_ycbcr_at(
             rgba, width, height, x0.wrapping_add(x), y0.wrapping_add(y),
         );
-        yb[i] = i64::from(yv) - 128;
-        cbb[i] = i64::from(cbv) - 128;
-        crb[i] = i64::from(crv) - 128;
+        yb[i] = i32::from(yv) - 128i32;
+        cbb[i] = i32::from(cbv) - 128i32;
+        crb[i] = i32::from(crv) - 128i32;
         i = i + 1;
     }
 }
@@ -500,6 +570,46 @@ fn sample_block_comp(
 
 // ---- 4:2:0 fast block filling (shared per-pixel conversion) ----------------
 
+/// Cold correction for one 4:2:0 interior quadrant: `row_mask` packs the
+/// near-lane bits of its eight pixel rows (2*cy and 2*cy+1 in bytes 2*cy and
+/// 2*cy+1); any flagged row pair is recomputed exactly and its Y rows and
+/// 4x4 chroma cell row written back.
+#[total]
+#[inline(never)]
+fn fill_quadrant_color_420_fix_rows(
+    rgba: &[u8], width: usize, height: usize,
+    px0: usize, py0: usize,
+    yb: &mut JIBlock32, cbb: &mut JIBlock32, crb: &mut JIBlock32,
+    coff: usize,
+    row_mask: u64,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { px0 + 8 ≤ width × py0 + 8 ≤ height }
+    requires { coff ≤ 36 }
+{
+    let mut cy: usize = 0;
+    while cy < 4 {
+        let pair_bits: u64 = (row_mask >> (cy as u32 * 16u32)) & 0xFFFFu64;
+        if pair_bits != 0u64 {
+            let ya: usize = py0 + cy * 2;
+            let ra: usize = (ya * width + px0) * 4;
+            let rb: usize = ra + width * 4;
+            let (y00, cb00, cr00) = ycbcr8_row_fallback(rgba, ra);
+            let (y10, cb10, cr10) = ycbcr8_row_fallback(rgba, rb);
+            let yi: usize = cy * 16;
+            store_row8_i32(&mut yb[yi..yi + 8], y00);
+            store_row8_i32(&mut yb[yi + 8..yi + 16], y10);
+            let avgcb: u32x4 = chroma4_avg(cb00, cb10);
+            let avgcr: u32x4 = chroma4_avg(cr00, cr10);
+            let ci: usize = coff + cy * 8;
+            store4_i32(&mut cbb[ci..ci + 4], avgcb);
+            store4_i32(&mut crb[ci..ci + 4], avgcr);
+        }
+        cy = cy + 1;
+    }
+}
+
 /// Fill one 8x8-aligned quadrant of a 4:2:0 MCU from an interior 8x8 pixel
 /// region at pixel origin (px0, py0).  Each pixel is converted RGB -> YCbCr
 /// once with the fast chain; its Y byte goes to the quadrant's level-shifted
@@ -512,7 +622,7 @@ fn sample_block_comp(
 fn fill_quadrant_color_420_interior(
     rgba: &[u8], width: usize, height: usize,
     px0: usize, py0: usize,
-    yb: &mut JIBlock, cbb: &mut JIBlock, crb: &mut JIBlock,
+    yb: &mut JIBlock32, cbb: &mut JIBlock32, crb: &mut JIBlock32,
     coff: usize,
 ) -> ()
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
@@ -520,22 +630,30 @@ fn fill_quadrant_color_420_interior(
     requires { px0 + 8 ≤ width × py0 + 8 ≤ height }
     requires { coff ≤ 36 }
 {
+    let mut near_bits: u64 = 0u64;
     let mut cy: usize = 0;
     while cy < 4 {
         let ya: usize = py0 + cy * 2;
         let ra: usize = (ya * width + px0) * 4;
         let rb: usize = ra + width * 4;
-        let (y00, cb00, cr00) = ycbcr8_row_simd(rgba, ra);
-        let (y10, cb10, cr10) = ycbcr8_row_simd(rgba, rb);
+        let (y00, cb00, cr00, nm0) = ycbcr8_row_fast_only(rgba, ra);
+        let (y10, cb10, cr10, nm1) = ycbcr8_row_fast_only(rgba, rb);
+        near_bits = near_bits | ((nm0 & 0xFFu64) << (cy as u32 * 16u32));
+        near_bits = near_bits | ((nm1 & 0xFFu64) << (cy as u32 * 16u32 + 8u32));
         let yi: usize = cy * 16;
-        store_row8_i64(&mut yb[yi..yi + 8], y00);
-        store_row8_i64(&mut yb[yi + 8..yi + 16], y10);
+        store_row8_i32(&mut yb[yi..yi + 8], y00);
+        store_row8_i32(&mut yb[yi + 8..yi + 16], y10);
         let avgcb: u32x4 = chroma4_avg(cb00, cb10);
         let avgcr: u32x4 = chroma4_avg(cr00, cr10);
         let ci: usize = coff + cy * 8;
-        store4_i64(&mut cbb[ci..ci + 4], avgcb);
-        store4_i64(&mut crb[ci..ci + 4], avgcr);
+        store4_i32(&mut cbb[ci..ci + 4], avgcb);
+        store4_i32(&mut crb[ci..ci + 4], avgcr);
         cy = cy + 1;
+    }
+    if near_bits != 0u64 {
+        fill_quadrant_color_420_fix_rows(
+            rgba, width, height, px0, py0, yb, cbb, crb, coff, near_bits,
+        );
     }
 }
 
@@ -548,7 +666,7 @@ fn fill_quadrant_color_420_interior(
 fn fill_quadrant_color_420_edge(
     rgba: &[u8], width: usize, height: usize,
     px0: usize, py0: usize,
-    yb: &mut JIBlock, cbb: &mut JIBlock, crb: &mut JIBlock,
+    yb: &mut JIBlock32, cbb: &mut JIBlock32, crb: &mut JIBlock32,
     coff: usize,
 ) -> ()
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
@@ -572,10 +690,10 @@ fn fill_quadrant_color_420_edge(
                 rgba, width, height, xcol.wrapping_add(1), yrow.wrapping_add(1),
             );
             let yi: usize = cy * 16 + cx * 2;
-            yb[yi] = i64::from(y00) - 128;
-            yb[yi + 1] = i64::from(y01) - 128;
-            yb[yi + 8] = i64::from(y10) - 128;
-            yb[yi + 9] = i64::from(y11) - 128;
+            yb[yi] = i32::from(y00) - 128i32;
+            yb[yi + 1] = i32::from(y01) - 128i32;
+            yb[yi + 8] = i32::from(y10) - 128i32;
+            yb[yi + 9] = i32::from(y11) - 128i32;
             let scb: usize = (cb00 as usize) + (cb01 as usize)
                 + (cb10 as usize) + (cb11 as usize) + 2;
             let avgcb: u8 = (scb / 4) as u8;
@@ -583,8 +701,8 @@ fn fill_quadrant_color_420_edge(
                 + (cr10 as usize) + (cr11 as usize) + 2;
             let avgcr: u8 = (scr / 4) as u8;
             let ci: usize = coff + cy * 8 + cx;
-            cbb[ci] = i64::from(avgcb) - 128;
-            crb[ci] = i64::from(avgcr) - 128;
+            cbb[ci] = i32::from(avgcb) - 128i32;
+            crb[ci] = i32::from(avgcr) - 128i32;
             cx = cx + 1;
         }
         cy = cy + 1;
@@ -597,9 +715,9 @@ fn fill_quadrant_color_420_edge(
 #[inline(always)]
 fn fill_blocks_color_420_interior(
     rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
-    yb0: &mut JIBlock, yb1: &mut JIBlock,
-    yb2: &mut JIBlock, yb3: &mut JIBlock,
-    cbb: &mut JIBlock, crb: &mut JIBlock,
+    yb0: &mut JIBlock32, yb1: &mut JIBlock32,
+    yb2: &mut JIBlock32, yb3: &mut JIBlock32,
+    cbb: &mut JIBlock32, crb: &mut JIBlock32,
 ) -> ()
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
@@ -625,9 +743,9 @@ fn fill_blocks_color_420_interior(
 #[inline(always)]
 fn fill_blocks_color_420_edge(
     rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
-    yb0: &mut JIBlock, yb1: &mut JIBlock,
-    yb2: &mut JIBlock, yb3: &mut JIBlock,
-    cbb: &mut JIBlock, crb: &mut JIBlock,
+    yb0: &mut JIBlock32, yb1: &mut JIBlock32,
+    yb2: &mut JIBlock32, yb3: &mut JIBlock32,
+    cbb: &mut JIBlock32, crb: &mut JIBlock32,
 ) -> ()
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
@@ -652,9 +770,9 @@ fn fill_blocks_color_420_edge(
 #[inline(always)]
 fn fill_blocks_color_420(
     rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
-    yb0: &mut JIBlock, yb1: &mut JIBlock,
-    yb2: &mut JIBlock, yb3: &mut JIBlock,
-    cbb: &mut JIBlock, crb: &mut JIBlock,
+    yb0: &mut JIBlock32, yb1: &mut JIBlock32,
+    yb2: &mut JIBlock32, yb3: &mut JIBlock32,
+    cbb: &mut JIBlock32, crb: &mut JIBlock32,
 ) -> ()
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
@@ -882,8 +1000,10 @@ const k_quant_magic: [u32; 256] = [
 ];
 
 /// Build the natural-order per-coefficient quantizer tables from the zigzag
-/// quant table: `out[n] = 4*q`, `out[64+n] = 8*q`, `out[128+n] =
-/// ceil(2^32/(8*q))` for the zigzag position whose natural index is `n`.
+/// quant table: `out[n] = 4*q`, `out[64+n] = ceil(2^16/(8*q))` (16-bit
+/// reciprocal, exact after the one-step `z*8q > sum` correction for bounded
+/// numerators), `out[128+n] = ceil(2^32/(8*q))` (64-bit fallback reciprocal)
+/// for the zigzag position whose natural index is `n`.
 #[total]
 #[inline(always)]
 fn build_nat_qtab(qtab: &[u8], out: &mut [u32; 192])
@@ -894,7 +1014,7 @@ fn build_nat_qtab(qtab: &[u8], out: &mut [u32; 192])
         let q: u8 = qtab_get_or(qtab, t);
         let nat: usize = zigzag_nat(t);
         out[nat] = (q as u32) * 4u32;
-        out[64 + nat] = (q as u32) * 8u32;
+        out[64 + nat] = (k_quant_magic[q as usize] + 65535u32) >> 16u32;
         out[128 + nat] = k_quant_magic[q as usize];
         t = t + 1;
     }
@@ -919,7 +1039,7 @@ fn quantize_block_fast_slow(
         let sum: u32 = mag_u.wrapping_add(qt[i]);
         let prod: u64 = (sum as u64) * (qt[128 + i] as u64);
         let z: u32 = (prod >> 32u32) as u32;
-        let zd: u32 = z.wrapping_mul(qt[64 + i]);
+        let zd: u32 = z.wrapping_mul(qt[i].wrapping_mul(2u32));
         let z2: u32 = if zd > sum { z.wrapping_sub(1u32) } else { z };
         let zc: u32 = if z2 > 32768u32 { 32768u32 } else { z2 };
         let zi: i32 = zc as i32;
@@ -932,14 +1052,12 @@ fn quantize_block_fast_slow(
 
 /// Quantize an 8x8 i32 coefficient block into natural order in one counted
 /// loop of eight-lane i32x8 chunks.  The table stores `4*q` at `qt[n]`,
-/// `8*q` at `qt[64+n]`, and the reciprocal `magic = ceil(2^32/(8*q))` at
-/// `qt[128+n]`.  For legal 8-bit FDCT outputs (`|coef| ≤ 8192`, so the
-/// numerator `s = |coef| + 4*q < 9212`) the high product
-/// `floor(s*magic / 2^32)` is computed exactly inside signed 32-bit lanes:
-/// split `magic = mh*2^16 + ml` and evaluate
-/// `floor((s*mh + ((s*ml) >> 16)) / 2^16)`.  Both partial products fit below
-/// 2^31 (`s*mh ≤ 6.7e7`, `s*ml ≤ 6.0e8`), and the identity is exact because
-/// dropping the sub-2^16 remainder cannot change the outer floor at 2^16.
+/// the 16-bit reciprocal `ceil(2^16/(8*q))` at `qt[64+n]`, and the 64-bit
+/// fallback reciprocal `ceil(2^32/(8*q))` at `qt[128+n]`.  For legal 8-bit
+/// FDCT outputs (`|coef| ≤ 8192`, so numerator `s = |coef| + 4*q < 9212`)
+/// `floor(s*magic16 / 2^16)` is at most the true quotient plus one and the
+/// one-step `z*8q > s` correction restores the exact quotient; `s*magic16 <
+/// 2^27` fits signed i32 lanes.
 /// One-step `z*8q > s` correction, cap 32768, sign restore and i16 upper clamp
 /// all run lane-wise.  A mask records coefficient magnitudes outside [-8192,
 /// 8192]; any such block re-runs the cold scalar helper so arbitrary i32
@@ -957,7 +1075,6 @@ fn quantize_block_fast(
 {
     let lim_hi = i32x8::splat(8192i32);
     let lim_lo = i32x8::splat(-8192i32);
-    let mask16 = i32x8::splat(0xFFFFi32);
     let sh16 = i32x8::splat(16i32);
     let one = i32x8::splat(1i32);
     let capv = i32x8::splat(32768i32);
@@ -968,16 +1085,12 @@ fn quantize_block_fast(
     while i < 64 {
         let c: i32x8 = Simd::from_slice(&coeffs[i..i + 8]);
         let q4: i32x8 = Simd::from_slice(&qt[i..i + 8]).cast::<i32>();
-        let q8: i32x8 = Simd::from_slice(&qt[64 + i..64 + i + 8]).cast::<i32>();
-        let mm: i32x8 = Simd::from_slice(&qt[128 + i..128 + i + 8]).cast::<i32>();
+        let mm: i32x8 = Simd::from_slice(&qt[64 + i..64 + i + 8]).cast::<i32>();
         bad = bad | (c.simd_gt(lim_hi) | c.simd_lt(lim_lo)).to_bitmask();
         let mag: i32x8 = c.abs();
         let sum: i32x8 = mag + q4;
-        let mh: i32x8 = mm >> sh16;
-        let ml: i32x8 = mm & mask16;
-        let p_hi: i32x8 = sum * mh;
-        let p_lo: i32x8 = sum * ml;
-        let z: i32x8 = (p_hi + (p_lo >> sh16)) >> sh16;
+        let z: i32x8 = (sum * mm) >> sh16;
+        let q8: i32x8 = q4 << one;
         let zd: i32x8 = z * q8;
         let over = zd.simd_gt(sum);
         let z2: i32x8 = over.select(z - one, z);
@@ -990,6 +1103,44 @@ fn quantize_block_fast(
     }
     if bad != 0u64 {
         quantize_block_fast_slow(coeffs, qt);
+    }
+}
+
+/// Bounded quantizer for legal 8-bit FDCT outputs (`|coef| <= 8192`, `q >= 1`):
+/// the 16-bit reciprocal `ceil(2^16/(8*q))` product fits i32 and needs at
+/// most the one-step `z*8q > sum` correction to give the exact quotient; the
+/// sign restore uses `q8 = 2*(4*q)`.  Because every legal block gives
+/// `|z| <= 1024` (numerator <= 9212 over divisor >= 8), the range mask, 32768
+/// cap and 32767 upper clamp are omitted.  The encoder's i32 FDCT path only
+/// ever feeds samples in [-128,127] (bytes - 128), so every coefficient is in
+/// range.
+#[total]
+#[inline(always)]
+fn quantize_block_bounded(
+    coeffs: &mut [i32; 64], qt: &[u32],
+)
+    requires { length qt.now ≡ 192 }
+{
+    let sh16 = i32x8::splat(16i32);
+    let sh1 = i32x8::splat(1i32);
+    let one = i32x8::splat(1i32);
+    let zero = i32x8::splat(0i32);
+    let mut i: usize = 0;
+    while i < 64 {
+        let c: i32x8 = Simd::from_slice(&coeffs[i..i + 8]);
+        let q4: i32x8 = Simd::from_slice(&qt[i..i + 8]).cast::<i32>();
+        let mm: i32x8 = Simd::from_slice(&qt[64 + i..64 + i + 8]).cast::<i32>();
+        let mag: i32x8 = c.abs();
+        let sum: i32x8 = mag + q4;
+        let z: i32x8 = (sum * mm) >> sh16;
+        let q8: i32x8 = q4 << sh1;
+        let zd: i32x8 = z * q8;
+        let over = zd.simd_gt(sum);
+        let z2: i32x8 = over.select(z - one, z);
+        let neg = c.simd_lt(zero);
+        let signed: i32x8 = neg.select(-z2, z2);
+        signed.copy_to_slice(&mut coeffs[i..i + 8]);
+        i = i + 8;
     }
 }
 
@@ -1502,6 +1653,39 @@ fn encode_block_blk(
     (st3, dc32)
 }
 
+/// Same block encode as `encode_block_blk`, on an i32-lane sample block: the
+/// fast FDCT reads the centered samples directly with no i64x8 widening/cast.
+#[total]
+#[inline(never)]
+fn encode_block_blk32(
+    blk: &JIBlock32,
+    qt: &[u32],
+    dc_table: &CombHuff,
+    ac_table: &CombHuff,
+    scratch: &mut [i32; 64],
+    state: (Vec<u8>, u32, u32),
+    prev_dc: i32,
+) -> ((Vec<u8>, u32, u32), i32)
+    requires { length qt.now ≡ 192 }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length dc_table.now.base.codes ≡ length dc_table.now.base.symbols }
+    requires { length dc_table.now.base.lens ≡ length dc_table.now.base.symbols }
+    requires { length ac_table.now.base.codes ≡ length ac_table.now.base.symbols }
+    requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
+    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+{
+    fdct_islow_fast_i32_into(blk, scratch);
+    quantize_block_bounded(scratch, qt);
+    let dc32: i32 = scratch[0];
+    let diff: i32 = dc32.wrapping_sub(prev_dc);
+    let cat = dc_category(diff);
+    let sy: u32 = cat & 0xFF;
+    let sym: u8 = sy as u8;
+    let st2 = put_symbol_bits_fast(state, dc_table, sym, diff, cat);
+    let st3 = ac_run_terms_bits(scratch, ac_table, st2);
+    (st3, dc32)
+}
+
 /// Encode one 8x8 chroma block for 4:2:0 component `comp` at chroma-plane
 /// origin (cx0, cy0): downsampled chroma block, FDCT, component quantization,
 /// DC differential and AC run terms.
@@ -1569,18 +1753,18 @@ fn encode_mcu_color(
     requires { length ac_chrom.now.base.lens ≡ length ac_chrom.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
-    let mut yb: JIBlock = [0i64; 64];
-    let mut cbb: JIBlock = [0i64; 64];
-    let mut crb: JIBlock = [0i64; 64];
+    let mut yb: JIBlock32 = [0i32; 64];
+    let mut cbb: JIBlock32 = [0i32; 64];
+    let mut crb: JIBlock32 = [0i32; 64];
     let mut scratch: [i32; 64] = [0i32; 64];
     fill_blocks_color(rgba, width, height, x0, y0, &mut yb, &mut cbb, &mut crb);
-    let (st1, p1) = encode_block_blk(
+    let (st1, p1) = encode_block_blk32(
         &yb, qlum, dc_lum, ac_lum, &mut scratch, state, prev_y,
     );
-    let (st2, p2) = encode_block_blk(
+    let (st2, p2) = encode_block_blk32(
         &cbb, qchrom, dc_chrom, ac_chrom, &mut scratch, st1, prev_cb,
     );
-    let (st3, p3) = encode_block_blk(
+    let (st3, p3) = encode_block_blk32(
         &crb, qchrom, dc_chrom, ac_chrom, &mut scratch, st2, prev_cr,
     );
     (st3, p1, p2, p3)
@@ -1623,23 +1807,23 @@ fn encode_mcu_color_420(
     requires { length ac_chrom.now.base.lens ≡ length ac_chrom.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
-    let mut yb0: JIBlock = [0i64; 64];
-    let mut yb1: JIBlock = [0i64; 64];
-    let mut yb2: JIBlock = [0i64; 64];
-    let mut yb3: JIBlock = [0i64; 64];
-    let mut cbb: JIBlock = [0i64; 64];
-    let mut crb: JIBlock = [0i64; 64];
+    let mut yb0: JIBlock32 = [0i32; 64];
+    let mut yb1: JIBlock32 = [0i32; 64];
+    let mut yb2: JIBlock32 = [0i32; 64];
+    let mut yb3: JIBlock32 = [0i32; 64];
+    let mut cbb: JIBlock32 = [0i32; 64];
+    let mut crb: JIBlock32 = [0i32; 64];
     let mut scratch: [i32; 64] = [0i32; 64];
     fill_blocks_color_420(
         rgba, width, height, x0, y0,
         &mut yb0, &mut yb1, &mut yb2, &mut yb3, &mut cbb, &mut crb,
     );
-    let (st1, p1) = encode_block_blk(&yb0, qlum, dc_lum, ac_lum, &mut scratch, state, prev_y);
-    let (st2, p2) = encode_block_blk(&yb1, qlum, dc_lum, ac_lum, &mut scratch, st1, p1);
-    let (st3, p3) = encode_block_blk(&yb2, qlum, dc_lum, ac_lum, &mut scratch, st2, p2);
-    let (st4, p4) = encode_block_blk(&yb3, qlum, dc_lum, ac_lum, &mut scratch, st3, p3);
-    let (st5, p5) = encode_block_blk(&cbb, qchrom, dc_chrom, ac_chrom, &mut scratch, st4, prev_cb);
-    let (st6, p6) = encode_block_blk(&crb, qchrom, dc_chrom, ac_chrom, &mut scratch, st5, prev_cr);
+    let (st1, p1) = encode_block_blk32(&yb0, qlum, dc_lum, ac_lum, &mut scratch, state, prev_y);
+    let (st2, p2) = encode_block_blk32(&yb1, qlum, dc_lum, ac_lum, &mut scratch, st1, p1);
+    let (st3, p3) = encode_block_blk32(&yb2, qlum, dc_lum, ac_lum, &mut scratch, st2, p2);
+    let (st4, p4) = encode_block_blk32(&yb3, qlum, dc_lum, ac_lum, &mut scratch, st3, p3);
+    let (st5, p5) = encode_block_blk32(&cbb, qchrom, dc_chrom, ac_chrom, &mut scratch, st4, prev_cb);
+    let (st6, p6) = encode_block_blk32(&crb, qchrom, dc_chrom, ac_chrom, &mut scratch, st5, prev_cr);
     (st6, p4, p5, p6)
 }
 
