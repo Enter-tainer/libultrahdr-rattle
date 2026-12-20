@@ -20,7 +20,7 @@ use uhdr::codecshim::{
 };
 use uhdr::jpegcolordec::decode_color_jpeg;
 use uhdr::jpegcolorenc::encode_color_jpeg;
-use uhdr::jpegbits::{build_huff_table, huff_encode_symbol, put_bits};
+use uhdr::jpegbits::{build_huff_table, flush_bits, huff_encode_symbol, put_bits, BitReader, FastBits, huff_decode_fb_fast, huff_decode_symbol_fast};
 use uhdr::jpegcolor::{level_shift, quantize_coeff, rgb_to_ycbcr, ycbcr_to_rgb};
 use uhdr::jpegdct::fdct;
 use uhdr::jpegifdct::fdct_islow;
@@ -446,6 +446,75 @@ fn main() -> u8 {
     println!(
         "MICRO huff_encode_symbol calls={} chk={} ns={} ns_per_call={}",
         n_h, hacc, ns, (ns as f64) / (n_h as f64)
+    );
+
+    // Huffman decode micro: decode a valid stream of common AC symbols built
+    // with the canonical encoder (includes byte stuffing), repeated from the
+    // start; fast 8-bit-peek table decoder vs the exact bit-by-bit walk.
+    let hd_pattern: [u8; 28] = [
+        1, 2, 3, 0, 1, 2, 0, 4, 17, 5, 18, 33, 6, 19, 7, 34,
+        1, 2, 3, 0, 8, 9, 22, 50, 82, 113, 240, 250,
+    ];
+    let mut wst: (Vec<u8>, u32, u32) = (Vec::new(), 0, 0);
+    for i in 0..8192usize {
+        let sym = hd_pattern[i % 28];
+        if let Some((cc, ll)) = huff_encode_symbol(&ac_table, sym) {
+            wst = put_bits(wst, cc, ll as u32);
+        }
+    }
+    wst = flush_bits(wst);
+    let hd_bytes = wst.0;
+    let n_rep: usize = 300;
+    let mut fast_calls: usize = 0;
+    let mut fdacc: u64 = 0;
+    let t0 = Instant::now();
+    for _ in 0..n_rep {
+        let mut fb = FastBits { pos: 0, buf: 0, nbits: 0 };
+        let mut j: usize = 0;
+        while j < 500 {
+            match huff_decode_fb_fast(&ac_table, &hd_bytes, fb) {
+                Some((sym, rest)) => {
+                    fdacc += sym as u64;
+                    fb = rest;
+                    fast_calls += 1;
+                }
+                None => {
+                    break;
+                }
+            }
+            j += 1;
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO huff_decode_fast calls={} chk={} ns={} ns_per_call={}",
+        fast_calls, fdacc, ns, (ns as f64) / (fast_calls as f64)
+    );
+
+    let mut slow_calls: usize = 0;
+    let mut sdacc: u64 = 0;
+    let t0 = Instant::now();
+    for _ in 0..n_rep {
+        let mut st = BitReader { pos: 0, buf: 0, nbits: 0 };
+        let mut j: usize = 0;
+        while j < 500 {
+            match huff_decode_symbol_fast(&ac_table, &hd_bytes, st) {
+                Some((sym, rest)) => {
+                    sdacc += sym as u64;
+                    st = rest;
+                    slow_calls += 1;
+                }
+                None => {
+                    break;
+                }
+            }
+            j += 1;
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO huff_decode_slow calls={} chk={} ns={} ns_per_call={}",
+        slow_calls, sdacc, ns, (ns as f64) / (slow_calls as f64)
     );
 
     let n_pb: usize = 200000;

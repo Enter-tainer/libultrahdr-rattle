@@ -644,6 +644,46 @@ fn write_block(
         let Some(by8) = by.checked_mul(8) else {
             return;
         };
+        // Fast full-block path: when the whole 8x8 block is visible and each
+        // row fits in the output buffer, one bounds guard per row suffices
+        // for all eight pixel writes.
+        let Some(bx_end) = bx8.checked_add(8) else {
+            return;
+        };
+        if bx_end <= width {
+            let Some(by_end) = by8.checked_add(8) else {
+                return;
+            };
+            if by_end <= height {
+                let mut yf: usize = 0;
+                while yf < 8 {
+                    let Some(py) = by8.checked_add(yf) else {
+                        return;
+                    };
+                    let Some(row) = py.checked_mul(width) else {
+                        return;
+                    };
+                    let Some(row8) = row.checked_add(bx8) else {
+                        return;
+                    };
+                    let Some(end) = row8.checked_add(8) else {
+                        return;
+                    };
+                    if end <= out.len() {
+                        let mut xf: usize = 0;
+                        while xf < 8 {
+                            let idx = row8 + xf;
+                            if idx < out.len() {
+                                put_pixel(out, idx, samples[yf * 8 + xf]);
+                            }
+                            xf = xf + 1;
+                        }
+                    }
+                    yf = yf + 1;
+                }
+                return;
+            }
+        }
         let mut y: usize = 0;
         while y < 8 {
             let Some(py) = by8.checked_add(y) else {
@@ -735,12 +775,6 @@ fn read_ext_fb(bytes: &[u8], fb: FastBits, size: u32) -> Option<(i16, FastBits)>
     let Some((val, fb1)) = fb_read_bits(bytes, fb, size) else {
         return None;
     };
-    if val >= (1u32 << size) {
-        return None;
-    }
-    if val > 32767 {
-        return None;
-    }
     let diff = extend_signed(val, size);
     Some((diff, fb1))
 }
@@ -781,9 +815,6 @@ fn fill_ac_fast(
             return None;
         };
         fb_l = fb1;
-        if sym > 255 {
-            return None;
-        }
         let run: usize = (sym >> 4) as usize;
         let size: u32 = (sym & 15) as u32;
         if size == 0 {
@@ -916,23 +947,33 @@ fn decode_blocks_fast(
     }
 {
     let mut rem_l: usize = rem;
-    let mut bi_l: usize = bi;
     let mut fb_l: FastBits = fb;
     let mut dc_l: i16 = prev_dc;
-    while rem_l > 0 {
-        if num_mcu_x == 0 {
-            return None;
+    if num_mcu_x == 0 {
+        if rem == 0 {
+            return Some(true);
         }
+        return None;
+    }
+    let mut bx_l: usize = bi % num_mcu_x;
+    let mut by_l: usize = bi / num_mcu_x;
+    while rem_l > 0 {
         let Some((d, blk, fb1)) = decode_block_fast(bytes, fb_l, dc_l, quant, dc, ac) else {
             return None;
         };
-        let bx: usize = bi_l % num_mcu_x;
-        let by: usize = bi_l / num_mcu_x;
-        write_block(0, &blk, out, width, height, bx, by);
-        let Some(nbi) = bi_l.checked_add(1) else {
+        write_block(0, &blk, out, width, height, bx_l, by_l);
+        let Some(nbx) = bx_l.checked_add(1) else {
             return None;
         };
-        bi_l = nbi;
+        if nbx >= num_mcu_x {
+            bx_l = 0;
+            let Some(nby) = by_l.checked_add(1) else {
+                return None;
+            };
+            by_l = nby;
+        } else {
+            bx_l = nbx;
+        }
         fb_l = fb1;
         dc_l = d;
         rem_l = rem_l - 1;

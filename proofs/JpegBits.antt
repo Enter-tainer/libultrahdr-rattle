@@ -9,7 +9,8 @@ from native.Nat use mod-eq_of_lt, pow-suc, mod-add-mod
 from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
 from native.List use length, get_or, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none
 from std.List use append-nil
-from native.Bits use bit_and-two-pow-sub-one, two-pow-le-two-pow, two-pow-lt-two-pow
+from native.Bits use bit_and-two-pow-sub-one, two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.Nat use mod-lt, div-lt_iff_lt-mul, mod-eq_of_lt, pow-add
 from std.Path use refl, ap, sym, subst, ◌∙◌
 from std.Option use Option, some, none
 from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true
@@ -35,7 +36,9 @@ from Rattle.uhdr.crate.needs use
     jpegbits-huff_encode_symbol-returns-goal,
     jpegbits-decode_loop-returns-then-i-len-goal,
     jpegbits-decode_loop-returns-then-code1-wrapping_add-goal,
-    jpegbits-decode_loop-returns-goal
+    jpegbits-decode_loop-returns-goal,
+    jpegbits-fb_fill_up_to-loop-nbits-preserved-goal,
+    jpegbits-fb_read_bits-returns-goal
 
 -- ---- Bit writer vectors ----------------------------------------------------
 
@@ -870,3 +873,67 @@ jpegbits-decode_loop-returns-then-i-len known =
   let s1eq : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
   grind only (nf, r, s1, notEqb, cEq, eqbC0, code1Eq, upperEq, ble, blt,
       bltIdx, idxEq, iEq, symEq, nextFirstEq, nextValptrEq, known.off.is)
+
+pub jpegbits-fb_read_bits-returns {𝓁} : jpegbits-fb_read_bits-returns-goal {𝓁}
+jpegbits-fb_read_bits-returns known =
+  let f1 = known.fb_fill_up_to-f1.result in
+  let hpos : f1.pos ≤ length known.args.bytes.now =
+    known.fb_fill_up_to-f1.ensures.value in
+  let hnb : f1.nbits ≤ 32 = known.fb_fill_up_to-f1.ensures.unnamed-2 in
+  let hbuf : f1.buf < 2 ^ f1.nbits =
+    known.fb_fill_up_to-f1.ensures.unnamed-3 in
+  let n = known.args.n in
+  let hlt : n ≤ f1.nbits = known.if-nbits-n.is in
+  let hne : n ≢ 0 = known.if-n-eq0.is in
+  let shift = known.shift.result in
+  let sEq : shift ≡ f1.nbits - n = known.shift.is in
+  let nbitsEq : f1.nbits ≡ shift + n = omega only (sEq, hlt) in
+  let hspow : 2 ^ f1.nbits ≡ 2 ^ n * 2 ^ shift =
+    ap (λ k. 2 ^ k) (omega only (sEq, hlt)) ∙ pow-add 2 n shift in
+  let hbufMul : f1.buf < 2 ^ n * 2 ^ shift =
+    subst (λ z. f1.buf < z) hspow hbuf in
+  let hkpos : 0 < 2 ^ shift = two-pow-pos shift in
+  let hdiv : f1.buf / 2 ^ shift < 2 ^ n =
+    (div-lt_iff_lt-mul hkpos).1 hbufMul in
+  let hval : known.val.result < 2 ^ n =
+    subst (λ z. z < 2 ^ n) (sym known.val.is) hdiv in
+  let hs32 : shift ≤ 32 = omega only (sEq, hlt, hnb, known.if-n-eq0.is) in
+  let hslt : shift < 32 = omega only (sEq, hlt, hnb, hne) in
+  let hpowlt : 2 ^ shift < 2 ^ 32 =
+    two-pow-lt-two-pow shift 32 hslt in
+  let hpowmod : 1 * 2 ^ shift % 2 ^ 32 ≡ 2 ^ shift =
+    mod-eq_of_lt (omega only hpowlt) ∙ omega in
+  elim known.if-shift-eq0.branch [
+    | inl w ↦
+        let mask0 : known.if-shift-eq0.mask ≡ 0 = w.mask-is in
+        let sh0 : shift ≡ 0 = w.if-shift-eq0.is in
+        let b2eq : known.buf2.result ≡ bit_and f1.buf 0 =
+          known.buf2.is ∙ ap (λ m. bit_and f1.buf m) mask0 in
+        let band0 : bit_and f1.buf (2 ^ 0 - 1) ≡ f1.buf % 2 ^ 0 =
+          bit_and-two-pow-sub-one 0 f1.buf in
+        let b2lt0 : known.buf2.result < 2 ^ 0 =
+          subst (λ z. z < 2 ^ 0) (sym (b2eq ∙ band0)) (mod-lt f1.buf (two-pow-pos 0)) in
+        let b2lt : known.buf2.result < 2 ^ shift =
+          subst (λ z. known.buf2.result < 2 ^ z) (sym sh0) b2lt0 in
+        grind only (hval, hpos, hs32, b2lt, known.if-shift-eq0.mask, b2lt)
+    | inr w ↦
+        let ws = w.wrapping_sub-mask.result in
+        let maskEq : known.if-shift-eq0.mask ≡ ws = w.mask-is in
+        let hge1 : 1 ≤ (1 * 2 ^ shift) % 2 ^ 32 =
+          subst (λ z. 1 ≤ z) (sym hpowmod) (omega only (two-pow-pos shift)) in
+        let wExactRaw : ws ≡ (1 * 2 ^ shift) % 2 ^ 32 - 1 =
+          w.wrapping_sub-mask.ensures.exact hge1 in
+        let wExact : ws ≡ 2 ^ shift - 1 =
+          wExactRaw ∙ ap (λ z. z - 1) hpowmod in
+        let maskPow : known.if-shift-eq0.mask ≡ 2 ^ shift - 1 =
+          maskEq ∙ wExact in
+        let b2eq : known.buf2.result ≡ bit_and f1.buf (2 ^ shift - 1) =
+          known.buf2.is ∙ ap (λ m. bit_and f1.buf m) maskPow in
+        let band : bit_and f1.buf (2 ^ shift - 1) ≡ f1.buf % 2 ^ shift =
+          bit_and-two-pow-sub-one shift f1.buf in
+        let b2mod : known.buf2.result ≡ f1.buf % 2 ^ shift =
+          b2eq ∙ band in
+        let b2lt : known.buf2.result < 2 ^ shift =
+          subst (λ z. z < 2 ^ shift) (sym b2mod) (mod-lt f1.buf (two-pow-pos shift)) in
+        grind only (hval, hpos, hs32, b2lt)
+  ]
