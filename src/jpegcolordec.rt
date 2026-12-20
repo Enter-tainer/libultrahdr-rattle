@@ -28,6 +28,7 @@
 use crate::jpegmulti::{DhtTable, DqtTable, parse_basic_jpeg};
 use crate::jpegseg::{SofComp, zigzag_to_natural};
 use crate::jpegislow::{idct_islow_into, idct_islow};
+use core::simd::prelude::*;
 use crate::jpegbits::{
     BitReader, FastBits, HuffTable, build_huff_table, fb_read_bits, get_bits_fast,
     huff_decode_fb_fast, huff_decode_symbol_fast,
@@ -173,6 +174,115 @@ fn colsum_rows(plane: &[u8], base_a: usize, base_b: usize, c: usize) -> u32 {
     let a = flat_sample(plane, base_a.wrapping_add(c)) as u32;
     let b = flat_sample(plane, base_b.wrapping_add(c)) as u32;
     a.wrapping_mul(3).wrapping_add(b)
+}
+
+/// SIMD h2v1 horizontal fancy-blend for 8 aligned chroma pairs: writes 16
+/// output chroma bytes (`cbrow[0..16]`, `crrow[0..16]`) for pairs starting at
+/// `base` (where `base` is row_start + c - 1, so the windows are prev = base,
+/// cur = base+1, next = base+2).  Exact integer weights (3*near+far +1/+2 >>2)
+/// matching libjpeg h2v1 and `render_rows_422`.
+#[total]
+#[inline(always)]
+fn h2v1_block8(
+    plane1: &[u8],
+    plane2: &[u8],
+    base1: usize,
+    base2: usize,
+    cbrow: &mut [u8],
+    crrow: &mut [u8],
+) -> ()
+    requires {
+        base1 + 10 ≤ length plane1.now
+        × base2 + 10 ≤ length plane2.now
+        × 16 ≤ length cbrow.old
+        × 16 ≤ length crrow.old
+    }
+{
+    let p1a: u8x8 = Simd::from_slice(&plane1[base1..base1 + 8]);
+    let p1c: u8x8 = Simd::from_slice(&plane1[base1 + 1..base1 + 9]);
+    let p1n: u8x8 = Simd::from_slice(&plane1[base1 + 2..base1 + 10]);
+    let p2a: u8x8 = Simd::from_slice(&plane2[base2..base2 + 8]);
+    let p2c: u8x8 = Simd::from_slice(&plane2[base2 + 1..base2 + 9]);
+    let p2n: u8x8 = Simd::from_slice(&plane2[base2 + 2..base2 + 10]);
+    let three = u16x8::splat(3u16);
+    let one = u16x8::splat(1u16);
+    let two = u16x8::splat(2u16);
+    let sh = u16x8::splat(2u16);
+    let a1: u16x8 = p1a.cast::<u16>();
+    let c1: u16x8 = p1c.cast::<u16>();
+    let n1: u16x8 = p1n.cast::<u16>();
+    let a2: u16x8 = p2a.cast::<u16>();
+    let c2: u16x8 = p2c.cast::<u16>();
+    let n2: u16x8 = p2n.cast::<u16>();
+    let e1: u8x8 = ((c1 * three + a1 + one) >> sh).cast::<u8>();
+    let o1: u8x8 = ((c1 * three + n1 + two) >> sh).cast::<u8>();
+    let e2: u8x8 = ((c2 * three + a2 + one) >> sh).cast::<u8>();
+    let o2: u8x8 = ((c2 * three + n2 + two) >> sh).cast::<u8>();
+    let (lo1, hi1) = e1.interleave(o1);
+    let (lo2, hi2) = e2.interleave(o2);
+    lo1.copy_to_slice(&mut cbrow[0..8]);
+    hi1.copy_to_slice(&mut cbrow[8..16]);
+    lo2.copy_to_slice(&mut crrow[0..8]);
+    hi2.copy_to_slice(&mut crrow[8..16]);
+}
+
+/// SIMD h2v2 fancy-blend for 8 aligned chroma pairs: vertical 3:1 colsum on
+/// both chroma component row pairs then horizontal 3:1 with ordered-dither
+/// biases +8/+7 >>4; writes 16 `cbrow` bytes from component 1 and 16 `crrow`
+/// bytes from component 2, byte-identical to `render_rows_420`'s scalar path.
+#[total]
+#[inline(always)]
+fn h2v2_block8(
+    plane1: &[u8],
+    plane2: &[u8],
+    base1a: usize,
+    base1b: usize,
+    base2a: usize,
+    base2b: usize,
+    cbrow: &mut [u8],
+    crrow: &mut [u8],
+) -> ()
+    requires {
+        base1a + 10 ≤ length plane1.now
+        × base1b + 10 ≤ length plane1.now
+        × base2a + 10 ≤ length plane2.now
+        × base2b + 10 ≤ length plane2.now
+        × 16 ≤ length cbrow.old
+        × 16 ≤ length crrow.old
+    }
+{
+    let a1a: u16x8 = Simd::from_slice(&plane1[base1a..base1a + 8]).cast::<u16>();
+    let a1p: u16x8 = Simd::from_slice(&plane1[base1a + 1..base1a + 9]).cast::<u16>();
+    let a1n: u16x8 = Simd::from_slice(&plane1[base1a + 2..base1a + 10]).cast::<u16>();
+    let b1a: u16x8 = Simd::from_slice(&plane1[base1b..base1b + 8]).cast::<u16>();
+    let b1p: u16x8 = Simd::from_slice(&plane1[base1b + 1..base1b + 9]).cast::<u16>();
+    let b1n: u16x8 = Simd::from_slice(&plane1[base1b + 2..base1b + 10]).cast::<u16>();
+    let a2a: u16x8 = Simd::from_slice(&plane2[base2a..base2a + 8]).cast::<u16>();
+    let a2p: u16x8 = Simd::from_slice(&plane2[base2a + 1..base2a + 9]).cast::<u16>();
+    let a2n: u16x8 = Simd::from_slice(&plane2[base2a + 2..base2a + 10]).cast::<u16>();
+    let b2a: u16x8 = Simd::from_slice(&plane2[base2b..base2b + 8]).cast::<u16>();
+    let b2p: u16x8 = Simd::from_slice(&plane2[base2b + 1..base2b + 9]).cast::<u16>();
+    let b2n: u16x8 = Simd::from_slice(&plane2[base2b + 2..base2b + 10]).cast::<u16>();
+    let three = u16x8::splat(3u16);
+    let seven = u16x8::splat(7u16);
+    let eight = u16x8::splat(8u16);
+    let sh = u16x8::splat(4u16);
+    let c1m: u16x8 = a1a * three + b1a;
+    let c1p: u16x8 = a1p * three + b1p;
+    let c1n: u16x8 = a1n * three + b1n;
+    let c2m: u16x8 = a2a * three + b2a;
+    let c2p: u16x8 = a2p * three + b2p;
+    let c2n: u16x8 = a2n * three + b2n;
+    let e1: u8x8 = ((c1p * three + c1m + eight) >> sh).cast::<u8>();
+    let o1: u8x8 = ((c1p * three + c1n + seven) >> sh).cast::<u8>();
+    let e2: u8x8 = ((c2p * three + c2m + eight) >> sh).cast::<u8>();
+    let o2: u8x8 = ((c2p * three + c2n + seven) >> sh).cast::<u8>();
+    let (lo1, hi1) = e1.interleave(o1);
+    let (lo2, hi2) = e2.interleave(o2);
+    lo1.copy_to_slice(&mut cbrow[0..8]);
+    hi1.copy_to_slice(&mut cbrow[8..16]);
+    lo2.copy_to_slice(&mut crrow[0..8]);
+    hi2.copy_to_slice(&mut crrow[8..16]);
 }
 
 // ---- Quantisation table selection -----------------------------------------
@@ -1884,22 +1994,8 @@ fn render_rows_444(
     g1: CompGeom,
     plane2: &[u8],
     g2: CompGeom,
-    r_lut: &[i64],
-    b_lut: &[i64],
-    gcb_lut: &[i64],
-    gcr_lut: &[i64],
     out: &mut Vec<u8>,
 ) -> ()
-    requires {
-        256 ≤ length r_lut.now
-        × 256 ≤ length b_lut.now
-        × 256 ≤ length gcb_lut.now
-        × 256 ≤ length gcr_lut.now
-        × ZLutOut rAdjZ 0 256 r_lut.now
-        × ZLutOut bAdjZ 0 256 b_lut.now
-        × ZLutOut gCbZ 0 256 gcb_lut.now
-        × ZLutOut gCrZ 0 256 gcr_lut.now
-    }
 {
     if width > 8192 || height > 8192 {
         return;
@@ -1944,10 +2040,10 @@ fn render_rows_444(
     }
 }
 
-/// Fast row renderer for 4:2:2 (chroma 2x1, `dw > 2`): libjpeg h2v1 fancy
-/// horizontal triangle filter as branch-free counted per-row loops over the
-/// paired output pixels, direct slice reads/writes behind one hoisted
-/// row-range guard, byte-identical to `upsample_at` and `render_row`.
+/// Fast row renderer for 4:2:2 (chroma 2x1, `dw > 2`): h2v1 horizontal
+/// fancy-blend into per-row chroma buffers with 8-pair SIMD blocks (plus
+/// scalar tail/boundaries), then a counted 8-lane RGB->RGBA row loop, all
+/// byte-identical to `upsample_at` and `render_row` with hoisted row guards.
 #[total]
 fn render_rows_422(
     width: usize,
@@ -1964,6 +2060,8 @@ fn render_rows_422(
     if width > 8192 || height > 8192 {
         return;
     }
+    let mut cbrow: Vec<u8> = vec![0u8; width];
+    let mut crrow: Vec<u8> = vec![0u8; width];
     let mut y: usize = 0;
     let mut oi: usize = 0;
     let w4 = width * 4;
@@ -1990,54 +2088,83 @@ fn render_rows_422(
                 && cm <= plane2.len()
                 && row2 <= plane2.len() - cm
             {
-                let yy0 = plane0[row0];
-                let c10 = plane1[row1];
-                let c20 = plane2[row2];
-                let (rr0, gg0, bb0) = rgb_fast_i32(yy0, c10, c20);
-                out[oi] = rr0;
-                out[oi + 1] = gg0;
-                out[oi + 2] = bb0;
-                out[oi + 3] = 255u8;
-                for i in 0..n {
-                    let c = i;
-                    let cp = i + 1;
-                    let a1 = plane1[row1 + c] as u32;
-                    let q1 = plane1[row1 + cp] as u32;
-                    let a2 = plane2[row2 + c] as u32;
-                    let q2 = plane2[row2 + cp] as u32;
-                    let cb1 = narrow_u32(
-                        a1.wrapping_mul(3).wrapping_add(q1).wrapping_add(2).wrapping_shr(2),
+                cbrow[0] = plane1[row1];
+                crrow[0] = plane2[row2];
+                if n >= 1 && cm >= 2 && width > 1 {
+                    let a10 = plane1[row1 + 0] as u32;
+                    let q10 = plane1[row1 + 1] as u32;
+                    let a20 = plane2[row2 + 0] as u32;
+                    let q20 = plane2[row2 + 1] as u32;
+                    cbrow[1] = narrow_u32(
+                        a10.wrapping_mul(3).wrapping_add(q10).wrapping_add(2).wrapping_shr(2),
                     );
-                    let cr1 = narrow_u32(
-                        a2.wrapping_mul(3).wrapping_add(q2).wrapping_add(2).wrapping_shr(2),
+                    crrow[1] = narrow_u32(
+                        a20.wrapping_mul(3).wrapping_add(q20).wrapping_add(2).wrapping_shr(2),
                     );
-                    let cb2 = narrow_u32(
-                        q1.wrapping_mul(3).wrapping_add(a1).wrapping_add(1).wrapping_shr(2),
-                    );
-                    let cr2 = narrow_u32(
-                        q2.wrapping_mul(3).wrapping_add(a2).wrapping_add(1).wrapping_shr(2),
-                    );
-                    let x1 = i * 2 + 1;
-                    let yy1 = plane0[row0 + x1];
-                    let yy2 = plane0[row0 + x1 + 1];
-                    let (r1v, g1v, b1v) = rgb_fast_i32(yy1, cb1, cr1);
-                    let (r2v, g2v, b2v) = rgb_fast_i32(yy2, cb2, cr2);
-                    let o = oi + x1 * 4;
-                    out[o] = r1v;
-                    out[o + 1] = g1v;
-                    out[o + 2] = b1v;
-                    out[o + 3] = 255u8;
-                    out[o + 4] = r2v;
-                    out[o + 5] = g2v;
-                    out[o + 6] = b2v;
-                    out[o + 7] = 255u8;
+                    let mut bi: usize = 1;
+                    while bi + 9 <= cm
+                        && 2 * bi + 16 <= width
+                        && row1 + bi + 9 <= plane1.len()
+                        && row2 + bi + 9 <= plane2.len()
+                    {
+                        h2v1_block8(
+                            plane1,
+                            plane2,
+                            row1 + bi - 1,
+                            row2 + bi - 1,
+                            &mut cbrow[2 * bi..2 * bi + 16],
+                            &mut crrow[2 * bi..2 * bi + 16],
+                        );
+                        bi = bi + 8;
+                    }
+                    let mut i: usize = bi;
+                    while i < n && 2 * i + 1 < width {
+                        let c = i;
+                        let cm1 = i - 1;
+                        let cp = i + 1;
+                        let a1 = plane1[row1 + c] as u32;
+                        let b1 = plane1[row1 + cm1] as u32;
+                        let q1 = plane1[row1 + cp] as u32;
+                        let a2 = plane2[row2 + c] as u32;
+                        let b2 = plane2[row2 + cm1] as u32;
+                        let q2 = plane2[row2 + cp] as u32;
+                        cbrow[2 * i] = narrow_u32(
+                            a1.wrapping_mul(3).wrapping_add(b1).wrapping_add(1).wrapping_shr(2),
+                        );
+                        crrow[2 * i] = narrow_u32(
+                            a2.wrapping_mul(3).wrapping_add(b2).wrapping_add(1).wrapping_shr(2),
+                        );
+                        cbrow[2 * i + 1] = narrow_u32(
+                            a1.wrapping_mul(3).wrapping_add(q1).wrapping_add(2).wrapping_shr(2),
+                        );
+                        crrow[2 * i + 1] = narrow_u32(
+                            a2.wrapping_mul(3).wrapping_add(q2).wrapping_add(2).wrapping_shr(2),
+                        );
+                        i = i + 1;
+                    }
+                    if n < cm && 2 * n < width {
+                        let c = n;
+                        let cm1 = n - 1;
+                        let a1 = plane1[row1 + c] as u32;
+                        let b1 = plane1[row1 + cm1] as u32;
+                        let a2 = plane2[row2 + c] as u32;
+                        let b2 = plane2[row2 + cm1] as u32;
+                        cbrow[2 * n] = narrow_u32(
+                            a1.wrapping_mul(3).wrapping_add(b1).wrapping_add(1).wrapping_shr(2),
+                        );
+                        crrow[2 * n] = narrow_u32(
+                            a2.wrapping_mul(3).wrapping_add(b2).wrapping_add(1).wrapping_shr(2),
+                        );
+                        if width % 2 == 0 && 2 * n + 1 < width {
+                            cbrow[2 * n + 1] = plane1[row1 + c];
+                            crrow[2 * n + 1] = plane2[row2 + c];
+                        }
+                    }
                 }
-                if width % 2 == 0 {
-                    let x = width - 1;
-                    let c = n;
-                    let cb = plane1[row1 + c];
-                    let cr = plane2[row2 + c];
+                for x in 0..width {
                     let yy = plane0[row0 + x];
+                    let cb = cbrow[x];
+                    let cr = crrow[x];
                     let (rr, gg, bb) = rgb_fast_i32(yy, cb, cr);
                     let o = oi + x * 4;
                     out[o] = rr;
@@ -2149,10 +2276,10 @@ fn render_rows_440(
 // ---- Fast 4:2:0 row renderer ----------------------------------------------
 
 /// Fast row renderer for the common 4:2:0 case (Y 1x1, both chroma 2x2 with
-/// dw > 2): branch-free per-row counted loops over output-row pixels, direct
-/// slice reads/writes behind one hoisted row-range guard, 8-lane i32
-/// ARITHMETIC matching `upsample_at`'s h2v2 fancy triangle filter and
-/// `render_row`'s YCbCr->RGBA packing byte for byte.
+/// dw > 2): h2v2 fancy-blend into per-row chroma buffers with 8-pair SIMD
+/// blocks (plus scalar tail/boundaries), then a counted 8-lane RGB->RGBA row
+/// loop, all byte-identical to `upsample_at` and `render_row` behind hoisted
+/// row-range guards.
 #[total]
 fn render_rows_420(
     width: usize,
@@ -2163,22 +2290,8 @@ fn render_rows_420(
     g1: CompGeom,
     plane2: &[u8],
     g2: CompGeom,
-    r_lut: &[i64],
-    b_lut: &[i64],
-    gcb_lut: &[i64],
-    gcr_lut: &[i64],
     out: &mut Vec<u8>,
 ) -> ()
-    requires {
-        256 ≤ length r_lut.now
-        × 256 ≤ length b_lut.now
-        × 256 ≤ length gcb_lut.now
-        × 256 ≤ length gcr_lut.now
-        × ZLutOut rAdjZ 0 256 r_lut.now
-        × ZLutOut bAdjZ 0 256 b_lut.now
-        × ZLutOut gCbZ 0 256 gcb_lut.now
-        × ZLutOut gCrZ 0 256 gcr_lut.now
-    }
 {
     if width > 8192 || height > 8192 {
         return;
@@ -2239,62 +2352,104 @@ fn render_rows_420(
             {
                 let s10 = colsum_rows(plane1, row1a, row1b, 0);
                 let s20 = colsum_rows(plane2, row2a, row2b, 0);
-                let cb0 = narrow_u32(s10.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
-                let cr0 = narrow_u32(s20.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
-                cbrow[0] = cb0;
-                crrow[0] = cr0;
-                for i in 0..n {
-                    let c = i;
-                    let cp = i + 1;
-                    let p1a = plane1[row1a + c];
-                    let p1b = plane1[row1b + c];
-                    let q1a = plane1[row1a + cp];
-                    let q1b = plane1[row1b + cp];
-                    let p2a = plane2[row2a + c];
-                    let p2b = plane2[row2b + c];
-                    let q2a = plane2[row2a + cp];
-                    let q2b = plane2[row2b + cp];
-                    let s1p = (p1a as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(p1b as u32);
-                    let s2p = (p2a as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(p2b as u32);
-                    let s1q = (q1a as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(q1b as u32);
-                    let s2q = (q2a as u32)
-                        .wrapping_mul(3)
-                        .wrapping_add(q2b as u32);
-                    let cb1 = narrow_u32(
-                        s1p.wrapping_mul(3).wrapping_add(s1q).wrapping_add(7).wrapping_shr(4),
+                cbrow[0] = narrow_u32(s10.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
+                crrow[0] = narrow_u32(s20.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
+                if n >= 1 && cm >= 2 && width > 1 {
+                    let s11 = colsum_rows(plane1, row1a, row1b, 1);
+                    let s21 = colsum_rows(plane2, row2a, row2b, 1);
+                    cbrow[1] = narrow_u32(
+                        s10.wrapping_mul(3).wrapping_add(s11).wrapping_add(7).wrapping_shr(4),
                     );
-                    let cr1 = narrow_u32(
-                        s2p.wrapping_mul(3).wrapping_add(s2q).wrapping_add(7).wrapping_shr(4),
+                    crrow[1] = narrow_u32(
+                        s20.wrapping_mul(3).wrapping_add(s21).wrapping_add(7).wrapping_shr(4),
                     );
-                    let cb2 = narrow_u32(
-                        s1q.wrapping_mul(3).wrapping_add(s1p).wrapping_add(8).wrapping_shr(4),
-                    );
-                    let cr2 = narrow_u32(
-                        s2q.wrapping_mul(3).wrapping_add(s2p).wrapping_add(8).wrapping_shr(4),
-                    );
-                    let x1 = i * 2 + 1;
-                    cbrow[x1] = cb1;
-                    crrow[x1] = cr1;
-                    cbrow[x1 + 1] = cb2;
-                    crrow[x1 + 1] = cr2;
-                }
-                if width % 2 == 0 {
-                    let x = width - 1;
-                    let c = n;
-                    let a1 = plane1[row1a + c] as u32;
-                    let b1 = plane1[row1b + c] as u32;
-                    let a2 = plane2[row2a + c] as u32;
-                    let b2 = plane2[row2b + c] as u32;
-                    let sb1 = a1.wrapping_mul(3).wrapping_add(b1);
-                    let sb2 = a2.wrapping_mul(3).wrapping_add(b2);
-                    cbrow[x] = narrow_u32(sb1.wrapping_mul(4).wrapping_add(7).wrapping_shr(4));
-                    crrow[x] = narrow_u32(sb2.wrapping_mul(4).wrapping_add(7).wrapping_shr(4));
+                    let mut bi: usize = 1;
+                    while bi + 9 <= cm
+                        && 2 * bi + 16 <= width
+                        && row1a + bi + 9 <= plane1.len()
+                        && row1b + bi + 9 <= plane1.len()
+                        && row2a + bi + 9 <= plane2.len()
+                        && row2b + bi + 9 <= plane2.len()
+                    {
+                        h2v2_block8(
+                            plane1,
+                            plane2,
+                            row1a + bi - 1,
+                            row1b + bi - 1,
+                            row2a + bi - 1,
+                            row2b + bi - 1,
+                            &mut cbrow[2 * bi..2 * bi + 16],
+                            &mut crrow[2 * bi..2 * bi + 16],
+                        );
+                        bi = bi + 8;
+                    }
+                    let mut i: usize = bi;
+                    while i < n && 2 * i + 1 < width {
+                        let c = i;
+                        let cm1 = i - 1;
+                        let cp = i + 1;
+                        let s1m = (plane1[row1a + cm1] as u32)
+                            .wrapping_mul(3)
+                            .wrapping_add(plane1[row1b + cm1] as u32);
+                        let s1c = (plane1[row1a + c] as u32)
+                            .wrapping_mul(3)
+                            .wrapping_add(plane1[row1b + c] as u32);
+                        let s1p = (plane1[row1a + cp] as u32)
+                            .wrapping_mul(3)
+                            .wrapping_add(plane1[row1b + cp] as u32);
+                        let s2m = (plane2[row2a + cm1] as u32)
+                            .wrapping_mul(3)
+                            .wrapping_add(plane2[row2b + cm1] as u32);
+                        let s2c = (plane2[row2a + c] as u32)
+                            .wrapping_mul(3)
+                            .wrapping_add(plane2[row2b + c] as u32);
+                        let s2p = (plane2[row2a + cp] as u32)
+                            .wrapping_mul(3)
+                            .wrapping_add(plane2[row2b + cp] as u32);
+                        cbrow[2 * i] = narrow_u32(
+                            s1c.wrapping_mul(3).wrapping_add(s1m).wrapping_add(8).wrapping_shr(4),
+                        );
+                        crrow[2 * i] = narrow_u32(
+                            s2c.wrapping_mul(3).wrapping_add(s2m).wrapping_add(8).wrapping_shr(4),
+                        );
+                        cbrow[2 * i + 1] = narrow_u32(
+                            s1c.wrapping_mul(3).wrapping_add(s1p).wrapping_add(7).wrapping_shr(4),
+                        );
+                        crrow[2 * i + 1] = narrow_u32(
+                            s2c.wrapping_mul(3).wrapping_add(s2p).wrapping_add(7).wrapping_shr(4),
+                        );
+                        i = i + 1;
+                    }
+                    if n < cm && 2 * n < width {
+                        let c = n;
+                        let cm1 = n - 1;
+                        let s1m = (plane1[row1a + cm1] as u32)
+                            .wrapping_mul(3)
+                            .wrapping_add(plane1[row1b + cm1] as u32);
+                        let s1c = (plane1[row1a + c] as u32)
+                            .wrapping_mul(3)
+                            .wrapping_add(plane1[row1b + c] as u32);
+                        let s2m = (plane2[row2a + cm1] as u32)
+                            .wrapping_mul(3)
+                            .wrapping_add(plane2[row2b + cm1] as u32);
+                        let s2c = (plane2[row2a + c] as u32)
+                            .wrapping_mul(3)
+                            .wrapping_add(plane2[row2b + c] as u32);
+                        cbrow[2 * n] = narrow_u32(
+                            s1c.wrapping_mul(3).wrapping_add(s1m).wrapping_add(8).wrapping_shr(4),
+                        );
+                        crrow[2 * n] = narrow_u32(
+                            s2c.wrapping_mul(3).wrapping_add(s2m).wrapping_add(8).wrapping_shr(4),
+                        );
+                        if width % 2 == 0 && 2 * n + 1 < width {
+                            cbrow[2 * n + 1] = narrow_u32(
+                                s1c.wrapping_mul(4).wrapping_add(7).wrapping_shr(4),
+                            );
+                            crrow[2 * n + 1] = narrow_u32(
+                                s2c.wrapping_mul(4).wrapping_add(7).wrapping_shr(4),
+                            );
+                        }
+                    }
                 }
                 for x in 0..width {
                     let yy = plane0[row0 + x];
@@ -2569,10 +2724,6 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
         return None;
     };
     let mut pixels: Vec<u8> = vec![0u8; pix_bytes];
-    let r_lut = build_r_lut();
-    let b_lut = build_b_lut();
-    let gcb_lut = build_gcb_lut();
-    let gcr_lut = build_gcr_lut();
     if g0.rh == 1 && g0.rv == 1
         && g1.rh == 2 && g1.rv == 2 && g1.dw > 2
         && g2.rh == 2 && g2.rv == 2 && g2.dw > 2
@@ -2587,10 +2738,6 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
             g1,
             &plane2,
             g2,
-            &r_lut,
-            &b_lut,
-            &gcb_lut,
-            &gcr_lut,
             &mut pixels,
         );
     } else if g1.rh == 1 && g1.rv == 1 && g2.rh == 1 && g2.rv == 1 {
@@ -2603,10 +2750,6 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
             g1,
             &plane2,
             g2,
-            &r_lut,
-            &b_lut,
-            &gcb_lut,
-            &gcr_lut,
             &mut pixels,
         );
     } else if g1.rh == 2 && g1.rv == 1 && g1.dw > 2
