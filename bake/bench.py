@@ -36,7 +36,13 @@ def main():
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--mode", choices=["explicit", "positional"], default="explicit")
     ap.add_argument("--core", default=None, help="informational; wrap invocation with taskset")
-    ap.add_argument("--ours", default="/home/mgt/projects/libultrahdr-bakecli/bazel-bin/bake/bake_cli")
+    ap.add_argument(
+        "--ours",
+        default=os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "bazel-bin", "bake", "bake_cli",
+        ),
+    )
     ap.add_argument("--ref", default="/home/mgt/.hermes/cache/scratch/libultrahdr-rs-bake-ref/target/release/ultrahdr-bake")
     a = ap.parse_args()
     os.makedirs(a.outdir, exist_ok=True)

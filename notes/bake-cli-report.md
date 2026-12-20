@@ -202,3 +202,90 @@ metadata `max_boost=7.882, cap_max=7.882`, check decode_ok=true; default out pat
   `[203, 10000]` nits setter range as libultrahdr.
 - Reference binary defaults (built with default features) produce RGB gain map
   and vice versa; size comparisons are not byte-for-byte quality equivalents.
+
+## 8. Pipeline optimization pass (branch `bakeopt`, base `128123d`)
+
+Owned files changed: `bake/src/main.rt`, `bake/bench.py`, this report.  No
+`//:uhdr` sources/specs/proofs were touched.  All CLI flags/exit semantics are
+preserved and outputs on existing fixtures remain byte-identical.
+
+### 8.1 What was optimized
+
+1. **Eliminated the SDR linearized copy (57ms + 120MB at 30MP).**  The one-pass
+   gain-map stage used to build a full RGBA8888 linearized copy via
+   `srgb_to_linear_rgba`; now the decoded sRGB bytes are mapped directly through
+   a 256-entry f32 table equal to `nlut[srgb_lut[b]]`, so the sampled f32 values
+   and accumulation order are identical without allocating the copy.
+2. **Bake-local one-pass gain-map stage.**  `prepare_one_pass_fast` reproduces
+   `prepare_encode(..., realtime=true, gamma=1, offsets=0, luminance=true,
+   hdr_is_linear=false, use_base_cg=true)` binary32-for-binary32:
+   `meta_one_pass` + `validate_meta_real` still produce the metadata, so that
+   part is unchanged.  Map generation now uses pre-weighted per-channel luma
+   LUTs (same products and left-fold sum order), an `s=1` direct loop (the
+   default `--scale 1`), and an adaptive exact bit-bucket table for the
+   `encodeGain` log2->u8 mapping at ordinary target peaks (built by exact
+   `f32::log2` thresholds over ordered positive f32 bit patterns; each bucket
+   is sized by `span` so at most one byte boundary lies inside it; lookup is
+   base byte plus one bit comparison; `span<=0`/edge targets fall back to the
+   direct `log2` expression).  `powf(gn, 1.0)` is skipped for `gamma==1.0`
+   (verified bit-identical on all fixture/flag runs).
+3. **HDR apply fast path (scaled scalar gain map).**  Normalized gain-map
+   samples are precomputed once as `nlut[byte]` instead of four per-pixel
+   `/255.0` f32 divisions, and a shared 1024x256 `(gain index, base byte) ->
+   output byte` table encodes the exact `out_u8` arithmetic chain for all three
+   channels.  Bilinear interpolation expression order and x-geometry tables are
+   unchanged; the same-size map table path is unchanged.
+4. **Bake-local fast gray JPEG encoder.**  `encode_jpeg_gray_fast` mirrors
+   `encode_jpeg_gray_pure` bit-for-bit using the iterative 64-bit accumulator
+   bit writer and looped AC scan (same shape as `jpegcolorenc` fast path),
+   avoiding the 64-deep recursive AC symbol emission.  FDCT/quantization/header
+   helpers come from the existing pure modules.  Gain-map blob and full output
+   hashes are identical.
+5. **`bake/bench.py`** default `--ours` now resolves relative to the script's
+   worktree (`bazel-bin/bake/bake_cli`) instead of an old worktree path.
+
+### 8.2 Byte-identity / validity verification
+
+| case | base `bake_cli` sha256 | optimized `bake_cli` sha256 |
+|---|---|---|
+| 512 synthetic default | `006997c6c6ad8c54d64628b5029dede780b7b532d82e902e89ee7d2167cbd6e3` | identical |
+| 30MP derived default | `78ea38e57d3769b3cd330af4cc79be698f6e807cc204323fcbeac1cdefd77d86` | identical |
+| 512 `--scale 4 --base-q 90 --gm-q 90 --multichannel=false --target-peak 1600` (203,802 B) | `c3801090d9895997c5eb24a9621a5fa709075e8810551d8d273d4a5143322f7d` | identical |
+| 512 `--target-peak 500` / `--target-peak 3000` | `9792d0...` / `6ed72a...` | identical |
+
+Also verified: positional auto-detect output == explicit output hash; `--target-peak 203`
+returns exit 1 with same message and out-of-range exits 2 as before; `bake_cli check`
+on both outputs gives `probe_stage=0`, `decode_ok=true` with unchanged checksums
+(110256652 at 512, 10953393176 at 30MP); reference `ultrahdr-bake` rebake of
+both optimized outputs exits 0 (832,135 B / 48,619,090 B).
+
+### 8.3 Benchmarks (pinned core 5, interleaved rounds, min/median wall ms)
+
+| case | before (report §5) | after `bakeopt` | same-session base | reference | ref/ours |
+|---|---:|---:|---:|---:|---:|
+| 512 synthetic, 15 rounds | ours 31.30 (min 30.93), ref 56.28 (min 55.88), ratio **1.80x** | **min 22.99 / med 23.31** | min 31.81 / med 32.26 | min 56.86 / med 57.23 | **2.455x med (2.473x min)** |
+| 30MP derived, 5 rounds | ours 2844.62 (min 2839.48), ref 5410.44 (min 5404.48), ratio **1.90x** | **min 1907.20 / med 1962.72** | min 2952.12 / med 3138.27 | min 5683.05 / med 6069.50 | **3.092x med (2.979x min)** |
+
+Same-session baseline (`HEAD` build) vs optimized: 512 1.384x (median), 30MP
+1.599x (median).  (`taskset -c 5 python3 bake/bench.py ...`; the machine was
+carrying concurrent proof-build load, so baseline and reference were measured
+interleaved in the same session; the 512 run was clean, the 30MP run repeated
+after load settled.  Raw samples in
+`/home/mgt/.hermes/cache/scratch/bake_opt_bench.json` and
+`bake_opt_bench_big2.json`.)
+
+### 8.4 Stage profile and remaining hotspots
+
+Single-run 30MP stage profile after the apply/gainmap/gray changes (ns):
+`parse 14.2ms, HDR decode+apply 612.2ms, SDR decode 326.3ms, prepare 278.5ms,
+primary encode 380.2ms, gray encode 306.8ms, finalize 22.4ms` (~1.94s sum;
+the final luma-premultiply tweak trims prepare slightly further).  Before:
+HDR 876ms, SDR 302ms, linearize 57ms, prepare 870ms, primary 363ms, gray 303ms,
+finalize 13ms, setup 27ms (~2.81s).  So prepare+linearize dropped ~927ms to
+~279ms (>3x), HDR decode/apply ~876 to ~612ms (the apply loop's per-pixel
+divide/table work reduced; HDR primary JPEG decode itself is ~326ms, matching
+SDR decode).  Remaining walls are mostly shared core codec stages outside bake:
+JPEG color decode twice (~326ms each), primary `encode_color_jpeg_420` (~380ms),
+gray entropy encode (~307ms), and ~270ms for bilinear HDR apply in bake; the
+parallel `coldec420x` / `colenc420x` tasks own those decoders/encoders.  The
+bake-local prep stage is now ~9.3ns/pixel and apply ~9ns/pixel.
