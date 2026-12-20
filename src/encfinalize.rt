@@ -1,0 +1,54 @@
+//! Final encode-stage glue: turn the pre-codec `EncodeStage` into final HDR
+//! JPEGR bytes by rationalising the float metadata, validating the fraction
+//! form, and assembling the full container.
+//!
+//! Flow: `prepare_encode` (`src/encstage.rt`) produces the validated float
+//! metadata and scalar single-channel gain-map bytes; here
+//! `real_to_frac` (`src/metafrac.rt`) converts the float descriptor to an
+//! ISO/IEC 21496-1 fraction descriptor, `frac_valid` (`src/meta.rt`) checks
+//! the fraction preconditions that make `MetaValid` hold with no backward
+//! direction, and `assemble_jpegr` (`src/encasm.rt`) writes the XMP + ISO
+//! JPEGR stream from already-compressed primary/gain-map JPEG blobs.
+//!
+//! Returns `None` on a failed descriptor guard (`validate_meta_real` != 0),
+//! a failed rationalisation (`real_to_frac` returns None), a failed fraction
+//! validity check, or when the gain-map blob is too large for the assembly
+//! size arithmetic (`>= 2^40` bytes, the `gm_size` guard of `assemble_jpegr`).
+
+use crate::apivalid::validate_meta_real;
+use crate::encasm::assemble_jpegr;
+use crate::encstage::EncodeStage;
+use crate::meta::frac_valid;
+use crate::metafrac::real_to_frac;
+use crate::GainMapMetaReal;
+
+ghost { from Rattle.uhdr.specs.EncFinalize use finalizeOut };
+
+/// Convert the stage's float metadata to a fraction descriptor, guard it, and
+/// assemble the final JPEGR stream from the compressed primary and gain-map
+/// JPEG blobs.  `primary_blob` and `gainmap_blob` are complete JPEG streams
+/// (`SOI..EOI`); `stage.meta` is the float metadata and `stage.map_bytes` is
+/// the uncompressed scalar gain map (compressed here upstream into
+/// `gainmap_blob`).
+#[total]
+pub fn finalize_encode(
+    primary_blob: &[u8],
+    gainmap_blob: &[u8],
+    stage: &EncodeStage,
+) -> Option<Vec<u8>>
+    ensures { finalizeOut primary_blob.now gainmap_blob.now stage.now.meta result }
+{
+    if validate_meta_real(&stage.meta) != 0 {
+        return None;
+    }
+    let Some(frac) = real_to_frac(&stage.meta) else {
+        return None;
+    };
+    if !frac_valid(&frac) {
+        return None;
+    }
+    if gainmap_blob.len() >= 1099511627776 {
+        return None;
+    }
+    assemble_jpegr(primary_blob, gainmap_blob, &stage.meta, &frac)
+}
