@@ -102,12 +102,13 @@ print("## 262144-px image (=1/64 ns/px per block) for fdct/idct_islow)")
 print("kernel                     build     min ns/call  med ns/call  deriv ns/px  n")
 deriv = {
     "fdct": 4096 / 262144,
+    "ifdct_islow": 4096 / 262144,
     "idct_islow": 4096 / 262144,
     "quantize_safe": 1.0,
     "rgb_to_ycbcr": 1.0,
     "ycbcr_to_rgb": 1.0,
 }
-for name in ["fdct", "idct_islow", "quantize_safe", "rgb_to_ycbcr", "ycbcr_to_rgb"]:
+for name in ["fdct", "ifdct_islow", "idct_islow", "quantize_safe", "rgb_to_ycbcr", "ycbcr_to_rgb"]:
     for tag, build in [("o3", "Rattle O3"), ("dev", "Rattle dev")]:
         vals = micro.get((tag, name))
         if not vals:

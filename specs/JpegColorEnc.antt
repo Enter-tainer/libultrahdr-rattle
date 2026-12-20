@@ -28,10 +28,10 @@ from Rattle.uhdr.specs.JpegSeg use
     kStdChromDcBits, kStdChromDcVals, kStdChromAcBits, kStdChromAcVals,
     sof0Segment, sosSegment, kJpegZigzag, zigzagToNatural
 from Rattle.uhdr.specs.JpegColor use
-    levelShiftF, quantCoeffF, rgbToYcbcrF
-from Rattle.uhdr.specs.JpegDct use fdctF, kZeroF
+    quantCoeffF, rgbToYcbcrF
+from Rattle.uhdr.specs.JpegIfdct use ifdctF
 from Rattle.uhdr.specs.JpegGrayEnc use
-    qualityScale, quantEntry, scaledLumFrom, scaledLum,
+    qualityScale, quantEntry, scaledLumFrom, scaledLum, levelShiftZ,
     dcCategoryF, valueBitsF, quantSafeF, acSymbolF, acTermsFrom, acRunTermsF,
     clampX, mcuCountF, soiPrefixOk, eoiTailOk
 
@@ -60,24 +60,24 @@ colorChannelAtF rgba w h comp x y =
     cond (eqb comp 0) ycb.0
       (cond (eqb comp 1) ycb.1 ycb.2)
 
--- Level-shifted (byte - 128) component sample at pixel (x, y).
-abbrev pub colorSampleAtF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+-- Integer level-shifted (byte - 128) component sample at pixel (x, y).
+abbrev pub colorSampleAtF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℤ
 colorSampleAtF rgba w h comp x y =
-    levelShiftF (colorChannelAtF rgba w h comp x y)
+    levelShiftZ (colorChannelAtF rgba w h comp x y)
 
-abbrev pub colorBlockFloatFrom :
-    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
-colorBlockFloatFrom rgba w h comp x0 y0 i zero = []
-colorBlockFloatFrom rgba w h comp x0 y0 i (suc rem) =
+abbrev pub colorBlockZFrom :
+    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+colorBlockZFrom rgba w h comp x0 y0 i zero = []
+colorBlockZFrom rgba w h comp x0 y0 i (suc rem) =
     colorSampleAtF rgba w h comp (x0 + i % 8) (y0 + i / 8)
-    ∷ colorBlockFloatFrom rgba w h comp x0 y0 (i + 1) rem
+    ∷ colorBlockZFrom rgba w h comp x0 y0 (i + 1) rem
 
-abbrev pub colorBlockFloatF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
-colorBlockFloatF rgba w h comp x0 y0 =
-    colorBlockFloatFrom rgba w h comp x0 y0 0 64
+abbrev pub colorBlockZF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+colorBlockZF rgba w h comp x0 y0 =
+    colorBlockZFrom rgba w h comp x0 y0 0 64
 
-abbrev pub colorFdctCoeffsF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
-colorFdctCoeffsF rgba w h comp x0 y0 = fdctF (colorBlockFloatF rgba w h comp x0 y0)
+abbrev pub colorIfdctCoeffsF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+colorIfdctCoeffsF rgba w h comp x0 y0 = ifdctF (colorBlockZF rgba w h comp x0 y0)
 
 -- ---- 4:2:0 chroma box downsampling ------------------------------------------
 --
@@ -97,26 +97,26 @@ colorChroma420AtF rgba w h comp cx cy =
     let b11 = colorChannelAtF rgba w h comp (2 * cx + 1) (2 * cy + 1) in
     (b00 + b01 + b10 + b11 + 2) / 4
 
-abbrev pub colorChroma420SampleF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+abbrev pub colorChroma420SampleF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℤ
 colorChroma420SampleF rgba w h comp cx cy =
-    levelShiftF (colorChroma420AtF rgba w h comp cx cy)
+    levelShiftZ (colorChroma420AtF rgba w h comp cx cy)
 
-abbrev pub colorChromaBlockFloat420From :
-    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
-colorChromaBlockFloat420From rgba w h comp cx0 cy0 i zero = []
-colorChromaBlockFloat420From rgba w h comp cx0 cy0 i (suc rem) =
+abbrev pub colorChromaBlockZ420From :
+    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+colorChromaBlockZ420From rgba w h comp cx0 cy0 i zero = []
+colorChromaBlockZ420From rgba w h comp cx0 cy0 i (suc rem) =
     colorChroma420SampleF rgba w h comp (cx0 + i % 8) (cy0 + i / 8)
-    ∷ colorChromaBlockFloat420From rgba w h comp cx0 cy0 (i + 1) rem
+    ∷ colorChromaBlockZ420From rgba w h comp cx0 cy0 (i + 1) rem
 
-abbrev pub colorChromaBlockFloat420F :
-    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
-colorChromaBlockFloat420F rgba w h comp cx0 cy0 =
-    colorChromaBlockFloat420From rgba w h comp cx0 cy0 0 64
+abbrev pub colorChromaBlockZ420F :
+    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+colorChromaBlockZ420F rgba w h comp cx0 cy0 =
+    colorChromaBlockZ420From rgba w h comp cx0 cy0 0 64
 
-abbrev pub colorChroma420FdctCoeffsF :
-    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
-colorChroma420FdctCoeffsF rgba w h comp cx0 cy0 =
-    fdctF (colorChromaBlockFloat420F rgba w h comp cx0 cy0)
+abbrev pub colorChromaIfdctCoeffsF :
+    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+colorChromaIfdctCoeffsF rgba w h comp cx0 cy0 =
+    ifdctF (colorChromaBlockZ420F rgba w h comp cx0 cy0)
 
 -- Number of 16x16 MCUs spanning `n` pixels at 4:2:0.
 abbrev pub mcuCount420F : ℕ → ℕ
@@ -157,11 +157,11 @@ colorHeaderF w h qlum qchrom =
   ++ app0DefaultSegment 0 1 1
   ++ dqtSegmentZigzag 0 qlum
   ++ dqtSegmentZigzag 1 qchrom
+  ++ sof0Segment 8 h w [ colorSofCompY, colorSofCompCb, colorSofCompCr ]
   ++ dhtSegment 0 0 kStdLumDcBits kStdLumDcVals
   ++ dhtSegment 1 0 kStdLumAcBits kStdLumAcVals
   ++ dhtSegment 0 1 kStdChromDcBits kStdChromDcVals
   ++ dhtSegment 1 1 kStdChromAcBits kStdChromAcVals
-  ++ sof0Segment 8 h w [ colorSofCompY, colorSofCompCb, colorSofCompCr ]
   ++ sosSegment [ colorSosCompY, colorSosCompCb, colorSosCompCr ] 0 63 0 0
 
 -- Full baseline 4:2:0 header: identical segments to the 4:4:4 header except
@@ -173,11 +173,11 @@ colorHeader420F w h qlum qchrom =
   ++ app0DefaultSegment 0 1 1
   ++ dqtSegmentZigzag 0 qlum
   ++ dqtSegmentZigzag 1 qchrom
+  ++ sof0Segment 8 h w [ colorSofCompY420, colorSofCompCb420, colorSofCompCr420 ]
   ++ dhtSegment 0 0 kStdLumDcBits kStdLumDcVals
   ++ dhtSegment 1 0 kStdLumAcBits kStdLumAcVals
   ++ dhtSegment 0 1 kStdChromDcBits kStdChromDcVals
   ++ dhtSegment 1 1 kStdChromAcBits kStdChromAcVals
-  ++ sof0Segment 8 h w [ colorSofCompY420, colorSofCompCb420, colorSofCompCr420 ]
   ++ sosSegment [ colorSosCompY, colorSosCompCb, colorSosCompCr ] 0 63 0 0
 
 -- ---- Guard and output predicates -------------------------------------------

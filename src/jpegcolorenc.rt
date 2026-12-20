@@ -5,10 +5,10 @@
 //! chrominance DQT table 1 both scaled from the Annex K base tables with the
 //! libjpeg `jpeg_set_quality` scaling formula
 //! (`scale = q < 50 ? 5000 / q : 200 - 2 * q`,
-//! `entry = clamp((base * scale + 50) / 100, 1, 255)`), luminance DC/AC DHTs
-//! (class 0/1, id 0) and chrominance DC/AC DHTs (class 0/1, id 1), SOF0
-//! (precision 8, components 1/2/3 with 1x1 sampling, table 0 for Y and table
-//! 1 for Cb/Cr), SOS (component 1: Td 0 Ta 0; components 2/3: Td 1 Ta 1; Ss 0,
+//! `entry = clamp((base * scale + 50) / 100, 1, 255)`), SOF0 (precision 8,
+//! components 1/2/3 with 1x1 sampling, table 0 for Y and table 1 for Cb/Cr),
+//! luminance DC/AC DHTs (class 0/1, id 0) and chrominance DC/AC DHTs (class
+//! 0/1, id 1), SOS (component 1: Td 0 Ta 0; components 2/3: Td 1 Ta 1; Ss 0,
 //! Se 63, Ah 0, Al 0), the entropy-coded scan, and EOI.
 //!
 //! Each pixel is converted RGB -> YCbCr with libjpeg's JFIF full-range
@@ -18,8 +18,8 @@
 //! right/bottom edge repeat the last real sample; this is the same edge clamp
 //! the verified grayscale encoder uses).  Per MCU (one 8x8 block per
 //! component at 1x1 sampling) the scan emits the Y, then Cb, then Cr blocks:
-//! FDCT binary32 (`jpegdct`), quantization in zigzag order with the matching
-//! component table (`jpegcolor::quantize_coeff`), DC differential per
+//! integer JDCT_ISLOW FDCT (`jpegifdct`), quantization in zigzag order with the
+//! matching component table (`jpegifdct::quantize_islow`), DC differential per
 //! component and AC run-length terms with the matching Annex K Huffman table
 //! through the T.81 bit writer (MSB-first, 0xFF stuffing, 1-bit flush pad).
 //!
@@ -48,7 +48,7 @@ ghost {
 ghost {
   from Rattle.uhdr.specs.JpegColorEnc use
     colorChannelAtF, colorSampleAtF, colorHeaderF,
-    colorChroma420AtF, colorChroma420SampleF, colorChromaBlockFloat420F,
+    colorChroma420AtF, colorChroma420SampleF, colorChromaBlockZ420F,
     colorSofCompY420, colorSofCompCb420, colorSofCompCr420,
     colorHeader420F, mcuCount420F,
     colorEncPreOk, ColorEncSomeOut, ColorEncOut
@@ -72,11 +72,10 @@ use crate::jpegseg::{
   write_sof0, write_sos,
 };
 use crate::jpegbits::{ build_huff_table, HuffTable };
-use crate::jpegdct::{ fdct, JBlock };
-use crate::jpegcolor::{ level_shift };
+use crate::jpegifdct::{ fdct_islow, quantize_islow_safe, JIBlock };
 use crate::jpeggrayenc::{
   gray_get_or, empty_state, block_get_or_block, qtab_get_or, mcu_count,
-  build_qtable, quantize_safe, huff_put, emit_value, ac_run_terms,
+  build_qtable, huff_put, emit_value, ac_run_terms,
   dc_category,
 };
 
@@ -108,16 +107,16 @@ fn rgba_channel(
     }
 }
 
-/// Level-shifted (byte - 128) component sample at pixel (x, y).
+/// Integer level-shifted (byte - 128) component sample at pixel (x, y).
 #[total]
 fn sample_at_color(
     rgba: &[u8], width: usize, height: usize, comp: usize, x: usize, y: usize,
-) -> f32
+) -> i64
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
     ensures { result ≡ colorSampleAtF rgba.now width height comp x y }
 {
     let v: u8 = rgba_channel(rgba, width, height, comp, x, y);
-    level_shift(v)
+    i64::from(v) - 128
 }
 
 /// 8x8 level-shifted sample block for component `comp` in row-major order
@@ -125,7 +124,7 @@ fn sample_at_color(
 #[total]
 fn sample_block_comp(
     rgba: &[u8], width: usize, height: usize, comp: usize, x0: usize, y0: usize,
-) -> JBlock
+) -> JIBlock
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
 {
     [
@@ -208,7 +207,7 @@ fn sample_block_comp(
 #[total]
 fn chroma_at_420(
     rgba: &[u8], width: usize, height: usize, comp: usize, cx: usize, cy: usize,
-) -> f32
+) -> i64
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
 {
     let x0: usize = cx.wrapping_mul(2);
@@ -220,7 +219,7 @@ fn chroma_at_420(
     let sum: usize = (b00 as usize) + (b01 as usize) + (b10 as usize) + (b11 as usize) + 2;
     let avg: usize = sum / 4;
     let q: u8 = avg as u8;
-    level_shift(q)
+    i64::from(q) - 128
 }
 
 /// 8x8 level-shifted chroma sample block for 4:2:0 in row-major order
@@ -229,7 +228,7 @@ fn chroma_at_420(
 #[total]
 fn chroma_block_comp(
     rgba: &[u8], width: usize, height: usize, comp: usize, cx0: usize, cy0: usize,
-) -> JBlock
+) -> JIBlock
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
 {
     [
@@ -339,8 +338,8 @@ fn encode_block_comp(
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = sample_block_comp(rgba, width, height, comp, x0, y0);
-    let coeffs = fdct(&blk);
-    let dc_q: i16 = quantize_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
+    let coeffs = fdct_islow(&blk);
+    let dc_q: i16 = quantize_islow_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
     let dc32: i32 = dc_q as i32;
     let diff: i32 = dc32.wrapping_sub(prev_dc);
     let cat = dc_category(diff);
@@ -380,8 +379,8 @@ fn encode_chroma_block_420(
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = chroma_block_comp(rgba, width, height, comp, cx0, cy0);
-    let coeffs = fdct(&blk);
-    let dc_q: i16 = quantize_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
+    let coeffs = fdct_islow(&blk);
+    let dc_q: i16 = quantize_islow_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
     let dc32: i32 = dc_q as i32;
     let diff: i32 = dc32.wrapping_sub(prev_dc);
     let cat = dc_category(diff);
@@ -723,6 +722,14 @@ fn write_headers_color(
     write_app0_default(out, 0, 1, 1);
     write_dqt_zigzag(out, 0, qlum);
     write_dqt_zigzag(out, 1, qchrom);
+    let comps = [
+        SofComp { id: 1, h: 1, v: 1, tq: 0 },
+        SofComp { id: 2, h: 1, v: 1, tq: 1 },
+        SofComp { id: 3, h: 1, v: 1, tq: 1 },
+    ];
+    let h16: u16 = height as u16;
+    let w16: u16 = width as u16;
+    write_sof0(out, 8, h16, w16, &comps);
     let ldb = std_lum_dc_bits();
     let ldv = std_lum_dc_vals();
     write_dht(out, 0, 0, &ldb, &ldv);
@@ -735,14 +742,6 @@ fn write_headers_color(
     let cab = std_chrom_ac_bits();
     let cav = std_chrom_ac_vals();
     write_dht(out, 1, 1, &cab, &cav);
-    let comps = [
-        SofComp { id: 1, h: 1, v: 1, tq: 0 },
-        SofComp { id: 2, h: 1, v: 1, tq: 1 },
-        SofComp { id: 3, h: 1, v: 1, tq: 1 },
-    ];
-    let h16: u16 = height as u16;
-    let w16: u16 = width as u16;
-    write_sof0(out, 8, h16, w16, &comps);
     let scomps = [
         SosComp { cs: 1, td: 0, ta: 0 },
         SosComp { cs: 2, td: 1, ta: 1 },
@@ -770,6 +769,14 @@ fn write_headers_color_420(
     write_app0_default(out, 0, 1, 1);
     write_dqt_zigzag(out, 0, qlum);
     write_dqt_zigzag(out, 1, qchrom);
+    let comps = [
+        SofComp { id: 1, h: 2, v: 2, tq: 0 },
+        SofComp { id: 2, h: 1, v: 1, tq: 1 },
+        SofComp { id: 3, h: 1, v: 1, tq: 1 },
+    ];
+    let h16: u16 = height as u16;
+    let w16: u16 = width as u16;
+    write_sof0(out, 8, h16, w16, &comps);
     let ldb = std_lum_dc_bits();
     let ldv = std_lum_dc_vals();
     write_dht(out, 0, 0, &ldb, &ldv);
@@ -782,14 +789,6 @@ fn write_headers_color_420(
     let cab = std_chrom_ac_bits();
     let cav = std_chrom_ac_vals();
     write_dht(out, 1, 1, &cab, &cav);
-    let comps = [
-        SofComp { id: 1, h: 2, v: 2, tq: 0 },
-        SofComp { id: 2, h: 1, v: 1, tq: 1 },
-        SofComp { id: 3, h: 1, v: 1, tq: 1 },
-    ];
-    let h16: u16 = height as u16;
-    let w16: u16 = width as u16;
-    write_sof0(out, 8, h16, w16, &comps);
     let scomps = [
         SosComp { cs: 1, td: 0, ta: 0 },
         SosComp { cs: 2, td: 1, ta: 1 },

@@ -4,13 +4,13 @@
 //! Header order: SOI, APP0 JFIF 1.01 (units 0, density 1x1), DQT table 0
 //! scaled from the Annex K luminance table with libjpeg `jpeg_set_quality`
 //! scaling (`scale = q < 50 ? 5000 / q : 200 - 2 * q`,
-//! `entry = clamp((base * scale + 50) / 100, 1, 255)`), DHT table class 0 id 0
-//! (Annex K luminance DC) and class 1 id 0 (Annex K luminance AC), SOF0
-//! (precision 8, one component id 1, sampling 1x1, Tq 0), SOS (Cs 1, Td 0,
+//! `entry = clamp((base * scale + 50) / 100, 1, 255)`), SOF0
+//! (precision 8, one component id 1, sampling 1x1, Tq 0), DHT table class 0
+//! id 0 (Annex K luminance DC) and class 1 id 0 (Annex K luminance AC), SOS (Cs 1, Td 0,
 //! Ta 0, Ss 0, Se 63, Ah 0, Al 0).  Entropy scan loops over ceil(w/8) x
 //! ceil(h/8) blocks; partial blocks replicate the last row/column sample
-//! (edge clamp).  Per block: level shift `sample - 128`, FDCT, quantize in
-//! zigzag order, encode DC differential and AC run-length terms with the
+//! (edge clamp).  Per block: level shift `sample - 128`, integer JDCT_ISLOW
+//! FDCT (`jpegifdct`), quantize in zigzag order, encode DC differential and AC run-length terms with the
 //! standard Huffman tables via the T.81 bit writer (MSB-first, 0xFF byte
 //! stuffing, 1-bit padding on flush).  EOI terminates the file.
 //!
@@ -21,7 +21,7 @@ ghost {
   from Rattle.uhdr.specs.JpegGrayEnc use
     qualityScale, quantEntry, scaledLum, scaledLumFrom,
     dcCategoryF, valueBitsF, extendBitsF,
-    clampX, sampleAtF, blockFloatF, fdctCoeffsF,
+    clampX, sampleAtF, levelShiftZ, blockZF, ifdctCoeffsF,
     quantSafeF, quantAtF, acSymbolF, acTermsFrom, acRunTermsF,
     graySofComp, graySosComp, grayHeaderF, mcuCountF,
     soiPrefixOk, eoiTailOk, grayEncPreOk, GrayEncSomeOut, GrayEncOut
@@ -36,6 +36,7 @@ ghost {
 ghost { from Rattle.uhdr.specs.JpegDct use kZeroF };
 ghost { from Rattle.uhdr.specs.JpegColor use levelShiftF, quantCoeffF };
 ghost { from native.List use get_or };
+ghost { from RattleIntegers.Integer use pos };
 
 use crate::misc::clamp;
 use crate::jpegseg::{
@@ -47,8 +48,8 @@ use crate::jpegseg::{
 use crate::jpegbits::{
     put_bits, flush_bits, build_huff_table, huff_encode_symbol, HuffTable,
 };
-use crate::jpegdct::{fdct, JBlock};
-use crate::jpegcolor::{level_shift, quantize_coeff};
+use crate::jpegifdct::{fdct_islow, quantize_islow_safe, JIBlock};
+use crate::jpegcolor::quantize_coeff;
 
 /// Empty bit-writer state (bytes, bit buffer, pending bits).
 #[total]
@@ -68,12 +69,12 @@ pub fn gray_get_or(xs: &[u8], i: usize) -> u8
     if i < xs.len() { xs[i] } else { 0 }
 }
 
-/// Safe 8x8 coefficient read: coefficient `i`, or 0.0 when out of range.
+/// Safe 8x8 coefficient read: coefficient `i`, or 0 when out of range.
 #[total]
-pub fn block_get_or_block(c: &JBlock, i: usize) -> f32
-    ensures { result ≡ get_or c.now i kZeroF }
+pub fn block_get_or_block(c: &JIBlock, i: usize) -> i64
+    ensures { result ≡ get_or c.now i (pos 0) }
 {
-    if i < 64 { c[i] } else { 0.0 }
+    if i < 64 { c[i] } else { 0i64 }
 }
 
 /// Safe quant-table read: entry `i`, or 0 when out of range.
@@ -84,19 +85,17 @@ pub fn qtab_get_or(qtab: &[u8], i: usize) -> u8
     if i < qtab.len() { qtab[i] } else { 0 }
 }
 
-/// Zigzag position -> FDCT block coefficient index.  The T.81 natural raster
-/// index `n = row*8 + col` has row = vertical frequency and col = horizontal,
-/// while `JBlock` stores `F(u, v)` at `u*8 + v` (u horizontal, v vertical);
-/// transpose into the block layout.
+/// Zigzag position -> natural-order FDCT coefficient index.  The T.81 natural
+/// raster index `n = row*8 + col` has row = vertical frequency and col =
+/// horizontal; `jpegifdct::fdct_islow` emits coefficients in this natural
+/// order (the same order jfdctint.c writes in place).
 #[total]
 pub fn zigzag_nat(k: usize) -> usize
     requires { k < 64 }
 {
     let b: u8 = k as u8;
     let n: u8 = zigzag_to_natural(b);
-    let col: usize = (n % 8) as usize;
-    let row: usize = (n / 8) as usize;
-    col * 8 + row
+    n as usize
 }
 
 // ---- Huffman category and amplitude bits -----------------------------------
@@ -176,25 +175,25 @@ pub fn build_qtable(base: &[u8], q: u32, i: usize, rem: usize, out: &mut Vec<u8>
 // ---- Sample padding and 8x8 block ------------------------------------------
 
 /// Edge-replicated gray sample at pixel (x, y): positions past the right/bottom
-/// edge repeat the last column/row.  Returns the level-shifted value
-/// `gray - 128` as binary32.
+/// edge repeat the last column/row.  Returns the integer level-shifted value
+/// `gray - 128`.
 #[total]
-fn sample_at(gray: &[u8], width: usize, height: usize, x: usize, y: usize) -> f32
+fn sample_at(gray: &[u8], width: usize, height: usize, x: usize, y: usize) -> i64
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
-    ensures { result ≡ levelShiftF (sampleAtF gray.now width height x y) }
+    ensures { result ≡ levelShiftZ (sampleAtF gray.now width height x y) }
 {
     let sx: usize = if x < width { x } else { width - 1 };
     let sy: usize = if y < height { y } else { height - 1 };
     let idx: usize = sy * width + sx;
     let v: u8 = gray_get_or(gray, idx);
-    level_shift(v)
+    i64::from(v) - 128
 }
 
 /// 8x8 level-shifted sample block in row-major order (`y*8 + x`).
 #[total]
 fn sample_block(
     gray: &[u8], width: usize, height: usize, x0: usize, y0: usize,
-) -> JBlock
+) -> JIBlock
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
 {
     [
@@ -327,7 +326,7 @@ pub fn emit_value(
 pub fn ac_run_terms(
     k: usize,
     run: u32,
-    coeffs: &JBlock,
+    coeffs: &JIBlock,
     qtab: &[u8],
     table: &HuffTable,
     state: (Vec<u8>, u32, u32),
@@ -347,8 +346,8 @@ pub fn ac_run_terms(
     }
     let nat: usize = zigzag_nat(k);
     let q: u8 = qtab_get_or(qtab, k);
-    let coeff: f32 = block_get_or_block(coeffs, nat);
-    let qc: i16 = quantize_safe(coeff, q);
+    let coeff: i64 = block_get_or_block(coeffs, nat);
+    let qc: i16 = quantize_islow_safe(coeff, q);
     let c32: i32 = qc as i32;
     if c32 == 0 {
         if run == 15 {
@@ -394,8 +393,8 @@ fn encode_block(
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = sample_block(gray, width, height, x0, y0);
-    let coeffs = fdct(&blk);
-    let dc_q: i16 = quantize_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
+    let coeffs = fdct_islow(&blk);
+    let dc_q: i16 = quantize_islow_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
     let dc32: i32 = dc_q as i32;
     let diff: i32 = dc32.wrapping_sub(prev_dc);
     let cat = dc_category(diff);
@@ -492,14 +491,14 @@ fn write_headers(out: &mut Vec<u8>, width: usize, height: usize, qtab: &[u8]) ->
     write_soi(out);
     write_app0_default(out, 0, 1, 1);
     write_dqt_zigzag(out, 0, qtab);
-    write_std_lum_dc_dht(out);
-    let ab = std_lum_ac_bits();
-    let av = std_lum_ac_vals();
-    write_dht(out, 1, 0, &ab, &av);
     let comps = [SofComp { id: 1, h: 1, v: 1, tq: 0 }];
     let h16: u16 = height as u16;
     let w16: u16 = width as u16;
     write_sof0(out, 8, h16, w16, &comps);
+    write_std_lum_dc_dht(out);
+    let ab = std_lum_ac_bits();
+    let av = std_lum_ac_vals();
+    write_dht(out, 1, 0, &ab, &av);
     let scomps = [SosComp { cs: 1, td: 0, ta: 0 }];
     write_sos(out, &scomps, 0, 63, 0, 0);
 }

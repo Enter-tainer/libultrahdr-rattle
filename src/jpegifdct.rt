@@ -1,0 +1,324 @@
+//! libjpeg-turbo JDCT_ISLOW 8x8 integer FDCT (jfdctint.c `_jpeg_fdct_islow`).
+//!
+//! Mirrors the libjpeg-turbo 2.1.5 8-bit islow forward path: CONST_BITS=13,
+//! PASS1_BITS=2, the 12 precomputed FIX_* constants, the Loeffler-Ligtenberg-
+//! Moschytz 1-D integer butterfly on rows then columns, `LEFT_SHIFT(..., 2)`
+//! for pass-1 frequencies 0/4, `DESCALE` shifts of 11, 2 and 15, and the
+//! IJG x8 output scaling.  Inputs are centered spatial samples
+//! `sample - 128` in natural row-major order (`y*8+x`); outputs are
+//! natural-order coefficients `F(v,u)` at `v*8+u` (v vertical frequency,
+//! u horizontal frequency), the order libjpeg-turbo writes in place and the
+//! encoder zigzag reader consumes.  The integer sign-magnitude quantizer
+//! mirrors jcdctmgr.c's ISLOW divisor `q << 3`: magnitude
+//! `(abs(coef) + 4*q) / (8*q)`, sign restored, clamped to the i16 JCOEF
+//! range; q=0 is guarded to 0.
+//!
+//! All JLONG arithmetic is 64-bit wrapping (`wrapping_add/sub/mul/shl/shr`),
+//! matching the LP64 `long` arithmetic of the x86_64 libjpeg-turbo build and
+//! keeping the kernel total for every input; on legal centered 8-bit blocks
+//! no 64-bit wrap occurs and every intermediate fits the C DCTELEM range.
+//! The C zero-row/zero-column shortcuts are omitted because they compute the
+//! same values as the general butterfly.  `specs/JpegIfdct.antt` is the exact
+//! operation-chain spec.
+
+ghost {
+    from Rattle.uhdr.specs.JpegIfdct use
+        add64, sub64, mul64, shl64, shr64,
+        descale2, descale11, descale15,
+        fwdKernelF, fwdRowTupleF, fwdColTupleF, ifdctF,
+        quantISLOWF, quantSafeISLOWF, clampI16F
+};
+
+/// Natural-order centered 8x8 block, 64 signed samples/coefficients.
+pub type JIBlock = [i64; 64];
+
+// ---- Total 64-bit wrapping helpers -----------------------------------------
+
+/// `add64 a b` on any pair of 64-bit values (two's-complement wrap).
+#[total]
+fn add_i64(x: i64, y: i64) -> i64
+    ensures { result ≡ add64 x y }
+{
+    x.wrapping_add(y)
+}
+
+/// `sub64 a b` on any pair of 64-bit values.
+#[total]
+fn sub_i64(x: i64, y: i64) -> i64
+    ensures { result ≡ sub64 x y }
+{
+    x.wrapping_sub(y)
+}
+
+/// `mul64 a b` on any pair of 64-bit values.
+#[total]
+fn mul_i64(x: i64, y: i64) -> i64
+    ensures { result ≡ mul64 x y }
+{
+    x.wrapping_mul(y)
+}
+
+/// `shl64 a n` (amount taken modulo 64 by the machine).
+#[total]
+fn shl_i64(x: i64, n: u32) -> i64
+    ensures { result ≡ shl64 x n }
+{
+    x.wrapping_shl(n)
+}
+
+/// `shr64 a n` (arithmetic floor shift by n modulo 64).
+#[total]
+fn shr_i64(x: i64, n: u32) -> i64
+    ensures { result ≡ shr64 x n }
+{
+    x.wrapping_shr(n)
+}
+
+/// `DESCALE(x, 2)` = `(x + 2) >> 2` (pass-2 frequencies 0 and 4).
+#[total]
+fn descale2_i64(x: i64) -> i64
+    ensures { result ≡ descale2 x }
+{
+    shr_i64(add_i64(x, 2), 2)
+}
+
+/// `DESCALE(x, 11)` = `(x + 1024) >> 11` (`CONST_BITS - PASS1_BITS`).
+#[total]
+fn descale11_i64(x: i64) -> i64
+    ensures { result ≡ descale11 x }
+{
+    shr_i64(add_i64(x, 1024), 11)
+}
+
+/// `DESCALE(x, 15)` = `(x + 16384) >> 15` (`CONST_BITS + PASS1_BITS`).
+#[total]
+fn descale15_i64(x: i64) -> i64
+    ensures { result ≡ descale15 x }
+{
+    shr_i64(add_i64(x, 16384), 15)
+}
+
+// ---- Forward LL&M 1-D butterfly -------------------------------------------
+
+/// Shared 1-D kernel before the pass-specific rounding.  Result tuple indexed
+/// by output frequency j = 0..7:
+/// `(tmp10+tmp11, out1, out2, out3, tmp10-tmp11, out5, out6, out7)`.
+#[total]
+fn fwd_kernel(
+    d0: i64, d1: i64, d2: i64, d3: i64,
+    d4: i64, d5: i64, d6: i64, d7: i64,
+) -> (i64, i64, i64, i64, i64, i64, i64, i64)
+    ensures { result ≡ fwdKernelF d0 d1 d2 d3 d4 d5 d6 d7 }
+{
+    let tmp0 = add_i64(d0, d7);
+    let tmp7 = sub_i64(d0, d7);
+    let tmp1 = add_i64(d1, d6);
+    let tmp6 = sub_i64(d1, d6);
+    let tmp2 = add_i64(d2, d5);
+    let tmp5 = sub_i64(d2, d5);
+    let tmp3 = add_i64(d3, d4);
+    let tmp4 = sub_i64(d3, d4);
+
+    let tmp10 = add_i64(tmp0, tmp3);
+    let tmp13 = sub_i64(tmp0, tmp3);
+    let tmp11 = add_i64(tmp1, tmp2);
+    let tmp12 = sub_i64(tmp1, tmp2);
+
+    let ze = mul_i64(add_i64(tmp12, tmp13), 4433);
+    let out2 = add_i64(ze, mul_i64(tmp13, 6270));
+    let out6 = add_i64(ze, mul_i64(tmp12, -15137));
+
+    let o0 = tmp4;
+    let o1 = tmp5;
+    let o2 = tmp6;
+    let o3 = tmp7;
+    let z1 = add_i64(o0, o3);
+    let z2 = add_i64(o1, o2);
+    let z3 = add_i64(o0, o2);
+    let z4 = add_i64(o1, o3);
+    let z5 = mul_i64(add_i64(z3, z4), 9633);
+
+    let t0 = mul_i64(o0, 2446);
+    let t1 = mul_i64(o1, 16819);
+    let t2 = mul_i64(o2, 25172);
+    let t3 = mul_i64(o3, 12299);
+    let z1m = mul_i64(z1, -7373);
+    let z2m = mul_i64(z2, -20995);
+    let z3m = add_i64(mul_i64(z3, -16069), z5);
+    let z4m = add_i64(mul_i64(z4, -3196), z5);
+
+    let out7 = add_i64(t0, add_i64(z1m, z3m));
+    let out5 = add_i64(t1, add_i64(z2m, z4m));
+    let out3 = add_i64(t2, add_i64(z2m, z3m));
+    let out1 = add_i64(t3, add_i64(z1m, z4m));
+
+    (
+        add_i64(tmp10, tmp11), out1, out2, out3,
+        sub_i64(tmp10, tmp11), out5, out6, out7,
+    )
+}
+
+// ---- Pass 1: rows ----------------------------------------------------------
+
+/// One FDCT row `y`: read the eight spatial samples `f(x,y) = block[y*8+x]`,
+/// run the kernel, then left-shift frequencies 0/4 by 2 and descale the rest
+/// by 11 into the eight horizontal-frequency outputs `u=0..7`.
+#[total]
+fn fwd_row(block: &JIBlock, y: usize) -> (i64, i64, i64, i64, i64, i64, i64, i64)
+    requires { y < 8 }
+    ensures { result ≡ fwdRowTupleF block.now y }
+{
+    let d0 = block[8 * y + 0];
+    let d1 = block[8 * y + 1];
+    let d2 = block[8 * y + 2];
+    let d3 = block[8 * y + 3];
+    let d4 = block[8 * y + 4];
+    let d5 = block[8 * y + 5];
+    let d6 = block[8 * y + 6];
+    let d7 = block[8 * y + 7];
+    let k = fwd_kernel(d0, d1, d2, d3, d4, d5, d6, d7);
+    let o0 = shl_i64(k.0, 2);
+    let o1 = descale11_i64(k.1);
+    let o2 = descale11_i64(k.2);
+    let o3 = descale11_i64(k.3);
+    let o4 = shl_i64(k.4, 2);
+    let o5 = descale11_i64(k.5);
+    let o6 = descale11_i64(k.6);
+    let o7 = descale11_i64(k.7);
+    (o0, o1, o2, o3, o4, o5, o6, o7)
+}
+
+// ---- Pass 2: columns -------------------------------------------------------
+
+/// One FDCT column `u`: read `tmp[y*8+u]` for y=0..7, run the kernel, then
+/// descale frequencies 0/4 by 2 and the rest by 15 into the eight
+/// vertical-frequency outputs `v=0..7`.
+#[total]
+fn fwd_col(tmp: &[i64; 64], u: usize)
+    -> (i64, i64, i64, i64, i64, i64, i64, i64)
+    requires { u < 8 }
+    ensures { result ≡ fwdColTupleF tmp.now u }
+{
+    let d0 = tmp[8 * 0 + u];
+    let d1 = tmp[8 * 1 + u];
+    let d2 = tmp[8 * 2 + u];
+    let d3 = tmp[8 * 3 + u];
+    let d4 = tmp[8 * 4 + u];
+    let d5 = tmp[8 * 5 + u];
+    let d6 = tmp[8 * 6 + u];
+    let d7 = tmp[8 * 7 + u];
+    let k = fwd_kernel(d0, d1, d2, d3, d4, d5, d6, d7);
+    let o0 = descale2_i64(k.0);
+    let o1 = descale15_i64(k.1);
+    let o2 = descale15_i64(k.2);
+    let o3 = descale15_i64(k.3);
+    let o4 = descale2_i64(k.4);
+    let o5 = descale15_i64(k.5);
+    let o6 = descale15_i64(k.6);
+    let o7 = descale15_i64(k.7);
+    (o0, o1, o2, o3, o4, o5, o6, o7)
+}
+
+// ---- Public 8x8 integer FDCT ------------------------------------------------
+
+/// libjpeg-turbo `JDCT_ISLOW` 8x8 integer FDCT on centered spatial samples
+/// (`sample - 128`, natural row-major `y*8+x`).  Result is the natural-order
+/// coefficient block `F(v,u)` at `v*8+u`, scaled up by 8 as in jfdctint.c.
+#[total]
+pub fn fdct_islow(block: &JIBlock) -> [i64; 64]
+    ensures { result ≡ ifdctF block.now }
+{
+    let r0 = fwd_row(block, 0);
+    let r1 = fwd_row(block, 1);
+    let r2 = fwd_row(block, 2);
+    let r3 = fwd_row(block, 3);
+    let r4 = fwd_row(block, 4);
+    let r5 = fwd_row(block, 5);
+    let r6 = fwd_row(block, 6);
+    let r7 = fwd_row(block, 7);
+    let tmp: [i64; 64] = [
+        r0.0, r0.1, r0.2, r0.3, r0.4, r0.5, r0.6, r0.7,
+        r1.0, r1.1, r1.2, r1.3, r1.4, r1.5, r1.6, r1.7,
+        r2.0, r2.1, r2.2, r2.3, r2.4, r2.5, r2.6, r2.7,
+        r3.0, r3.1, r3.2, r3.3, r3.4, r3.5, r3.6, r3.7,
+        r4.0, r4.1, r4.2, r4.3, r4.4, r4.5, r4.6, r4.7,
+        r5.0, r5.1, r5.2, r5.3, r5.4, r5.5, r5.6, r5.7,
+        r6.0, r6.1, r6.2, r6.3, r6.4, r6.5, r6.6, r6.7,
+        r7.0, r7.1, r7.2, r7.3, r7.4, r7.5, r7.6, r7.7,
+    ];
+    let c0 = fwd_col(&tmp, 0);
+    let c1 = fwd_col(&tmp, 1);
+    let c2 = fwd_col(&tmp, 2);
+    let c3 = fwd_col(&tmp, 3);
+    let c4 = fwd_col(&tmp, 4);
+    let c5 = fwd_col(&tmp, 5);
+    let c6 = fwd_col(&tmp, 6);
+    let c7 = fwd_col(&tmp, 7);
+    [
+        c0.0, c1.0, c2.0, c3.0, c4.0, c5.0, c6.0, c7.0,
+        c0.1, c1.1, c2.1, c3.1, c4.1, c5.1, c6.1, c7.1,
+        c0.2, c1.2, c2.2, c3.2, c4.2, c5.2, c6.2, c7.2,
+        c0.3, c1.3, c2.3, c3.3, c4.3, c5.3, c6.3, c7.3,
+        c0.4, c1.4, c2.4, c3.4, c4.4, c5.4, c6.4, c7.4,
+        c0.5, c1.5, c2.5, c3.5, c4.5, c5.5, c6.5, c7.5,
+        c0.6, c1.6, c2.6, c3.6, c4.6, c5.6, c6.6, c7.6,
+        c0.7, c1.7, c2.7, c3.7, c4.7, c5.7, c6.7, c7.7,
+    ]
+}
+
+// ---- Forward quantization (jcdctmgr.c ISLOW divisor q << 3) ----------------
+
+/// Clamp an i64 to i16 with branch guards (total; legal FDCT outputs fit).
+#[total]
+fn clamp_i64_i16(v: i64) -> i16
+    ensures { result ≡ clampI16F v }
+{
+    if v < -32768 {
+        -32768i16
+    } else if v > 32767 {
+        32767i16
+    } else {
+        v as i16
+    }
+}
+
+/// libjpeg ISLOW forward quantization for `q > 0`: sign-magnitude rounding
+/// with divisor `q << 3` (`(abs(coef) + 4*q) / (8*q)`), clamped to i16.
+#[total]
+pub fn quantize_islow(coeff: i64, q: u8) -> i16
+    requires { 0 < q }
+    ensures { result ≡ clampI16F (quantISLOWF coeff q) }
+{
+    let neg = coeff < 0;
+    let mag: i64 = if neg { coeff.wrapping_neg() } else { coeff };
+    let q64: i64 = i64::from(q);
+    let half: i64 = q64.wrapping_mul(4);
+    let div: i64 = q64.wrapping_mul(8);
+    if mag < 0 {
+        return -32768i16;
+    }
+    let Some(sum) = mag.checked_add(half) else {
+        if neg {
+            return -32768i16;
+        } else {
+            return 32767i16;
+        }
+    };
+    let Some(z) = sum.checked_div(div) else {
+        return 0i16;
+    };
+    let signed: i64 = if neg { z.wrapping_neg() } else { z };
+    clamp_i64_i16(signed)
+}
+
+/// Guarded quantizer (`q == 0` yields 0), matching the encoder helper name.
+#[total]
+pub fn quantize_islow_safe(coeff: i64, q: u8) -> i16
+    ensures { result ≡ quantSafeISLOWF coeff q }
+{
+    if q == 0 {
+        0i16
+    } else {
+        quantize_islow(coeff, q)
+    }
+}
