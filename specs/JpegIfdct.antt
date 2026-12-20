@@ -1,0 +1,513 @@
+-- libjpeg-turbo JDCT_ISLOW 8x8 integer FDCT (jfdctint.c `_jpeg_fdct_islow`,
+-- 8-bit CONST_BITS=13 PASS1_BITS=2, Loeffler-Ligtenberg-Moschytz butterfly).
+--
+-- Exact operation chain for the 64-bit `JLONG` arithmetic of the x86_64
+-- libjpeg-turbo build (`typedef long JLONG` is 64-bit; C signed arithmetic is
+-- modelled as two's-complement wrapping so every input is covered, and for
+-- legal centered 8-bit blocks no intermediate wraps).
+--
+-- Inputs are T.81 / libjpeg natural raster order: the level-shifted spatial
+-- sample `f(x,y) = sample(x,y) - 128` is at `y*8+x` (row-major).  Outputs are
+-- natural-order coefficients: `F(v,u)` at `v*8+u` (vertical frequency v,
+-- horizontal frequency u), the same order jfdctint.c writes in place and the
+-- order the encoder zigzag reader expects.  The results are scaled up by 8
+-- (the IJG convention); quantization divides by `quant * 8`.
+--
+-- Pass 1 (rows y=0..7): run the 1-D LL&M integer butterfly on row y, store
+-- `tmp[y*8+u]` with `LEFT_SHIFT(x, PASS1_BITS) = x << 2` for frequency u=0,4
+-- and `DESCALE(x, CONST_BITS - PASS1_BITS) = (x + 1024) >> 11` for the rest.
+-- Pass 2 (columns u=0..7): run the same butterfly on the vertical samples
+-- `tmp[y*8+u]`, store `F(v,u)` at `v*8+u` with `DESCALE(x, PASS1_BITS) =
+-- (x + 2) >> 2` for frequency v=0,4 and `DESCALE(x, CONST_BITS + PASS1_BITS)
+-- = (x + 16384) >> 15` for the rest.  The C zero-row/zero-column shortcuts are
+-- omitted: with exact arithmetic they give the same values as the general
+-- butterfly.
+--
+-- The quantizer formula is libjpeg's sign-magnitude rounding with divisor
+-- `q << 3` (jcdctmgr.c, non-SIMD 8-bit branch): magnitude `(abs(c) + 4*q) /
+-- (8*q)`, sign restored; q=0 is guarded to 0.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from native.List use get_or
+from native.Bool use eqb, ltb, leb
+from std.Path use ◌≡◌
+from RattleIntegers.Integer use ℤ, pos, negsuc, magnitude, modulo, ltb_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from Rattle.core.specs.Numbers.Int use wrapped, shifted_left, shifted_right
+
+-- ---- 64-bit wording (C JLONG on LP64) -------------------------------------
+
+abbrev pub add64 : (a b : ℤ) → ℤ
+add64 a b = wrapped 64 (a +ℤ b)
+
+abbrev pub sub64 : (a b : ℤ) → ℤ
+sub64 a b = wrapped 64 (a -ℤ b)
+
+abbrev pub mul64 : (a b : ℤ) → ℤ
+mul64 a b = wrapped 64 (a *ℤ b)
+
+abbrev pub shl64 : (a : ℤ) → (n : ℕ) → ℤ
+shl64 a n = shifted_left 64 a (n % 64)
+
+abbrev pub shr64 : (a : ℤ) → (n : ℕ) → ℤ
+shr64 a n = shifted_right a (n % 64)
+
+-- ---- Exact scaled constants (FIX_* macros, CONST_BITS=13) ----------------
+
+abbrev pub kC0_298631336 : ℤ
+kC0_298631336 = pos 2446
+
+abbrev pub kC0_390180644 : ℤ
+kC0_390180644 = pos 3196
+
+abbrev pub kC0_541196100 : ℤ
+kC0_541196100 = pos 4433
+
+abbrev pub kC0_765366865 : ℤ
+kC0_765366865 = pos 6270
+
+abbrev pub kC0_899976223 : ℤ
+kC0_899976223 = pos 7373
+
+abbrev pub kC1_175875602 : ℤ
+kC1_175875602 = pos 9633
+
+abbrev pub kC1_501321110 : ℤ
+kC1_501321110 = pos 12299
+
+abbrev pub kC1_847759065 : ℤ
+kC1_847759065 = pos 15137
+
+abbrev pub kC1_961570560 : ℤ
+kC1_961570560 = pos 16069
+
+abbrev pub kC2_053119869 : ℤ
+kC2_053119869 = pos 16819
+
+abbrev pub kC2_562915447 : ℤ
+kC2_562915447 = pos 20995
+
+abbrev pub kC3_072711026 : ℤ
+kC3_072711026 = pos 25172
+
+abbrev pub kNegC1_847759065 : ℤ
+kNegC1_847759065 = negsuc 15136
+
+abbrev pub kNegC0_899976223 : ℤ
+kNegC0_899976223 = negsuc 7372
+
+abbrev pub kNegC2_562915447 : ℤ
+kNegC2_562915447 = negsuc 20994
+
+abbrev pub kNegC1_961570560 : ℤ
+kNegC1_961570560 = negsuc 16068
+
+abbrev pub kNegC0_390180644 : ℤ
+kNegC0_390180644 = negsuc 3195
+
+-- ---- Descale shifts -------------------------------------------------------
+
+-- DESCALE(x, 2) = (x + 2) >> 2 for pass-2 frequencies 0 and 4.
+abbrev pub descale2 : ℤ → ℤ
+descale2 x = shr64 (add64 x (pos 2)) 2
+
+-- DESCALE(x, 11) = (x + 1024) >> 11 (CONST_BITS - PASS1_BITS).
+abbrev pub descale11 : ℤ → ℤ
+descale11 x = shr64 (add64 x (pos 1024)) 11
+
+-- DESCALE(x, 15) = (x + 16384) >> 15 (CONST_BITS + PASS1_BITS).
+abbrev pub descale15 : ℤ → ℤ
+descale15 x = shr64 (add64 x (pos 16384)) 15
+
+-- ---- List element views ---------------------------------------------------
+
+abbrev pub atZ : List ℤ → ℕ → ℤ
+atZ l i = get_or l i (pos 0)
+
+-- ---- Forward LL&M 1-D butterfly -------------------------------------------
+
+-- Shared 1-D kernel before the pass-specific rounding.  Result tuple, indexed
+-- by output frequency j = 0..7:
+--   (tmp10+tmp11, out1, out2, out3, tmp10-tmp11, out5, out6, out7)
+abbrev pub fwdKernelF :
+    (d0 d1 d2 d3 d4 d5 d6 d7 : ℤ)
+  → ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ
+fwdKernelF d0 d1 d2 d3 d4 d5 d6 d7 =
+    let tmp0 = add64 d0 d7 in
+    let tmp7 = sub64 d0 d7 in
+    let tmp1 = add64 d1 d6 in
+    let tmp6 = sub64 d1 d6 in
+    let tmp2 = add64 d2 d5 in
+    let tmp5 = sub64 d2 d5 in
+    let tmp3 = add64 d3 d4 in
+    let tmp4 = sub64 d3 d4 in
+    let tmp10 = add64 tmp0 tmp3 in
+    let tmp13 = sub64 tmp0 tmp3 in
+    let tmp11 = add64 tmp1 tmp2 in
+    let tmp12 = sub64 tmp1 tmp2 in
+    let ze = mul64 (add64 tmp12 tmp13) kC0_541196100 in
+    let out2 = add64 ze (mul64 tmp13 kC0_765366865) in
+    let out6 = add64 ze (mul64 tmp12 kNegC1_847759065) in
+    let o0 = tmp4 in
+    let o1 = tmp5 in
+    let o2 = tmp6 in
+    let o3 = tmp7 in
+    let z1 = add64 o0 o3 in
+    let z2 = add64 o1 o2 in
+    let z3 = add64 o0 o2 in
+    let z4 = add64 o1 o3 in
+    let z5 = mul64 (add64 z3 z4) kC1_175875602 in
+    let t0 = mul64 o0 kC0_298631336 in
+    let t1 = mul64 o1 kC2_053119869 in
+    let t2 = mul64 o2 kC3_072711026 in
+    let t3 = mul64 o3 kC1_501321110 in
+    let z1m = mul64 z1 kNegC0_899976223 in
+    let z2m = mul64 z2 kNegC2_562915447 in
+    let z3m = add64 (mul64 z3 kNegC1_961570560) z5 in
+    let z4m = add64 (mul64 z4 kNegC0_390180644) z5 in
+    let out7 = add64 t0 (add64 z1m z3m) in
+    let out5 = add64 t1 (add64 z2m z4m) in
+    let out3 = add64 t2 (add64 z2m z3m) in
+    let out1 = add64 t3 (add64 z1m z4m) in
+    ( add64 tmp10 tmp11, out1, out2, out3,
+      sub64 tmp10 tmp11, out5, out6, out7 )
+
+-- Pass-1 output combination: shift/round frequency `j` of kernel tuple `k`
+-- (frequencies 0 and 4 are left-shifted by PASS1_BITS; others descale by 11).
+abbrev pub fwdRowOutF :
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ) → (j : ℕ) → ℤ
+fwdRowOutF k j =
+    cond (eqb j 0) (shl64 k.0 2)
+      (cond (eqb j 1) (descale11 k.1)
+        (cond (eqb j 2) (descale11 k.2)
+          (cond (eqb j 3) (descale11 k.3)
+            (cond (eqb j 4) (shl64 k.4 2)
+              (cond (eqb j 5) (descale11 k.5)
+                (cond (eqb j 6) (descale11 k.6)
+                  (descale11 k.7)))))))
+
+-- Pass-2 output combination (frequencies 0 and 4 descale by 2; others by 15).
+abbrev pub fwdColOutF :
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ) → (v : ℕ) → ℤ
+fwdColOutF k v =
+    cond (eqb v 0) (descale2 k.0)
+      (cond (eqb v 1) (descale15 k.1)
+        (cond (eqb v 2) (descale15 k.2)
+          (cond (eqb v 3) (descale15 k.3)
+            (cond (eqb v 4) (descale2 k.4)
+              (cond (eqb v 5) (descale15 k.5)
+                (cond (eqb v 6) (descale15 k.6)
+                  (descale15 k.7)))))))
+
+-- ---- Pass 1 (rows) --------------------------------------------------------
+
+abbrev pub fwdRowIn : (blk : List ℤ) → (y x : ℕ) → ℤ
+fwdRowIn blk y x = atZ blk (8 * y + x)
+
+abbrev pub fwdRowOutCellF : (blk : List ℤ) → (y u : ℕ) → ℤ
+fwdRowOutCellF blk y u =
+    let d0 = fwdRowIn blk y 0 in
+    let d1 = fwdRowIn blk y 1 in
+    let d2 = fwdRowIn blk y 2 in
+    let d3 = fwdRowIn blk y 3 in
+    let d4 = fwdRowIn blk y 4 in
+    let d5 = fwdRowIn blk y 5 in
+    let d6 = fwdRowIn blk y 6 in
+    let d7 = fwdRowIn blk y 7 in
+    fwdRowOutF (fwdKernelF d0 d1 d2 d3 d4 d5 d6 d7) u
+
+abbrev pub fwdRowTupleF :
+    (blk : List ℤ) → (y : ℕ)
+  → ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ
+fwdRowTupleF blk y =
+    ( fwdRowOutCellF blk y 0
+    , fwdRowOutCellF blk y 1
+    , fwdRowOutCellF blk y 2
+    , fwdRowOutCellF blk y 3
+    , fwdRowOutCellF blk y 4
+    , fwdRowOutCellF blk y 5
+    , fwdRowOutCellF blk y 6
+    , fwdRowOutCellF blk y 7 )
+
+abbrev pub buildZ : (ℕ → ℤ) → ℕ → List ℤ
+buildZ f zero = []
+buildZ f (suc n) = f zero ∷ buildZ (λ i. f (suc i)) n
+
+-- Workspace tmp[y*8+u] after pass 1.
+abbrev pub fwdTmpListF : (blk : List ℤ) → List ℤ
+fwdTmpListF blk =
+    buildZ (λ i. fwdRowOutCellF blk (i / 8) (i % 8)) 64
+
+-- ---- Pass 2 (columns) -----------------------------------------------------
+
+abbrev pub fwdColOutCellF : (tmp : List ℤ) → (u v : ℕ) → ℤ
+fwdColOutCellF tmp u v =
+    let d0 = atZ tmp (8 * 0 + u) in
+    let d1 = atZ tmp (8 * 1 + u) in
+    let d2 = atZ tmp (8 * 2 + u) in
+    let d3 = atZ tmp (8 * 3 + u) in
+    let d4 = atZ tmp (8 * 4 + u) in
+    let d5 = atZ tmp (8 * 5 + u) in
+    let d6 = atZ tmp (8 * 6 + u) in
+    let d7 = atZ tmp (8 * 7 + u) in
+    fwdColOutF (fwdKernelF d0 d1 d2 d3 d4 d5 d6 d7) v
+
+abbrev pub fwdColTupleF :
+    (tmp : List ℤ) → (u : ℕ)
+  → ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ
+fwdColTupleF tmp u =
+    ( fwdColOutCellF tmp u 0
+    , fwdColOutCellF tmp u 1
+    , fwdColOutCellF tmp u 2
+    , fwdColOutCellF tmp u 3
+    , fwdColOutCellF tmp u 4
+    , fwdColOutCellF tmp u 5
+    , fwdColOutCellF tmp u 6
+    , fwdColOutCellF tmp u 7 )
+
+-- Full 8x8 FDCT in natural order: index `v*8+u` is F(v,u), scaled by 8.
+abbrev pub ifdctF : (blk : List ℤ) → List ℤ
+ifdctF blk =
+    let tmp = fwdTmpListF blk in
+    buildZ (λ i. fwdColOutCellF tmp (i % 8) (i / 8)) 64
+
+-- ---- Forward quantization (jcdctmgr.c ISLOW divisor q << 3) ---------------
+
+abbrev pub quantISLOWF : ℤ → ℕ → ℤ
+quantISLOWF c q =
+    let mag = magnitude c in
+    let z = (mag + 4 * q) / (8 * q) in
+    cond (ltb_ℤ c (pos 0)) (pos 0 -ℤ pos z) (pos z)
+
+-- Clamp an i16 quantized value (legal FDCT outputs stay inside i16).
+abbrev pub clampI16F : ℤ → ℤ
+clampI16F z =
+    cond (ltb_ℤ z (negsuc 32767)) (negsuc 32767)
+      (cond (ltb_ℤ (pos 32767) z) (pos 32767) z)
+
+-- The guarded quantizer used by the encoders clamps to i16 (the legal range
+-- of JCOEF); q=0 is guarded to 0.
+abbrev pub quantSafeISLOWF : ℤ → ℕ → ℤ
+quantSafeISLOWF c q =
+    cond (eqb q 0) (pos 0) (clampI16F (quantISLOWF c q))
+
+-- ---- Concrete vectors (Python reference, checked against jfdctint.c) ------
+
+abbrev zeroZ64 : List ℤ
+zeroZ64 =
+  [
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0
+  ]
+
+abbrev const5Z64 : List ℤ
+const5Z64 =
+  [
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5,
+    pos 5, pos 5, pos 5, pos 5
+  ]
+
+abbrev const128Z64 : List ℤ
+const128Z64 =
+  [
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128,
+    pos 128, pos 128, pos 128, pos 128
+  ]
+
+abbrev impulse0Z64 : List ℤ
+impulse0Z64 =
+  [
+    pos 64, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0
+  ]
+
+abbrev pat8Z64 : List ℤ
+pat8Z64 =
+  [
+    negsuc 120, negsuc 97, negsuc 74, negsuc 51,
+    negsuc 28, negsuc 5, pos 17, pos 40,
+    negsuc 103, negsuc 80, negsuc 57, negsuc 34,
+    negsuc 11, pos 11, pos 34, pos 57,
+    negsuc 86, negsuc 63, negsuc 40, negsuc 17,
+    pos 5, pos 28, pos 51, pos 74,
+    negsuc 69, negsuc 46, negsuc 23, negsuc 0,
+    pos 22, pos 45, pos 68, pos 91,
+    negsuc 52, negsuc 29, negsuc 6, pos 16,
+    pos 39, pos 62, pos 85, pos 108,
+    negsuc 35, negsuc 12, pos 10, pos 33,
+    pos 56, pos 79, pos 102, pos 125,
+    negsuc 18, pos 4, pos 27, pos 50,
+    pos 73, pos 96, pos 119, negsuc 113,
+    negsuc 1, pos 21, pos 44, pos 67,
+    pos 90, pos 113, negsuc 119, negsuc 96
+  ]
+
+abbrev zeroOutZ64 : List ℤ
+zeroOutZ64 =
+  [
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0
+  ]
+
+abbrev const5OutZ64 : List ℤ
+const5OutZ64 =
+  [
+    pos 320, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0
+  ]
+
+abbrev const128OutZ64 : List ℤ
+const128OutZ64 =
+  [
+    pos 8192, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0,
+    pos 0, pos 0, pos 0, pos 0
+  ]
+
+abbrev impulse0OutZ64 : List ℤ
+impulse0OutZ64 =
+  [
+    pos 64, pos 89, pos 84, pos 75,
+    pos 64, pos 50, pos 35, pos 18,
+    pos 89, pos 123, pos 116, pos 104,
+    pos 89, pos 70, pos 48, pos 25,
+    pos 84, pos 116, pos 109, pos 98,
+    pos 84, pos 66, pos 45, pos 23,
+    pos 75, pos 104, pos 98, pos 88,
+    pos 75, pos 59, pos 41, pos 21,
+    pos 64, pos 89, pos 84, pos 75,
+    pos 64, pos 50, pos 35, pos 18,
+    pos 50, pos 70, pos 66, pos 59,
+    pos 50, pos 39, pos 27, pos 14,
+    pos 35, pos 48, pos 45, pos 41,
+    pos 35, pos 27, pos 19, pos 10,
+    pos 18, pos 24, pos 23, pos 21,
+    pos 18, pos 14, pos 10, pos 5
+  ]
+
+abbrev pat8OutZ64 : List ℤ
+pat8OutZ64 =
+  [
+    pos 448, negsuc 2340, negsuc 806, pos 181,
+    negsuc 255, negsuc 56, pos 58, negsuc 85,
+    negsuc 1466, negsuc 1326, pos 1049, negsuc 672,
+    pos 301, negsuc 22, negsuc 108, pos 98,
+    negsuc 806, pos 1049, negsuc 798, pos 464,
+    negsuc 138, negsuc 91, pos 181, negsuc 131,
+    pos 272, negsuc 672, pos 464, negsuc 187,
+    negsuc 70, pos 237, negsuc 268, pos 173,
+    negsuc 255, pos 301, negsuc 137, negsuc 70,
+    pos 256, negsuc 354, pos 335, negsuc 200,
+    negsuc 29, negsuc 22, negsuc 91, pos 237,
+    negsuc 354, pos 400, negsuc 345, pos 200,
+    pos 57, negsuc 108, pos 181, negsuc 268,
+    pos 335, negsuc 345, pos 287, negsuc 162,
+    negsuc 78, pos 98, negsuc 131, pos 173,
+    negsuc 200, pos 200, negsuc 162, pos 91
+  ]
+
+-- Row pass-1 output for the impulse block row 0 (frequencies 0..7).
+abbrev impulse0Row0TmpF : List ℤ
+impulse0Row0TmpF =
+  [ fwdRowOutCellF impulse0Z64 0 0, fwdRowOutCellF impulse0Z64 0 1,
+    fwdRowOutCellF impulse0Z64 0 2, fwdRowOutCellF impulse0Z64 0 3,
+    fwdRowOutCellF impulse0Z64 0 4, fwdRowOutCellF impulse0Z64 0 5,
+    fwdRowOutCellF impulse0Z64 0 6, fwdRowOutCellF impulse0Z64 0 7 ]

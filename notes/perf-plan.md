@@ -500,3 +500,28 @@ Timed in isolation with varying inputs in `bench/purejpeg/src/main.rt`
 - No end-to-end pure pipeline number: `purerun` is not present in this
   worktree and `decrun`/`encrun` still call the libjpeg shim.  No optimization
   was attempted; `bazel build //:uhdr --jobs=1` remains green.
+
+## 10. After JDCT_ISLOW integer FDCT (`jpegifdct`, branch optfdct)
+
+`src/jpegifdct.rt` mirrors libjpeg-turbo `jfdctint.c` (CONST_BITS=13,
+PASS1_BITS=2, 64-bit wrapping JLONG helpers, natural output `v*8+u`, x8 scale)
+with exact spec/proofs (`specs/JpegIfdct.antt`, `proofs/JpegIfdct.antt`) and
+the jcdctmgr.c ISLOW quantizer (divisor `q << 3`, sign-magnitude rounding,
+clamp i16).  The gray and color encoders (4:4:4 and 4:2:0) now call it; the
+header order was aligned to libjpeg (SOF before DHT).  Measured with the same
+`bench/purejpeg` harness (15 rounds, 512x512 q90, taskset -c 5), medians:
+
+| Kernel | Before O3 | After O3 | Before dev | After dev |
+|---|---:|---:|---:|---:|
+| enc_gray_pure ns/px | 36.139 | 9.669 | 88.648 | 32.787 |
+| enc_color_pure ns/px | 138.614 | 53.219 | 306.861 | 141.134 |
+| `fdct` old ns/block | 1631.44 | 1477.82 | 978.23 | 870.62 |
+| `fdct_islow` ns/block | — | 90.17 | — | 120.94 |
+
+Gray encode ~3.7x faster O3, color 4:4:4 ~2.6x; `fdct_islow` is ~16x cheaper
+per block than binary32 `fdct`.  `verify/jpegifdct` confirms the compiled C
+jfdctint.c pat8 vector is bit-exact (0 diff), pure gray and color 4:4:4 bytes
+are byte-identical to libjpeg-turbo shim encodes on the 64x48 q90 fixture, and
+4:2:0 output decodes validly (non-identical bytes: libjpeg RGBA conversion /
+fancy h2v2 downsample differs from pure binary32 YCbCr + box 2x2).  Full
+`bazel build //:uhdr` and `bazel run //:uhdr.dev` green.

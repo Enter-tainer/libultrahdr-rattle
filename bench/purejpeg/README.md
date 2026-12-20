@@ -159,3 +159,41 @@ pure end-to-end pipeline exists in this worktree (`purerun` is not present and
 `decrun`/`encrun` still call the libjpeg shim), so no end-to-end number is
 claimed here.  No optimization was attempted and no `src/`/`specs/`/`proofs/`
 files were changed; `bazel build //:uhdr --jobs=1` was re-run green.
+
+## Results after `jpegifdct` wiring (2026-12-20, 15 interleaved rounds, `taskset -c 5`)
+
+The pure encoders now use `jpegifdct::fdct_islow` (libjpeg-turbo JDCT_ISLOW
+integer FDCT + `q << 3` quantization) instead of binary32 `jpegdct::fdct`.
+Same fixtures/builds/runner; medians (min in parentheses) in ns/px:
+
+| Kernel | Before O3 | After O3 | Before dev | After dev |
+|---|---:|---:|---:|---:|
+| enc_gray_pure | 36.139 (32.995) | **9.669** (9.611) | 88.648 (50.059) | 32.787 (32.433) |
+| enc_color_pure | 138.614 (125.572) | **53.219** (52.989) | 306.861 (197.320) | 141.134 (140.184) |
+| dec_gray_pure | 10.205 (8.831) | 8.892 (8.770) | 26.485 (18.219) | 18.271 (18.037) |
+| dec_color_pure | 32.454 (29.104) | 28.928 (28.597) | 95.795 (68.567) | 69.009 (67.255) |
+
+The decode deltas are host-load noise from the rerun (decoder unchanged).
+O3 encode gains: gray ~3.7x, color 4:4:4 ~2.6x. The component micro table now
+includes `ifdct_islow` (same 20000-call varying-input loop as `fdct`):
+
+| Primitive | O3 ns/call | dev ns/call | O3 derived ns/px |
+|---|---:|---:|---:|
+| `jpegdct::fdct` (old binary32) | 1477.82 (min 1467.74) | 870.62 (814.48) | 23.091 |
+| **`jpegifdct::fdct_islow`** | **90.17** (87.26) | 120.94 (119.61) | 1.409 |
+| `jpegislow::idct_islow` | 200.53 (200.09) | 233.34 (232.59) | 3.133 |
+| `quantize_safe` (old float helper) | 1.77 | 4.72 | 1.769 |
+| `rgb_to_ycbcr` | 4.70 | 12.00 | 4.698 |
+| `ycbcr_to_rgb` | 4.09 | 10.94 | 4.085 |
+
+`fdct_islow` is ~16x faster per 8x8 block than the old `fdct` under O3 and is
+now ~15% of gray encode instead of ~70%; the remaining pure-encode gap to
+libjpeg (~6x gray) is sampling/entropy/Vec overhead. Output consistency:
+`verify/jpegifdct` checks the compiled jfdctint.c pat8 vector (0 diff), decodes
+pure encoder output through the libjpeg shim (valid dims/bytes), and compares
+encoder bytes: gray and 4:4:4 color output are now byte-identical to
+libjpeg-turbo 2.1.5 (`jpeg_encode_gray` / `jpeg_encode_ycbcr444`) on the 64x48
+q90 fixture (2551/2551 and 5862/5862 bytes, pixel decode 0 diff). 4:2:0 output
+is valid/decodable but not byte-identical (3305 vs 3310 bytes): libjpeg's RGBA
+input conversion and fancy h2v2 chroma downsample differ from the pure
+encoder's binary32 YCbCr + box 2x2 rounding path.

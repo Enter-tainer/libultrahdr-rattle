@@ -31,6 +31,7 @@ from Rattle.uhdr.specs.JpegSeg use
     sof0Segment, sosSegment, kJpegZigzag, zigzagToNatural
 from Rattle.uhdr.specs.JpegColor use levelShiftF, quantCoeffF
 from Rattle.uhdr.specs.JpegDct use fdctF, kZeroF
+from Rattle.uhdr.specs.JpegIfdct use ifdctF, quantISLOWF, quantSafeISLOWF
 
 -- ---- Quality scaling and luminance quantization table ---------------------
 
@@ -84,6 +85,10 @@ abbrev pub sampleAtF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
 sampleAtF gray w h x y =
     get_or gray (clampX y h * w + clampX x w) 0
 
+-- Integer level shift: sample - 128 (the JDCT_ISLOW input is centered).
+abbrev pub levelShiftZ : ℕ → ℤ
+levelShiftZ s = pos s -ℤ pos 128
+
 abbrev pub blockFloatFrom :
     List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
 blockFloatFrom gray w h x0 y0 i zero = []
@@ -97,6 +102,20 @@ blockFloatF gray w h x0 y0 = blockFloatFrom gray w h x0 y0 0 64
 abbrev pub fdctCoeffsF : List ℕ → ℕ → ℕ → ℕ → ℕ → List Float
 fdctCoeffsF gray w h x0 y0 = fdctF (blockFloatF gray w h x0 y0)
 
+abbrev pub blockZFrom :
+    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+blockZFrom gray w h x0 y0 i zero = []
+blockZFrom gray w h x0 y0 i (suc rem) =
+    levelShiftZ (sampleAtF gray w h (x0 + i % 8) (y0 + i / 8))
+    ∷ blockZFrom gray w h x0 y0 (i + 1) rem
+
+abbrev pub blockZF : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+blockZF gray w h x0 y0 = blockZFrom gray w h x0 y0 0 64
+
+-- Integer JDCT_ISLOW coefficients in natural order (v*8+u).
+abbrev pub ifdctCoeffsF : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+ifdctCoeffsF gray w h x0 y0 = ifdctF (blockZF gray w h x0 y0)
+
 -- ---- Quantized coefficient in zigzag position ------------------------------
 
 abbrev pub quantSafeF : Float → ℕ → ℤ
@@ -105,6 +124,11 @@ quantSafeF coeff q = cond (eqb q 0) (pos 0) (quantCoeffF coeff q)
 abbrev pub quantAtF : List Float → List ℕ → ℕ → ℤ
 quantAtF coeffs qtab k =
     quantSafeF (get_or coeffs (zigzagToNatural k) kZeroF) (get_or qtab k 0)
+
+-- Integer ISLOW quantisation in natural coefficient zigzag position k.
+abbrev pub quantAtIF : List ℤ → List ℕ → ℕ → ℤ
+quantAtIF coeffs qtab k =
+    quantSafeISLOWF (get_or coeffs (zigzagToNatural k) (pos 0)) (get_or qtab k 0)
 
 -- ---- AC run-length term scan spec ------------------------------------------
 
@@ -138,9 +162,9 @@ grayHeaderF w h qtab =
     soiBytes
   ++ app0DefaultSegment 0 1 1
   ++ dqtSegmentZigzag 0 qtab
+  ++ sof0Segment 8 h w [ graySofComp ]
   ++ kStdLumDcDhtSegment
   ++ dhtSegment 1 0 kStdLumAcBits kStdLumAcVals
-  ++ sof0Segment 8 h w [ graySofComp ]
   ++ sosSegment [ graySosComp ] 0 63 0 0
 
 abbrev pub mcuCountF : ℕ → ℕ

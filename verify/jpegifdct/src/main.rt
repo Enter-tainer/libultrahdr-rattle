@@ -1,0 +1,220 @@
+//! Runtime observation for `src/jpegifdct.rt`.
+//! - Compares `fdct_islow` against the compiled libjpeg-turbo jfdctint.c
+//!   output for the pat8 fixture (pat8Z64 -> C 64-value vector).
+//! - Compares integer FDCT coefficients against the binary32 `jpegdct::fdct`.
+//! - Encodes synthetic gray / RGBA images with the pure encoders and compares
+//!   output bytes with libjpeg-turbo shim encodes (gray exact candidate,
+//!   color 4:4:4 via `jpeg_encode_ycbcr444`, color 4:2:0 via default RGBA).
+//! Exit 0 iff the C vector matches, outputs decode validly, and guards hold.
+
+#![dialect(Rust)]
+
+use uhdr::codeciface::JpegDecodeDims;
+use uhdr::codecshim::{
+    jpeg_decode_gray, jpeg_decode_rgba, jpeg_encode_gray, jpeg_encode_rgba,
+    jpeg_encode_ycbcr444,
+};
+use uhdr::jpegcolor::rgb_to_ycbcr;
+use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
+use uhdr::jpegdct::{fdct, JBlock};
+use uhdr::jpegifdct::{fdct_islow, JIBlock};
+use uhdr::jpeggrayenc::encode_jpeg_gray_pure;
+
+const CAP: usize = 8192;
+
+fn z64(vals: [i64; 64]) -> JIBlock { vals }
+
+fn c_pat8_out() -> [i64; 64] {
+    [
+        448, -2341, -807, 181, -256, -57, 58, -86,
+        -1467, -1327, 1049, -673, 301, -23, -109, 98,
+        -807, 1049, -799, 464, -139, -92, 181, -132,
+        272, -673, 464, -188, -71, 237, -269, 173,
+        -256, 301, -138, -71, 256, -355, 335, -201,
+        -30, -23, -92, 237, -355, 400, -346, 200,
+        57, -109, 181, -269, 335, -346, 287, -163,
+        -79, 98, -132, 173, -201, 200, -163, 91,
+    ]
+}
+
+fn main() -> u8 {
+    let mut pat: JIBlock = [0i64; 64];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            pat[y * 8 + x] = (((x * 23 + y * 17 + 7) % 256) as i64) - 128;
+        }
+    }
+    let got = fdct_islow(&pat);
+    let exp = c_pat8_out();
+    let mut cdiff: u32 = 0;
+    for i in 0..64usize {
+        if got[i] != exp[i] {
+            cdiff += 1;
+        }
+    }
+    println!("IFDCT c_vector diff={}", cdiff);
+
+    // Compare integer FDCT with the binary32 separable FDCT over random blocks.
+    let mut fb: JBlock = [0.0f32; 64];
+    for i in 0..64usize {
+        fb[i] = pat[i] as f32;
+    }
+    let gf = fdct(&fb);
+    let mut maxd: i64 = 0;
+    for i in 0..64usize {
+        let d = (got[i] - (gf[i] as i64)).abs();
+        if d > maxd { maxd = d; }
+    }
+    println!("IFDCT vs_binary32 pat8 max_abs_diff={}", maxd);
+
+    // 64x48 synthetic gray/color image.
+    let w: usize = 64; let h: usize = 48;
+    let npix = w * h;
+    let mut gray: Vec<u8> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            gray.push(((x * 23 + y * 17 + 7) % 256) as u8);
+        }
+    }
+    let mut rgba: Vec<u8> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            rgba.push(((x * 29 + y * 13 + 7) % 256) as u8);
+            rgba.push(((x * 11 + y * 31 + 53) % 256) as u8);
+            rgba.push(((x * 17 + y * 19 + 101) % 256) as u8);
+            rgba.push(255u8);
+        }
+    }
+    let q: u32 = 90;
+
+    let Some(pure_g) = encode_jpeg_gray_pure(&gray, w, h, q) else {
+        println!("IFDCT gray_encode=None"); return 1;
+    };
+    let mut shim = vec![0u8; CAP];
+    let mut slen: usize = 0;
+    let sc = jpeg_encode_gray(&gray, w as u32, h as u32, q, shim.as_mut_slice(), &mut slen);
+    let mut gsame = 0usize;
+    let mut gfirst: i32 = -1;
+    let mut curls = String::new();
+    let mut shown = 0usize;
+    if sc == 0 && pure_g.len() == slen {
+        for i in 0..slen {
+            if pure_g[i] == shim[i] { gsame += 1; }
+            else {
+                if gfirst < 0 { gfirst = i as i32; }
+                if shown < 12 {
+                    curls.push_str(&format!(" {}:{}:{}", i, pure_g[i], shim[i]));
+                    shown += 1;
+                }
+            }
+        }
+    }
+    println!("IFDCT gray enc pure_len={} shim_len={} shim_status={} same_bytes={} first_diff={} diffs={}",
+        pure_g.len(), slen, sc, gsame, gfirst, curls);
+
+    let mut dims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+    let mut dec = vec![0u8; npix];
+    let mut written: u32 = 0;
+    let dstat = jpeg_decode_gray(&pure_g, &mut dims, dec.as_mut_slice(), &mut written);
+    println!("IFDCT gray shim_decode status={} dims={}x{} written={}",
+        dstat, dims.width, dims.height, written);
+    let mut dec2 = vec![0u8; npix];
+    let mut dims2 = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+    let mut written2: u32 = 0;
+    let dstat2 = jpeg_decode_gray(&shim[..slen], &mut dims2, dec2.as_mut_slice(), &mut written2);
+    let mut gpdiff = 0u32;
+    if dstat == 0 && dstat2 == 0 && written2 as usize == npix {
+        for i in 0..npix {
+            if dec[i] != dec2[i] { gpdiff += 1; }
+        }
+    }
+    println!("IFDCT gray pixels pure_vs_shim diff_bytes={} shim_decode_status={}",
+        gpdiff, dstat2);
+
+    let Some(pure_c) = encode_color_jpeg(&rgba, w, h, q) else {
+        println!("IFDCT color444_encode=None"); return 1;
+    };
+    let mut y: Vec<u8> = Vec::new();
+    let mut u: Vec<u8> = Vec::new();
+    let mut v: Vec<u8> = Vec::new();
+    for i in 0..npix {
+        let (yy, cb, cr) = rgb_to_ycbcr(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]);
+        y.push(yy); u.push(cb); v.push(cr);
+    }
+    let mut shimc = vec![0u8; CAP];
+    let mut clen: usize = 0;
+    let cs = jpeg_encode_ycbcr444(&y, &u, &v, w as u32, h as u32, q,
+        shimc.as_mut_slice(), &mut clen);
+    let mut csame = 0usize;
+    let mut cfirst: i32 = -1;
+    let mut curls = String::new();
+    let mut cshown = 0usize;
+    if cs == 0 && pure_c.len() == clen {
+        for i in 0..clen {
+            if pure_c[i] == shimc[i] { csame += 1; }
+            else {
+                if cfirst < 0 { cfirst = i as i32; }
+                if cshown < 12 {
+                    curls.push_str(&format!(" {}:{}:{}", i, pure_c[i], shimc[i]));
+                    cshown += 1;
+                }
+            }
+        }
+    }
+    println!("IFDCT color444 enc pure_len={} shim_len={} shim_status={} same_bytes={} first_diff={} diffs={}",
+        pure_c.len(), clen, cs, csame, cfirst, curls);
+
+    let mut dimser = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+    let mut decr = vec![0u8; npix * 4];
+    let mut writtenr: u32 = 0;
+    let dstatr = jpeg_decode_rgba(&pure_c, &mut dimser, decr.as_mut_slice(), &mut writtenr);
+    println!("IFDCT color444 shim_decode status={} dims={}x{} written={}",
+        dstatr, dimser.width, dimser.height, writtenr);
+    let mut decr2 = vec![0u8; npix * 4];
+    let mut dimsr2 = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+    let mut writtenr2: u32 = 0;
+    let dstatr2 = jpeg_decode_rgba(&shimc[..clen], &mut dimsr2, decr2.as_mut_slice(), &mut writtenr2);
+    let mut cpdiff = 0u32;
+    if dstatr == 0 && dstatr2 == 0 && writtenr2 as usize == npix * 4 {
+        for i in 0..npix * 4 {
+            if decr[i] != decr2[i] { cpdiff += 1; }
+        }
+    }
+    println!("IFDCT color444 pixels pure_vs_shim diff_bytes={} shim_decode_status={}",
+        cpdiff, dstatr2);
+
+    let Some(pure_420) = encode_color_jpeg_420(&rgba, w, h, q) else {
+        println!("IFDCT color420_encode=None"); return 1;
+    };
+    let mut shim420 = vec![0u8; CAP];
+    let mut len420: usize = 0;
+    let s420 = jpeg_encode_rgba(&rgba, w as u32, h as u32, q,
+        shim420.as_mut_slice(), &mut len420);
+    let mut same420 = 0usize;
+    let mn = if pure_420.len() < len420 { pure_420.len() } else { len420 };
+    if s420 == 0 {
+        for i in 0..mn {
+            if pure_420[i] == shim420[i] { same420 += 1; }
+        }
+    }
+    println!("IFDCT color420 enc pure_len={} shim_len={} shim_status={} same_prefix_bytes={} minlen={}",
+        pure_420.len(), len420, s420, same420, mn);
+
+    let mut dims420 = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+    let mut dec420 = vec![0u8; npix * 4];
+    let mut written420: u32 = 0;
+    let dstat420 = jpeg_decode_rgba(&pure_420, &mut dims420, dec420.as_mut_slice(), &mut written420);
+    println!("IFDCT color420 shim_decode status={} dims={}x{} written={}",
+        dstat420, dims420.width, dims420.height, written420);
+
+    let _ = z64([0i64; 64]);
+    if cdiff == 0 && gsame == pure_g.len() && csame == pure_c.len()
+        && gpdiff == 0 && cpdiff == 0
+        && dstat == 0 && written as usize == npix
+        && dstatr == 0 && writtenr as usize == npix * 4
+        && s420 == 0 && dstat420 == 0 && written420 as usize == npix * 4 {
+        0
+    } else {
+        1
+    }
+}
