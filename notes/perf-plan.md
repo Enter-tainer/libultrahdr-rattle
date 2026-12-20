@@ -412,3 +412,91 @@ preconditions, while `gen_gainmap_rgba8888`'s public contract and ensures
 invariants and preservation/return goals in `proofs/PixLoop.antt`,
 `proofs/Invariants.antt`, and updated `proofs/ImgGen.antt`. `bazel run //:uhdr.dev`
 and `bazel build //:uhdr` are green.
+
+## 9. Pure-Rattle JPEG codec kernels vs libjpeg shim (branch `pureperf`)
+
+Status date: 2026-12-20, branch `pureperf`, base HEAD `4d7bdb2` (gray decoder/encoder
+and 4:4:4 colour decoder/encoder pure modules). No `src/`, `specs/` or `proofs/`
+changes; the harness is the separate unproved Bazel package `bench/purejpeg/`
+(`purejpeg_perf` O3 whole-program, `purejpeg_perf_dev` dev, `proved=False`,
+`cc_deps=[]`) plus `bench/purejpeg/bench.c` for C -> shim / C -> libjpeg timing.
+See `bench/purejpeg/README.md` for exact build/run commands and caveats.
+
+### 9.1 Method
+
+- Inputs: 512x512 (262144 px) synthetic `byte[i] = (i*37+11) mod 256`, gray
+  1-channel and RGBA8888; q90.  Fixtures are generated once with the shim
+  (`gray_bytes=66762`, `color_bytes=86478`, libjpeg defaults 4:2:0) and are the
+  same bytes for pure and shim decoders.  Pure colour encode emits 4:4:4
+  (`205424` B, 12288 blocks/image) while the shim emits 4:2:0 (`86478` B, 6144
+  blocks/image); gray encode pure 79754 B vs shim 66762 B.
+- Each process measures every kernel with 1 warmup + 5 timed calls using
+  `std::time::Instant` (Rattle) / `clock_gettime` (C), printing ns_per_px.
+  15 rounds, rotating run order, each executable pinned with `taskset -c 5`;
+  min/median over the 15 per-process values.  Host: 12 vCPU x86-64 (Genuine
+  Intel 0000), kernel 6.8.0-155-generic, load average ~6-12 during measurement
+  because sibling worktrees were building, so medians are inflated and min is
+  the cleanest estimate.  Rattle-calls-shim numbers include the FFI wrapper and
+  match C->shim direct within noise; direct libjpeg (`jpeg_mem_src`/
+  `jpeg_mem_dest`, same colorspaces/`JDCT_ISLOW`) establishes the baseline.
+- Pure encode/decode include their output `Vec` allocations; the shim decodes
+  into a caller-reused buffer and for encode mallocs+memcpys; direct libjpeg
+  encode uses `jpeg_mem_dest` malloc/free.
+
+### 9.2 Measured numbers (ns/px; median ms/image in parentheses)
+
+| Kernel | Rattle O3 min / med | Rattle dev min / med | Rattle O3 -> shim min / med | C -> shim min / med | C -> libjpeg min / med |
+|---|---:|---:|---:|---:|---:|
+| dec_gray 512x512 | 8.831 / 10.205 (2.675 ms) | 18.219 / 26.485 | 1.285 / 1.415 | 1.308 / 1.491 | 1.299 / 1.446 (0.379 ms) |
+| dec_color 512x512 4:2:0 | 29.104 / 32.454 (8.508 ms) | 68.567 / 95.795 | 2.345 / 2.572 | 2.378 / 2.652 | 2.325 / 2.630 (0.690 ms) |
+| enc_gray 512x512 q90 | 32.995 / 36.139 (9.474 ms) | 50.059 / 88.648 | 1.627 / 1.751 | 1.634 / 1.769 | 1.683 / 1.842 (0.483 ms) |
+| enc_color 512x512 RGBA q90 | 125.572 / 138.614 (36.337 ms) | 197.320 / 306.861 | 2.131 / 2.276 | 2.223 / 2.373 | 2.250 / 2.446 (0.641 ms) |
+
+- O3 whole-program vs dev: ~2.2-3.0x faster on all four kernels.
+- Rattle O3 pure vs shim (median): dec_gray ~7.2x slower, dec_color ~12.6x,
+  enc_gray ~20.6x, enc_color ~60.9x.  The colour encode ratio is inflated by
+  sampling: pure emits 4:4:4 (12288 blocks) vs libjpeg 4:2:0 (6144 blocks), so
+  per encoded 8x8 block it is ~18x slower (pure ~2.96 us/block, shim ~0.60 ms /
+  6144 = ~98 ns/block); gray encode is ~20.6x per block as well (2.31 us vs
+  112 ns).  These are not apples-to-apples at the file/bytes level for colour
+  encode; decoders consume identical files.
+- The C shim adds little over direct libjpeg (gray decode ~1.49 vs 1.45 ns/px
+  median, other kernels within noise); Rattle's shim path is indistinguishable
+  from C->shim.  So the gap is in the pure-Rattle codec code, not FFI/shim.
+
+### 9.3 Hotspot attribution (component micro-kernels, O3 median ns/call)
+
+Timed in isolation with varying inputs in `bench/purejpeg/src/main.rt`
+(`MICRO` lines); derived ns/px assumes 4096 blocks per 262144-px image
+(=1/64 ns/px per block) or one call per pixel:
+
+| Primitive | O3 ns/call | dev ns/call | O3 derived ns/px (gray-encode count) |
+|---|---:|---:|---:|
+| `jpegdct::fdct` (8x8 block) | 1631.44 | 978.23 | 25.491 |
+| `jpegislow::idct_islow` (8x8 block) | 218.92 | 258.75 | 3.421 |
+| `jpeggrayenc::quantize_safe` (coeff) | 1.94 | 5.14 | 1.936 |
+| `jpegcolor::rgb_to_ycbcr` (pixel) | 5.12 | 12.94 | 5.115 |
+| `jpegcolor::ycbcr_to_rgb` (pixel) | 4.49 | 10.94 | 4.487 |
+
+- Gray encode 36.1 ns/px: `fdct` is ~25.5 ns/px (~70%), quantize ~1.9 (~5%),
+  remainder ~25% is block sampling/edge clamp, Huffman emission, Vec growth.
+- Colour encode 138.6 ns/px: 12288 blocks x 1631 ns = ~20 ms (~55%); quantize
+  (3/px) ~5.8 ns/px (~4%); rgb_to_ycbcr ~5.1 ns/px (~4%); ~37% remains in
+  sampling/YCbCr packing, block scan and Huffman emission.
+- Gray decode 10.2 ns/px: `idct_islow` 3.4 ns/px (~33%), rest is Huffman
+  decode/fill_ac, block writes and header scan.
+- Colour 4:2:0 decode 32.5 ns/px: 6144 blocks x 218.9 ns = 5.1 ns/px (~16%),
+  ycbcr_to_rgb 4.5 (~14%), ~70% remains in Huffman decode, chroma upsampling
+  and RGBA assembly.
+- `fdct` is the dominant pure hotspot.  It is an unrolled tree of 128
+  `fdct_row_f`/`fdct_col_f` helper calls using canonicalised
+  `mul_f32`/`add_f32` MaybeNan arithmetic, so call/bounds/canonicalisation
+  overhead dominates (~1.6 us per 8x8 block).  Note the isolated micro-loop
+  measured `fdct` faster under dev (978 ns) than O3 (1631 ns), yet the full
+  encoder is 2.2-2.6x faster under O3 because quantize/color helpers improve
+  much more; the micro numbers are attribution estimates (inlining differs by
+  call site), not exact in-codec cycle shares.  `idct_islow` is ~7x cheaper
+  per block, which is why decode is relatively closer to libjpeg.
+- No end-to-end pure pipeline number: `purerun` is not present in this
+  worktree and `decrun`/`encrun` still call the libjpeg shim.  No optimization
+  was attempted; `bazel build //:uhdr --jobs=1` remains green.
