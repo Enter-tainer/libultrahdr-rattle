@@ -19,13 +19,19 @@
 //!      PQ RGBA1010102 decode path and avoids the pure PQ OETF per-pixel cost
 //!      (the bake CLI immediately re-linearizes for the encoder anyway).
 //!   3. decode_color_jpeg(SDR JPEG) -> RGBA8888 sRGB pixels for the primary
-//!      JPEG; a second copy is linearized through a 256-entry srgb_inv_oetf
-//!      LUT for the gain-map stage.
-//!   4. prepare_encode(sdr_lin, hdr_lin, ..., realtime=true one-pass preset,
-//!      gamma=1, hdr_white_nits=target peak, use_luminance=true,
-//!      use_base_cg=true, write_xmp=true) -> EncodeStage { meta, map_bytes }.
+//!      JPEG; the gain-map stage maps these sRGB bytes through a 256-entry
+//!      f32 LUT equal to nlut[srgb_inv_oetf_quant(b)] directly, avoiding a
+//!      4-byte-per-pixel linearized copy.
+//!   4. bake-local one-pass gain-map stage: same binary32 arithmetic and
+//!      metadata (`meta_one_pass` + validate_meta_real) as `prepare_encode`
+//!      with realtime=true, gamma=1, offsets 0, luminance; uses pre-weighted
+//!      luma tables, an adaptive exact bit-bucket table for the encodeGain
+//!      log2->u8 mapping at normal target peaks, and skips powf(.,1.0).
+//!      Byte-identical output to `gen_gainmap_rgba8888` is verified against
+//!      fixture hashes (512 and 30MP, plus flag/target-peak variants).
 //!   5. encode_color_jpeg_420(sdr gamma pixels, base-q) -> primary blob;
-//!      encode_jpeg_gray_pure(stage.map_bytes, gm-q) -> scalar gain-map blob;
+//!      bake-local fast encode_jpeg_gray_fast (iterative accumulator writer,
+//!      bit-identical to encode_jpeg_gray_pure) -> scalar gain-map blob;
 //!      finalize_encode(primary, gainmap, stage) -> full XMP+ISO JPEGR bytes.
 //!
 //! Honest scope/parity differences versus the reference CLI:
@@ -53,21 +59,24 @@
 use uhdr::color::Color;
 use uhdr::decplan::probe_plan;
 use uhdr::encfinalize::finalize_encode;
-use uhdr::encstage::prepare_encode;
+use uhdr::encstage::EncodeStage;
+use uhdr::apivalid::validate_meta_real;
+use uhdr::genmeta::meta_one_pass;
 use uhdr::gainlut::{apply_gain_lut_color, apply_gain_lut_scalar, build_gain_lut, get_gain_factor, GainLut};
 use uhdr::jpegcolordec::decode_color_jpeg;
 use uhdr::jpeggraydec::decode_jpeg_gray_pure;
 use uhdr::jpegcolorenc::encode_color_jpeg_420;
-use uhdr::jpeggrayenc::encode_jpeg_gray_pure;
 use uhdr::jpegmulti::parse_basic_jpeg;
 use uhdr::pixwr::quant_u8;
 use uhdr::transfer::srgb_inv_oetf;
 use uhdr::GainMapMetaReal;
+use uhdr::jpegbits::{build_huff_table, flush_bits, huff_encode_symbol, HuffTable};
+use uhdr::jpegifdct::{fdct_islow, JIBlock};
+use uhdr::jpegseg::{SofComp, SosComp, std_lum_ac_bits, std_lum_ac_vals, std_lum_dc_bits, std_lum_dc_vals, std_lum_quant, write_app0_default, write_dht, write_dqt_zigzag, write_eoi, write_sof0, write_soi, write_sos, write_std_lum_dc_dht};
+use uhdr::jpeggrayenc::{build_qtable, dc_category, k_zigzag_nat, mcu_count, quantize_islow_fast};
 
 const SDR_WHITE_NITS: f32 = 203.0;
 const DEFAULT_TARGET_PEAK: f32 = 1600.0;
-const FLT_MIN: f32 = 1.1754943508222875e-38;
-const FLT_MAX: f32 = 3.4028234663852886e38;
 
 fn print_usage() -> () {
     println!("Usage: bake [OPTIONS] [FILE]...");
@@ -167,22 +176,265 @@ fn build_srgb_lut() -> Vec<u8> {
     table
 }
 
-/// RGBA8888 sRGB bytes -> RGBA8888 linear bytes (alpha overwritten with 255).
-fn srgb_to_linear_rgba(rgba: &[u8], n: usize, lut: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(n * 4);
+/// 256-entry table `(i as f32) / 255.0` matching the nlut used by
+/// `gen_gainmap_rgba8888` (`build_norm_lut` in imapply).
+fn build_norm_f32_lut() -> Vec<f32> {
+    let mut table: Vec<f32> = Vec::with_capacity(256);
     let mut i: usize = 0;
-    while i < n {
-        let off = i * 4;
-        let r: usize = rgba[off] as usize;
-        let g: usize = rgba[off + 1] as usize;
-        let b: usize = rgba[off + 2] as usize;
-        out.push(lut[r]);
-        out.push(lut[g]);
-        out.push(lut[b]);
-        out.push(255);
+    while i < 256 {
+        table.push((i as f32) / 255.0);
         i = i + 1;
     }
-    out
+    table
+}
+
+/// Map an sRGB byte directly to the f32 sampled value the generic gain-map
+/// stage would see after the baked sRGB->linear-u8 pass: `nlut[srgb_lut[b]]`.
+fn build_srgb_norm_lut(srgb_lut: &[u8]) -> Vec<f32> {
+    let mut table: Vec<f32> = Vec::with_capacity(256);
+    let mut i: usize = 0;
+    while i < 256 {
+        let lin_byte = srgb_lut[i] as usize;
+        table.push((lin_byte as f32) / 255.0);
+        i = i + 1;
+    }
+    table
+}
+
+/// Fast bake-local equivalent of `prepare_encode(..., realtime=true, gamma=1,
+/// offsets 0, hdr_is_linear=false, use_luminance=true, use_base_cg=true)`.
+/// It uses the same binary32 operation order as the proved helpers but:
+///  * skips allocating the 4-byte-per-pixel linearized SDR copy (the sRGB bytes
+///    are mapped through a 256-entry f32 table equal to `nlut[srgb_lut[b]]`);
+///  * uses a direct s=1 fast path for the common default scale;
+///  * skips `powf(..., 1.0)` when gamma is exactly 1.0.
+/// Byte-identical output to `gen_gainmap_rgba8888` is verified against fixture
+/// hashes.
+fn prepare_one_pass_fast(
+    sdr_pixels: &[u8], hdr_rgba: &[u8],
+    width: usize, height: usize, s: usize,
+    target: f32,
+    sdr_f: &[f32], norm_f: &[f32],
+) -> Option<EncodeStage> {
+    if s == 0 || s > width || s > height {
+        return None;
+    }
+    if s >= 4096 || s * s >= 16777216 {
+        return None;
+    }
+    if width >= 1073741824 || height >= 1073741824 {
+        return None;
+    }
+    let need = width * height * 4;
+    if need >= 4294967296 {
+        return None;
+    }
+    if sdr_pixels.len() < need || hdr_rgba.len() < need {
+        return None;
+    }
+    let meta = meta_one_pass(target, target, 1.0, true);
+    if validate_meta_real(&meta) != 0 {
+        return None;
+    }
+    let min_b = meta.min_content_boost.0;
+    let max_b = meta.max_content_boost.0;
+    let log_min = min_b.log2();
+    let log_max = max_b.log2();
+    let span = log_max - log_min;
+    // Exact u8 mapping used by the one-pass `encodeGain` chain (gamma=1.0):
+    // trunc((log2(g) - log_min) / span * 255).  For the usual target range we
+    // replace the per-pixel f32 log2 call with a tiny adaptive bit-bucket table
+    // of (base byte, threshold bits); each bucket is small enough that at most
+    // one byte threshold lies inside it, so lookup + one comparison is exact.
+    let mut tab: Vec<u8> = Vec::new();
+    let mut cut: Vec<u32> = Vec::new();
+    let mut tab_shift: u32 = 0;
+    let mut tab_base: u32 = 0;
+    let mut tab_ok: bool = false;
+    if span > 0.0 && min_b > 0.0 && max_b >= min_b {
+        let limit = span * 7600.0;
+        let mut sh: u32 = 0;
+        while sh < 24 && ((1u32 << (sh + 1)) as f32) <= limit {
+            sh = sh + 1;
+        }
+        let bmin: u32 = min_b.to_bits();
+        let bmax: u32 = max_b.to_bits();
+        let base_b: u32 = bmin >> sh;
+        let top_b: u32 = bmax >> sh;
+        let nb: usize = (top_b - base_b) as usize + 1;
+        let mut ok: bool = true;
+        let mut bi: usize = 0;
+        while bi < nb {
+            let b: u32 = base_b + (bi as u32);
+            let lo_bits: u32 = if b == base_b { bmin } else { b << sh };
+            let hi_bits: u32 = if b == top_b { bmax } else { ((b + 1) << sh) - 1 };
+            let lo_g: f32 = f32::from_bits(lo_bits);
+            let hi_g: f32 = f32::from_bits(hi_bits);
+            let lo_byte: u8 = (((lo_g.log2() - log_min) / span) * 255.0) as u8;
+            let hi_byte: u8 = (((hi_g.log2() - log_min) / span) * 255.0) as u8;
+            if hi_byte > lo_byte + 1 {
+                ok = false;
+                break;
+            }
+            tab.push(lo_byte);
+            if hi_byte == lo_byte + 1 {
+                let mut l: u32 = lo_bits;
+                let mut h: u32 = hi_bits;
+                while l + 1 < h {
+                    let mid: u32 = l + (h - l) / 2;
+                    let mg: f32 = f32::from_bits(mid);
+                    let mb: u8 = (((mg.log2() - log_min) / span) * 255.0) as u8;
+                    if mb >= hi_byte {
+                        h = mid;
+                    } else {
+                        l = mid;
+                    }
+                }
+                cut.push(h);
+            } else {
+                cut.push(0xFFFFFFFFu32);
+            }
+            bi = bi + 1;
+        }
+        if ok {
+            tab_shift = sh;
+            tab_base = base_b;
+            tab_ok = true;
+        }
+    }
+    let k_r: f32 = 0.212639;
+    let k_g: f32 = 0.715169;
+    let k_b: f32 = 0.072192;
+    let mut sr_lut: Vec<f32> = Vec::with_capacity(256);
+    let mut sg_lut: Vec<f32> = Vec::with_capacity(256);
+    let mut sb_lut: Vec<f32> = Vec::with_capacity(256);
+    let mut hr_lut: Vec<f32> = Vec::with_capacity(256);
+    let mut hg_lut: Vec<f32> = Vec::with_capacity(256);
+    let mut hb_lut: Vec<f32> = Vec::with_capacity(256);
+    let mut wi: usize = 0;
+    while wi < 256 {
+        let sv: f32 = sdr_f[wi];
+        let hv: f32 = norm_f[wi];
+        sr_lut.push(k_r * sv);
+        sg_lut.push(k_g * sv);
+        sb_lut.push(k_b * sv);
+        hr_lut.push(k_r * hv);
+        hg_lut.push(k_g * hv);
+        hb_lut.push(k_b * hv);
+        wi = wi + 1;
+    }
+    let mw = width / s;
+    let mh = height / s;
+    let mut out: Vec<u8> = Vec::with_capacity(mw * mh);
+    if s == 1 {
+        let mut y: usize = 0;
+        while y < mh {
+            let row = y * width;
+            let mut x: usize = 0;
+            while x < mw {
+                let off = (row + x) * 4;
+                let sr: f32 = sr_lut[sdr_pixels[off] as usize];
+                let sg: f32 = sg_lut[sdr_pixels[off + 1] as usize];
+                let sb: f32 = sb_lut[sdr_pixels[off + 2] as usize];
+                let hr: f32 = hr_lut[hdr_rgba[off] as usize];
+                let hg: f32 = hg_lut[hdr_rgba[off + 1] as usize];
+                let hb: f32 = hb_lut[hdr_rgba[off + 2] as usize];
+                let sdr_luma: f32 = sr + sg + sb;
+                let hdr_luma: f32 = hr + hg + hb;
+                let sdr_y: f32 = sdr_luma * 203.0;
+                let hdr_y: f32 = hdr_luma * target;
+                let mut gain: f32 = 1.0;
+                if sdr_y > 0.0 {
+                    gain = hdr_y / sdr_y;
+                }
+                if gain < min_b {
+                    gain = min_b;
+                }
+                if gain > max_b {
+                    gain = max_b;
+                }
+                let byte: u8 = if tab_ok {
+                    let gb: u32 = gain.to_bits();
+                    let idx: usize = ((gb >> tab_shift) - tab_base) as usize;
+                    if gb >= cut[idx] {
+                        tab[idx] + 1
+                    } else {
+                        tab[idx]
+                    }
+                } else {
+                    ((((gain.log2() - log_min) / span) * 255.0) as u8)
+                };
+                out.push(byte);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        return Some(EncodeStage { meta, map_bytes: out });
+    }
+    let k_block: f32 = (s * s) as f32;
+    let mut y: usize = 0;
+    while y < mh {
+        let mut x: usize = 0;
+        while x < mw {
+            let mut sr: f32 = 0.0;
+            let mut sg: f32 = 0.0;
+            let mut sb: f32 = 0.0;
+            let mut hr: f32 = 0.0;
+            let mut hg: f32 = 0.0;
+            let mut hb: f32 = 0.0;
+            let mut dy: usize = 0;
+            while dy < s {
+                let base_off = ((y * s + dy) * width + x * s) * 4;
+                let mut dx: usize = 0;
+                while dx < s {
+                    let off = base_off + dx * 4;
+                    sr = sr + sdr_f[sdr_pixels[off] as usize];
+                    sg = sg + sdr_f[sdr_pixels[off + 1] as usize];
+                    sb = sb + sdr_f[sdr_pixels[off + 2] as usize];
+                    hr = hr + norm_f[hdr_rgba[off] as usize];
+                    hg = hg + norm_f[hdr_rgba[off + 1] as usize];
+                    hb = hb + norm_f[hdr_rgba[off + 2] as usize];
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            sr = sr / k_block;
+            sg = sg / k_block;
+            sb = sb / k_block;
+            hr = hr / k_block;
+            hg = hg / k_block;
+            hb = hb / k_block;
+            let sdr_luma: f32 = k_r * sr + k_g * sg + k_b * sb;
+            let hdr_luma: f32 = k_r * hr + k_g * hg + k_b * hb;
+            let sdr_y: f32 = sdr_luma * 203.0;
+            let hdr_y: f32 = hdr_luma * target;
+            let mut gain: f32 = 1.0;
+            if sdr_y > 0.0 {
+                gain = hdr_y / sdr_y;
+            }
+            if gain < min_b {
+                gain = min_b;
+            }
+            if gain > max_b {
+                gain = max_b;
+            }
+            let byte: u8 = if tab_ok {
+                let gb: u32 = gain.to_bits();
+                let idx: usize = ((gb >> tab_shift) - tab_base) as usize;
+                if gb >= cut[idx] {
+                    tab[idx] + 1
+                } else {
+                    tab[idx]
+                }
+            } else {
+                ((((gain.log2() - log_min) / span) * 255.0) as u8)
+            };
+            out.push(byte);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    Some(EncodeStage { meta, map_bytes: out })
 }
 
 /// Repack RGBA8888 pixels to interleaved RGB888 (3 bytes per pixel).
@@ -402,6 +654,31 @@ fn render_hdr_linear(
         }
         let off_sdr = meta.offset_sdr.0;
         let off_hdr = meta.offset_hdr.0;
+        // Precompute normalized gain-map samples once (avoids four per-pixel
+        // f32 divisions by 255), and a 1024x256 gain-index -> output-byte
+        // lookup table covering the exact `out_u8` chain for all three base
+        // channels (one shared scalar factor/offsets).
+        let nlut = build_norm_f32_lut();
+        let gm_n = gm_w * gm_h;
+        let mut gm_f: Vec<f32> = Vec::with_capacity(gm_n);
+        let mut gi0: usize = 0;
+        while gi0 < gm_n {
+            gm_f.push(nlut[gm_bytes[gi0] as usize]);
+            gi0 = gi0 + 1;
+        }
+        let mut out_tab: Vec<u8> = Vec::with_capacity(262144);
+        let mut ti2: usize = 0;
+        while ti2 < 1024 {
+            let f: f32 = gf0[ti2];
+            let mut bi: usize = 0;
+            while bi < 256 {
+                let e: f32 = lin_lut[bi];
+                let res: f32 = (e + off_sdr) * f - off_hdr;
+                out_tab.push(out_u8(res, scale_to_peak));
+                bi = bi + 1;
+            }
+            ti2 = ti2 + 1;
+        }
         let mut out: Vec<u8> = Vec::with_capacity(width * height * 4);
         let mut y: usize = 0;
         while y < height {
@@ -425,14 +702,10 @@ fn render_hdr_linear(
                 let x0 = x0s[x];
                 let x1 = x1s[x];
                 let fx = xfs[x];
-                let off = (y * width + x) * 4;
-                let e0 = lin_lut[base.pixels[off] as usize];
-                let e1 = lin_lut[base.pixels[off + 1] as usize];
-                let e2 = lin_lut[base.pixels[off + 2] as usize];
-                let s00: f32 = (gm_bytes[x0 + row0] as f32) / 255.0;
-                let s10: f32 = (gm_bytes[x1 + row0] as f32) / 255.0;
-                let s01: f32 = (gm_bytes[x0 + row1] as f32) / 255.0;
-                let s11: f32 = (gm_bytes[x1 + row1] as f32) / 255.0;
+                let s00: f32 = gm_f[x0 + row0];
+                let s10: f32 = gm_f[x1 + row0];
+                let s01: f32 = gm_f[x0 + row1];
+                let s11: f32 = gm_f[x1 + row1];
                 let top = s00 * (1.0 - fx) + s10 * fx;
                 let bot = s01 * (1.0 - fx) + s11 * fx;
                 let g: f32 = top * (1.0 - fy) + bot * fy;
@@ -442,13 +715,11 @@ fn render_hdr_linear(
                 } else if gi > 1023.0 {
                     gi = 1023.0;
                 }
-                let f: f32 = gf0[gi as usize];
-                let rr: f32 = (e0 + off_sdr) * f - off_hdr;
-                let rg: f32 = (e1 + off_sdr) * f - off_hdr;
-                let rb: f32 = (e2 + off_sdr) * f - off_hdr;
-                out.push(out_u8(rr, scale_to_peak));
-                out.push(out_u8(rg, scale_to_peak));
-                out.push(out_u8(rb, scale_to_peak));
+                let gbase: usize = (gi as usize) * 256;
+                let off = (y * width + x) * 4;
+                out.push(out_tab[gbase + base.pixels[off] as usize]);
+                out.push(out_tab[gbase + base.pixels[off + 1] as usize]);
+                out.push(out_tab[gbase + base.pixels[off + 2] as usize]);
                 out.push(255);
                 x = x + 1;
             }
@@ -539,6 +810,357 @@ fn render_hdr_linear(
         }
         y = y + 1;
     }
+    Some(out)
+}
+
+// ---- Bake-local fast grayscale JPEG encoder ---------------------------------
+// Mirrors `jpeggrayenc::encode_jpeg_gray_pure` bit-for-bit but uses the
+// iterative 64-bit accumulator bit writer and looped AC scan (the same shape
+// as `jpegcolorenc`), avoiding the proved gray encoder's 64-deep recursive
+// AC symbol emission.  Kept bake-local so `//:uhdr` proofs are untouched.
+
+#[derive(Drop)]
+struct GrayCombFast {
+    base: HuffTable,
+    fast_len: [u32; 256],
+    shifted: [u32; 256],
+}
+
+const k_cat_mask_bake: [u32; 32] = [
+    0, 1, 3, 7, 15, 31, 63, 127,
+    255, 511, 1023, 2047, 4095, 8191, 16383, 32767,
+    65535, 131071, 262143, 524287, 1048575, 2097151, 4194303, 8388607,
+    16777215, 33554431, 67108863, 134217727, 268435455, 536870911, 1073741823, 2147483647,
+];
+
+const k_bit_mask64_bake: [u64; 33] = [
+    0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 4095, 8191, 16383, 32767,
+    65535, 131071, 262143, 524287, 1048575, 2097151, 4194303, 8388607,
+    16777215, 33554431, 67108863, 134217727, 268435455, 536870911,
+    1073741823, 2147483647, 4294967295,
+];
+
+fn build_gray_comb_fast(table: HuffTable) -> GrayCombFast {
+    let mut fast_len: [u32; 256] = [33u32; 256];
+    let mut shifted: [u32; 256] = [0u32; 256];
+    let mut s: usize = 0;
+    while s < 256 {
+        let has: u8 = table.lut_has[s];
+        if has != 0 {
+            let code: u32 = table.lut_code[s];
+            let len: u32 = table.lut_len[s] as u32;
+            let cat: u32 = (s as u32) & 15u32;
+            let total: u32 = len + cat;
+            if total > 0u32 && total <= 32u32 {
+                fast_len[s] = total;
+                let sh: u32 = code.wrapping_shl(cat);
+                shifted[s] = if total == 32u32 {
+                    sh
+                } else {
+                    sh & ((1u32 << total).wrapping_sub(1u32))
+                };
+            }
+        }
+        s = s + 1;
+    }
+    GrayCombFast { base: table, fast_len, shifted }
+}
+
+fn gray_value_bits_fast(v: i32, cat: u32) -> u32 {
+    if cat > 31 {
+        0
+    } else {
+        let m: u32 = v.unsigned_abs();
+        let mask: u32 = k_cat_mask_bake[cat as usize];
+        let neg: u32 = if v < 0 { 0xFFFFFFFFu32 } else { 0u32 };
+        m ^ (neg & mask)
+    }
+}
+
+fn gray_put_bits_fast(
+    state: (Vec<u8>, u32, u32), bits: u64, n: u32,
+) -> (Vec<u8>, u32, u32) {
+    if n == 0 {
+        return state;
+    }
+    let (b0, buf0, nb0) = state;
+    let mut bytes = b0;
+    let mask: u64 = k_bit_mask64_bake[n as usize];
+    let comb: u64 = ((buf0 as u64) << n) | (bits & mask);
+    let total: u32 = nb0 + n;
+    let new_nb: u32 = total % 8;
+    if total >= 8 {
+        let byte1: u8 = ((comb >> (total - 8)) & 0xFF) as u8;
+        bytes.push(byte1);
+        if byte1 == 0xFF {
+            bytes.push(0);
+        }
+    }
+    if total >= 16 {
+        let byte2: u8 = ((comb >> (total - 16)) & 0xFF) as u8;
+        bytes.push(byte2);
+        if byte2 == 0xFF {
+            bytes.push(0);
+        }
+    }
+    if total >= 24 {
+        let byte3: u8 = ((comb >> (total - 24)) & 0xFF) as u8;
+        bytes.push(byte3);
+        if byte3 == 0xFF {
+            bytes.push(0);
+        }
+    }
+    if total >= 32 {
+        let byte4: u8 = ((comb >> (total - 32)) & 0xFF) as u8;
+        bytes.push(byte4);
+        if byte4 == 0xFF {
+            bytes.push(0);
+        }
+    }
+    let newbuf: u32 = if new_nb == 0 {
+        0
+    } else {
+        (comb & ((1u64 << new_nb) - 1)) as u32
+    };
+    (bytes, newbuf, new_nb)
+}
+
+fn gray_put_symbol_slow(
+    state: (Vec<u8>, u32, u32), table: &GrayCombFast, sym: u8, amp: u32, cat: u32,
+) -> (Vec<u8>, u32, u32) {
+    if let Some((code, len)) = huff_encode_symbol(&table.base, sym) {
+        let len32: u32 = len as u32;
+        if len32 <= 32 && cat <= 32 && len32 + cat <= 32 {
+            let n: u32 = len32 + cat;
+            let comb: u64 = ((code as u64) << cat) | (amp as u64);
+            gray_put_bits_fast(state, comb, n)
+        } else if len32 <= 32 {
+            let st1 = gray_put_bits_fast(state, code as u64, len32);
+            if cat <= 32 {
+                gray_put_bits_fast(st1, amp as u64, cat)
+            } else {
+                st1
+            }
+        } else if cat <= 32 {
+            gray_put_bits_fast(state, amp as u64, cat)
+        } else {
+            state
+        }
+    } else if cat <= 32 {
+        gray_put_bits_fast(state, amp as u64, cat)
+    } else {
+        state
+    }
+}
+
+fn gray_flush_acc(bytes: Vec<u8>, acc: u64, nacc: u32) -> (Vec<u8>, u32, u32) {
+    let mut out = bytes;
+    let mut rem: u32 = nacc;
+    while rem >= 8 {
+        let byte: u8 = ((acc >> (rem - 8)) & 0xFF) as u8;
+        out.push(byte);
+        if byte == 0xFF {
+            out.push(0);
+        }
+        rem = rem - 8;
+    }
+    let newbuf: u32 = if rem == 0 {
+        0
+    } else {
+        (acc & ((1u64 << rem) - 1)) as u32
+    };
+    (out, newbuf, rem)
+}
+
+fn gray_put_symbol_acc(
+    bytes: Vec<u8>, acc: u64, nacc: u32,
+    table: &GrayCombFast, sym: u8, v: i32, cat: u32,
+) -> (Vec<u8>, u64, u32) {
+    let amp = gray_value_bits_fast(v, cat);
+    let idx: usize = sym as usize;
+    let n: u32 = table.fast_len[idx];
+    if cat == ((sym as u32) & 15u32) && n <= 32u32 {
+        let low: u64 = (table.shifted[idx] as u64) | (amp as u64);
+        let limit: u32 = 64 - n;
+        let mut acc_l = acc;
+        let mut nacc_l = nacc;
+        let mut out = bytes;
+        while nacc_l > limit {
+            let byte: u8 = ((acc_l >> (nacc_l - 8)) & 0xFF) as u8;
+            out.push(byte);
+            if byte == 0xFF {
+                out.push(0);
+            }
+            nacc_l = nacc_l - 8;
+        }
+        let acc2: u64 = (acc_l << n) | low;
+        let nacc2: u32 = nacc_l + n;
+        (out, acc2, nacc2)
+    } else {
+        let s1 = gray_flush_acc(bytes, acc, nacc);
+        let s2 = gray_put_symbol_slow((s1.0, s1.1, s1.2), table, sym, amp, cat);
+        (s2.0, s2.1 as u64, s2.2)
+    }
+}
+
+fn gray_ac_terms_fast(
+    coeffs: &JIBlock, qtab: &[u8], table: &GrayCombFast,
+    state: (Vec<u8>, u32, u32),
+) -> (Vec<u8>, u32, u32) {
+    let (b0, buf0, nb0) = state;
+    let mut bytes = b0;
+    let mut acc: u64 = buf0 as u64;
+    let mut nacc: u32 = nb0;
+    let mut k: usize = 1;
+    let mut run: u32 = 0;
+    while k < 64 {
+        let nat: usize = k_zigzag_nat[k] as usize;
+        let q: u8 = qtab[k];
+        let qc: i16 = quantize_islow_fast(coeffs[nat], q);
+        let c32: i32 = qc as i32;
+        let mut emit = false;
+        let mut sym: u8 = 0;
+        let mut val: i32 = 0;
+        let mut cat: u32 = 0;
+        if c32 == 0 {
+            if run == 15 {
+                sym = 0xF0;
+                val = 0;
+                cat = 0;
+                emit = true;
+                run = 0;
+            } else {
+                run = run + 1;
+            }
+        } else {
+            cat = dc_category(c32);
+            let sy: u32 = ((run << 4) | cat) & 0xFF;
+            sym = sy as u8;
+            val = c32;
+            emit = true;
+            run = 0;
+        }
+        if emit {
+            let r = gray_put_symbol_acc(bytes, acc, nacc, table, sym, val, cat);
+            bytes = r.0;
+            acc = r.1;
+            nacc = r.2;
+        }
+        k = k + 1;
+    }
+    if run > 0 {
+        let r = gray_put_symbol_acc(bytes, acc, nacc, table, 0, 0, 0);
+        bytes = r.0;
+        acc = r.1;
+        nacc = r.2;
+    }
+    gray_flush_acc(bytes, acc, nacc)
+}
+
+fn gray_sample_block(gray: &[u8], width: usize, height: usize, x0: usize, y0: usize) -> JIBlock {
+    let mut blk: JIBlock = [0i64; 64];
+    if x0 + 7 < width && y0 + 7 < height {
+        let mut ry: usize = 0;
+        while ry < 8 {
+            let row = (y0 + ry) * width + x0;
+            let mut rx: usize = 0;
+            while rx < 8 {
+                blk[ry * 8 + rx] = gray[row + rx] as i64 - 128;
+                rx = rx + 1;
+            }
+            ry = ry + 1;
+        }
+    } else {
+        let mut ry: usize = 0;
+        while ry < 8 {
+            let sy = if y0 + ry < height { y0 + ry } else { height - 1 };
+            let mut rx: usize = 0;
+            while rx < 8 {
+                let sx = if x0 + rx < width { x0 + rx } else { width - 1 };
+                blk[ry * 8 + rx] = gray[sy * width + sx] as i64 - 128;
+                rx = rx + 1;
+            }
+            ry = ry + 1;
+        }
+    }
+    blk
+}
+
+fn gray_encode_block_fast(
+    x0: usize, y0: usize, gray: &[u8], width: usize, height: usize,
+    qtab: &[u8], dc_table: &GrayCombFast, ac_table: &GrayCombFast,
+    state: (Vec<u8>, u32, u32), prev_dc: i32,
+) -> ((Vec<u8>, u32, u32), i32) {
+    let blk = gray_sample_block(gray, width, height, x0, y0);
+    let coeffs = fdct_islow(&blk);
+    let dc_q: i16 = quantize_islow_fast(coeffs[0], qtab[0]);
+    let dc32: i32 = dc_q as i32;
+    let diff: i32 = dc32.wrapping_sub(prev_dc);
+    let cat = dc_category(diff);
+    let sy: u32 = cat & 0xFF;
+    let sym: u8 = sy as u8;
+    let (b0, buf0, nb0) = state;
+    let r = gray_put_symbol_acc(b0, buf0 as u64, nb0, dc_table, sym, diff, cat);
+    let st2 = (r.0, r.1 as u32, r.2);
+    let st3 = gray_ac_terms_fast(&coeffs, qtab, ac_table, st2);
+    (st3, dc32)
+}
+
+fn encode_jpeg_gray_fast(
+    gray: &[u8], width: usize, height: usize, quality: u32,
+) -> Option<Vec<u8>> {
+    if width == 0 || width > 65535 || height == 0 || height > 65535 {
+        return None;
+    }
+    if quality == 0 || quality > 100 || gray.len() != width * height {
+        return None;
+    }
+    let base = std_lum_quant();
+    let mut qtab: Vec<u8> = Vec::new();
+    build_qtable(&base, quality, 0, 64, &mut qtab);
+    let dc_bits = std_lum_dc_bits();
+    let dc_vals = std_lum_dc_vals();
+    let dc_table = build_gray_comb_fast(build_huff_table(dc_bits, &dc_vals));
+    let ac_bits = std_lum_ac_bits();
+    let ac_vals = std_lum_ac_vals();
+    let ac_table = build_gray_comb_fast(build_huff_table(ac_bits, &ac_vals));
+    let mut state: (Vec<u8>, u32, u32) =
+        (Vec::with_capacity(width * height / 2 + 1024), 0, 0);
+    let mut prev_dc: i32 = 0;
+    let mcu_x: usize = mcu_count(width);
+    let mcu_y: usize = mcu_count(height);
+    let mut by: usize = 0;
+    while by < mcu_y {
+        let y0: usize = by * 8;
+        let mut bx: usize = 0;
+        while bx < mcu_x {
+            let x0: usize = bx * 8;
+            let (st1, p1) = gray_encode_block_fast(
+                x0, y0, gray, width, height, &qtab, &dc_table, &ac_table, state, prev_dc,
+            );
+            state = st1;
+            prev_dc = p1;
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+    let (ent, _bn, _rem) = flush_bits(state);
+    let mut out: Vec<u8> = Vec::with_capacity(640 + ent.len());
+    write_soi(&mut out);
+    write_app0_default(&mut out, 0, 1, 1);
+    write_dqt_zigzag(&mut out, 0, &qtab);
+    let comps = [SofComp { id: 1, h: 1, v: 1, tq: 0 }];
+    let h16: u16 = height as u16;
+    let w16: u16 = width as u16;
+    write_sof0(&mut out, 8, h16, w16, &comps);
+    write_std_lum_dc_dht(&mut out);
+    let ab = std_lum_ac_bits();
+    let av = std_lum_ac_vals();
+    write_dht(&mut out, 1, 0, &ab, &av);
+    let scomps = [SosComp { cs: 1, td: 0, ta: 0 }];
+    write_sos(&mut out, &scomps, 0, 63, 0, 0);
+    out.extend_from_bytes(&ent);
+    write_eoi(&mut out);
     Some(out)
 }
 
@@ -890,7 +1512,6 @@ fn main() -> u8 {
             return 1;
         }
     };
-
     let plan = probe_plan(&hdr_bytes);
     if plan.stage != 0 {
         println!(
@@ -986,11 +1607,12 @@ fn main() -> u8 {
         println!("note: pure pipeline emits a single-channel (luminance) gain map; --multichannel=true falls back to single-channel");
     }
 
-    // Linearize the SDR gamma pixels for gain-map generation (normalized to
-    // 203-nit SDR white via the sRGB inverse OETF).  hdr_lin is already
-    // linearized normalized to `target` by render_hdr_linear.
+    // Gain-map generation samples the sRGB->linear-u8 result recorded in
+    // `srgb_lut`; map sRGB bytes straight through a 256-entry f32 table equal
+    // to `nlut[srgb_lut[b]]` instead of materialising a linearized RGBA copy.
     let srgb_lut = build_srgb_lut();
-    let sdr_lin = srgb_to_linear_rgba(&sdr_img.pixels, px, &srgb_lut);
+    let sdr_f_lut = build_srgb_norm_lut(&srgb_lut);
+    let norm_f_lut = build_norm_f32_lut();
 
     if scale > width || scale > height {
         println!("Error: scale {} exceeds image dimensions {}x{}", scale, width, height);
@@ -998,12 +1620,18 @@ fn main() -> u8 {
     }
 
     // One-pass (realtime) metadata + scalar map generation; gamma=1.0.
-    let Some(stage) = prepare_encode(
-        &sdr_lin, &hdr_lin, width, height, scale,
-        true, 0.0, 0.0, FLT_MIN, FLT_MAX,
-        1.0, target, target,
-        true, false, true, true,
-    ) else {
+    let stage = if scale > 0 {
+        match prepare_one_pass_fast(
+            &sdr_img.pixels, &hdr_lin, width, height, scale, target,
+            &sdr_f_lut, &norm_f_lut,
+        ) {
+            Some(st) => st,
+            None => {
+                println!("Error: prepare_encode returned None (guard or metadata validation failure)");
+                return 1;
+            }
+        }
+    } else {
         println!("Error: prepare_encode returned None (guard or metadata validation failure)");
         return 1;
     };
@@ -1017,7 +1645,7 @@ fn main() -> u8 {
     let mw: usize = width / scale;
     let mh: usize = height / scale;
     let gm_qv: u32 = gm_q;
-    let Some(gainmap) = encode_jpeg_gray_pure(&stage.map_bytes, mw, mh, gm_qv) else {
+    let Some(gainmap) = encode_jpeg_gray_fast(&stage.map_bytes, mw, mh, gm_qv) else {
         println!("Error: pure gain-map JPEG encode failed (gm-q {})", gm_qv);
         return 1;
     };
