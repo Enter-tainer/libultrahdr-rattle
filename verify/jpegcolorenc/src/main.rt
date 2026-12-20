@@ -1,0 +1,150 @@
+//! Runtime observation for the pure-Rattle color baseline JPEG encoder in
+//! src/jpegcolorenc.rt.  Unproved Rust-dialect driver: encodes synthetic RGBA
+//! gradients at several sizes/qualities with `encode_color_jpeg`, decodes the
+//! produced JPEG through the real libjpeg-turbo shim (`jpeg_decode_rgba`) and
+//! prints output byte length, decoded dims/components/format/status and the
+//! mean/max absolute RGB-channel difference against the input.  It also
+//! encodes the same RGB->YCbCr samples with libjpeg's own 4:4:4 encoder as a
+//! reference mean for the same quality.  Exit 0 iff all pure decodes report
+//! status 0, dims match, 3 source components, written bytes match
+//! 4*width*height, mean diff <= reference mean + 3, and guard failures return
+//! None.
+
+#![dialect(Rust)]
+
+use uhdr::codeciface::JpegDecodeDims;
+use uhdr::codecshim::{jpeg_decode_rgba, jpeg_encode_ycbcr444};
+use uhdr::jpegcolorenc::encode_color_jpeg;
+use uhdr::jpegcolor::rgb_to_ycbcr;
+
+fn decode_and_diff(
+    jpeg: &[u8],
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    dims: &mut JpegDecodeDims,
+    decoded: &mut [u8; 4096],
+) -> (u32, u32, u64, u64, u64) {
+    let mut written: u32 = 0;
+    let status = jpeg_decode_rgba(jpeg, dims, decoded, &mut written);
+    let npix = w * h;
+    let mut total: u64 = 0;
+    let mut maxd: u64 = 0;
+    for i in 0..npix {
+        for c in 0..3usize {
+            let a = decoded[i * 4 + c];
+            let b = rgba[i * 4 + c];
+            let d: u64 = if a >= b { (a - b) as u64 } else { (b - a) as u64 };
+            total += d;
+            if d > maxd {
+                maxd = d;
+            }
+        }
+    }
+    let mean = total / ((npix * 3) as u64);
+    (status, written, total, maxd, mean)
+}
+
+fn check_case(name: &str, rgba: &[u8], w: usize, h: usize, q: u32) -> u8 {
+    let Some(out) = encode_color_jpeg(rgba, w, h, q) else {
+        println!("COLORENC {} encode=None", name);
+        return 1;
+    };
+    let enc_len = out.len();
+    let mut dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut decoded: [u8; 4096] = [0u8; 4096];
+    let (status, written, total, maxd, mean) =
+        decode_and_diff(&out, rgba, w, h, &mut dims, &mut decoded);
+    let npix = w * h;
+
+    // libjpeg-turbo 4:4:4 reference: convert RGBA to YCbCr planes, encode, decode.
+    let mut y: Vec<u8> = Vec::new();
+    let mut u: Vec<u8> = Vec::new();
+    let mut v: Vec<u8> = Vec::new();
+    for i in 0..npix {
+        let (yy, cb, cr) = rgb_to_ycbcr(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]);
+        y.push(yy);
+        u.push(cb);
+        v.push(cr);
+    }
+    let mut ref_buf: [u8; 4096] = [0u8; 4096];
+    let mut ref_len: usize = 0;
+    let ref_status = jpeg_encode_ycbcr444(
+        &y, &u, &v, w as u32, h as u32, q, &mut ref_buf, &mut ref_len,
+    );
+    let mut ref_dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut ref_decoded: [u8; 4096] = [0u8; 4096];
+    let (ref_dec_status, ref_written, ref_total, ref_max, ref_mean) = if ref_status == 0 {
+        decode_and_diff(
+            &ref_buf[..ref_len], rgba, w, h, &mut ref_dims, &mut ref_decoded,
+        )
+    } else {
+        (1, 0, 0, 0, 0)
+    };
+    let _ = (ref_written, ref_max);
+    println!(
+        "LIBJPEG444 {} q={} enc_status={} enc_len={} dec_status={} dims={}x{} comps={} mean_diff_ref={} total_diff_ref={}",
+        name, q, ref_status, ref_len, ref_dec_status, ref_dims.width, ref_dims.height,
+        ref_dims.num_components, ref_mean, ref_total
+    );
+    println!(
+        "COLORENC {} q={} enc_len={} status={} dims={}x{} comps={} fmt={} written={} total_diff={} max_diff={} mean_diff={}",
+        name, q, enc_len, status, dims.width, dims.height, dims.num_components,
+        dims.out_fmt, written, total, maxd, mean
+    );
+    let ok = status == 0
+        && dims.width == (w as u32)
+        && dims.height == (h as u32)
+        && dims.num_components == 3
+        && dims.out_fmt == 3
+        && written == ((npix * 4) as u32)
+        && ref_status == 0
+        && ref_dec_status == 0
+        && mean <= ref_mean + 3;
+    if ok { 0 } else { 2 }
+}
+
+fn make_rgba(w: usize, h: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            v.push(((x * 29 + y * 13 + 7) % 256) as u8);
+            v.push(((x * 11 + y * 31 + 53) % 256) as u8);
+            v.push(((x * 17 + y * 19 + 101) % 256) as u8);
+            v.push(255);
+        }
+    }
+    v
+}
+
+fn main() -> u8 {
+    let img8 = make_rgba(8, 8);
+    let img17 = make_rgba(17, 13);
+    let img23 = make_rgba(23, 11);
+    let r1 = check_case("8x8", &img8, 8, 8, 90);
+    let r2 = check_case("17x13", &img17, 17, 13, 90);
+    let r3 = check_case("23x11", &img23, 23, 11, 50);
+    let bad_dim = encode_color_jpeg(&img8, 0, 8, 90);
+    let bad_hdim = encode_color_jpeg(&img8, 8, 0, 90);
+    let bad_q = encode_color_jpeg(&img8, 8, 8, 0);
+    let bad_qhi = encode_color_jpeg(&img8, 8, 8, 101);
+    let bad_short: [u8; 10] = [0u8; 10];
+    let bad_len = encode_color_jpeg(&bad_short, 8, 8, 90);
+    let guards = match bad_dim { None => true, Some(_) => false }
+        && match bad_hdim { None => true, Some(_) => false }
+        && match bad_q { None => true, Some(_) => false }
+        && match bad_qhi { None => true, Some(_) => false }
+        && match bad_len { None => true, Some(_) => false };
+    println!("COLORENC guards_ok={}", guards);
+    if r1 == 0 && r2 == 0 && r3 == 0 && guards { 0 } else { 3 }
+}

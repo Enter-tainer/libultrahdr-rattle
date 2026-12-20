@@ -1,0 +1,141 @@
+-- Pure color baseline JPEG encoder spec (ITU-T T.81, 4:4:4 sampling).
+--
+-- Covers the three-component baseline header (SOI, APP0 JFIF 1.01, luminance
+-- and chrominance DQTs scaled with libjpeg `jpeg_set_quality` scaling on the
+-- Annex K tables, luminance DC/AC and chrominance DC/AC Annex K DHTs, SOF0
+-- with three 1x1 components, SOS with table selectors 0/0/0 and 1/1/1) and
+-- the entropy scan helpers: RGBA8888 pixel reads through the JFIF RGB->YCbCr
+-- conversion, level-shifted edge-padded 8x8 blocks per component, and the
+-- output structural predicates (SOI prefix, EOI suffix, guard predicate).
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌, log2
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop, get_or, get_elem?
+from std.Option use Option, none, some
+from native.Bool use eqb, leb, ltb
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ⊤
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ℤ, pos, magnitude, ltb_ℤ, leb_ℤ, eqb_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from Rattle.uhdr.types use
+    jpegseg-SofComp as SofComp, jpegseg-SosComp as SosComp
+from Rattle.uhdr.specs.JpegSeg use
+    soiBytes, eoiBytes,
+    app0DefaultSegment, dqtSegmentZigzag, dhtSegment,
+    kStdLumQuant, kStdChromQuant,
+    kStdLumDcBits, kStdLumDcVals, kStdLumAcBits, kStdLumAcVals,
+    kStdChromDcBits, kStdChromDcVals, kStdChromAcBits, kStdChromAcVals,
+    sof0Segment, sosSegment, kJpegZigzag, zigzagToNatural
+from Rattle.uhdr.specs.JpegColor use
+    levelShiftF, quantCoeffF, rgbToYcbcrF
+from Rattle.uhdr.specs.JpegDct use fdctF, kZeroF
+from Rattle.uhdr.specs.JpegGrayEnc use
+    qualityScale, quantEntry, scaledLumFrom, scaledLum,
+    dcCategoryF, valueBitsF, quantSafeF, acSymbolF, acTermsFrom, acRunTermsF,
+    clampX, mcuCountF, soiPrefixOk, eoiTailOk
+
+-- ---- Quality scaling for luminance and chrominance tables -----------------
+
+abbrev pub scaledChromFrom : ℕ → List ℕ → List ℕ
+scaledChromFrom q [] = []
+scaledChromFrom q (b ∷ rest) = quantEntry b q ∷ scaledChromFrom q rest
+
+abbrev pub scaledChrom : ℕ → List ℕ
+scaledChrom q = scaledChromFrom q kStdChromQuant
+
+-- ---- RGBA8888 pixel reads through RGB -> YCbCr -----------------------------
+
+-- Component `comp` (0 = Y, 1 = Cb, 2 = Cr) of the pixel at (x, y), with
+-- right/bottom edges replicated like the grayscale encoder.
+abbrev pub colorChannelAtF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+colorChannelAtF rgba w h comp x y =
+    let sx = clampX x w in
+    let sy = clampX y h in
+    let base = 4 * (sy * w + sx) in
+    let r = get_or rgba base 0 in
+    let g = get_or rgba (base + 1) 0 in
+    let b = get_or rgba (base + 2) 0 in
+    let ycb = rgbToYcbcrF r g b in
+    cond (eqb comp 0) ycb.0
+      (cond (eqb comp 1) ycb.1 ycb.2)
+
+-- Level-shifted (byte - 128) component sample at pixel (x, y).
+abbrev pub colorSampleAtF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+colorSampleAtF rgba w h comp x y =
+    levelShiftF (colorChannelAtF rgba w h comp x y)
+
+abbrev pub colorBlockFloatFrom :
+    List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
+colorBlockFloatFrom rgba w h comp x0 y0 i zero = []
+colorBlockFloatFrom rgba w h comp x0 y0 i (suc rem) =
+    colorSampleAtF rgba w h comp (x0 + i % 8) (y0 + i / 8)
+    ∷ colorBlockFloatFrom rgba w h comp x0 y0 (i + 1) rem
+
+abbrev pub colorBlockFloatF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
+colorBlockFloatF rgba w h comp x0 y0 =
+    colorBlockFloatFrom rgba w h comp x0 y0 0 64
+
+abbrev pub colorFdctCoeffsF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Float
+colorFdctCoeffsF rgba w h comp x0 y0 = fdctF (colorBlockFloatF rgba w h comp x0 y0)
+
+-- ---- Header bytes ----------------------------------------------------------
+
+abbrev pub colorSofCompY : SofComp
+colorSofCompY = record { id = 1; h = 1; v = 1; tq = 0 }
+
+abbrev pub colorSofCompCb : SofComp
+colorSofCompCb = record { id = 2; h = 1; v = 1; tq = 1 }
+
+abbrev pub colorSofCompCr : SofComp
+colorSofCompCr = record { id = 3; h = 1; v = 1; tq = 1 }
+
+abbrev pub colorSosCompY : SosComp
+colorSosCompY = record { cs = 1; td = 0; ta = 0 }
+
+abbrev pub colorSosCompCb : SosComp
+colorSosCompCb = record { cs = 2; td = 1; ta = 1 }
+
+abbrev pub colorSosCompCr : SosComp
+colorSosCompCr = record { cs = 3; td = 1; ta = 1 }
+
+abbrev pub colorHeaderF : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+colorHeaderF w h qlum qchrom =
+    soiBytes
+  ++ app0DefaultSegment 0 1 1
+  ++ dqtSegmentZigzag 0 qlum
+  ++ dqtSegmentZigzag 1 qchrom
+  ++ dhtSegment 0 0 kStdLumDcBits kStdLumDcVals
+  ++ dhtSegment 1 0 kStdLumAcBits kStdLumAcVals
+  ++ dhtSegment 0 1 kStdChromDcBits kStdChromDcVals
+  ++ dhtSegment 1 1 kStdChromAcBits kStdChromAcVals
+  ++ sof0Segment 8 h w [ colorSofCompY, colorSofCompCb, colorSofCompCr ]
+  ++ sosSegment [ colorSosCompY, colorSosCompCb, colorSosCompCr ] 0 63 0 0
+
+-- ---- Guard and output predicates -------------------------------------------
+
+abbrev pub colorEncPreOk : List ℕ → ℕ → ℕ → ℕ → Bool
+colorEncPreOk rgba w h q =
+    cond (eqb w 0) false
+    (cond (ltb 65535 w) false
+    (cond (eqb h 0) false
+    (cond (ltb 65535 h) false
+    (cond (eqb q 0) false
+    (cond (ltb 100 q) false
+    (cond (not (eqb (length rgba) (w * h * 4))) false true))))))
+
+abbrev pub ColorEncSomeOut : List ℕ → Type 0
+ColorEncSomeOut out =
+    soiPrefixOk out ≡ true
+  × eoiTailOk out ≡ true
+  × 4 ≤ length out
+
+abbrev pub ColorEncOut :
+    List ℕ → ℕ → ℕ → ℕ → Option (List ℕ) → Type 0
+ColorEncOut rgba w h q result =
+    cond (colorEncPreOk rgba w h q)
+      (elim result [
+        | none ↦ ⊤
+        | some out ↦ ColorEncSomeOut out
+      ])
+      (result ≡ none)
