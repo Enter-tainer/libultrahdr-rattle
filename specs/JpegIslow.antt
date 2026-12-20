@@ -1,0 +1,290 @@
+-- libjpeg-turbo JDCT_ISLOW 8x8 integer IDCT (jidctint.c `_jpeg_idct_islow`,
+-- 8-bit CONST_BITS=13 PASS1_BITS=2, Loeffler-Ligtenberg-Moschytz butterfly).
+--
+-- Exact operation chain for the 64-bit `JLONG` arithmetic of the x86_64
+-- libjpeg-turbo build (`typedef long JLONG` is 64-bit; C signed arithmetic is
+-- modelled as two's-complement wrapping so every input is covered, and for
+-- legal JPEG blocks no intermediate wraps).
+--
+-- Inputs use T.81 / libjpeg natural order: coefficient `F(v,u)` is at
+-- `v*8+u`, quantisation table entry `Q(v,u)` at `v*8+u`; the output is spatial
+-- row-major `y*8+x` bytes (post-IDCT range mask table: add 128 and clamp to
+-- 0..255, including libjpeg's 10-bit mask wraparound for wild inputs).
+--
+-- Pass 1 (columns, u=0..7): dequantise coefficients, run the 1-D integer
+-- butterfly, descale by 11 (`CONST_BITS - PASS1_BITS`), store `tmp[y*8+u]`.
+-- Pass 2 (rows, y=0..7): run the same butterfly on tmp[y*8+0..7], descale by
+-- 18 (`CONST_BITS + PASS1_BITS + 3`), then `range_limit[idx & 1023]`.
+-- The C zero-column/zero-row shortcuts are omitted: with exact arithmetic
+-- they give the same values as the general formula (proved by construction of
+-- the general spec).
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from native.List use get_or
+from native.Bool use eqb, ltb, leb
+from std.Path use ◌≡◌
+from RattleIntegers.Integer use ℤ, pos, negsuc, modulo, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from Rattle.core.specs.Numbers.Int use wrapped, shifted_left, shifted_right
+
+-- ---- 64-bit wording (C JLONG on LP64) -------------------------------------
+
+abbrev pub add64 : (a b : ℤ) → ℤ
+add64 a b = wrapped 64 (a +ℤ b)
+
+abbrev pub sub64 : (a b : ℤ) → ℤ
+sub64 a b = wrapped 64 (a -ℤ b)
+
+abbrev pub mul64 : (a b : ℤ) → ℤ
+mul64 a b = wrapped 64 (a *ℤ b)
+
+abbrev pub shl64 : (a : ℤ) → (n : ℕ) → ℤ
+shl64 a n = shifted_left 64 a (n % 64)
+
+abbrev pub shr64 : (a : ℤ) → (n : ℕ) → ℤ
+shr64 a n = shifted_right a (n % 64)
+
+-- ---- Exact scaled constants (FIX_* macros, CONST_BITS=13) ----------------
+
+abbrev pub kC0_298631336 : ℤ
+kC0_298631336 = pos 2446
+
+abbrev pub kC0_390180644 : ℤ
+kC0_390180644 = pos 3196
+
+abbrev pub kC0_541196100 : ℤ
+kC0_541196100 = pos 4433
+
+abbrev pub kC0_765366865 : ℤ
+kC0_765366865 = pos 6270
+
+abbrev pub kC0_899976223 : ℤ
+kC0_899976223 = pos 7373
+
+abbrev pub kC1_175875602 : ℤ
+kC1_175875602 = pos 9633
+
+abbrev pub kC1_501321110 : ℤ
+kC1_501321110 = pos 12299
+
+abbrev pub kC1_847759065 : ℤ
+kC1_847759065 = pos 15137
+
+abbrev pub kC1_961570560 : ℤ
+kC1_961570560 = pos 16069
+
+abbrev pub kC2_053119869 : ℤ
+kC2_053119869 = pos 16819
+
+abbrev pub kC2_562915447 : ℤ
+kC2_562915447 = pos 20995
+
+abbrev pub kC3_072711026 : ℤ
+kC3_072711026 = pos 25172
+
+-- Negated constants used with `-FIX_*` in jidctint.c.
+abbrev pub kNegC0_899976223 : ℤ
+kNegC0_899976223 = negsuc 7372
+
+abbrev pub kNegC1_847759065 : ℤ
+kNegC1_847759065 = negsuc 15136
+
+abbrev pub kNegC1_961570560 : ℤ
+kNegC1_961570560 = negsuc 16068
+
+abbrev pub kNegC0_390180644 : ℤ
+kNegC0_390180644 = negsuc 3195
+
+abbrev pub kNegC2_562915447 : ℤ
+kNegC2_562915447 = negsuc 20994
+
+-- ---- Descale and range-limit mask -----------------------------------------
+
+-- DESCALE(x, 11) = (x + 1024) >> 11 for pass 1.
+abbrev pub descale11 : ℤ → ℤ
+descale11 x = shr64 (add64 x (pos 1024)) 11
+
+-- DESCALE(x, 18) = (x + 131072) >> 18 for pass 2.
+abbrev pub descale18 : ℤ → ℤ
+descale18 x = shr64 (add64 x (pos 131072)) 18
+
+-- range_limit[(int)value & 1023]: index m = value mod 1024 maps
+--   0..127   -> 128..255
+--   128..511 -> 255
+--   512..895 -> 0
+--   896..1023 -> 0..127
+abbrev pub rangeMaskF : ℤ → ℕ
+rangeMaskF x =
+    let m = modulo x 1024 in
+    cond (ltb m 128) (128 + m)
+      (cond (ltb m 512) 255
+        (cond (ltb m 896) 0 (m - 896)))
+
+-- ---- List element views ---------------------------------------------------
+
+abbrev pub atZ : List ℤ → ℕ → ℤ
+atZ l i = get_or l i (pos 0)
+
+abbrev pub atN : List ℕ → ℕ → ℕ
+atN l i = get_or l i 0
+
+-- Dequantisation: coefficient * quantisation table entry (exact in 64 bits
+-- for every i16 coefficient and u8 table entry).
+abbrev pub deqZ : (coeff : ℤ) → (q : ℕ) → ℤ
+deqZ coeff q = mul64 coeff (pos q)
+
+-- ---- Loeffler-Ligtenberg-Moschytz 1-D butterfly ----------------------------
+
+abbrev pub islowColIn : (coeff : List ℤ) → (quant : List ℕ) → (u v : ℕ) → ℤ
+islowColIn coeff quant u v = deqZ (atZ coeff (8 * v + u)) (atN quant (8 * v + u))
+
+-- The shared 1-D kernel.  Result tuple:
+--   (tmp10, tmp11, tmp12, tmp13, tmp0, tmp1, tmp2, tmp3)
+-- exactly as jidctint.c's even/odd parts (before the final DESCALE).
+abbrev pub islowKernelF :
+    (d0 d1 d2 d3 d4 d5 d6 d7 : ℤ)
+  → ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ
+islowKernelF d0 d1 d2 d3 d4 d5 d6 d7 =
+    let z2a = d2 in
+    let z3a = d6 in
+    let z1a = mul64 (add64 z2a z3a) kC0_541196100 in
+    let tmp2 = add64 z1a (mul64 z3a kNegC1_847759065) in
+    let tmp3 = add64 z1a (mul64 z2a kC0_765366865) in
+    let z2b = d0 in
+    let z3b = d4 in
+    let tmp0e = shl64 (add64 z2b z3b) 13 in
+    let tmp1e = shl64 (sub64 z2b z3b) 13 in
+    let tmp10 = add64 tmp0e tmp3 in
+    let tmp13 = sub64 tmp0e tmp3 in
+    let tmp11 = add64 tmp1e tmp2 in
+    let tmp12 = sub64 tmp1e tmp2 in
+    let o0 = d7 in
+    let o1 = d5 in
+    let o2 = d3 in
+    let o3 = d1 in
+    let z1o = add64 o0 o3 in
+    let z2o = add64 o1 o2 in
+    let z3o = add64 o0 o2 in
+    let z4o = add64 o1 o3 in
+    let z5 = mul64 (add64 z3o z4o) kC1_175875602 in
+    let t0a = mul64 o0 kC0_298631336 in
+    let t1a = mul64 o1 kC2_053119869 in
+    let t2a = mul64 o2 kC3_072711026 in
+    let t3a = mul64 o3 kC1_501321110 in
+    let z1m = mul64 z1o kNegC0_899976223 in
+    let z2m = mul64 z2o kNegC2_562915447 in
+    let z3m = add64 (mul64 z3o kNegC1_961570560) z5 in
+    let z4m = add64 (mul64 z4o kNegC0_390180644) z5 in
+    let t0f = add64 t0a (add64 z1m z3m) in
+    let t1f = add64 t1a (add64 z2m z4m) in
+    let t2f = add64 t2a (add64 z2m z3m) in
+    let t3f = add64 t3a (add64 z1m z4m) in
+    (tmp10, tmp11, tmp12, tmp13, t0f, t1f, t2f, t3f)
+
+-- Final output combination before DESCALE, selected by spatial index 0..7:
+--   y=0: t10 + t3    y=7: t10 - t3
+--   y=1: t11 + t2    y=6: t11 - t2
+--   y=2: t12 + t1    y=5: t12 - t1
+--   y=3: t13 + t0    y=4: t13 - t0
+abbrev pub passSumF :
+    (k : ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ) → (y : ℕ) → ℤ
+passSumF k y =
+    cond (eqb y 0) (add64 k.0 k.7)
+      (cond (eqb y 7) (sub64 k.0 k.7)
+        (cond (eqb y 1) (add64 k.1 k.6)
+          (cond (eqb y 6) (sub64 k.1 k.6)
+            (cond (eqb y 2) (add64 k.2 k.5)
+              (cond (eqb y 5) (sub64 k.2 k.5)
+                (cond (eqb y 3) (add64 k.3 k.4)
+                  (sub64 k.3 k.4)))))))
+
+-- ---- Pass 1 (columns) -----------------------------------------------------
+
+abbrev pub islowColOutF :
+    (coeff : List ℤ) → (quant : List ℕ) → (u y : ℕ) → ℤ
+islowColOutF coeff quant u y =
+    let d0 = islowColIn coeff quant u 0 in
+    let d1 = islowColIn coeff quant u 1 in
+    let d2 = islowColIn coeff quant u 2 in
+    let d3 = islowColIn coeff quant u 3 in
+    let d4 = islowColIn coeff quant u 4 in
+    let d5 = islowColIn coeff quant u 5 in
+    let d6 = islowColIn coeff quant u 6 in
+    let d7 = islowColIn coeff quant u 7 in
+    let k = islowKernelF d0 d1 d2 d3 d4 d5 d6 d7 in
+    descale11 (passSumF k y)
+
+abbrev pub islowColTupleF :
+    (coeff : List ℤ) → (quant : List ℕ) → (u : ℕ)
+  → ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ
+islowColTupleF coeff quant u =
+    ( islowColOutF coeff quant u 0
+    , islowColOutF coeff quant u 1
+    , islowColOutF coeff quant u 2
+    , islowColOutF coeff quant u 3
+    , islowColOutF coeff quant u 4
+    , islowColOutF coeff quant u 5
+    , islowColOutF coeff quant u 6
+    , islowColOutF coeff quant u 7 )
+
+abbrev pub buildZ : (ℕ → ℤ) → ℕ → List ℤ
+buildZ f zero = []
+buildZ f (suc n) = f zero ∷ buildZ (λ i. f (suc i)) n
+
+-- Workspace tmp[y*8+u] after pass 1.
+abbrev pub islowTmpListF : (coeff : List ℤ) → (quant : List ℕ) → List ℤ
+islowTmpListF coeff quant =
+    buildZ (λ i. islowColOutF coeff quant (i % 8) (i / 8)) 64
+
+-- ---- Pass 2 (rows) --------------------------------------------------------
+
+abbrev pub islowRowOutTmpF : (tmp : List ℤ) → (y x : ℕ) → ℕ
+islowRowOutTmpF tmp y x =
+    let d0 = atZ tmp (8 * y + 0) in
+    let d1 = atZ tmp (8 * y + 1) in
+    let d2 = atZ tmp (8 * y + 2) in
+    let d3 = atZ tmp (8 * y + 3) in
+    let d4 = atZ tmp (8 * y + 4) in
+    let d5 = atZ tmp (8 * y + 5) in
+    let d6 = atZ tmp (8 * y + 6) in
+    let d7 = atZ tmp (8 * y + 7) in
+    let k = islowKernelF d0 d1 d2 d3 d4 d5 d6 d7 in
+    rangeMaskF (descale18 (passSumF k x))
+
+abbrev pub islowRowTupleF : (tmp : List ℤ) → (y : ℕ) → ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+islowRowTupleF tmp y =
+    ( islowRowOutTmpF tmp y 0
+    , islowRowOutTmpF tmp y 1
+    , islowRowOutTmpF tmp y 2
+    , islowRowOutTmpF tmp y 3
+    , islowRowOutTmpF tmp y 4
+    , islowRowOutTmpF tmp y 5
+    , islowRowOutTmpF tmp y 6
+    , islowRowOutTmpF tmp y 7 )
+
+abbrev pub buildN : (ℕ → ℕ) → ℕ → List ℕ
+buildN f zero = []
+buildN f (suc n) = f zero ∷ buildN (λ i. f (suc i)) n
+
+-- Full 8x8 IDCT output (row-major y*8+x bytes).
+abbrev pub islowIdctF : (coeff : List ℤ) → (quant : List ℕ) → List ℕ
+islowIdctF coeff quant =
+    let tmp = islowTmpListF coeff quant in
+    buildN (λ i. islowRowOutTmpF tmp (i / 8) (i % 8)) 64
+
+-- Output row from the explicit workspace list directly (used by concrete
+-- vectors): row y outputs as an 8-byte list.
+abbrev pub islowRowBytesF : (coeff : List ℤ) → (quant : List ℕ) → (y : ℕ) → List ℕ
+islowRowBytesF coeff quant y =
+    let tmp = islowTmpListF coeff quant in
+    [ islowRowOutTmpF tmp y 0, islowRowOutTmpF tmp y 1,
+      islowRowOutTmpF tmp y 2, islowRowOutTmpF tmp y 3,
+      islowRowOutTmpF tmp y 4, islowRowOutTmpF tmp y 5,
+      islowRowOutTmpF tmp y 6, islowRowOutTmpF tmp y 7 ]
+
+-- Column outputs (8 entries y=0..7) from the explicit input lists.
+abbrev pub islowColListF : (coeff : List ℤ) → (quant : List ℕ) → (u : ℕ) → List ℤ
+islowColListF coeff quant u =
+    let k1 = islowColTupleF coeff quant u in
+    [ k1.0, k1.1, k1.2, k1.3, k1.4, k1.5, k1.6, k1.7 ]
