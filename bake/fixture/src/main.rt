@@ -1,0 +1,162 @@
+//! Generate the two synthetic 512x512 bake fixtures in the folder given as
+//! argv[1]:
+//!   sdr.jpg       -- pure 4:2:0 baseline color JPEG at q=95 of the SDR pattern
+//!   hdr_src.jpg   -- pure JPEGR (4:2:0 primary + gray gain map, XMP+ISO) from
+//!                    the SDR/HDR synthetic patterns, s=8, q=95/q=100,
+//!                    realtime one-pass metadata (hdr_white=1000).
+//! Same synthetic pattern as bench/src/main.rt (`make_rgba`).
+
+#![dialect(Rust)]
+
+use uhdr::jpegcolordec::decode_color_jpeg;
+use uhdr::jpegcolorenc::encode_color_jpeg_420;
+use uhdr::purerun::encode_jpegr_full_pure_420;
+
+const W: usize = 512;
+const H: usize = 512;
+
+fn make_rgba(w: usize, h: usize, bright: bool) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let mut y: usize = 0;
+    while y < h {
+        let mut x: usize = 0;
+        while x < w {
+            let mut r: usize = (x * 17 + y * 7 + 3) % 256;
+            let mut g: usize = (x * 5 + y * 19 + 31) % 256;
+            let mut b: usize = (x * 13 + y * 29 + 77) % 256;
+            if bright {
+                r = ((r * 3 + 17) / 2) % 256;
+                g = ((g * 3 + 11) / 2) % 256;
+                b = ((b * 3 + 7) / 2) % 256;
+            }
+            v.push(r as u8);
+            v.push(g as u8);
+            v.push(b as u8);
+            v.push(255);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    v
+}
+
+fn make_hdr_from_sdr(sdr: &[u8], n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(n * 4);
+    let mut i: usize = 0;
+    while i < n {
+        let off = i * 4;
+        let r: usize = sdr[off] as usize;
+        let g: usize = sdr[off + 1] as usize;
+        let b: usize = sdr[off + 2] as usize;
+        let hr: usize = (r * 13 / 10 + 4).min(255);
+        let hg: usize = (g * 12 / 10 + 4).min(255);
+        let hb: usize = (b * 11 / 10 + 4).min(255);
+        out.push(hr as u8);
+        out.push(hg as u8);
+        out.push(hb as u8);
+        out.push(255);
+        i = i + 1;
+    }
+    out
+}
+
+fn from_sdr_mode(sdr_path: &str, hdr_out: &str, scale: usize) -> u8 {
+    let bytes = match std::fs::read(&sdr_path) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("ERR read {}", sdr_path);
+            return 1;
+        }
+    };
+    let Some(img) = decode_color_jpeg(&bytes) else {
+        println!("ERR decode {}", sdr_path);
+        return 1;
+    };
+    let w = img.width;
+    let h = img.height;
+    let n = w * h;
+    let hdr = make_hdr_from_sdr(&img.pixels, n);
+    let Some(hdr_jpg) = encode_jpegr_full_pure_420(
+        &img.pixels, &hdr, w, h, scale,
+        true, 0.0, 8.0, 1.0, 1000.0, 1.0,
+        1000.0, -1.0,
+        true, false, true, true, 95, 100,
+    ) else {
+        println!("ERR hdr encode");
+        return 1;
+    };
+    match std::fs::write(&hdr_out, &hdr_jpg) {
+        Ok(_) => {}
+        Err(_) => {
+            println!("ERR write {}", hdr_out);
+            return 1;
+        }
+    }
+    println!("wrote {} ({}x{}, scale {}, {} bytes)", hdr_out, w, h, scale, hdr_jpg.len());
+    0
+}
+
+fn main() -> u8 {
+    let mut it = std::env::args();
+    let _prog = it.next();
+    let Some(arg1) = it.next() else {
+        println!("usage: mkfixture <output-dir> | mkfixture from <sdr.jpg> <hdr_out.jpg> <scale>");
+        return 2;
+    };
+    if arg1.as_str() == "from" {
+        let Some(sdr_path) = it.next() else {
+            println!("usage: mkfixture from <sdr.jpg> <hdr_out.jpg> <scale>");
+            return 2;
+        };
+        let Some(hdr_out) = it.next() else {
+            println!("usage: mkfixture from <sdr.jpg> <hdr_out.jpg> <scale>");
+            return 2;
+        };
+        let Some(scale_word) = it.next() else {
+            println!("usage: mkfixture from <sdr.jpg> <hdr_out.jpg> <scale>");
+            return 2;
+        };
+        let scale: usize = match scale_word.as_str().parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => {
+                println!("ERR scale");
+                return 2;
+            }
+        };
+        return from_sdr_mode(&sdr_path, &hdr_out, scale);
+    }
+    let folder = arg1;
+    let sdr = make_rgba(W, H, false);
+    let hdr = make_rgba(W, H, true);
+    let Some(sdr_jpg) = encode_color_jpeg_420(&sdr, W, H, 95) else {
+        println!("ERR sdr encode");
+        return 1;
+    };
+    let Some(hdr_jpg) = encode_jpegr_full_pure_420(
+        &sdr, &hdr, W, H, 8,
+        true, 0.0, 8.0, 1.0, 1000.0, 1.0,
+        1000.0, -1.0,
+        true, false, true, true, 95, 100,
+    ) else {
+        println!("ERR hdr encode");
+        return 1;
+    };
+    let sdr_path = format!("{}/sdr.jpg", folder);
+    let hdr_path = format!("{}/hdr_src.jpg", folder);
+    match std::fs::write(&sdr_path, &sdr_jpg) {
+        Ok(_) => {}
+        Err(_) => {
+            println!("ERR write {}", sdr_path);
+            return 1;
+        }
+    }
+    match std::fs::write(&hdr_path, &hdr_jpg) {
+        Ok(_) => {}
+        Err(_) => {
+            println!("ERR write {}", hdr_path);
+            return 1;
+        }
+    }
+    println!("wrote {} ({} bytes) and {} ({} bytes)", sdr_path, sdr_jpg.len(), hdr_path, hdr_jpg.len());
+    0
+}
