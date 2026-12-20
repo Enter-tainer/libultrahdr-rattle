@@ -2,11 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod ImgGen ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌-◌, Bool, true, false
-from Prim.Native.Nat use suc, zero, ◌+◌, ◌*◌, ◌/◌, ◌≤◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌*◌, ◌/◌, ◌≤◌, ◌<◌, ◌^◌
+from RattleLanguage.Target use address_space
 from native.List use length, length-append
 from native.Nat use
     suc-mul, add-mul, mul_assoc, mul_comm, mul-zero, add_comm, mul-suc,
-    mul-le-mul_right, le_trans, pos_of_ne-zero
+    mul-le-mul_right, mul-le-mul_left, le_trans, pos_of_ne-zero, div-le_self
+from native.Bits use two-pow-lt-two-pow
 from Rattle.uhdr.specs.PixLoop use sampleRgba8888F
 from std.Path use refl, sym, ap, subst, ◌∙◌
 from std.List use append-nil, append_assoc
@@ -14,7 +16,8 @@ from Rattle.uhdr.crate.needs use
     imggen-gen_row-returns-goal,
     imggen-gen_rows-gen_row-requires-clause-unnamed-6-goal,
     imggen-gen_rows-gen_row-requires-clause-unnamed-7-goal,
-    imggen-gen_gainmap_rgba8888-returns-clause-len-goal
+    imggen-gen_gainmap_rgba8888-returns-clause-len-goal,
+    imggen-gen_gainmap_rgba8888-overflow_mul-out-goal
 from Rattle.uhdr.specs.ImgGen use
     GenPixelByteOut, GenRowOut, GenRowAppendOut, GenMapOut, GenMapAppendOut,
     sampleRgba8888ColorF, mapWidthF, mapHeightF, mapCountF, quantByteF
@@ -214,7 +217,7 @@ pub imggen-gen_gainmap_rgba8888-returns-clause-len {𝓁} :
     imggen-gen_gainmap_rgba8888-returns-clause-len-goal {𝓁}
 imggen-gen_gainmap_rgba8888-returns-clause-len known =
   let rows = known.gen_rows.ensures.value.0 in
-  let newEq : known.borrow-gen_rows.new ≡ known.new-out.result ++ rows =
+  let newEq : known.borrow-gen_rows.new ≡ known.with_capacity-out.result ++ rows =
     known.gen_rows.ensures.value.1 in
   let mapOut : GenMapOut known.args.sdr.now known.args.hdr.now known.args.width
       known.args.s known.mw.result 0 known.mh.result known.args.use_luminance
@@ -223,7 +226,7 @@ imggen-gen_gainmap_rgba8888-returns-clause-len known =
     known.gen_rows.ensures.value.2 in
   let nilEq : [] ++ rows ≡ rows = refl in
   let outEq : known.borrow-gen_rows.new ≡ rows =
-    newEq ∙ ap (λ l. l ++ rows) known.new-out.ensures.value ∙ nilEq in
+    newEq ∙ ap (λ l. l ++ rows) known.with_capacity-out.ensures.value ∙ nilEq in
   let lenRows : length rows ≡ known.mw.result * known.mh.result =
     GenMapOut_length known.args.sdr.now known.args.hdr.now known.args.width
       known.args.s known.mw.result 0 known.mh.result known.args.use_luminance
@@ -319,3 +322,23 @@ pub empty_map_out :
       (of_bits binary32 0) (of_bits binary32 0) (of_bits binary32 0)
       (of_bits binary32 1128988672) []
 empty_map_out = refl
+
+-- Capacity reservation `mw * mh` cannot overflow usize: both quotients are at
+-- most width/height and width*height*4 < 2^32 < address_space (2^64).
+pub imggen-gen_gainmap_rgba8888-overflow_mul-out {𝓁} :
+    imggen-gen_gainmap_rgba8888-overflow_mul-out-goal {𝓁}
+imggen-gen_gainmap_rgba8888-overflow_mul-out known =
+  let s = known.args.s in
+  let w = known.args.width in
+  let h = known.args.height in
+  let mwle : known.mw.result ≤ w =
+    subst (λ a. a ≤ w) (sym known.mw.is) (div-le_self w s) in
+  let mhle : known.mh.result ≤ h =
+    subst (λ a. a ≤ h) (sym known.mh.is) (div-le_self h s) in
+  let h1 : known.mw.result * known.mh.result ≤ w * h =
+    le_trans (mul-le-mul_right known.mh.result mwle) (mul-le-mul_left w mhle) in
+  let h2 : w * h < 2 ^ 32 = omega only known.requires.unnamed-5 in
+  let h3 : 2 ^ 32 < address_space known.target =
+    subst (λ a. 2 ^ 32 < a) (sym known.wide_words.address_space)
+      (two-pow-lt-two-pow 32 64 (omega only)) in
+  omega only (h1, h2, h3)
