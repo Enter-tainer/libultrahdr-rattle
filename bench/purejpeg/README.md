@@ -11,6 +11,8 @@ libjpeg, on fixed synthetic 512x512 images at quality 90.
   whole-program; `purejpeg_perf_dev` is the default dev build).  One warmup
   call and `ITERS=5` timed calls per kernel; prints one `KERNEL ... ns=
   ns_per_px=` line per kernel plus `MICRO ... ns_per_call=` component lines.
+  Pure color encode has both `enc_color_pure` (4:4:4) and
+  `enc_color420_pure` (4:2:0 box chroma) kernels.
 - `bench.c` - C counterpart: same inputs/fixtures/kernels, measuring both the
   exact `shim/codec.c` entry points (`*_shimc`, the path a Rattle program
   enters over FFI) and direct libjpeg-turbo 2.1.5 calls (`*_libjpeg`,
@@ -36,7 +38,9 @@ both pure and shim decoders consume the same bytes:
 Encode outputs are not the same size because sampling differs by design:
 pure `encode_color_jpeg` only implements 4:4:4 and emits **205424 B**; the shim
 `jpeg_encode_rgba` uses libjpeg defaults (4:2:0) and emits **86478 B** (gray:
-pure 79754 B, shim 66762 B).  Color encode is therefore not block-count-equal:
+pure 79754 B, shim 66762 B).  Pure `encode_color_jpeg_420` emits its own 4:2:0
+file (box-downsampled chroma, **105748 B** on the same RGBA input).  Color
+encode is therefore not block-count-equal:
 pure does 3 blocks per 8x8 pixel origin (12288 blocks/image) while libjpeg
 4:2:0 does 6 blocks per 16x16 (6144 blocks/image), so per-block ratios are the
 fairer cross-check (see notes/perf-plan.md section 9).
