@@ -1,0 +1,911 @@
+//! Pure-Rattle baseline grayscale JPEG decoder (whole file).
+//!
+//! Supports the ITU-T T.81 baseline sequential grayscale profile: SOF0
+//! precision 8, one component with 1x1 sampling and quantization table 0,
+//! 8-bit DQT table 0, DC (class 0, id 0) and AC (class 1, id 0) DHT tables,
+//! standard Huffman scan decode, dequantisation (zigzag to jpegdct F(u,v)
+//! u*8+v order, transposing the T.81 natural raster index), 8x8 IDCT
+//! (`src/jpegdct.rt`),
+//! inverse level shift and clamp (`src/jpegcolor.rt`), raster cropping to the
+//! frame size.  Unsupported streams (multi-component, other SOF markers,
+//! DRI/restart markers, non-baseline scan parameters, APP-only or truncated
+//! headers) return None.  All reads are bounds-guarded and every helper is
+//! total; malformed/truncated input returns None.
+
+use crate::jpegcolor::{dequantize_coeff, unlevel_shift};
+use crate::jpegdct::{JBlock, idct};
+use crate::jpegseg::{
+    parse_dht_at, parse_dqt_at, parse_sof0_at, parse_sos_at, zigzag_to_natural,
+};
+use crate::jpegbits::{
+    BitReader, HuffTable, build_huff_table, get_bits, huff_decode_symbol, reader_start,
+};
+use crate::misc::{byte_at, rd16_be};
+
+ghost {
+    from Rattle.uhdr.specs.JpegGrayDec use extendF, grayImageOk, sumFromIdx
+};
+ghost {
+    from Rattle.uhdr.specs.JpegBits use sumCounts
+};
+
+// ---- Result record ---------------------------------------------------------
+
+/// Decoded grayscale image: one byte per pixel in row-major order.
+#[derive(Drop)]
+pub struct GrayImage {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+// ---- Header scan state -----------------------------------------------------
+
+/// Copyable marker-scan state: positions of the first baseline segments seen.
+#[derive(Clone, Copy)]
+struct GrayScan {
+    pub has_sof: bool,
+    pub width: usize,
+    pub height: usize,
+    pub sof_comp_id: u8,
+    pub has_dqt: bool,
+    pub dqt_pos: usize,
+    pub has_dc: bool,
+    pub dc_pos: usize,
+    pub has_ac: bool,
+    pub ac_pos: usize,
+    pub has_sos: bool,
+    pub entropy_pos: usize,
+}
+
+/// Empty initial scan state.
+#[total]
+fn scan_init() -> GrayScan {
+    GrayScan {
+        has_sof: false,
+        width: 0,
+        height: 0,
+        sof_comp_id: 0,
+        has_dqt: false,
+        dqt_pos: 0,
+        has_dc: false,
+        dc_pos: 0,
+        has_ac: false,
+        ac_pos: 0,
+        has_sos: false,
+        entropy_pos: 0,
+    }
+}
+
+// ---- Segment scan (SOI already consumed at pos=2) --------------------------
+
+/// Walk baseline markers from `pos` until SOS; fuel bounds the walk.
+/// Handles DQT (0xDB), DHT (0xC4), SOF0 (0xC0), SOS (0xDA), APPn/COM length
+/// skips; rejects DRI (0xDD), unsupported markers, EOI and duplicate/other
+/// standalone markers.  Every byte read is guarded.
+#[total]
+fn scan_segments(
+    fuel: usize,
+    bytes: &[u8],
+    pos: usize,
+    st: GrayScan,
+) -> Option<GrayScan>
+    requires { pos ≤ length bytes.now }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if bytes.len() - pos < 2 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    let marker = byte_at(bytes, pos + 1);
+    // SOS: entropy-coded data follows the SOS header segment.
+    if marker == 0xDA {
+        let Some((comps, ss, se, ah, al, next)) = parse_sos_at(bytes, pos) else {
+            return None;
+        };
+        if next > bytes.len() {
+            return None;
+        }
+        if comps.len() != 1 {
+            return None;
+        }
+        let c = comps[0];
+        if !st.has_sof || !st.has_dqt || !st.has_dc || !st.has_ac {
+            return None;
+        }
+        if c.cs != st.sof_comp_id || c.td != 0 || c.ta != 0 {
+            return None;
+        }
+        if ss != 0 || se != 63 || ah != 0 || al != 0 {
+            return None;
+        }
+        let st1 = GrayScan {
+            has_sos: true,
+            entropy_pos: next,
+            ..st
+        };
+        return Some(st1);
+    }
+    // SOF0: single component, 1x1 sampling, quantization table 0, dims 1..8192.
+    if marker == 0xC0 {
+        let Some((precision, height, width, comps, next)) = parse_sof0_at(bytes, pos) else {
+            return None;
+        };
+        if next > bytes.len() {
+            return None;
+        }
+        if st.has_sof {
+            return None;
+        }
+        if precision != 8 {
+            return None;
+        }
+        let w: usize = width as usize;
+        let h: usize = height as usize;
+        if w < 1 || w > 8192 || h < 1 || h > 8192 {
+            return None;
+        }
+        if comps.len() != 1 {
+            return None;
+        }
+        let c = comps[0];
+        if c.h != 1 || c.v != 1 || c.tq != 0 {
+            return None;
+        }
+        let st1 = GrayScan {
+            has_sof: true,
+            width: w,
+            height: h,
+            sof_comp_id: c.id,
+            ..st
+        };
+        return scan_segments(fuel - 1, bytes, next, st1);
+    }
+    // DQT: baseline 8-bit tables only (parser enforces length 67); keep the
+    // first table id 0 in natural order.
+    if marker == 0xDB {
+        let Some((id, q, next)) = parse_dqt_at(bytes, pos) else {
+            return None;
+        };
+        if next > bytes.len() {
+            return None;
+        }
+        if id == 0 {
+            if q.len() != 64 {
+                return None;
+            }
+            let st1 = if st.has_dqt {
+                st
+            } else {
+                GrayScan {
+                    has_dqt: true,
+                    dqt_pos: pos,
+                    ..st
+                }
+            };
+            return scan_segments(fuel - 1, bytes, next, st1);
+        }
+        return scan_segments(fuel - 1, bytes, next, st);
+    }
+    // DHT: keep the first DC (class 0 id 0) and AC (class 1 id 0) table
+    // positions; other tables are parsed/skipped.
+    if marker == 0xC4 {
+        let Some((cls, id, _counts, _symbols, next)) = parse_dht_at(bytes, pos) else {
+            return None;
+        };
+        if next > bytes.len() {
+            return None;
+        }
+        let st1 = if cls == 0 && id == 0 && !st.has_dc {
+            GrayScan {
+                has_dc: true,
+                dc_pos: pos,
+                ..st
+            }
+        } else if cls == 1 && id == 0 && !st.has_ac {
+            GrayScan {
+                has_ac: true,
+                ac_pos: pos,
+                ..st
+            }
+        } else {
+            st
+        };
+        return scan_segments(fuel - 1, bytes, next, st1);
+    }
+    // DRI (restart intervals) unsupported -> None.
+    if marker == 0xDD {
+        return None;
+    }
+    // APPn and COM: skip by their big-endian segment length (includes the
+    // two length bytes).
+    if (marker >= 0xE0 && marker <= 0xEF) || marker == 0xFE {
+        if bytes.len() - pos < 4 {
+            return None;
+        }
+        let l = rd16_be(bytes, pos + 2) as usize;
+        if l < 2 {
+            return None;
+        }
+        if bytes.len() - pos < 2 + l {
+            return None;
+        }
+        return scan_segments(fuel - 1, bytes, pos + 2 + l, st);
+    }
+    // Any other marker (EOI, SOI, TEM, RST, other SOF/DAC/DNL/EXP, etc.) is
+    // unsupported before SOS.
+    None
+}
+
+// ---- Huffman table construction -------------------------------------------
+
+/// Copy a 16-entry count slice into a fixed array; None unless length 16.
+#[total]
+fn counts16_from_slice(v: &[u8]) -> Option<[u8; 16]> {
+    if v.len() != 16 {
+        return None;
+    }
+    Some([
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+        v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15],
+    ])
+}
+
+/// Sum `rem` entries of `counts` starting at `i`; spec is `sumFromIdx`.
+#[total]
+fn sum_from_idx(counts: &[u8; 16], i: usize, rem: usize) -> usize
+    requires { i + rem ≡ 16 }
+    ensures { result ≡ sumFromIdx counts.now i rem }
+    ensures bound { result ≤ rem * 255 }
+{
+    if rem == 0 {
+        return 0;
+    }
+    let c: usize = counts[i] as usize;
+    let rest = sum_from_idx(counts, i + 1, rem - 1);
+    c + rest
+}
+
+/// Sum all 16 DHT counts (spec `sumCounts counts.now`).
+#[total]
+fn sum_counts(counts: &[u8; 16]) -> usize
+    ensures { result ≡ sumCounts counts.now }
+{
+    sum_from_idx(counts, 0, 16)
+}
+
+/// Build a canonical HuffTable from parsed DHT counts/symbols; validates
+/// counts length 16, symbol count ≤ 256, and counts sum = symbol count.
+#[total]
+fn make_huff_table(counts_v: &[u8], syms: &[u8]) -> Option<HuffTable>
+    ensures {
+        elim result [
+            | Some t ↦
+                (length t.counts ≡ 16)
+              × (length t.symbols ≤ 256)
+              × (sumCounts t.counts ≡ length t.symbols)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if counts_v.len() != 16 {
+        return None;
+    }
+    if syms.len() > 256 {
+        return None;
+    }
+    let Some(arr) = counts16_from_slice(counts_v) else {
+        return None;
+    };
+    let total = sum_counts(&arr);
+    if total != syms.len() {
+        return None;
+    }
+    Some(build_huff_table(arr, syms))
+}
+
+// ---- Bit reader validation and checked Huffman decode ---------------------
+
+/// Test the BitReader cursor invariants: pos in slice, nbits ≤ 8, buf < 2^nbits.
+#[total]
+fn reader_ok(bytes: &[u8], st: BitReader) -> bool
+    ensures { result ≡ true → st.nbits ≤ 8 }
+    ensures { result ≡ true → st.pos ≤ length bytes.now }
+    ensures { result ≡ true → st.buf < 2 ^ st.nbits }
+{
+    if st.pos > bytes.len() {
+        return false;
+    }
+    if st.nbits > 8 {
+        return false;
+    }
+    let lim: u32 = 1u32 << st.nbits;
+    st.buf < lim
+}
+
+/// One decoded Huffman symbol plus the advanced reader state.
+#[derive(Clone, Copy)]
+struct HuffStep {
+    pub sym: u32,
+    pub rest: BitReader,
+}
+
+/// Decode one Huffman symbol and validate the returned BitReader cursor
+/// invariants (needed because `huff_decode_symbol` only returns the spec
+/// equality, not per-construction state bounds).
+#[total]
+fn huff_decode_checked(
+    table: &HuffTable,
+    bytes: &[u8],
+    st: BitReader,
+) -> Option<HuffStep>
+    requires {
+        st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × length table.now.counts ≡ 16
+        × length table.now.symbols ≤ 256
+        × sumCounts table.now.counts ≡ length table.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.rest.pos ≤ length bytes.now)
+              × (p.rest.nbits ≤ 8)
+              × (p.rest.buf < 2 ^ p.rest.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let Some((sym, rest)) = huff_decode_symbol(table, bytes, st) else {
+        return None;
+    };
+    if !reader_ok(bytes, rest) {
+        return None;
+    }
+    Some(HuffStep { sym, rest })
+}
+
+// ---- Sign extension -------------------------------------------------------
+
+/// Sign-extend a `size`-bit magnitude `value` (0..=15 bits) to i16 per T.81
+/// F.2.2.1: size 0 -> 0; below 2^(size-1) -> value - (2^size - 1); else value.
+#[total]
+fn extend_signed(value: u32, size: u32) -> i16
+    requires size_lim { size ≤ 15 }
+    requires value_lim { value ≤ 32767 }
+    requires value_bits { value ≤ (2 ^ size) - 1 }
+    ensures { result ≡ extendF value size }
+{
+    if size == 0 {
+        let z: i16 = 0;
+        return z;
+    }
+    let half: u32 = 1u32 << (size - 1);
+    if value < half {
+        let mag_u: u32 = (1u32 << size) - 1u32 - value;
+        let mag: i16 = mag_u as i16;
+        -mag
+    } else {
+        let v: i16 = value as i16;
+        v
+    }
+}
+
+/// Read a magnitude of `size` bits from the entropy stream and sign-extend it;
+/// returns the signed difference and the advanced reader state.
+#[derive(Clone, Copy)]
+struct ExtStep {
+    pub diff: i16,
+    pub rest: BitReader,
+}
+
+#[total]
+fn read_ext(bytes: &[u8], st: BitReader, size: u32) -> Option<ExtStep>
+    requires {
+        st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × size ≤ 15
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.rest.pos ≤ length bytes.now)
+              × (p.rest.nbits ≤ 8)
+              × (p.rest.buf < 2 ^ p.rest.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let r = get_bits(bytes, st, size);
+    if r.status != 0 {
+        return None;
+    }
+    let val: u32 = if size == 0 {
+        0
+    } else {
+        if r.value >= (1u32 << size) {
+            return None;
+        }
+        r.value
+    };
+    if val > 32767 {
+        return None;
+    }
+    let diff = extend_signed(val, size);
+    let rest = BitReader {
+        pos: r.pos,
+        buf: r.buf,
+        nbits: r.nbits,
+    };
+    Some(ExtStep { diff, rest })
+}
+
+// ---- AC coefficient fill (zigzag indices 1..63) ---------------------------
+
+/// Decode AC coefficients starting at zigzag index `k` into `coeff` (natural
+/// order); returns the reader state at EOB or k=64.  Handles ZRL (0xF0,
+/// 16-zero run), EOB (size 0, other run) and normal (run, size) symbols;
+/// rejects coefficients/bounds beyond the 64-entry block.
+#[total]
+fn fill_ac(
+    k: usize,
+    bytes: &[u8],
+    st: BitReader,
+    ac: &HuffTable,
+    coeff: &mut [i16; 64],
+) -> Option<BitReader>
+    requires {
+        0 ≤ k × k ≤ 64
+        × st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≤ 8)
+              × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if k >= 64 {
+        return Some(st);
+    }
+    let Some(step) = huff_decode_checked(ac, bytes, st) else {
+        return None;
+    };
+    if step.sym > 255 {
+        return None;
+    }
+    let run: usize = (step.sym >> 4) as usize;
+    let size: u32 = (step.sym & 15) as u32;
+    if size == 0 {
+        if run == 15 {
+            if k + 16 > 64 {
+                return None;
+            }
+            return fill_ac(k + 16, bytes, step.rest, ac, coeff);
+        }
+        return Some(step.rest);
+    }
+    if k + run >= 64 {
+        return None;
+    }
+    let k2 = k + run;
+    let Some(ext) = read_ext(bytes, step.rest, size) else {
+        return None;
+    };
+    let nat0 = zigzag_to_natural(k2 as u8);
+    let nat: usize = nat0 as usize;
+    if nat >= 64 {
+        return None;
+    }
+    // jpegdct JBlock stores F(u,v) at u*8+v (horizontal freq u major),
+    // while T.81 / jpegseg zigzag natural order is row-major v*8+u; transpose.
+    let jidx: usize = (nat % 8) * 8 + nat / 8;
+    if jidx >= 64 {
+        return None;
+    }
+    coeff[jidx] = ext.diff;
+    fill_ac(k2 + 1, bytes, ext.rest, ac, coeff)
+}
+
+// ---- One 8x8 block: DC+AC -> dequant -> IDCT ------------------------------
+
+/// Output of one decoded block: updated DC predictor, reader state, and the
+/// spatial 8x8 sample block (frequency dequantised then IDCT).
+#[derive(Clone, Copy)]
+struct BlockOut {
+    pub dc: i16,
+    pub rest: BitReader,
+    pub block: JBlock,
+}
+
+/// Decode one baseline grayscale 8x8 block: Huffman DC difference + category
+/// bits, AC coefficient scan, dequantisation with the natural-order 8-bit
+/// quantization table, and 8x8 IDCT.  Rejects out-of-range DC/coefficient
+/// values and invalid Huffman/bit syntax.
+#[total]
+fn decode_block(
+    bytes: &[u8],
+    st: BitReader,
+    prev_dc: i16,
+    quant: &[u8],
+    dc: &HuffTable,
+    ac: &HuffTable,
+) -> Option<BlockOut>
+    requires {
+        st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × length quant.now ≡ 64
+        × length dc.now.counts ≡ 16
+        × length dc.now.symbols ≤ 256
+        × sumCounts dc.now.counts ≡ length dc.now.symbols
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.rest.pos ≤ length bytes.now)
+              × (p.rest.nbits ≤ 8)
+              × (p.rest.buf < 2 ^ p.rest.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let Some(hdc) = huff_decode_checked(dc, bytes, st) else {
+        return None;
+    };
+    if hdc.sym > 15 {
+        return None;
+    }
+    let cat: u32 = hdc.sym;
+    let Some(dcstep) = read_ext(bytes, hdc.rest, cat) else {
+        return None;
+    };
+    let p32: i32 = i32::from(prev_dc);
+    let d32: i32 = i32::from(dcstep.diff);
+    let sum32: i32 = p32 + d32;
+    let dc_val: i16 = match i16::try_from(sum32) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let mut coeff: [i16; 64] = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    coeff[0] = dc_val;
+    let Some(st_ac) = fill_ac(1, bytes, dcstep.rest, ac, &mut coeff) else {
+        return None;
+    };
+    let freq: JBlock = [
+    dequantize_coeff(coeff[0], quant[0]),
+    dequantize_coeff(coeff[1], quant[8]),
+    dequantize_coeff(coeff[2], quant[16]),
+    dequantize_coeff(coeff[3], quant[24]),
+    dequantize_coeff(coeff[4], quant[32]),
+    dequantize_coeff(coeff[5], quant[40]),
+    dequantize_coeff(coeff[6], quant[48]),
+    dequantize_coeff(coeff[7], quant[56]),
+    dequantize_coeff(coeff[8], quant[1]),
+    dequantize_coeff(coeff[9], quant[9]),
+    dequantize_coeff(coeff[10], quant[17]),
+    dequantize_coeff(coeff[11], quant[25]),
+    dequantize_coeff(coeff[12], quant[33]),
+    dequantize_coeff(coeff[13], quant[41]),
+    dequantize_coeff(coeff[14], quant[49]),
+    dequantize_coeff(coeff[15], quant[57]),
+    dequantize_coeff(coeff[16], quant[2]),
+    dequantize_coeff(coeff[17], quant[10]),
+    dequantize_coeff(coeff[18], quant[18]),
+    dequantize_coeff(coeff[19], quant[26]),
+    dequantize_coeff(coeff[20], quant[34]),
+    dequantize_coeff(coeff[21], quant[42]),
+    dequantize_coeff(coeff[22], quant[50]),
+    dequantize_coeff(coeff[23], quant[58]),
+    dequantize_coeff(coeff[24], quant[3]),
+    dequantize_coeff(coeff[25], quant[11]),
+    dequantize_coeff(coeff[26], quant[19]),
+    dequantize_coeff(coeff[27], quant[27]),
+    dequantize_coeff(coeff[28], quant[35]),
+    dequantize_coeff(coeff[29], quant[43]),
+    dequantize_coeff(coeff[30], quant[51]),
+    dequantize_coeff(coeff[31], quant[59]),
+    dequantize_coeff(coeff[32], quant[4]),
+    dequantize_coeff(coeff[33], quant[12]),
+    dequantize_coeff(coeff[34], quant[20]),
+    dequantize_coeff(coeff[35], quant[28]),
+    dequantize_coeff(coeff[36], quant[36]),
+    dequantize_coeff(coeff[37], quant[44]),
+    dequantize_coeff(coeff[38], quant[52]),
+    dequantize_coeff(coeff[39], quant[60]),
+    dequantize_coeff(coeff[40], quant[5]),
+    dequantize_coeff(coeff[41], quant[13]),
+    dequantize_coeff(coeff[42], quant[21]),
+    dequantize_coeff(coeff[43], quant[29]),
+    dequantize_coeff(coeff[44], quant[37]),
+    dequantize_coeff(coeff[45], quant[45]),
+    dequantize_coeff(coeff[46], quant[53]),
+    dequantize_coeff(coeff[47], quant[61]),
+    dequantize_coeff(coeff[48], quant[6]),
+    dequantize_coeff(coeff[49], quant[14]),
+    dequantize_coeff(coeff[50], quant[22]),
+    dequantize_coeff(coeff[51], quant[30]),
+    dequantize_coeff(coeff[52], quant[38]),
+    dequantize_coeff(coeff[53], quant[46]),
+    dequantize_coeff(coeff[54], quant[54]),
+    dequantize_coeff(coeff[55], quant[62]),
+    dequantize_coeff(coeff[56], quant[7]),
+    dequantize_coeff(coeff[57], quant[15]),
+    dequantize_coeff(coeff[58], quant[23]),
+    dequantize_coeff(coeff[59], quant[31]),
+    dequantize_coeff(coeff[60], quant[39]),
+    dequantize_coeff(coeff[61], quant[47]),
+    dequantize_coeff(coeff[62], quant[55]),
+    dequantize_coeff(coeff[63], quant[63]),
+    ];
+    let spatial = idct(&freq);
+    Some(BlockOut {
+        dc: dc_val,
+        rest: st_ac,
+        block: spatial,
+    })
+}
+
+// ---- Pixel write and block placement --------------------------------------
+
+/// Write one pixel when its index is in bounds (guard makes it total).
+#[total]
+fn put_pixel(out: &mut Vec<u8>, idx: usize, value: u8)
+    requires { idx < length out.old }
+{
+    out[idx] = value;
+}
+
+/// Copy the visible part of one spatial 8x8 block (k = 0..64 samples) into
+/// the output image at block origin (bx, by), cropping to width/height.
+#[total]
+fn write_block(
+    k: usize,
+    samples: &JBlock,
+    out: &mut Vec<u8>,
+    width: usize,
+    height: usize,
+    bx: usize,
+    by: usize,
+) -> ()
+    requires { k ≤ 64 }
+{
+    if k == 64 {
+        return;
+    }
+    let x: usize = k % 8;
+    let y: usize = k / 8;
+    let Some(bx8) = bx.checked_mul(8) else {
+        return;
+    };
+    let Some(px) = bx8.checked_add(x) else {
+        return;
+    };
+    let Some(by8) = by.checked_mul(8) else {
+        return;
+    };
+    let Some(py) = by8.checked_add(y) else {
+        return;
+    };
+    if px < width && py < height {
+        let Some(row) = py.checked_mul(width) else {
+            return;
+        };
+        let Some(idx) = row.checked_add(px) else {
+            return;
+        };
+        if idx < out.len() {
+            let v = unlevel_shift(samples[k]);
+            put_pixel(out, idx, v);
+        }
+    }
+    write_block(k + 1, samples, out, width, height, bx, by);
+}
+
+// ---- Block loop over MCUs --------------------------------------------------
+
+/// Final scan state after all MCUs decoded (unused by caller except success).
+#[derive(Clone, Copy)]
+struct ScanEnd {
+    pub rest: BitReader,
+    pub dc: i16,
+}
+
+/// Decode `rem` MCU blocks starting at linear block index `bi`; each block is
+/// 8x8 because the frame is single-component with 1x1 sampling.  Fuel/measure
+/// `rem` decreases by one per block.
+#[total]
+fn decode_blocks(
+    rem: usize,
+    bi: usize,
+    bytes: &[u8],
+    st: BitReader,
+    prev_dc: i16,
+    quant: &[u8],
+    dc: &HuffTable,
+    ac: &HuffTable,
+    width: usize,
+    height: usize,
+    num_mcu_x: usize,
+    num_mcu_y: usize,
+    out: &mut Vec<u8>,
+) -> Option<ScanEnd>
+    requires {
+        st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × length quant.now ≡ 64
+        × length dc.now.counts ≡ 16
+        × length dc.now.symbols ≤ 256
+        × sumCounts dc.now.counts ≡ length dc.now.symbols
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.rest.pos ≤ length bytes.now)
+              × (p.rest.nbits ≤ 8)
+              × (p.rest.buf < 2 ^ p.rest.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if rem == 0 {
+        return Some(ScanEnd { rest: st, dc: prev_dc });
+    }
+    if num_mcu_x == 0 {
+        return None;
+    }
+    let Some(blk) = decode_block(bytes, st, prev_dc, quant, dc, ac) else {
+        return None;
+    };
+    let bx: usize = bi % num_mcu_x;
+    let by: usize = bi / num_mcu_x;
+    write_block(0, &blk.block, out, width, height, bx, by);
+    let Some(nbi) = bi.checked_add(1) else {
+        return None;
+    };
+    decode_blocks(
+        rem - 1,
+        nbi,
+        bytes,
+        blk.rest,
+        blk.dc,
+        quant,
+        dc,
+        ac,
+        width,
+        height,
+        num_mcu_x,
+        num_mcu_y,
+        out,
+    )
+}
+
+// ---- Whole-file baseline grayscale decoder --------------------------------
+
+/// Decode a baseline sequential grayscale JPEG (whole file) with pure Rattle:
+/// segment parse, Huffman entropy scan, dequantisation, 8x8 IDCT, inverse
+/// level shift/clamp, and raster crop.  Returns None on malformed, truncated
+/// or unsupported input (multi-component, non-baseline SOF, DRI/restart,
+/// bad scan parameters, missing tables, out-of-range coefficients).
+#[total]
+pub fn decode_jpeg_gray_pure(bytes: &[u8]) -> Option<GrayImage>
+    ensures {
+        elim result [
+            | Some img ↦
+                grayImageOk img.width img.height img.pixels ≡ true
+            | None ↦ ⊤
+        ]
+    }
+{
+    if bytes.len() < 2 {
+        return None;
+    }
+    if byte_at(bytes, 0) != 0xFF || byte_at(bytes, 1) != 0xD8 {
+        return None;
+    }
+    let st0 = scan_init();
+    let Some(hd) = scan_segments(bytes.len(), bytes, 2, st0) else {
+        return None;
+    };
+    if !hd.has_sof || !hd.has_dqt || !hd.has_dc || !hd.has_ac {
+        return None;
+    }
+    if hd.entropy_pos > bytes.len() {
+        return None;
+    }
+    if hd.width < 1 || hd.width > 8192 || hd.height < 1 || hd.height > 8192 {
+        return None;
+    }
+    let Some((dqt_id, quant, _)) = parse_dqt_at(bytes, hd.dqt_pos) else {
+        return None;
+    };
+    if dqt_id != 0 {
+        return None;
+    }
+    if quant.len() != 64 {
+        return None;
+    }
+    let Some((dcls, did, dcounts, dsyms, _)) = parse_dht_at(bytes, hd.dc_pos) else {
+        return None;
+    };
+    if dcls != 0 || did != 0 {
+        return None;
+    }
+    let Some(dc_tbl) = make_huff_table(&dcounts, &dsyms) else {
+        return None;
+    };
+    let Some((acls, aid, acounts, asyms, _)) = parse_dht_at(bytes, hd.ac_pos) else {
+        return None;
+    };
+    if acls != 1 || aid != 0 {
+        return None;
+    }
+    let Some(ac_tbl) = make_huff_table(&acounts, &asyms) else {
+        return None;
+    };
+    let width = hd.width;
+    let height = hd.height;
+    let num_mcu_x: usize = (width + 7) / 8;
+    let num_mcu_y: usize = (height + 7) / 8;
+    let total: usize = num_mcu_x * num_mcu_y;
+    let mut pixels: Vec<u8> = vec![0u8; width * height];
+    if pixels.len() != width * height {
+        return None;
+    }
+    let start = BitReader {
+        pos: hd.entropy_pos,
+        buf: 0,
+        nbits: 0,
+    };
+    let Some(_end) = decode_blocks(
+        total,
+        0,
+        bytes,
+        start,
+        0,
+        &quant,
+        &dc_tbl,
+        &ac_tbl,
+        width,
+        height,
+        num_mcu_x,
+        num_mcu_y,
+        &mut pixels,
+    ) else {
+        return None;
+    };
+    if pixels.len() != width * height {
+        return None;
+    }
+    Some(GrayImage { width, height, pixels })
+}

@@ -1,0 +1,170 @@
+//! Runtime verification of `decode_jpeg_gray_pure` (src/jpeggraydec.rt).
+//!
+//! Unproved Rust-dialect binary: encodes 8x8 and 17x13 grayscale gradient
+//! fixtures with the real libjpeg shim (`jpeg_encode_gray`, q90), decodes the
+//! resulting baseline JPEG bytes with the pure-Rattle decoder, and reports
+//! per-pixel mean/max absolute differences.  Also checks malformed/truncated
+//! and unsupported (3-component) inputs return None.  Exit 0 iff both decoded
+//! images have exact dimensions/pixel counts, mean diff < 15, and every bad
+//! input returns None.
+
+#![dialect(Rust)]
+
+use uhdr::codecshim::{jpeg_encode_gray, jpeg_encode_rgba};
+use uhdr::jpeggraydec::decode_jpeg_gray_pure;
+
+fn check_fixture(gray: &[u8], w: u32, h: u32, q: u32, label: &str) -> (bool, f32, u32) {
+    let mut buf = [0u8; 8192];
+    let mut len: usize = 0;
+    let code = jpeg_encode_gray(gray, w, h, q, &mut buf, &mut len);
+    if code != 0 || len < 4 || len > 8192 {
+        println!("{}: encode failed code={} len={}", label, code, len);
+        return (false, 0.0, 0);
+    }
+    let jpeg = &buf[..len];
+    println!("{}: libjpeg bytes={}", label, len);
+    let out = match decode_jpeg_gray_pure(jpeg) {
+        Some(img) => img,
+        None => {
+            println!("{}: pure decode returned None", label);
+            return (false, 0.0, 0);
+        }
+    };
+    let exp = (w as usize) * (h as usize);
+    if out.width != w as usize || out.height != h as usize || out.pixels.len() != exp {
+        println!(
+            "{}: shape mismatch got {}x{} len={} want {}x{} len={}",
+            label, out.width, out.height, out.pixels.len(), w, h, exp
+        );
+        return (false, 0.0, 0);
+    }
+    let mut sum: u64 = 0;
+    let mut maxd: u32 = 0;
+    for i in 0..exp {
+        let a = gray[i] as i32;
+        let b = out.pixels[i] as i32;
+        let d = (a - b).abs() as u32;
+        sum += d as u64;
+        if d > maxd {
+            maxd = d;
+        }
+    }
+    let mean = (sum as f32) / (exp as f32);
+    let mut shown: usize = 0;
+    for i in 0..exp {
+        let d = ((gray[i] as i32) - (out.pixels[i] as i32)).abs() as u32;
+        if d > 10 && shown < 8 {
+            println!("{}: diff i={} ({},{}) orig={} dec={} d={}", label, i, i % (w as usize), i / (w as usize), gray[i], out.pixels[i], d);
+            shown += 1;
+        }
+    }
+    println!(
+        "{}: decode ok {}x{} mean_diff={} max_diff={}",
+        label, out.width, out.height, mean, maxd
+    );
+    let corners = (out.pixels[0], out.pixels[exp - 1]);
+    println!("{}: corners {} {}", label, corners.0, corners.1);
+    (mean < 15.0, mean, maxd)
+}
+
+fn main() -> u8 {
+    // 8x8 smooth gradient: value = 16*(x+y), max 224.
+    let mut g8 = [0u8; 64];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            g8[y * 8 + x] = (16 * (x + y)) as u8;
+        }
+    }
+    // 17x13 smooth gradient (edge blocks cropped): value = 8*x + 6*y, max 200.
+    let mut g17 = [0u8; 221];
+    for y in 0..13usize {
+        for x in 0..17usize {
+            g17[y * 17 + x] = (8 * x + 6 * y) as u8;
+        }
+    }
+
+    let (ok8, mean8, max8) = check_fixture(&g8, 8, 8, 90, "gray8x8");
+    let (ok17, mean17, max17) = check_fixture(&g17, 17, 13, 90, "gray17x13");
+
+    // Bad inputs must return None.
+    let empty: &[u8] = &[];
+    let garbage: &[u8] = &[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+    let soi: &[u8] = &[0xFF, 0xD8];
+    let not_soi: &[u8] = &[0xFF, 0xD9, 0xFF, 0xD8];
+    let mut bad_ok = true;
+    if decode_jpeg_gray_pure(empty).is_some() {
+        println!("bad: empty accepted");
+        bad_ok = false;
+    }
+    if decode_jpeg_gray_pure(garbage).is_some() {
+        println!("bad: garbage accepted");
+        bad_ok = false;
+    }
+    if decode_jpeg_gray_pure(soi).is_some() {
+        println!("bad: SOI-only accepted");
+        bad_ok = false;
+    }
+    if decode_jpeg_gray_pure(not_soi).is_some() {
+        println!("bad: EOI+SOI accepted");
+        bad_ok = false;
+    }
+    let dri: &[u8] = &[0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x04, 0x00, 0x02];
+    if decode_jpeg_gray_pure(dri).is_some() {
+        println!("bad: DRI stream accepted");
+        bad_ok = false;
+    }
+
+    // Truncated real stream (first 30 bytes: header only, no SOS).
+    {
+        let mut buf = [0u8; 8192];
+        let mut len: usize = 0;
+        if jpeg_encode_gray(&g8, 8, 8, 90, &mut buf, &mut len) == 0 && len > 30 {
+            if decode_jpeg_gray_pure(&buf[..30]).is_some() {
+                println!("bad: truncated header accepted");
+                bad_ok = false;
+            }
+            if decode_jpeg_gray_pure(&buf[..len / 2]).is_some() {
+                println!("bad: mid-truncated stream accepted");
+                bad_ok = false;
+            } else {
+                println!("bad: mid-truncated stream rejected -> None");
+            }
+        }
+    }
+
+    // 3-component (RGBA encoded) JPEG is unsupported -> None.
+    {
+        let mut rgba = [0u8; 256];
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let i = (y * 8 + x) * 4;
+                rgba[i] = (x * 32) as u8;
+                rgba[i + 1] = (y * 32) as u8;
+                rgba[i + 2] = ((x + y) * 16) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+        let mut buf = [0u8; 8192];
+        let mut len: usize = 0;
+        let code = jpeg_encode_rgba(&rgba, 8, 8, 85, &mut buf, &mut len);
+        if code == 0 && len > 0 {
+            if decode_jpeg_gray_pure(&buf[..len]).is_some() {
+                println!("bad: 3-component JPEG accepted");
+                bad_ok = false;
+            } else {
+                println!("bad: 3-component JPEG rejected -> None");
+            }
+        }
+    }
+
+    println!("bad_ok={}", bad_ok);
+    println!(
+        "summary: gray8x8 mean={} max={} ok={}; gray17x13 mean={} max={} ok={}",
+        mean8, max8, ok8, mean17, max17, ok17
+    );
+    if ok8 && ok17 && bad_ok {
+        0
+    } else {
+        1
+    }
+}

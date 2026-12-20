@@ -1,0 +1,216 @@
+-- Proofs for the pure-Rattle baseline grayscale JPEG decoder
+-- (specs/JpegGrayDec.antt): sign-extension vectors, sum-fold lemmas and
+-- structural Option split/guard answers.
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegGrayDec ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, ℤ, List, [], ◌∷◌, ◌+◌, ◌≡◌, ⊤, Bool, true, false, ◌⊎◌
+from Prim.Native.Nat use zero, suc, ◌+◌, ◌-◌, ◌≤◌, ◌*◌, ◌%◌, ◌^◌, ◌<◌
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from std.List use append-nil
+from std.Option use some, none
+from RattleIntegers.Integer use pos, negsuc, neg_ℤ
+from native.List use get_or, length
+from native.Bool use ltb, ltb-eq-true_iff, ltb-eq-false_iff
+from Rattle.uhdr.specs.JpegGrayDec use extendF, sumFromIdx, grayImageOk, readerStateOk, graySofOk, graySosOk
+from Rattle.uhdr.specs.JpegBits use sumCounts
+from Rattle.uhdr.crate.needs use
+    jpeggraydec-sum_from_idx-returns-goal,
+    jpeggraydec-extend_signed-overflow_sub-mag_u-goal,
+    jpeggraydec-extend_signed-overflow_sub-mag_u-then-value-half-goal,
+    jpeggraydec-extend_signed-cast-mag-goal,
+    jpeggraydec-extend_signed-returns-goal
+from native.List use get_elem?, get_elem?-eq-get_or
+from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow
+from native.Nat use mod-eq_of_lt, pow-suc
+from std.Option use Option
+from std.Logic use inl, inr
+from std.Bool use cond
+
+-- ---- Sign extension reference vectors (refl on exact integer values) ------
+
+pub extend_0 : extendF 0 0 ≡ pos 0
+extend_0 = refl
+
+pub extend_pos_3 : extendF 5 3 ≡ pos 5
+extend_pos_3 = refl
+
+pub extend_neg_3 : extendF 3 3 ≡ negsuc 3
+extend_neg_3 = refl
+
+pub extend_one_bit_0 : extendF 0 1 ≡ negsuc 0
+extend_one_bit_0 = refl
+
+pub extend_one_bit_1 : extendF 1 1 ≡ pos 1
+extend_one_bit_1 = refl
+
+pub extend_11_min : extendF 0 11 ≡ negsuc 2046
+extend_11_min = refl
+
+pub extend_11_half : extendF 1023 11 ≡ negsuc 1023
+extend_11_half = refl
+
+pub extend_11_upper : extendF 1024 11 ≡ pos 1024
+extend_11_upper = refl
+
+pub extend_11_max : extendF 2047 11 ≡ pos 2047
+extend_11_max = refl
+
+-- ---- Sum fold lemmas (sumFromIdx agrees with sumCounts at the front) ------
+
+pub sumFromIdx_suc_shift : (x : ℕ) (xs : List ℕ) (i rem : ℕ)
+    → sumFromIdx (x ∷ xs) (suc i) rem ≡ sumFromIdx xs i rem
+unfolding sumFromIdx
+sumFromIdx_suc_shift x xs i zero = refl
+sumFromIdx_suc_shift x xs i (suc rem) =
+  let ih : sumFromIdx (x ∷ xs) (suc (i + 1)) rem ≡ sumFromIdx xs (i + 1) rem =
+    sumFromIdx_suc_shift x xs (i + 1) rem in
+  let e : suc i + 1 ≡ suc (i + 1) = omega in
+  ap (λ k. get_or (x ∷ xs) (suc i) zero + sumFromIdx (x ∷ xs) k rem) e ∙ ap (λ r. get_or (x ∷ xs) (suc i) zero + r) ih
+
+pub sumFromIdx_zero : (xs : List ℕ)
+    → sumFromIdx xs zero (length xs) ≡ sumCounts xs
+unfolding sumFromIdx sumCounts
+sumFromIdx_zero [] = refl
+sumFromIdx_zero (x ∷ xs) =
+  let ih : sumFromIdx xs zero (length xs) ≡ sumCounts xs =
+    sumFromIdx_zero xs in
+  let sh : sumFromIdx (x ∷ xs) (suc zero) (length xs)
+      ≡ sumFromIdx xs zero (length xs) =
+    sumFromIdx_suc_shift x xs zero (length xs) in
+  let one : zero + 1 ≡ suc zero = omega in
+  ap (λ k. get_or (x ∷ xs) zero zero + sumFromIdx (x ∷ xs) k (length xs)) (sym one)
+    ∙ ap (λ r. get_or (x ∷ xs) zero zero + r) (sh ∙ ih)
+
+-- ---- Shift-power reduction helper ------------------------------------------
+
+pub pow_lt32_mod : (n : ℕ) → n ≤ 15 → (1 * 2 ^ n) % (2 ^ 32) ≡ 2 ^ n
+pow_lt32_mod n h =
+  let p : 2 ^ n < 2 ^ 32 = two-pow-lt-two-pow n 32 (omega only h) in
+  let p1 : 1 * 2 ^ n < 2 ^ 32 = omega only p in
+  mod-eq_of_lt p1 ∙ omega
+
+pub neg_pos_suc : (m : ℕ) → 1 ≤ m → neg_ℤ (pos m) ≡ negsuc (m - 1)
+neg_pos_suc m h = grind_qf only h
+
+
+pub extendF_neg_suc : (value n : ℕ) → value < 2 ^ n
+    → extendF value (suc n) ≡ negsuc (2 ^ (n + 1) - 2 - value)
+unfolding extendF
+extendF_neg_suc value n h =
+  let ltb_t : ltb value (2 ^ n) ≡ true =
+    (ltb-eq-true_iff value (2 ^ n)).1 h in
+  rw ltb_t refl
+
+pub extendF_pos_suc : (value n : ℕ) → 2 ^ n ≤ value
+    → extendF value (suc n) ≡ pos value
+unfolding extendF
+extendF_pos_suc value n h =
+  let ltb_f : ltb value (2 ^ n) ≡ false =
+    (ltb-eq-false_iff value (2 ^ n)).1 (omega only h) in
+  rw ltb_f refl
+
+-- ---- Goal answers: sum fold ------------------------------------------------
+
+pub jpeggraydec-sum_from_idx-returns {𝓁} :
+    jpeggraydec-sum_from_idx-returns-goal {𝓁}
+unfolding sumFromIdx
+jpeggraydec-sum_from_idx-returns known =
+  let counts = known.args.counts.now in
+  let i = known.args.i in
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
+  let h : i < length counts =
+    omega only (known.requires, known.ranges.counts-length, known.if-rem-eq0.is) in
+  let geq : get_elem? counts i ≡ some (get_or counts i 0) =
+    get_elem?-eq-get_or counts 0 h in
+  let eq : some (get_or counts i 0) ≡ some known.element-counts.value =
+    sym geq ∙ known.element-counts.is in
+  let valEq : get_or counts i 0 ≡ known.c.result =
+    grind_qf only (eq, known.c.is) in
+  let rec : known.sum_from_idx-rest.result
+      ≡ sumFromIdx counts (i + 1) (rem - 1) =
+    known.sum_from_idx-rest.ensures.value in
+  rw (rs, valEq, rec) refl
+
+-- ---- Goal answers: sign extension ------------------------------------------
+
+pub jpeggraydec-extend_signed-overflow_sub-mag_u {𝓁} :
+    jpeggraydec-extend_signed-overflow_sub-mag_u-goal {𝓁}
+jpeggraydec-extend_signed-overflow_sub-mag_u known =
+  let pmod = pow_lt32_mod known.args.size known.requires.size_lim in
+  let pospow : 0 < 2 ^ known.args.size = two-pow-pos known.args.size in
+  rw pmod (omega only pospow)
+
+pub jpeggraydec-extend_signed-overflow_sub-mag_u-then-value-half {𝓁} :
+    jpeggraydec-extend_signed-overflow_sub-mag_u-then-value-half-goal {𝓁}
+jpeggraydec-extend_signed-overflow_sub-mag_u-then-value-half known =
+  let pmod = pow_lt32_mod known.args.size known.requires.size_lim in
+  rw pmod known.requires.value_bits
+
+pub jpeggraydec-extend_signed-cast-mag {𝓁} :
+    jpeggraydec-extend_signed-cast-mag-goal {𝓁}
+jpeggraydec-extend_signed-cast-mag known =
+  let pmod = pow_lt32_mod known.args.size known.requires.size_lim in
+  let mag_eq : known.mag_u.result ≡ (2 ^ known.args.size - 1) - known.args.value =
+    known.mag_u.is ∙ ap (λ z. (z - 1) - known.args.value) pmod in
+  let p15 : 2 ^ known.args.size ≤ 2 ^ 15 =
+    two-pow-le-two-pow known.args.size 15 (omega only known.requires.size_lim) in
+  let p15c : 2 ^ known.args.size ≤ 32768 =
+    subst (λ z. 2 ^ known.args.size ≤ z) refl p15 in
+  let bound : known.mag_u.result ≤ 32767 = omega only (mag_eq, p15c) in
+  omega only (bound, known.mag_u.is)
+
+pub jpeggraydec-extend_signed-returns {𝓁} :
+    jpeggraydec-extend_signed-returns-goal {𝓁}
+jpeggraydec-extend_signed-returns known =
+  let size = known.args.size in
+  let value = known.args.value in
+  let pmod = pow_lt32_mod size known.requires.size_lim in
+  let rs : size ≡ suc (size - 1) = omega only known.if-size-eq0.is in
+  let pmod1 = pow_lt32_mod (size - 1) (omega only known.requires.size_lim) in
+  let half_eq : known.half.result ≡ 2 ^ (size - 1) =
+    known.half.is ∙ pmod1 in
+  elim known.if-value-half.branch [
+    | inl wh ↦
+        let vh : value < 2 ^ (size - 1) =
+          subst (λ h. value < h) half_eq wh.if-value-half.is in
+        let u1 : extendF value size ≡ extendF value (suc (size - 1)) =
+          ap (λ s. extendF value s) rs in
+        let u2 : extendF value (suc (size - 1))
+            ≡ negsuc (2 ^ ((size - 1) + 1) - 2 - value) =
+          extendF_neg_suc value (size - 1) vh in
+        let ext_eq : extendF value size
+            ≡ negsuc (2 ^ ((size - 1) + 1) - 2 - value) = u1 ∙ u2 in
+        let meq : wh.mag_u.result ≡ (2 ^ size - 1) - value =
+          wh.mag_u.is ∙ ap (λ z. (z - 1) - value) pmod in
+        let posmag : wh.mag.result ≡ pos ((2 ^ size - 1) - value) =
+          wh.mag.is ∙ ap pos meq in
+        let mpos : (2 ^ size - 1) - value ≡ wh.mag_u.result = sym meq in
+        let ps : 0 < 2 ^ (size - 1) = two-pow-pos (size - 1) in
+        let psuc : 2 ^ size ≡ 2 ^ (size - 1) * 2 =
+          ap (λ s. 2 ^ s) rs ∙ pow-suc 2 (size - 1) in
+        let gt0 : 1 ≤ wh.mag_u.result =
+          omega only (meq, vh, ps, psuc, known.requires.value_bits, known.requires.value_lim, known.requires.size_lim) in
+        let negm : neg_ℤ (pos ((2 ^ size - 1) - value))
+            ≡ negsuc (((2 ^ size - 1) - value) - 1) =
+          subst (λ m. neg_ℤ (pos m) ≡ negsuc (m - 1)) (sym mpos) (neg_pos_suc wh.mag_u.result gt0) in
+        let eeq : (size - 1) + 1 ≡ size = omega only rs in
+        let powEq : 2 ^ ((size - 1) + 1) ≡ 2 ^ size =
+          ap (λ k. 2 ^ k) eeq in
+        let natEq : ((2 ^ size - 1) - value) - 1
+            ≡ (2 ^ ((size - 1) + 1) - 2 - value) =
+          rw powEq (omega only (rs, known.requires.value_bits, known.requires.value_lim, known.requires.size_lim)) in
+        let nmatch : negsuc (((2 ^ size - 1) - value) - 1)
+            ≡ negsuc (2 ^ ((size - 1) + 1) - 2 - value) =
+          ap negsuc natEq in
+        wh.value-is ∙ ap neg_ℤ posmag ∙ negm ∙ nmatch ∙ sym ext_eq
+    | inr wh ↦
+        let vge : 2 ^ (size - 1) ≤ value =
+          subst (λ h. h ≤ value) half_eq wh.if-value-half.is in
+        let u1 : extendF value size ≡ extendF value (suc (size - 1)) =
+          ap (λ s. extendF value s) rs in
+        let u2 : extendF value (suc (size - 1)) ≡ pos value =
+          extendF_pos_suc value (size - 1) vge in
+        wh.value-is ∙ wh.v.is ∙ sym (u1 ∙ u2)
+  ]
