@@ -894,3 +894,98 @@ bytes are unchanged on the 512x512 fixture too (`warm_len=105748`, 5-call
 every verify fixture reports `diff_bytes=0` vs the libjpeg shim decode).  The
 libjpeg 4:2:0 byte gap (3305 vs 3310 on the 64x48 fixture) remains due to
 libjpeg's RGB conversion and fancy h2v2 downsampling, not addressed here.
+
+## 12. After-optimization end-to-end pure JPEGR pipeline (branch `benchpure2`)
+
+Status date: 2026-12-20, base/current HEAD `7b3964e`.  No `src/`, `specs/` or
+`proofs/` changes; only the benchmark result/report files were refreshed
+(`bench/purepipeline/last_run_summary.txt`, `bench/purepipeline/README.md`)
+and this section.  Method and inputs are identical to section 10
+(512x512 noisy synthetic SDR/HDR gradient, `s=8`, q90, realtime one-pass,
+15 interleaved rounds rotating `o3` Rattle O3 whole-program vs `c` C++
+libultrahdr v2.0.2, each process pinned with `taskset -c 5`;
+1 warmup + `ITERS=5` timed calls per line).  `bench/purepipeline/run.sh` with
+`SKIP_BUILD=1`, raw lines in
+`/home/mgt/.hermes/cache/scratch/purepipeline_raw.txt`.  Current fixture line:
+pure JPEGR `401157` B (was `399770` B in section 10), shim/libjpeg
+`212694` B, C++ `399974` B.  Islow FDCT/Huffman wiring now makes the pure
+4:4:4 encoder byte-identical to libjpeg for q90 fixtures (see the earlier
+optimization sections), which plausibly explains the small pure stream-size
+change vs section 10; the C++/shim streams are unchanged.
+
+### 12.1 Measured end-to-end numbers (min/median of 15, same host session)
+
+| Pipeline | Build/path | min ns/px | median ns/px | median ms/image | median ratio |
+|---|---|---:|---:|---:|---|
+| `enc_pure` | Rattle O3 whole-program | 51.115 | 52.361 | 13.726 | 5.27x slower shim; 1.30x slower C++ |
+| `enc_shim` | Rattle O3 -> libjpeg shim | 9.650 | 9.941 | 2.606 | 1.0 |
+| `enc_cpp` | C++ libultrahdr v2.0.2 | 39.474 | 40.180 | 10.533 | 4.04x slower shim |
+| `dec_pure` | Rattle O3 whole-program | 68.942 | 70.315 | 18.433 | 1.41x slower shim; **1.07x faster C++** |
+| `dec_shim` | Rattle O3 -> libjpeg shim | 48.394 | 49.728 | 13.036 | 1.0 |
+| `dec_cpp` | C++ libultrahdr v2.0.2 | 71.777 | 75.144 | 19.698 | 1.51x slower shim |
+
+- **Improvement vs section 10:** `enc_pure` median `211.489 -> 52.361` ns/px
+  (**4.04x** faster; min `209.616 -> 51.115`, 4.10x); `dec_pure` median
+  `122.807 -> 70.315` ns/px (**1.75x** faster; min `121.552 -> 68.942`,
+  1.76x).  This wave closed the bulk of the encode gap and most of the decode
+  gap reported in section 10.
+- **Does pure beat C++/shim now?**  `dec_pure` now **beats C++** on both
+  median (70.315 vs 75.144 ns/px, 1.07x faster) and min (68.942 vs 71.777,
+  1.04x faster), but is still **1.41x slower than the shim driver**.  `enc_pure`
+  does **not** beat either: it is still 5.27x slower than shim and 1.30x
+  slower than C++ (median; min ratios 1.29x C++).  C++ encode/decode remain
+  slower than the shim-only driver because they include libultrahdr conversion,
+  gain-map and metadata pipeline work.
+
+### 12.2 Component breakdown (Rattle O3; min/median ns per call, n=15)
+
+One call per 512x512 pipeline image unless noted; median ms = median ns / 1e6.
+Same definitions as section 10 (`enc_prepare` includes metadata + imggen;
+`enc_imggen` is separately timed; `dec_apply` is shared by both drivers).
+
+| Component | min ns/call | median ns/call | median ms/image | share of driver |
+|---|---:|---:|---:|---:|
+| `enc_prepare` | 648533.80 | 667049.80 | 0.667 | 4.86% of pure enc |
+| `enc_imggen` | 640529.80 | 669147.60 | 0.669 | 4.88% (99.7% of prepare) |
+| `enc_color_pure` | 12207140.80 | 12608663.60 | 12.609 | 91.86% of pure enc |
+| `enc_gray_pure` | 51601.80 | 55096.00 | 0.055 | 0.40% of pure enc |
+| `enc_finalize` | 66808.60 | 74755.40 | 0.075 | 0.54% of pure enc |
+| `enc_color_shim` | 1224408.00 | 1291877.00 | 1.292 | shim enc colour stage |
+| `enc_gray_shim` | 15101.40 | 15942.00 | 0.016 | shim enc grey stage |
+| `dec_probe` | 177.11 | 185.99 | 0.0002 | negligible |
+| `dec_color_pure` | 7274085.20 | 7462533.80 | 7.463 | 40.48% of pure dec |
+| `dec_gray_pure` | 47622.80 | 52646.20 | 0.053 | 0.29% of pure dec |
+| `dec_apply` | 10544403.20 | 10826456.00 | 10.826 | 58.73% of pure dec / 83.1% of shim dec |
+| `dec_color_shim` | 1847192.80 | 1928382.00 | 1.928 | shim dec colour stage |
+| `dec_gray_shim` | 20424.40 | 21563.60 | 0.022 | shim dec grey stage |
+
+- `enc_color_pure`: median `54.541 ms -> 12.609 ms` (**4.33x** faster), now
+  `48.1 ns/px` vs shim colour `4.93 ns/px` (still 9.76x slower per pixel;
+  pure is 4:4:4/12288 blocks vs shim 4:2:0/6144).  `enc_color_pure` is still
+  91.9% of pure encode, so the remaining encode gap is the colour encoder.
+- `dec_color_pure`: median `21.550 ms -> 7.463 ms` (**2.89x** faster), now
+  `28.47 ns/px` vs shim colour `7.36 ns/px` (3.87x slower, same 4:4:4 stream
+  but shim is libjpeg-turbo).  Pure decode is now **dominated by the shared
+  `dec_apply` (58.7%, 41.3 ns/px, ~10.83 ms/image)** rather than pure colour
+  decode (40.5%); that is why end-to-end pure decode is only 1.41x behind shim
+  and ahead of C++.
+- Gray kernels are tiny at s=8 (64x64 gain map): pure gray enc 0.055 ms /
+  13.45 ns/px vs shim 0.016 ms / 3.89 ns/px; pure gray dec 0.053 ms /
+  12.85 ns/px vs shim 0.022 ms / 5.26 ns/px; both are <0.4% of end-to-end.
+- Sum checks: pure encode components (`prepare` + `color` + `gray` +
+  `finalize`, excluding separately-timed `imggen`) sum 13.406 ms vs E2E
+  13.726 ms (+0.320 ms guard/returns); pure decode components sum 18.342 ms vs
+  E2E 18.433 ms (+0.091 ms output `Vec`s).  Shim enc colour+gray 1.308 ms and
+  shim dec `dec_apply` + colour/gray sum 12.777 ms vs shim E2E 13.036 ms
+  (+0.259 ms allocations/copies).
+- **Caveats:** host was heavily loaded during this run (load average ~29-32
+  from sibling worktrees compiling; 12 vCPU).  Min-vs-median spread is ~1.2%
+  for `enc_pure`, ~2% for `dec_pure`, ~1-5% for shim/C++, with one C++
+  encode outlier at 58.87 ns/px and one shim encode outlier at 12.30 ns/px;
+  treat min as cleaner and median as typical.  C++ baseline is directional
+  (HLG 1010102 input, HalfFloat/LINEAR/FLT_MAX decode vs Rattle RGBA8888/
+  LINEAR/weight 1.0) as in section 10.  Dev-build instability note from
+  section 10 was not retested; only the O3 whole-program build is reported.
+  Sanity: `verify/purerun:purerun_verify` exited 0 with
+  `pure_vs_shim exact` and `guards_ok=true`; `bazel build //:uhdr
+  //bench/purepipeline:purepipeline_perf --jobs=1` completed green.
