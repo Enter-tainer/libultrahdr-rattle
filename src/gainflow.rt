@@ -19,7 +19,7 @@
 //! contracts (composing GainF/ColorF/ToneF predicates and the Near32 witnesses).
 
 use crate::color::{Color, srgb_luminance};
-use crate::gain::{affine_map_gain, apply_gain_channel, apply_gain_scalar, compute_gain_log2, encode_gain_scaled, encode_gain_scaled_pre, EncodeGainPre};
+use crate::gain::{affine_map_gain, apply_gain_channel, apply_gain_scalar, canon_f32, compute_gain_log2, encode_gain_scaled, encode_gain_scaled_pre, encode_gain_scaled_pre_fast, mul_raw, EncodeGainPre};
 use crate::GainMapMetaReal;
 use core::num::MaybeNan;
 
@@ -166,6 +166,33 @@ pub fn generate_gain_encoded_scalar_pre(
     let sdr_y_nits = mul_f32(luma_value(sdr, use_luminance), 203.0);
     let hdr_y_nits = mul_f32(luma_value(hdr, use_luminance), hdr_sample_nits);
     encode_gain_scaled_pre(
+        sdr_y_nits, hdr_y_nits, min_b, max_b, gamma, pre,
+    )
+}
+
+/// One-pass realtime scalar per-pixel gain-map value with precomputed
+/// per-image encode log bounds, using raw intermediate arithmetic (same exact
+/// nits luma and `encodeGain` expression chain, canonicalising at the spec
+/// boundaries only).
+#[total]
+#[inline(always)]
+pub fn generate_gain_encoded_scalar_pre_fast(
+    sdr: Color, hdr: Color, use_luminance: bool,
+    min_b: f32, max_b: f32, gamma: f32,
+    hdr_sample_nits: f32, pre: &EncodeGainPre,
+) -> f32
+    requires {
+        EncodeGainPreF min_b max_b pre.now.log_min pre.now.log_max pre.now.span
+    }
+    ensures {
+        GenerateGainEncodedOut sdr hdr use_luminance min_b max_b gamma hdr_sample_nits result
+    }
+{
+    let sdr_luma = luma_value(sdr, use_luminance);
+    let hdr_luma = luma_value(hdr, use_luminance);
+    let sdr_y_nits = canon_f32(mul_raw(sdr_luma, 203.0));
+    let hdr_y_nits = canon_f32(mul_raw(hdr_luma, hdr_sample_nits));
+    encode_gain_scaled_pre_fast(
         sdr_y_nits, hdr_y_nits, min_b, max_b, gamma, pre,
     )
 }
