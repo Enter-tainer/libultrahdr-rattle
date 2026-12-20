@@ -1,0 +1,59 @@
+//! Verified driver exercising the minimal C JPEG-probe shim.
+//!
+//! Runtime checks are observations, not proof claims: exit 0 iff the tiny
+//! SOF0 fixture probes as width=64 height=32 components=3, the non-SOI 2-byte
+//! slice gives CODEC_ERROR (1), and SOI detection is 1/0 as expected;
+//! otherwise exit 1.  The proved contract only says `result ∈ {0,1}` and
+//! that the foreign calls total.
+
+#![total]
+
+use uhdr::codeciface::JpegHeaderInfo;
+use uhdr::codecshim::{jpeg_parse, jpeg_probe, jpeg_soi_ok};
+
+fn main() -> u8
+    ensures { result ≡ 0 ⊎ result ≡ 1 }
+{
+    let hdr: &[u8] = &[
+        0xFF, 0xD8,
+        0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x20, 0x00, 0x40, 0x03,
+        0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+        0xFF, 0xD9,
+    ];
+    let soi = jpeg_soi_ok(hdr);
+    let soi_bad = jpeg_soi_ok(&[0xFE, 0xD8]);
+
+    let mut info = JpegHeaderInfo {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        max_h_samp: 0,
+        max_v_samp: 0,
+        h_samp: [0, 0, 0],
+        v_samp: [0, 0, 0],
+        plane_width: [0, 0, 0],
+        plane_height: [0, 0, 0],
+        color_space: 0,
+        out_fmt: 0,
+    };
+    let bad_code = jpeg_parse(&[0xFE, 0xD8], &mut info);
+    let code = jpeg_parse(hdr, &mut info);
+    let probed = jpeg_probe(hdr);
+
+    let ok = code == 0
+        && bad_code == 1
+        && soi == 1
+        && soi_bad == 0
+        && info.width == 64
+        && info.height == 32
+        && info.num_components == 3
+        && info.max_h_samp == 2
+        && info.max_v_samp == 2
+        && info.h_samp[0] == 2
+        && info.v_samp[0] == 2
+        && info.plane_width[1] == 32
+        && info.plane_height[1] == 16
+        && info.color_space == 3
+        && probed.is_some();
+    if ok { 0 } else { 1 }
+}

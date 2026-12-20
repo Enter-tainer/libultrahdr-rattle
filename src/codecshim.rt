@@ -1,0 +1,118 @@
+//! Codec FFI boundary — minimal C shim declarations and proved wrappers.
+//!
+//! Implements amendment 001's attachment step with a pure-C JPEG header probe
+//! (`shim/codec.c`): libjpeg development headers are absent on this host, so
+//! the shim parses marker segments/SOF manually and libjpeg wiring is pending.
+//!
+//! Foreign axioms introduced (printed by the verified binary verdict):
+//!   uhdr::codecshim::shim_jpeg_soi_ok    — status ∈ {0,1}; no length change.
+//!   uhdr::codecshim::shim_jpeg_parse     — status ∈ {0,1,3}, requires len ≥ 2,
+//!                                          length unchanged; raw header fields
+//!                                          in `info.new` are trusted outputs.
+//! Every other proof remains pure Rattle; header-field validation is proved by
+//! `jpeg_header_ok` / `jpegHeaderOk` over whatever raw values the shim returns.
+
+ghost {
+    from Rattle.uhdr.specs.CodecShim use jpegProbeDimsOk
+};
+
+use crate::codeciface::{JpegHeaderInfo, jpeg_header_ok};
+
+unsafe extern "C" {
+    /// 1 iff the slice starts with JPEG SOI (FF D8), else 0.
+    #[total]
+    pub safe fn shim_jpeg_soi_ok(input: &[u8]) -> u32
+        ensures { result ≡ 0 ⊎ result ≡ 1 };
+
+    /// Parse the first SOF marker of a JPEG stream; raw fields into `info`.
+    /// A `&[u8]` slice's length cannot change; raw fields in `info.new` are
+    /// trusted outputs validated downstream by pure Rattle.
+    #[total]
+    pub safe fn shim_jpeg_parse(input: &[u8], info: &mut JpegHeaderInfo) -> u32
+        requires { 2 ≤ length input.now }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 };
+}
+
+/// Proved scalar check over raw probe fields (subset of `jpeg_header_ok`).
+#[total]
+pub fn jpeg_probe_dims_ok(width: u32, height: u32, num_components: u32) -> bool
+    ensures { result ≡ jpegProbeDimsOk width height num_components }
+{
+    width >= 1
+        && width <= 8192
+        && height >= 1
+        && height <= 8192
+        && (num_components == 1 || num_components == 3)
+}
+
+/// Proved wrapper around the SOI probe.
+#[total]
+pub fn jpeg_soi_ok(input: &[u8]) -> u32
+    ensures { result ≡ 0 ⊎ result ≡ 1 }
+{
+    shim_jpeg_soi_ok(input)
+}
+
+/// Proved wrapper around the header probe.  `info` fields are raw shim outputs;
+/// callers validate them with `jpeg_header_ok` before decoding/allocating.
+#[total]
+pub fn jpeg_parse(input: &[u8], info: &mut JpegHeaderInfo) -> u32
+    requires { 2 ≤ length input.now }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 }
+{
+    shim_jpeg_parse(input, info)
+}
+
+/// Total probe: returns `Some(info)` only when the shim reports success and the
+/// pure validation predicates accept the raw header fields; otherwise `None`.
+#[total]
+pub fn jpeg_probe(input: &[u8]) -> Option<JpegHeaderInfo>
+    ensures {
+        elim result [
+            | Some f ↦ jpegProbeDimsOk f.width f.height f.num_components ≡ true
+            | None ↦ ⊤
+        ]
+    }
+{
+    if input.len() < 2 {
+        return None;
+    }
+    let mut info = JpegHeaderInfo {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        max_h_samp: 0,
+        max_v_samp: 0,
+        h_samp: [0, 0, 0],
+        v_samp: [0, 0, 0],
+        plane_width: [0, 0, 0],
+        plane_height: [0, 0, 0],
+        color_space: 0,
+        out_fmt: 0,
+    };
+    let code = shim_jpeg_parse(input, &mut info);
+    if code != 0 {
+        return None;
+    }
+    if jpeg_header_ok(
+        info.width,
+        info.height,
+        info.num_components,
+        info.h_samp[0],
+        info.v_samp[0],
+        info.h_samp[1],
+        info.v_samp[1],
+        info.h_samp[2],
+        info.v_samp[2],
+        info.plane_width[0],
+        info.plane_height[0],
+        info.plane_width[1],
+        info.plane_height[1],
+        info.plane_width[2],
+        info.plane_height[2],
+    ) && jpeg_probe_dims_ok(info.width, info.height, info.num_components) {
+        Some(info)
+    } else {
+        None
+    }
+}
