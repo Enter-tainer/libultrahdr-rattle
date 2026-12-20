@@ -1,0 +1,204 @@
+-- JPEG colour conversion, 8-bit level shift, and coefficient quantisation.
+-- Float-operation-level (deterministic IEEE binary32) view mirroring the
+-- standard libjpeg / ITU-T T.81 (JFIF full-range 8-bit) formulas:
+--   forward  Y  = 0.299R + 0.587G + 0.114B
+--            Cb = -0.168736R - 0.331264G + 0.5B + 128
+--            Cr = 0.5R - 0.418688G - 0.081312B + 128
+--   inverse  R  = Y + 1.402(Cr - 128)
+--            G  = Y - 0.344136(Cb - 128) - 0.714136(Cr - 128)
+--            B  = Y + 1.772(Cb - 128)
+-- Constants are the exact binary32 values of the decimal literals (bits listed).
+-- `clampRoundU8F`: clamp to [0,255], add 0.5, truncate toward zero and saturate at
+-- 255 -- i.e. round-half-up on non-negative values (the libjpeg +0.5 convention).
+-- `quantCoeffF`: libjpeg jcdctmgr sign-magnitude forward quantisation with
+-- qhalf = floor(q/2): negate negative inputs, add qhalf, divide by q, truncate
+-- the magnitude toward zero, then re-apply the sign.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌*◌, ◌%◌
+from RattleIeee.Float use Float, binary32, neg
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use add, sub, mul, div
+from RattleIeee.Convert use of_int
+from RattleIntegers.Integer use ℤ, pos
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned, float_as_signed
+from Rattle.core.specs.Numbers.F64.Plain use greatest, least
+from Rattle.core.specs.Traits.Cmp use float_cmp, is_lt
+from std.Bool use Bool, cond
+from std.Path use ◌≡◌
+
+-- ---- Exact binary32 constants ------------------------------------------------
+
+-- 0.0f (0x00000000)
+abbrev pub kZeroF : Float
+kZeroF = of_bits binary32 0
+
+-- 0.5f (0x3f000000, 1056964608)
+abbrev pub kHalfF : Float
+kHalfF = of_bits binary32 1056964608
+
+-- 128.0f (0x43000000, 1124073472)
+abbrev pub k128F : Float
+k128F = of_bits binary32 1124073472
+
+-- 255.0f (0x437f0000, 1132396544)
+abbrev pub k255F : Float
+k255F = of_bits binary32 1132396544
+
+-- Forward luma: 0.299f = 0x3e991687, 0.587f = 0x3f1645a2, 0.114f = 0x3de978d5.
+abbrev pub kYRF : Float
+kYRF = of_bits binary32 1050220167
+
+abbrev pub kYGF : Float
+kYGF = of_bits binary32 1058424226
+
+abbrev pub kYBF : Float
+kYBF = of_bits binary32 1038710997
+
+-- Forward Cb: -0.168736f = 0xbe2cc921, -0.331264f = 0xbea99b6f, 0.5f = 0x3f000000.
+abbrev pub kCbRF : Float
+kCbRF = of_bits binary32 3190606113
+
+abbrev pub kCbGF : Float
+kCbGF = of_bits binary32 3198786415
+
+abbrev pub kCbBF : Float
+kCbBF = of_bits binary32 1056964608
+
+-- Forward Cr: 0.5f = 0x3f000000, -0.418688f = 0xbed65e46, -0.081312f = 0xbda686e8.
+abbrev pub kCrRF : Float
+kCrRF = of_bits binary32 1056964608
+
+abbrev pub kCrGF : Float
+kCrGF = of_bits binary32 3201719878
+
+abbrev pub kCrBF : Float
+kCrBF = of_bits binary32 3181807336
+
+-- Inverse: 1.402f = 0x3fb374bc, 0.344136f = 0x3eb03298,
+--          0.714136f = 0x3f36d19e, 1.772f = 0x3fe2d0e5.
+abbrev pub kInvCrRF : Float
+kInvCrRF = of_bits binary32 1068725436
+
+abbrev pub kInvGCbF : Float
+kInvGCbF = of_bits binary32 1051734680
+
+abbrev pub kInvGCrF : Float
+kInvGCrF = of_bits binary32 1060557214
+
+abbrev pub kInvBCbF : Float
+kInvBCbF = of_bits binary32 1071829221
+
+-- ---- Shared helpers ----------------------------------------------------------
+
+-- A row of a 3x3 matrix applied left-to-right: (a*x + b*y) + c*z, each a binary32 op.
+abbrev pub rowF : (a b c : Float) → (x y z : Float) → Float
+rowF a b c x y z =
+    add binary32
+      (add binary32 (mul binary32 a x) (mul binary32 b y))
+      (mul binary32 c z)
+
+-- CLIP3(x, lo, hi) = max(lo, min(x, hi)) (NaN goes to hi in this ordering).
+abbrev pub clipF : Float → Float → Float → Float
+clipF lo hi x = greatest (least x hi) lo
+
+-- clamp to [0, 255], add 0.5, saturating truncating cast to u8.
+-- For x in [0,255] this is floor(x + 0.5) (round half up); out-of-range saturates.
+abbrev pub clampRoundU8F : Float → ℕ
+clampRoundU8F x = float_as_unsigned 8 (add binary32 (clipF kZeroF k255F x) kHalfF)
+
+-- ---- 8-bit level shift -------------------------------------------------------
+
+-- Encode: (float)x - 128.0f.  x in 0..255 gives -128.0 .. 127.0.
+abbrev pub levelShiftF : ℕ → Float
+levelShiftF v = sub binary32 (of_int binary32 (pos v)) k128F
+
+-- Decode: clamp(round(x + 128.0f)) with round-half-up and saturation to 0..255.
+abbrev pub unlevelShiftF : Float → ℕ
+unlevelShiftF x = clampRoundU8F (add binary32 x k128F)
+
+-- ---- RGB888 -> YCbCr (JFIF / T.81 full-range) --------------------------------
+
+-- F component: 0.299R + 0.587G + 0.114B, clamped-rounded to u8.
+abbrev pub rgbToYF : (r g b : ℕ) → ℕ
+rgbToYF r g b =
+    clampRoundU8F
+      (rowF kYRF kYGF kYBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+
+-- Cb component: -0.168736R - 0.331264G + 0.5B + 128.
+abbrev pub rgbToCbF : (r g b : ℕ) → ℕ
+rgbToCbF r g b =
+    clampRoundU8F
+      (add binary32
+        (rowF kCbRF kCbGF kCbBF
+          (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        k128F)
+
+-- Cr component: 0.5R - 0.418688G - 0.081312B + 128.
+abbrev pub rgbToCrF : (r g b : ℕ) → ℕ
+rgbToCrF r g b =
+    clampRoundU8F
+      (add binary32
+        (rowF kCrRF kCrGF kCrBF
+          (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        k128F)
+
+abbrev pub rgbToYcbcrF : (r g b : ℕ) → ℕ × ℕ × ℕ
+rgbToYcbcrF r g b = (rgbToYF r g b, rgbToCbF r g b, rgbToCrF r g b)
+
+-- ---- YCbCr -> RGB888 (JFIF / T.81 inverse) -----------------------------------
+
+-- Chroma offsets: cb - 128 and cr - 128 in binary32.
+abbrev pub cbOffF : ℕ → Float
+cbOffF cb = sub binary32 (of_int binary32 (pos cb)) k128F
+
+abbrev pub crOffF : ℕ → Float
+crOffF cr = sub binary32 (of_int binary32 (pos cr)) k128F
+
+-- R = Y + 1.402(Cr - 128).
+abbrev pub ycbcrToRF : (y cb cr : ℕ) → ℕ
+ycbcrToRF y cb cr =
+    clampRoundU8F
+      (add binary32 (of_int binary32 (pos y)) (mul binary32 kInvCrRF (crOffF cr)))
+
+-- G = Y - 0.344136(Cb - 128) - 0.714136(Cr - 128).
+abbrev pub ycbcrToGF : (y cb cr : ℕ) → ℕ
+ycbcrToGF y cb cr =
+    clampRoundU8F
+      (sub binary32
+        (sub binary32 (of_int binary32 (pos y)) (mul binary32 kInvGCbF (cbOffF cb)))
+        (mul binary32 kInvGCrF (crOffF cr)))
+
+-- B = Y + 1.772(Cb - 128).
+abbrev pub ycbcrToBF : (y cb cr : ℕ) → ℕ
+ycbcrToBF y cb cr =
+    clampRoundU8F
+      (add binary32 (of_int binary32 (pos y)) (mul binary32 kInvBCbF (cbOffF cb)))
+
+abbrev pub ycbcrToRgbF : (y cb cr : ℕ) → ℕ × ℕ × ℕ
+ycbcrToRgbF y cb cr = (ycbcrToRF y cb cr, ycbcrToGF y cb cr, ycbcrToBF y cb cr)
+
+-- ---- Coefficient quantisation ------------------------------------------------
+
+-- Forward quantisation of a binary32 DCT coefficient with an 8-bit table entry q:
+--   neg = coeff < 0
+--   mag = cond neg (-coeff) coeff
+--   z   = (mag + float(floor(q/2))) / float(q)
+--   out = cond neg (-z) z, truncated toward zero and saturated to i16
+-- `q` must be in 1..255 (a libjpeg quant table entry).
+abbrev pub quantCoeffF : Float → ℕ → ℤ
+quantCoeffF coeff q =
+    let isneg = is_lt (float_cmp coeff kZeroF) in
+    let mag = cond isneg (neg coeff) coeff in
+    let qf = of_int binary32 (pos q) in
+    let qh = of_int binary32 (pos (q / 2)) in
+    let z = div binary32 (add binary32 mag qh) qf in
+    let signed = cond isneg (neg z) z in
+    float_as_signed 16 signed
+
+-- Inverse quantisation: coeff * q exactly as binary32 (i16 coeff to f32 is exact,
+-- u8 q to f32 is exact; product of a 16-bit and 8-bit integer is exact in 24-bit
+-- significand up to 2^24, and binary32 multiplication models the C++ float product).
+abbrev pub dequantCoeffF : ℤ → ℕ → Float
+dequantCoeffF coeff q =
+    mul binary32 (of_int binary32 coeff) (of_int binary32 (pos q))
