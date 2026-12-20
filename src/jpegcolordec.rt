@@ -30,8 +30,9 @@ use crate::jpegmulti::{DhtTable, DqtTable, parse_basic_jpeg};
 use crate::jpegseg::{SofComp, zigzag_to_natural};
 use crate::jpegislow::{idct_islow_into, idct_islow};
 use core::simd::prelude::*;
+use core::simd::ToBytes;
 use crate::jpegbits::{
-    BitReader, FastBits, HuffTable, build_huff_table, fb_read_bits, fb_restart,
+    BitReader, FastBits, HuffTable, build_huff_table, fb_fill_up_to, fb_read_bits, fb_restart,
     get_bits_fast, huff_decode_fb_fast, huff_decode_symbol_fast, st_restart,
 };
 
@@ -158,7 +159,9 @@ fn flat_sample(plane: &[u8], idx: usize) -> u8 {
 /// output Vec, guarded so an out-of-range offset writes nothing.
 #[total]
 #[inline(always)]
-fn store_rgba(out: &mut Vec<u8>, idx: usize, r: u8, g: u8, b: u8) -> () {
+fn store_rgba(out: &mut Vec<u8>, idx: usize, r: u8, g: u8, b: u8) -> ()
+    ensures { length out.new ≡ length out.old }
+{
     if idx < out.len().saturating_sub(3) {
         out[idx] = r;
         out[idx + 1] = g;
@@ -227,30 +230,65 @@ fn h2v1_block8(
     hi2.copy_to_slice(&mut crrow[8..16]);
 }
 
-/// SIMD h2v2 fancy-blend for 8 aligned chroma pairs: vertical 3:1 colsum on
-/// both chroma component row pairs then horizontal 3:1 with ordered-dither
-/// biases +8/+7 >>4; writes 16 `cbrow` bytes from component 1 and 16 `crrow`
-/// bytes from component 2, byte-identical to `render_rows_420`'s scalar path.
+/// Convert eight Y/Cb/Cr byte lanes to eight packed RGBA8888 pixels (32
+/// little-endian bytes) with the same 32-bit fixed-point formulas as
+/// `rgb_fast_i32` (every intermediate fits i32), clamping 0..255 and alpha
+/// 255.  Lane-wise equal to eight `rgb_fast_i32` calls.
 #[total]
 #[inline(always)]
-fn h2v2_block8(
+fn rgb_pack8(yv: u8x8, cbv: u8x8, crv: u8x8) -> u8x32 {
+    let y32 = yv.cast::<i32>();
+    let cb32 = cbv.cast::<i32>();
+    let cr32 = crv.cast::<i32>();
+    let c128 = i32x8::splat(128);
+    let cbx = cb32 - c128;
+    let crx = cr32 - c128;
+    let sh16 = i32x8::splat(16);
+    let rnd = i32x8::splat(32768);
+    let rv = y32 + ((crx * i32x8::splat(91881) + rnd) >> sh16);
+    let gv = y32 + ((cbx * i32x8::splat(-22554) + rnd + crx * i32x8::splat(-46802)) >> sh16);
+    let bv = y32 + ((cbx * i32x8::splat(116130) + rnd) >> sh16);
+    let lo = i32x8::splat(0);
+    let hi = i32x8::splat(255);
+    let r = rv.simd_max(lo).simd_min(hi).cast::<u32>();
+    let cr = gv.simd_max(lo).simd_min(hi).cast::<u32>();
+    let b = bv.simd_max(lo).simd_min(hi).cast::<u32>();
+    let sh8 = u32x8::splat(8);
+    let sh16u = u32x8::splat(16);
+    let sh24 = u32x8::splat(24);
+    let alpha = u32x8::splat(255) << sh24;
+    let packed = r | (cr << sh8) | (b << sh16u) | alpha;
+    packed.to_le_bytes()
+}
+
+/// Fused h2v2 fancy-upsample + RGB->RGBA store for 16 output pixels (8 chroma
+/// pairs): vertical 3:1 colsums on both chroma component row pairs, horizontal
+/// 3:1 with ordered-dither biases +8/+7 >>4, vector RGB conversion and two
+/// 32-byte packed RGBA writes.  Byte-identical to the old cbrow/crrow blend
+/// plus per-pixel RGB loop, with no intermediate chroma row buffers.
+#[total]
+#[inline(always)]
+fn render_420_block16(
+    plane0: &[u8],
+    ybase: usize,
     plane1: &[u8],
-    plane2: &[u8],
     base1a: usize,
     base1b: usize,
+    plane2: &[u8],
     base2a: usize,
     base2b: usize,
-    cbrow: &mut [u8],
-    crrow: &mut [u8],
+    out: &mut Vec<u8>,
+    obase: usize,
 ) -> ()
     requires {
-        base1a + 10 ≤ length plane1.now
+        ybase + 16 ≤ length plane0.now
+        × base1a + 10 ≤ length plane1.now
         × base1b + 10 ≤ length plane1.now
         × base2a + 10 ≤ length plane2.now
         × base2b + 10 ≤ length plane2.now
-        × 16 ≤ length cbrow.old
-        × 16 ≤ length crrow.old
+        × obase + 64 ≤ length out.old
     }
+    ensures { length out.new ≡ length out.old }
 {
     let a1a: u16x8 = Simd::from_slice(&plane1[base1a..base1a + 8]).cast::<u16>();
     let a1p: u16x8 = Simd::from_slice(&plane1[base1a + 1..base1a + 9]).cast::<u16>();
@@ -278,12 +316,14 @@ fn h2v2_block8(
     let o1: u8x8 = ((c1p * three + c1n + seven) >> sh).cast::<u8>();
     let e2: u8x8 = ((c2p * three + c2m + eight) >> sh).cast::<u8>();
     let o2: u8x8 = ((c2p * three + c2n + seven) >> sh).cast::<u8>();
-    let (lo1, hi1) = e1.interleave(o1);
-    let (lo2, hi2) = e2.interleave(o2);
-    lo1.copy_to_slice(&mut cbrow[0..8]);
-    hi1.copy_to_slice(&mut cbrow[8..16]);
-    lo2.copy_to_slice(&mut crrow[0..8]);
-    hi2.copy_to_slice(&mut crrow[8..16]);
+    let (cb_lo, cb_hi) = e1.interleave(o1);
+    let (cr_lo, cr_hi) = e2.interleave(o2);
+    let y_lo: u8x8 = Simd::from_slice(&plane0[ybase..ybase + 8]);
+    let y_hi: u8x8 = Simd::from_slice(&plane0[ybase + 8..ybase + 16]);
+    let p_lo = rgb_pack8(y_lo, cb_lo, cr_lo);
+    let p_hi = rgb_pack8(y_hi, cb_hi, cr_hi);
+    p_lo.copy_to_slice(&mut out[obase..obase + 32]);
+    p_hi.copy_to_slice(&mut out[obase + 32..obase + 64]);
 }
 
 // ---- Quantisation table selection -----------------------------------------
@@ -967,6 +1007,196 @@ fn read_ext_fb(bytes: &[u8], fb: FastBits, size: u32) -> Option<(i16, FastBits)>
     Some((diff, fb1))
 }
 
+/// Local wide-window fast Huffman decode: 8-bit LUT hit first (identical to
+/// `huff_decode_fb_fast`), otherwise peek 16 bits when available and check
+/// canonical code lengths 9..16 unrolled (same first/valptr walk starting from
+/// `dec_first9`/`dec_valptr8`), consuming exactly the matched length.  If 16
+/// bits are not available (marker/end/restart boundary) it delegates to the
+/// exact `huff_decode_fb_fast` fallback, preserving its semantics.
+#[total]
+#[inline(always)]
+fn huff_decode_fb_wide(
+    table: &HuffTable,
+    bytes: &[u8],
+    fb: FastBits,
+) -> Option<(u32, FastBits)>
+    requires {
+        fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × length table.now.counts ≡ 16
+        × length table.now.symbols ≤ 256
+        × sumCounts table.now.counts ≡ length table.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.0 ≤ 255)
+              × (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 32)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let f8 = fb_fill_up_to(bytes, fb, 8u32);
+    if f8.nbits >= 8 {
+        let shift8: u32 = f8.nbits - 8;
+        let pfx32: u32 = (f8.buf >> shift8) & 0xFFu32;
+        let pfx: usize = pfx32 as usize;
+        let entry: u32 = table.lut_dec[pfx] as u32;
+        let l: u32 = entry >> 8;
+        if l >= 1 && l <= 8 && l <= f8.nbits {
+            let s: u32 = entry & 0xFFu32;
+            let sh: u32 = f8.nbits - l;
+            let buf2: u32 = if sh == 0 {
+                0u32
+            } else {
+                f8.buf & ((1u32 << sh).wrapping_sub(1u32))
+            };
+            return Some((s, FastBits { pos: f8.pos, buf: buf2, nbits: sh }));
+        }
+    }
+    let f16 = fb_fill_up_to(bytes, f8, 16u32);
+    if f16.nbits < 16 {
+        return huff_decode_fb_fast(table, bytes, fb);
+    }
+    let nbits: u32 = f16.nbits;
+    let mut first_l: u32 = table.dec_first9;
+    let mut valptr_l: u32 = table.dec_valptr8;
+    // Length 9.
+    let c9: u32 = table.counts[8] as u32;
+    let code9: u32 = f16.buf >> (nbits - 9);
+    if c9 != 0 && code9 >= first_l && code9 < first_l.wrapping_add(c9) {
+        let idx = valptr_l.wrapping_add(code9 - first_l);
+        let i = idx as usize;
+        if i < table.symbols.len() {
+            let sh: u32 = nbits - 9;
+            let buf2: u32 = f16.buf & ((1u32 << sh).wrapping_sub(1u32));
+            let s = table.symbols[i] as u32;
+            return Some((s, FastBits { pos: f16.pos, buf: buf2, nbits: sh }));
+        }
+        return None;
+    }
+    first_l = first_l.wrapping_add(c9).wrapping_mul(2);
+    valptr_l = valptr_l.wrapping_add(c9);
+    // Length 10.
+    let c10: u32 = table.counts[9] as u32;
+    let code10: u32 = f16.buf >> (nbits - 10);
+    if c10 != 0 && code10 >= first_l && code10 < first_l.wrapping_add(c10) {
+        let idx = valptr_l.wrapping_add(code10 - first_l);
+        let i = idx as usize;
+        if i < table.symbols.len() {
+            let sh: u32 = nbits - 10;
+            let buf2: u32 = f16.buf & ((1u32 << sh).wrapping_sub(1u32));
+            let s = table.symbols[i] as u32;
+            return Some((s, FastBits { pos: f16.pos, buf: buf2, nbits: sh }));
+        }
+        return None;
+    }
+    first_l = first_l.wrapping_add(c10).wrapping_mul(2);
+    valptr_l = valptr_l.wrapping_add(c10);
+    // Length 11.
+    let c11: u32 = table.counts[10] as u32;
+    let code11: u32 = f16.buf >> (nbits - 11);
+    if c11 != 0 && code11 >= first_l && code11 < first_l.wrapping_add(c11) {
+        let idx = valptr_l.wrapping_add(code11 - first_l);
+        let i = idx as usize;
+        if i < table.symbols.len() {
+            let sh: u32 = nbits - 11;
+            let buf2: u32 = f16.buf & ((1u32 << sh).wrapping_sub(1u32));
+            let s = table.symbols[i] as u32;
+            return Some((s, FastBits { pos: f16.pos, buf: buf2, nbits: sh }));
+        }
+        return None;
+    }
+    first_l = first_l.wrapping_add(c11).wrapping_mul(2);
+    valptr_l = valptr_l.wrapping_add(c11);
+    // Length 12.
+    let c12: u32 = table.counts[11] as u32;
+    let code12: u32 = f16.buf >> (nbits - 12);
+    if c12 != 0 && code12 >= first_l && code12 < first_l.wrapping_add(c12) {
+        let idx = valptr_l.wrapping_add(code12 - first_l);
+        let i = idx as usize;
+        if i < table.symbols.len() {
+            let sh: u32 = nbits - 12;
+            let buf2: u32 = f16.buf & ((1u32 << sh).wrapping_sub(1u32));
+            let s = table.symbols[i] as u32;
+            return Some((s, FastBits { pos: f16.pos, buf: buf2, nbits: sh }));
+        }
+        return None;
+    }
+    first_l = first_l.wrapping_add(c12).wrapping_mul(2);
+    valptr_l = valptr_l.wrapping_add(c12);
+    // Length 13.
+    let c13: u32 = table.counts[12] as u32;
+    let code13: u32 = f16.buf >> (nbits - 13);
+    if c13 != 0 && code13 >= first_l && code13 < first_l.wrapping_add(c13) {
+        let idx = valptr_l.wrapping_add(code13 - first_l);
+        let i = idx as usize;
+        if i < table.symbols.len() {
+            let sh: u32 = nbits - 13;
+            let buf2: u32 = f16.buf & ((1u32 << sh).wrapping_sub(1u32));
+            let s = table.symbols[i] as u32;
+            return Some((s, FastBits { pos: f16.pos, buf: buf2, nbits: sh }));
+        }
+        return None;
+    }
+    first_l = first_l.wrapping_add(c13).wrapping_mul(2);
+    valptr_l = valptr_l.wrapping_add(c13);
+    // Length 14.
+    let c14: u32 = table.counts[13] as u32;
+    let code14: u32 = f16.buf >> (nbits - 14);
+    if c14 != 0 && code14 >= first_l && code14 < first_l.wrapping_add(c14) {
+        let idx = valptr_l.wrapping_add(code14 - first_l);
+        let i = idx as usize;
+        if i < table.symbols.len() {
+            let sh: u32 = nbits - 14;
+            let buf2: u32 = f16.buf & ((1u32 << sh).wrapping_sub(1u32));
+            let s = table.symbols[i] as u32;
+            return Some((s, FastBits { pos: f16.pos, buf: buf2, nbits: sh }));
+        }
+        return None;
+    }
+    first_l = first_l.wrapping_add(c14).wrapping_mul(2);
+    valptr_l = valptr_l.wrapping_add(c14);
+    // Length 15.
+    let c15: u32 = table.counts[14] as u32;
+    let code15: u32 = f16.buf >> (nbits - 15);
+    if c15 != 0 && code15 >= first_l && code15 < first_l.wrapping_add(c15) {
+        let idx = valptr_l.wrapping_add(code15 - first_l);
+        let i = idx as usize;
+        if i < table.symbols.len() {
+            let sh: u32 = nbits - 15;
+            let buf2: u32 = f16.buf & ((1u32 << sh).wrapping_sub(1u32));
+            let s = table.symbols[i] as u32;
+            return Some((s, FastBits { pos: f16.pos, buf: buf2, nbits: sh }));
+        }
+        return None;
+    }
+    first_l = first_l.wrapping_add(c15).wrapping_mul(2);
+    valptr_l = valptr_l.wrapping_add(c15);
+    // Length 16.
+    let c16: u32 = table.counts[15] as u32;
+    let code16: u32 = f16.buf >> (nbits - 16);
+    if c16 != 0 && code16 >= first_l && code16 < first_l.wrapping_add(c16) {
+        let idx = valptr_l.wrapping_add(code16 - first_l);
+        let i = idx as usize;
+        if i < table.symbols.len() {
+            let sh: u32 = nbits - 16;
+            let buf2: u32 = if sh == 0 {
+                0u32
+            } else {
+                f16.buf & ((1u32 << sh).wrapping_sub(1u32))
+            };
+            let s = table.symbols[i] as u32;
+            return Some((s, FastBits { pos: f16.pos, buf: buf2, nbits: sh }));
+        }
+        return None;
+    }
+    None
+}
+
 /// Decode AC coefficients over the wider bit state, matching `fill_ac`.
 #[total]
 #[inline(always)]
@@ -999,7 +1229,7 @@ fn fill_ac_fast(
     let mut kk: usize = k;
     let mut fb_l: FastBits = fb;
     while kk < 64 {
-        let Some((sym, fb1)) = huff_decode_fb_fast(ac, bytes, fb_l) else {
+        let Some((sym, fb1)) = huff_decode_fb_wide(ac, bytes, fb_l) else {
             return None;
         };
         fb_l = fb1;
@@ -1116,39 +1346,137 @@ fn idct_slow64(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     idct_islow_into(coeff, quant, out);
 }
 
-/// One pass-2 i32 IDCT row starting at `b` in `tmp`, writing 8 output bytes.
+/// 8-lane wrapping i32 1-D ISLOW kernel; every operation is the lane-wise
+/// equivalent of `islow_kernel_i32`, so each lane matches scalar wrapping
+/// arithmetic exactly.
 #[total]
 #[inline(always)]
-fn idct_row_i32(tmp: &[i32; 64], b: usize, out: &mut [u8; 64]) -> ()
-    requires { b + 8 ≤ 64 }
+fn islow_kernel_vec_i32(
+    d0: i32x8, d1: i32x8, d2: i32x8, d3: i32x8,
+    d4: i32x8, d5: i32x8, d6: i32x8, d7: i32x8,
+) -> (i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8)
 {
-    let sh18 = 18u32;
-    let k = islow_kernel_i32(tmp[b], tmp[b + 1], tmp[b + 2], tmp[b + 3],
-                             tmp[b + 4], tmp[b + 5], tmp[b + 6], tmp[b + 7]);
-    let x0 = range_mask_i32((k.0.wrapping_add(k.7).wrapping_add(131072)) >> sh18);
-    let x7 = range_mask_i32((k.0.wrapping_sub(k.7).wrapping_add(131072)) >> sh18);
-    let x1 = range_mask_i32((k.1.wrapping_add(k.6).wrapping_add(131072)) >> sh18);
-    let x6 = range_mask_i32((k.1.wrapping_sub(k.6).wrapping_add(131072)) >> sh18);
-    let x2 = range_mask_i32((k.2.wrapping_add(k.5).wrapping_add(131072)) >> sh18);
-    let x5 = range_mask_i32((k.2.wrapping_sub(k.5).wrapping_add(131072)) >> sh18);
-    let x3 = range_mask_i32((k.3.wrapping_add(k.4).wrapping_add(131072)) >> sh18);
-    let x4 = range_mask_i32((k.3.wrapping_sub(k.4).wrapping_add(131072)) >> sh18);
-    out[b] = x0;
-    out[b + 1] = x1;
-    out[b + 2] = x2;
-    out[b + 3] = x3;
-    out[b + 4] = x4;
-    out[b + 5] = x5;
-    out[b + 6] = x6;
-    out[b + 7] = x7;
+    let z2a = d2;
+    let z3a = d6;
+    let z1a = (z2a + z3a) * i32x8::splat(4433);
+    let tmp2 = z1a + z3a * i32x8::splat(-15137);
+    let tmp3 = z1a + z2a * i32x8::splat(6270);
+    let z2b = d0;
+    let z3b = d4;
+    let c13 = i32x8::splat(13);
+    let tmp0e = (z2b + z3b) << c13;
+    let tmp1e = (z2b - z3b) << c13;
+    let tmp10 = tmp0e + tmp3;
+    let tmp13 = tmp0e - tmp3;
+    let tmp11 = tmp1e + tmp2;
+    let tmp12 = tmp1e - tmp2;
+    let o0 = d7;
+    let o1 = d5;
+    let o2 = d3;
+    let o3 = d1;
+    let z1o = o0 + o3;
+    let z2o = o1 + o2;
+    let z3o = o0 + o2;
+    let z4o = o1 + o3;
+    let z5 = (z3o + z4o) * i32x8::splat(9633);
+    let t0a = o0 * i32x8::splat(2446);
+    let t1a = o1 * i32x8::splat(16819);
+    let t2a = o2 * i32x8::splat(25172);
+    let t3a = o3 * i32x8::splat(12299);
+    let z1m = z1o * i32x8::splat(-7373);
+    let z2m = z2o * i32x8::splat(-20995);
+    let z3m = z3o * i32x8::splat(-16069) + z5;
+    let z4m = z4o * i32x8::splat(-3196) + z5;
+    let t0f = t0a + (z1m + z3m);
+    let t1f = t1a + (z2m + z4m);
+    let t2f = t2a + (z2m + z3m);
+    let t3f = t3a + (z1m + z4m);
+    (tmp10, tmp11, tmp12, tmp13, t0f, t1f, t2f, t3f)
 }
 
-/// Fast ISLOW IDCT: pass 1 (columns) in 8-lane i32 SIMD, pass 2 (rows) in
-/// wrapping i32 arithmetic with the exact range mask.  For dequantised input
-/// magnitude ≤ 35000 pass-1 intermediates stay in signed 32-bit; pass 2 only
-/// needs the low 10 bits of `(x + 131072) >> 18`, which wrapping i32 preserves
-/// exactly.  Above the bound it falls back to the proved 64-bit
-/// `idct_islow_into`, so output is byte-identical for every input.
+/// 8-lane branch-free 10-bit range mask, lane-wise equal to
+/// `range_mask_i32`: low 10 bits, centered bias 128, max(0) then min(255),
+/// narrowed to bytes.
+#[total]
+#[inline(always)]
+fn range_mask_vec8(x: i32x8) -> u8x8 {
+    let m = x & i32x8::splat(1023);
+    let s = (m ^ i32x8::splat(512)) - i32x8::splat(512);
+    let v = s + i32x8::splat(128);
+    let pos = v.simd_max(i32x8::splat(0));
+    let clamped = pos.simd_min(i32x8::splat(255));
+    clamped.cast::<u8>()
+}
+
+/// Transpose an 8x8 i32 matrix held as eight row vectors into eight column
+/// vectors.  Uses three interleave stages; the resulting column vectors have
+/// lane order `[0, 4, 2, 6, 1, 5, 3, 7]` of the input row index.
+#[total]
+#[inline(always)]
+fn transpose8_i32_rows(
+    r0: i32x8, r1: i32x8, r2: i32x8, r3: i32x8,
+    r4: i32x8, r5: i32x8, r6: i32x8, r7: i32x8,
+) -> (i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8)
+{
+    let (a0, a1) = r0.interleave(r1);
+    let (b0, b1) = r2.interleave(r3);
+    let (c0, c1) = r4.interleave(r5);
+    let (d0, d1) = r6.interleave(r7);
+    let (u0, u1) = a0.interleave(b0);
+    let (v0, v1) = a1.interleave(b1);
+    let (w0, w1) = c0.interleave(d0);
+    let (x0, x1) = c1.interleave(d1);
+    let (p0, p1) = u0.interleave(w0);
+    let (p2, p3) = u1.interleave(w1);
+    let (p4, p5) = v0.interleave(x0);
+    let (p6, p7) = v1.interleave(x1);
+    (p0, p1, p2, p3, p4, p5, p6, p7)
+}
+
+/// Transpose eight u8 columns (each lane order `[0,4,2,6,1,5,3,7]`) back to
+/// eight natural rows (lanes = columns 0..7), undoing the lane permutation so
+/// each returned vector is an untouched 8-byte output row.  Output order
+/// indexes rows `[0, 4, 2, 6, 1, 5, 3, 7]` of the original 8x8 byte block.
+#[total]
+#[inline(always)]
+fn transpose8_u8_cols(
+    r0: u8x8, r1: u8x8, r2: u8x8, r3: u8x8,
+    r4: u8x8, r5: u8x8, r6: u8x8, r7: u8x8,
+) -> (u8x8, u8x8, u8x8, u8x8, u8x8, u8x8, u8x8, u8x8)
+{
+    let (a0, a1) = r0.interleave(r1);
+    let (b0, b1) = r2.interleave(r3);
+    let (c0, c1) = r4.interleave(r5);
+    let (d0, d1) = r6.interleave(r7);
+    let (u0, u1) = a0.interleave(b0);
+    let (v0, v1) = a1.interleave(b1);
+    let (w0, w1) = c0.interleave(d0);
+    let (x0, x1) = c1.interleave(d1);
+    let (p0, p1) = u0.interleave(w0);
+    let (p2, p3) = u1.interleave(w1);
+    let (p4, p5) = v0.interleave(x0);
+    let (p6, p7) = v1.interleave(x1);
+    let idx: [usize; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
+    (
+        p0.swizzle(idx),
+        p1.swizzle(idx),
+        p2.swizzle(idx),
+        p3.swizzle(idx),
+        p4.swizzle(idx),
+        p5.swizzle(idx),
+        p6.swizzle(idx),
+        p7.swizzle(idx),
+    )
+}
+
+/// Fast ISLOW IDCT: pass 1 (columns) in 8-lane i32 SIMD, an in-register 8x8
+/// transpose, then pass 2 across all eight rows in 8-lane wrapping i32 SIMD
+/// with the exact vector range mask, transposed back to eight row stores.
+/// For dequantised input magnitude ≤ 35000 pass-1 intermediates stay in
+/// signed 32-bit; pass 2 only needs the low 10 bits of
+/// `(x + 131072) >> 18`, which wrapping i32 preserves exactly.  Above the
+/// bound it falls back to the proved 64-bit `idct_islow_into`, so output is
+/// byte-identical for every input.
 #[total]
 fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     requires { length quant.now ≡ 64 }
@@ -1217,23 +1545,29 @@ fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     let y5 = (tmp12 - t1f + c1024) >> sh11;
     let y3 = (tmp13 + t0f + c1024) >> sh11;
     let y4 = (tmp13 - t0f + c1024) >> sh11;
-    let mut tmp: [i32; 64] = [0; 64];
-    y0.copy_to_slice(&mut tmp[0..8]);
-    y1.copy_to_slice(&mut tmp[8..16]);
-    y2.copy_to_slice(&mut tmp[16..24]);
-    y3.copy_to_slice(&mut tmp[24..32]);
-    y4.copy_to_slice(&mut tmp[32..40]);
-    y5.copy_to_slice(&mut tmp[40..48]);
-    y6.copy_to_slice(&mut tmp[48..56]);
-    y7.copy_to_slice(&mut tmp[56..64]);
-    idct_row_i32(&tmp, 0, out);
-    idct_row_i32(&tmp, 8, out);
-    idct_row_i32(&tmp, 16, out);
-    idct_row_i32(&tmp, 24, out);
-    idct_row_i32(&tmp, 32, out);
-    idct_row_i32(&tmp, 40, out);
-    idct_row_i32(&tmp, 48, out);
-    idct_row_i32(&tmp, 56, out);
+    let (c0, c1, c2, c3, c4, c5, c6, c7) =
+        transpose8_i32_rows(y0, y1, y2, y3, y4, y5, y6, y7);
+    let ks = islow_kernel_vec_i32(c0, c1, c2, c3, c4, c5, c6, c7);
+    let sh18 = i32x8::splat(18);
+    let c131 = i32x8::splat(131072);
+    let x0 = range_mask_vec8((ks.0 + ks.7 + c131) >> sh18);
+    let x7 = range_mask_vec8((ks.0 - ks.7 + c131) >> sh18);
+    let x1 = range_mask_vec8((ks.1 + ks.6 + c131) >> sh18);
+    let x6 = range_mask_vec8((ks.1 - ks.6 + c131) >> sh18);
+    let x2 = range_mask_vec8((ks.2 + ks.5 + c131) >> sh18);
+    let x5 = range_mask_vec8((ks.2 - ks.5 + c131) >> sh18);
+    let x3 = range_mask_vec8((ks.3 + ks.4 + c131) >> sh18);
+    let x4 = range_mask_vec8((ks.3 - ks.4 + c131) >> sh18);
+    let (o0, o1, o2, o3, o4, o5, o6, o7) =
+        transpose8_u8_cols(x0, x1, x2, x3, x4, x5, x6, x7);
+    o0.copy_to_slice(&mut out[0..8]);
+    o1.copy_to_slice(&mut out[32..40]);
+    o2.copy_to_slice(&mut out[16..24]);
+    o3.copy_to_slice(&mut out[48..56]);
+    o4.copy_to_slice(&mut out[8..16]);
+    o5.copy_to_slice(&mut out[40..48]);
+    o6.copy_to_slice(&mut out[24..32]);
+    o7.copy_to_slice(&mut out[56..64]);
 }
 
 /// Decode one baseline block over the wider bit state, matching `decode_block`.
@@ -1354,6 +1688,12 @@ fn decode_comp_blocks_fast(
     let Some(my_v) = mcu_y.checked_mul(geom.v) else {
         return None;
     };
+    let Some(mx8) = mx_h.checked_mul(8) else {
+        return None;
+    };
+    let Some(my8) = my_v.checked_mul(8) else {
+        return None;
+    };
     let mut rem_l: usize = rem;
     let mut bi_l: usize = bi;
     let mut fb_l: FastBits = fb;
@@ -1375,16 +1715,16 @@ fn decode_comp_blocks_fast(
             bx = bi_l % geom.h;
             by = bi_l / geom.h;
         }
-        let Some(block_col) = mx_h.checked_add(bx) else {
+        let Some(bx8) = bx.checked_mul(8) else {
             return None;
         };
-        let Some(x0) = block_col.checked_mul(8) else {
+        let Some(by8) = by.checked_mul(8) else {
             return None;
         };
-        let Some(block_row) = my_v.checked_add(by) else {
+        let Some(x0) = mx8.checked_add(bx8) else {
             return None;
         };
-        let Some(y0) = block_row.checked_mul(8) else {
+        let Some(y0) = my8.checked_add(by8) else {
             return None;
         };
         write_plane_block(0, &blk, plane, geom.pw, geom.ph, x0, y0);
@@ -2530,10 +2870,11 @@ fn render_rows_440(
 // ---- Fast 4:2:0 row renderer ----------------------------------------------
 
 /// Fast row renderer for the common 4:2:0 case (Y 1x1, both chroma 2x2 with
-/// dw > 2): h2v2 fancy-blend into per-row chroma buffers with 8-pair SIMD
-/// blocks (plus scalar tail/boundaries), then a counted 8-lane RGB->RGBA row
-/// loop, all byte-identical to `upsample_at` and `render_row` behind hoisted
-/// row-range guards.
+/// dw > 2): fused h2v2 fancy-blend + 8-lane RGB->RGBA packing into direct
+/// 32-byte RGBA stores in 8-pair SIMD blocks (plus direct scalar
+/// tail/boundaries) with no intermediate cbrow/crrow row buffers; all
+/// byte-identical to `upsample_at` and `render_row` behind hoisted row-range
+/// guards.
 #[total]
 fn render_rows_420(
     width: usize,
@@ -2550,8 +2891,6 @@ fn render_rows_420(
     if width > 8192 || height > 8192 {
         return;
     }
-    let mut cbrow: Vec<u8> = vec![0u8; width];
-    let mut crrow: Vec<u8> = vec![0u8; width];
     let mut y: usize = 0;
     let mut oi: usize = 0;
     let w4 = width * 4;
@@ -2606,115 +2945,122 @@ fn render_rows_420(
             {
                 let s10 = colsum_rows(plane1, row1a, row1b, 0);
                 let s20 = colsum_rows(plane2, row2a, row2b, 0);
-                cbrow[0] = narrow_u32(s10.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
-                crrow[0] = narrow_u32(s20.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
+                let cb0 = narrow_u32(s10.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
+                let cr0 = narrow_u32(s20.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
+                let (r0, g0v, b0) = rgb_fast_i32(plane0[row0], cb0, cr0);
+                store_rgba(out, oi, r0, g0v, b0);
                 if n >= 1 && cm >= 2 && width > 1 {
                     let s11 = colsum_rows(plane1, row1a, row1b, 1);
                     let s21 = colsum_rows(plane2, row2a, row2b, 1);
-                    cbrow[1] = narrow_u32(
+                    let cb1 = narrow_u32(
                         s10.wrapping_mul(3).wrapping_add(s11).wrapping_add(7).wrapping_shr(4),
                     );
-                    crrow[1] = narrow_u32(
+                    let cr1 = narrow_u32(
                         s20.wrapping_mul(3).wrapping_add(s21).wrapping_add(7).wrapping_shr(4),
                     );
+                    let (r1v, g1v, b1v) = rgb_fast_i32(plane0[row0 + 1], cb1, cr1);
+                    store_rgba(out, oi.wrapping_add(4), r1v, g1v, b1v);
                     let mut bi: usize = 1;
-                    while bi + 9 <= cm
-                        && 2 * bi + 16 <= width
-                        && row1a + bi + 9 <= plane1.len()
-                        && row1b + bi + 9 <= plane1.len()
-                        && row2a + bi + 9 <= plane2.len()
-                        && row2b + bi + 9 <= plane2.len()
-                    {
-                        h2v2_block8(
-                            plane1,
-                            plane2,
-                            row1a + bi - 1,
-                            row1b + bi - 1,
-                            row2a + bi - 1,
-                            row2b + bi - 1,
-                            &mut cbrow[2 * bi..2 * bi + 16],
-                            &mut crrow[2 * bi..2 * bi + 16],
+                while bi + 9 <= cm
+                    && 2 * bi + 16 <= width
+                    && row0 + 2 * bi + 16 <= plane0.len()
+                    && oi + 8 * bi + 64 <= out.len()
+                    && row1a + bi + 9 <= plane1.len()
+                    && row1b + bi + 9 <= plane1.len()
+                    && row2a + bi + 9 <= plane2.len()
+                    && row2b + bi + 9 <= plane2.len()
+                {
+                    render_420_block16(
+                        plane0,
+                        row0 + 2 * bi,
+                        plane1,
+                        row1a + bi - 1,
+                        row1b + bi - 1,
+                        plane2,
+                        row2a + bi - 1,
+                        row2b + bi - 1,
+                        out,
+                        oi + 8 * bi,
+                    );
+                    bi = bi + 8;
+                }
+                let mut i: usize = bi;
+                while i < n && 2 * i + 1 < width {
+                    let c = i;
+                    let cm1 = i - 1;
+                    let cp = i + 1;
+                    let s1m = (plane1[row1a + cm1] as u32)
+                        .wrapping_mul(3)
+                        .wrapping_add(plane1[row1b + cm1] as u32);
+                    let s1c = (plane1[row1a + c] as u32)
+                        .wrapping_mul(3)
+                        .wrapping_add(plane1[row1b + c] as u32);
+                    let s1p = (plane1[row1a + cp] as u32)
+                        .wrapping_mul(3)
+                        .wrapping_add(plane1[row1b + cp] as u32);
+                    let s2m = (plane2[row2a + cm1] as u32)
+                        .wrapping_mul(3)
+                        .wrapping_add(plane2[row2b + cm1] as u32);
+                    let s2c = (plane2[row2a + c] as u32)
+                        .wrapping_mul(3)
+                        .wrapping_add(plane2[row2b + c] as u32);
+                    let s2p = (plane2[row2a + cp] as u32)
+                        .wrapping_mul(3)
+                        .wrapping_add(plane2[row2b + cp] as u32);
+                    let cbe = narrow_u32(
+                        s1c.wrapping_mul(3).wrapping_add(s1m).wrapping_add(8).wrapping_shr(4),
+                    );
+                    let cre = narrow_u32(
+                        s2c.wrapping_mul(3).wrapping_add(s2m).wrapping_add(8).wrapping_shr(4),
+                    );
+                    let cbo = narrow_u32(
+                        s1c.wrapping_mul(3).wrapping_add(s1p).wrapping_add(7).wrapping_shr(4),
+                    );
+                    let cro = narrow_u32(
+                        s2c.wrapping_mul(3).wrapping_add(s2p).wrapping_add(7).wrapping_shr(4),
+                    );
+                    let o = oi + 8 * i;
+                    let (re, ge, be) = rgb_fast_i32(plane0[row0 + 2 * i], cbe, cre);
+                    store_rgba(out, o, re, ge, be);
+                    let (ro, go, bo) = rgb_fast_i32(plane0[row0 + 2 * i + 1], cbo, cro);
+                    store_rgba(out, o.wrapping_add(4), ro, go, bo);
+                    i = i + 1;
+                }
+                if n < cm && 2 * n < width {
+                    let c = n;
+                    let cm1 = n - 1;
+                    let s1m = (plane1[row1a + cm1] as u32)
+                        .wrapping_mul(3)
+                        .wrapping_add(plane1[row1b + cm1] as u32);
+                    let s1c = (plane1[row1a + c] as u32)
+                        .wrapping_mul(3)
+                        .wrapping_add(plane1[row1b + c] as u32);
+                    let s2m = (plane2[row2a + cm1] as u32)
+                        .wrapping_mul(3)
+                        .wrapping_add(plane2[row2b + cm1] as u32);
+                    let s2c = (plane2[row2a + c] as u32)
+                        .wrapping_mul(3)
+                        .wrapping_add(plane2[row2b + c] as u32);
+                    let cbe = narrow_u32(
+                        s1c.wrapping_mul(3).wrapping_add(s1m).wrapping_add(8).wrapping_shr(4),
+                    );
+                    let cre = narrow_u32(
+                        s2c.wrapping_mul(3).wrapping_add(s2m).wrapping_add(8).wrapping_shr(4),
+                    );
+                    let o = oi + 8 * n;
+                    let (re, ge, be) = rgb_fast_i32(plane0[row0 + 2 * n], cbe, cre);
+                    store_rgba(out, o, re, ge, be);
+                    if width % 2 == 0 && 2 * n + 1 < width {
+                        let cbo = narrow_u32(
+                            s1c.wrapping_mul(4).wrapping_add(7).wrapping_shr(4),
                         );
-                        bi = bi + 8;
-                    }
-                    let mut i: usize = bi;
-                    while i < n && 2 * i + 1 < width {
-                        let c = i;
-                        let cm1 = i - 1;
-                        let cp = i + 1;
-                        let s1m = (plane1[row1a + cm1] as u32)
-                            .wrapping_mul(3)
-                            .wrapping_add(plane1[row1b + cm1] as u32);
-                        let s1c = (plane1[row1a + c] as u32)
-                            .wrapping_mul(3)
-                            .wrapping_add(plane1[row1b + c] as u32);
-                        let s1p = (plane1[row1a + cp] as u32)
-                            .wrapping_mul(3)
-                            .wrapping_add(plane1[row1b + cp] as u32);
-                        let s2m = (plane2[row2a + cm1] as u32)
-                            .wrapping_mul(3)
-                            .wrapping_add(plane2[row2b + cm1] as u32);
-                        let s2c = (plane2[row2a + c] as u32)
-                            .wrapping_mul(3)
-                            .wrapping_add(plane2[row2b + c] as u32);
-                        let s2p = (plane2[row2a + cp] as u32)
-                            .wrapping_mul(3)
-                            .wrapping_add(plane2[row2b + cp] as u32);
-                        cbrow[2 * i] = narrow_u32(
-                            s1c.wrapping_mul(3).wrapping_add(s1m).wrapping_add(8).wrapping_shr(4),
+                        let cro = narrow_u32(
+                            s2c.wrapping_mul(4).wrapping_add(7).wrapping_shr(4),
                         );
-                        crrow[2 * i] = narrow_u32(
-                            s2c.wrapping_mul(3).wrapping_add(s2m).wrapping_add(8).wrapping_shr(4),
-                        );
-                        cbrow[2 * i + 1] = narrow_u32(
-                            s1c.wrapping_mul(3).wrapping_add(s1p).wrapping_add(7).wrapping_shr(4),
-                        );
-                        crrow[2 * i + 1] = narrow_u32(
-                            s2c.wrapping_mul(3).wrapping_add(s2p).wrapping_add(7).wrapping_shr(4),
-                        );
-                        i = i + 1;
-                    }
-                    if n < cm && 2 * n < width {
-                        let c = n;
-                        let cm1 = n - 1;
-                        let s1m = (plane1[row1a + cm1] as u32)
-                            .wrapping_mul(3)
-                            .wrapping_add(plane1[row1b + cm1] as u32);
-                        let s1c = (plane1[row1a + c] as u32)
-                            .wrapping_mul(3)
-                            .wrapping_add(plane1[row1b + c] as u32);
-                        let s2m = (plane2[row2a + cm1] as u32)
-                            .wrapping_mul(3)
-                            .wrapping_add(plane2[row2b + cm1] as u32);
-                        let s2c = (plane2[row2a + c] as u32)
-                            .wrapping_mul(3)
-                            .wrapping_add(plane2[row2b + c] as u32);
-                        cbrow[2 * n] = narrow_u32(
-                            s1c.wrapping_mul(3).wrapping_add(s1m).wrapping_add(8).wrapping_shr(4),
-                        );
-                        crrow[2 * n] = narrow_u32(
-                            s2c.wrapping_mul(3).wrapping_add(s2m).wrapping_add(8).wrapping_shr(4),
-                        );
-                        if width % 2 == 0 && 2 * n + 1 < width {
-                            cbrow[2 * n + 1] = narrow_u32(
-                                s1c.wrapping_mul(4).wrapping_add(7).wrapping_shr(4),
-                            );
-                            crrow[2 * n + 1] = narrow_u32(
-                                s2c.wrapping_mul(4).wrapping_add(7).wrapping_shr(4),
-                            );
-                        }
+                        let (ro, go, bo) = rgb_fast_i32(plane0[row0 + 2 * n + 1], cbo, cro);
+                        store_rgba(out, o.wrapping_add(4), ro, go, bo);
                     }
                 }
-                for x in 0..width {
-                    let yy = plane0[row0 + x];
-                    let cb = cbrow[x];
-                    let cr = crrow[x];
-                    let (rr, gg, bb) = rgb_fast_i32(yy, cb, cr);
-                    let o = oi + x * 4;
-                    out[o] = rr;
-                    out[o + 1] = gg;
-                    out[o + 2] = bb;
-                    out[o + 3] = 255u8;
                 }
             }
         }
