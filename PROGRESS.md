@@ -44,12 +44,26 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   and the runtime wide-decode loop-control model `fbDecodeLoopM` proven equal to that walk
   (`fb_decode_loop_eq` / `fb_decode_loop_from_eq` / `fb_len8_fallback_canon`).  New in
   fastproof10: top-level short-LUT arm model `fbShortLutM` (`fb_short_lut_arm_eq`,
-  `reconstruct_head_mod`, `widthBits_inj`, `decEntry_div`, `decEntry_mod`) proving the
-  8-bit peek, LUT entry lookup, short-length guard and `l`-bit consumption equal the
-  canonical bit walk for any canonical short code.  Open gaps:
-  initial fill/`fb_fill_up_to` wiring and long-branch join for the full top-level
-  `huff_decode_fb_fast` equality, wide `huff_decode_fb_wide`, Q20 `ycbcr8_row_simd` per-lane proof /
-  `fill_blocks_color_420` block equality, runtime Vec contract lifts for byte-list render models.
+  `reconstruct_head_mod`, `widthBits_inj`, `decEntry_div`, `decEntry_mod`)
+  proving the 8-bit peek, LUT entry lookup, short-length guard and `l`-bit
+  consumption equal the canonical bit walk for any canonical short code.
+  Gaps left from fastproof10 (initial fill/`fb_fill_up_to` wiring and the
+  long-branch join for top-level `huff_decode_fb_fast`, wide
+  `huff_decode_fb_wide`, Q20 `ycbcr8_row_simd` per-lane proof /
+  `fill_blocks_color_420` block equality, runtime Vec contract lifts) are
+  updated in fastproof11: top-level model `fbFastDecodeM` with
+  `fb_fast_decode_short_canon` / `fb_fast_decode_long_canon` and BitReader
+  join `fb_fast_decode_{short,long}_from_canon` cover the `fbFillM 3` initial
+  fill wiring, small-tail loop-from-0 branch, short-LUT arm and length-8 long
+  fallback (equality with `huffDecodeBits`/`huffDecodeFrom` for canonical
+  short and long codes; helpers `widthBits_code_split`, `fb_long_prefix_split`,
+  `canon_long_no_short_range`, `canonHitF_long_false`, `fb_lut_zero_of_long`,
+  `fb_short_guard_true`, `fbFillM_nbits_ge`, `scanCanonV_none`).  Q20 lane
+  model facts: `q20_wsub_ge`/`q20_wsub_lt` (wrapped 32-bit differences),
+  `q20_near_eq` (unsigned near guard equals the closed 524192..524384 range on
+  20-bit fractions), `q20_coeff_sums`; general-tail `None` equality, Q20 byte
+  equality vs binary32, `huff_decode_fb_wide`, `fill_blocks_color_420` block
+  equality and runtime Vec lifts remain open.
 - **Known blockers / deferred**: `fmt_g6` formal ensures blocked by core `rounded_word` None arm
   (`notes/fmtg6-core-blocker.md`); `fraction_to_float` ExpFinite only conditional on
   `MetaRangeBound126`; codec shim is the 6-axiom FFI trust boundary; HEIF/AVIF deferred
