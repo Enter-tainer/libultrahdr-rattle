@@ -575,30 +575,27 @@ pub fn fdct_islow_fast_i32_into(block: &JIBlock32, out: &mut [i32; 64])
     }
     let r = [r0, r1, r2, r3, r4, r5, r6, r7];
     let cols = transpose8_i32(r);
-    let kl = fwd_kernel_v4(
-        cols[0].extract::<0, 4>(), cols[1].extract::<0, 4>(),
-        cols[2].extract::<0, 4>(), cols[3].extract::<0, 4>(),
-        cols[4].extract::<0, 4>(), cols[5].extract::<0, 4>(),
-        cols[6].extract::<0, 4>(), cols[7].extract::<0, 4>(),
-    );
-    let kh = fwd_kernel_v4(
-        cols[0].extract::<4, 4>(), cols[1].extract::<4, 4>(),
-        cols[2].extract::<4, 4>(), cols[3].extract::<4, 4>(),
-        cols[4].extract::<4, 4>(), cols[5].extract::<4, 4>(),
-        cols[6].extract::<4, 4>(), cols[7].extract::<4, 4>(),
-    );
-    let sh2_4 = i32x4::splat(2i32);
-    let d1024_4 = i32x4::splat(1024i32);
-    let sh11_4 = i32x4::splat(11i32);
+    let c0 = join4_i32(cols[0].extract::<0, 4>(), cols[0].extract::<4, 4>());
+    let c1 = join4_i32(cols[1].extract::<0, 4>(), cols[1].extract::<4, 4>());
+    let c2 = join4_i32(cols[2].extract::<0, 4>(), cols[2].extract::<4, 4>());
+    let c3 = join4_i32(cols[3].extract::<0, 4>(), cols[3].extract::<4, 4>());
+    let c4 = join4_i32(cols[4].extract::<0, 4>(), cols[4].extract::<4, 4>());
+    let c5 = join4_i32(cols[5].extract::<0, 4>(), cols[5].extract::<4, 4>());
+    let c6 = join4_i32(cols[6].extract::<0, 4>(), cols[6].extract::<4, 4>());
+    let c7 = join4_i32(cols[7].extract::<0, 4>(), cols[7].extract::<4, 4>());
+    let kp = fwd_kernel_v(c0, c1, c2, c3, c4, c5, c6, c7);
+    let sh2p = i32x8::splat(2i32);
+    let d1024p = i32x8::splat(1024i32);
+    let sh11p = i32x8::splat(11i32);
     let ro = [
-        join4_i32(kl.0 << sh2_4, kh.0 << sh2_4),
-        join4_i32((kl.1 + d1024_4) >> sh11_4, (kh.1 + d1024_4) >> sh11_4),
-        join4_i32((kl.2 + d1024_4) >> sh11_4, (kh.2 + d1024_4) >> sh11_4),
-        join4_i32((kl.3 + d1024_4) >> sh11_4, (kh.3 + d1024_4) >> sh11_4),
-        join4_i32(kl.4 << sh2_4, kh.4 << sh2_4),
-        join4_i32((kl.5 + d1024_4) >> sh11_4, (kh.5 + d1024_4) >> sh11_4),
-        join4_i32((kl.6 + d1024_4) >> sh11_4, (kh.6 + d1024_4) >> sh11_4),
-        join4_i32((kl.7 + d1024_4) >> sh11_4, (kh.7 + d1024_4) >> sh11_4),
+        kp.0 << sh2p,
+        (kp.1 + d1024p) >> sh11p,
+        (kp.2 + d1024p) >> sh11p,
+        (kp.3 + d1024p) >> sh11p,
+        kp.4 << sh2p,
+        (kp.5 + d1024p) >> sh11p,
+        (kp.6 + d1024p) >> sh11p,
+        (kp.7 + d1024p) >> sh11p,
     ];
     let rows = transpose8_i32(ro);
     let kc = fwd_kernel_v(
@@ -625,6 +622,172 @@ pub fn fdct_islow_fast_i32_into(block: &JIBlock32, out: &mut [i32; 64])
     c5.copy_to_slice(&mut out[40..48]);
     c6.copy_to_slice(&mut out[48..56]);
     c7.copy_to_slice(&mut out[56..64]);
+}
+
+/// Bounded sign-magnitude ISLOW quantization of one natural-order row of
+/// eight coefficients: uses the 16-bit reciprocal table (`4*q` and
+/// `ceil(2^16/(8*q))`) and the one-step `z*8q > sum` correction, matching
+/// `jpegcolorenc::quantize_block_bounded` lane for lane for legal 8-bit FDCT
+/// outputs (`|coef| <= 8192`).  Keeping it on vectors lets the fused FDCT
+/// quantize its pass-2 output rows before storing them once.
+#[total]
+#[inline(always)]
+fn quant_row_bounded(c: i32x8, q4: i32x8, m: i32x8, sh: i32x8) -> i32x8
+{
+    let zero = i32x8::splat(0i32);
+    let mag: i32x8 = c.abs();
+    let sum: i32x8 = mag + q4;
+    let z: i32x8 = (sum * m) >> sh;
+    let neg = c.simd_lt(zero);
+    neg.select(-z, z)
+}
+
+/// Quantize an already-computed 64-entry natural-order block in `out` in
+/// place, eight coefficients per vector; used only by the cold out-of-range
+/// fallback of the fused FDCT+quantizer.
+#[total]
+#[inline(always)]
+fn quantize_out_rows_bounded(out: &mut [i32; 64], qt: &[u32])
+    requires { length qt.now ≡ 320 }
+{
+    let q4_0: i32x8 = Simd::from_slice(&qt[0..8]).cast::<i32>();
+    let m0: i32x8 = Simd::from_slice(&qt[192..200]).cast::<i32>();
+    let k0: i32x8 = Simd::from_slice(&qt[256..264]).cast::<i32>();
+    let v0: i32x8 = quant_row_bounded(Simd::from_slice(&out[0..8]), q4_0, m0, k0);
+    v0.copy_to_slice(&mut out[0..8]);
+    let q4_1: i32x8 = Simd::from_slice(&qt[8..16]).cast::<i32>();
+    let m1: i32x8 = Simd::from_slice(&qt[200..208]).cast::<i32>();
+    let k1: i32x8 = Simd::from_slice(&qt[264..272]).cast::<i32>();
+    let v1: i32x8 = quant_row_bounded(Simd::from_slice(&out[8..16]), q4_1, m1, k1);
+    v1.copy_to_slice(&mut out[8..16]);
+    let q4_2: i32x8 = Simd::from_slice(&qt[16..24]).cast::<i32>();
+    let m2: i32x8 = Simd::from_slice(&qt[208..216]).cast::<i32>();
+    let k2: i32x8 = Simd::from_slice(&qt[272..280]).cast::<i32>();
+    let v2: i32x8 = quant_row_bounded(Simd::from_slice(&out[16..24]), q4_2, m2, k2);
+    v2.copy_to_slice(&mut out[16..24]);
+    let q4_3: i32x8 = Simd::from_slice(&qt[24..32]).cast::<i32>();
+    let m3: i32x8 = Simd::from_slice(&qt[216..224]).cast::<i32>();
+    let k3: i32x8 = Simd::from_slice(&qt[280..288]).cast::<i32>();
+    let v3: i32x8 = quant_row_bounded(Simd::from_slice(&out[24..32]), q4_3, m3, k3);
+    v3.copy_to_slice(&mut out[24..32]);
+    let q4_4: i32x8 = Simd::from_slice(&qt[32..40]).cast::<i32>();
+    let m4: i32x8 = Simd::from_slice(&qt[224..232]).cast::<i32>();
+    let k4: i32x8 = Simd::from_slice(&qt[288..296]).cast::<i32>();
+    let v4: i32x8 = quant_row_bounded(Simd::from_slice(&out[32..40]), q4_4, m4, k4);
+    v4.copy_to_slice(&mut out[32..40]);
+    let q4_5: i32x8 = Simd::from_slice(&qt[40..48]).cast::<i32>();
+    let m5: i32x8 = Simd::from_slice(&qt[232..240]).cast::<i32>();
+    let k5: i32x8 = Simd::from_slice(&qt[296..304]).cast::<i32>();
+    let v5: i32x8 = quant_row_bounded(Simd::from_slice(&out[40..48]), q4_5, m5, k5);
+    v5.copy_to_slice(&mut out[40..48]);
+    let q4_6: i32x8 = Simd::from_slice(&qt[48..56]).cast::<i32>();
+    let m6: i32x8 = Simd::from_slice(&qt[240..248]).cast::<i32>();
+    let k6: i32x8 = Simd::from_slice(&qt[304..312]).cast::<i32>();
+    let v6: i32x8 = quant_row_bounded(Simd::from_slice(&out[48..56]), q4_6, m6, k6);
+    v6.copy_to_slice(&mut out[48..56]);
+    let q4_7: i32x8 = Simd::from_slice(&qt[56..64]).cast::<i32>();
+    let m7: i32x8 = Simd::from_slice(&qt[248..256]).cast::<i32>();
+    let k7: i32x8 = Simd::from_slice(&qt[312..320]).cast::<i32>();
+    let v7: i32x8 = quant_row_bounded(Simd::from_slice(&out[56..64]), q4_7, m7, k7);
+    v7.copy_to_slice(&mut out[56..64]);
+}
+
+/// Fused ISLOW FDCT and bounded natural-order quantization on a `JIBlock32`
+/// for legal centered 8-bit blocks (every sample is a byte minus 128, i.e. in
+/// [-128, 127]): identical to `fdct_islow_fast_i32_into` followed by
+/// `jpegcolorenc::quantize_block_bounded`, but each pass-2 output row vector is
+/// quantized in registers before its single store to `out`, removing the
+/// 64-entry store/reload and the separate quantization loop.  The range guard
+/// is omitted because the encoder's fill paths only ever write centered bytes;
+/// arbitrary-range callers use `fdct_islow_fast_i32_into`.
+#[total]
+#[inline(never)]
+pub fn fdct_islow_fast_i32_quant_into(
+    block: &JIBlock32, qt: &[u32], out: &mut [i32; 64],
+)
+    requires { length qt.now ≡ 320 }
+{
+    let r0: i32x8 = Simd::from_slice(&block[0..8]);
+    let r1: i32x8 = Simd::from_slice(&block[8..16]);
+    let r2: i32x8 = Simd::from_slice(&block[16..24]);
+    let r3: i32x8 = Simd::from_slice(&block[24..32]);
+    let r4: i32x8 = Simd::from_slice(&block[32..40]);
+    let r5: i32x8 = Simd::from_slice(&block[40..48]);
+    let r6: i32x8 = Simd::from_slice(&block[48..56]);
+    let r7: i32x8 = Simd::from_slice(&block[56..64]);
+    let r = [r0, r1, r2, r3, r4, r5, r6, r7];
+    let cols = transpose8_i32(r);
+    let c0 = join4_i32(cols[0].extract::<0, 4>(), cols[0].extract::<4, 4>());
+    let c1 = join4_i32(cols[1].extract::<0, 4>(), cols[1].extract::<4, 4>());
+    let c2 = join4_i32(cols[2].extract::<0, 4>(), cols[2].extract::<4, 4>());
+    let c3 = join4_i32(cols[3].extract::<0, 4>(), cols[3].extract::<4, 4>());
+    let c4 = join4_i32(cols[4].extract::<0, 4>(), cols[4].extract::<4, 4>());
+    let c5 = join4_i32(cols[5].extract::<0, 4>(), cols[5].extract::<4, 4>());
+    let c6 = join4_i32(cols[6].extract::<0, 4>(), cols[6].extract::<4, 4>());
+    let c7 = join4_i32(cols[7].extract::<0, 4>(), cols[7].extract::<4, 4>());
+    let kp = fwd_kernel_v(c0, c1, c2, c3, c4, c5, c6, c7);
+    let sh2p = i32x8::splat(2i32);
+    let d1024p = i32x8::splat(1024i32);
+    let sh11p = i32x8::splat(11i32);
+    let ro = [
+        kp.0 << sh2p,
+        (kp.1 + d1024p) >> sh11p,
+        (kp.2 + d1024p) >> sh11p,
+        (kp.3 + d1024p) >> sh11p,
+        kp.4 << sh2p,
+        (kp.5 + d1024p) >> sh11p,
+        (kp.6 + d1024p) >> sh11p,
+        (kp.7 + d1024p) >> sh11p,
+    ];
+    let rows = transpose8_i32(ro);
+    let kc = fwd_kernel_v(
+        rows[0], rows[1], rows[2], rows[3],
+        rows[4], rows[5], rows[6], rows[7],
+    );
+    let sh2 = i32x8::splat(2i32);
+    let d2 = i32x8::splat(2i32);
+    let d16384 = i32x8::splat(16384i32);
+    let sh15 = i32x8::splat(15i32);
+    let c0: i32x8 = (kc.0 + d2) >> sh2;
+    let c1: i32x8 = (kc.1 + d16384) >> sh15;
+    let c2: i32x8 = (kc.2 + d16384) >> sh15;
+    let c3: i32x8 = (kc.3 + d16384) >> sh15;
+    let c4: i32x8 = (kc.4 + d2) >> sh2;
+    let c5: i32x8 = (kc.5 + d16384) >> sh15;
+    let c6: i32x8 = (kc.6 + d16384) >> sh15;
+    let c7: i32x8 = (kc.7 + d16384) >> sh15;
+    let q4_0: i32x8 = Simd::from_slice(&qt[0..8]).cast::<i32>();
+    let m0: i32x8 = Simd::from_slice(&qt[192..200]).cast::<i32>();
+    let k0: i32x8 = Simd::from_slice(&qt[256..264]).cast::<i32>();
+    quant_row_bounded(c0, q4_0, m0, k0).copy_to_slice(&mut out[0..8]);
+    let q4_1: i32x8 = Simd::from_slice(&qt[8..16]).cast::<i32>();
+    let m1: i32x8 = Simd::from_slice(&qt[200..208]).cast::<i32>();
+    let k1: i32x8 = Simd::from_slice(&qt[264..272]).cast::<i32>();
+    quant_row_bounded(c1, q4_1, m1, k1).copy_to_slice(&mut out[8..16]);
+    let q4_2: i32x8 = Simd::from_slice(&qt[16..24]).cast::<i32>();
+    let m2: i32x8 = Simd::from_slice(&qt[208..216]).cast::<i32>();
+    let k2: i32x8 = Simd::from_slice(&qt[272..280]).cast::<i32>();
+    quant_row_bounded(c2, q4_2, m2, k2).copy_to_slice(&mut out[16..24]);
+    let q4_3: i32x8 = Simd::from_slice(&qt[24..32]).cast::<i32>();
+    let m3: i32x8 = Simd::from_slice(&qt[216..224]).cast::<i32>();
+    let k3: i32x8 = Simd::from_slice(&qt[280..288]).cast::<i32>();
+    quant_row_bounded(c3, q4_3, m3, k3).copy_to_slice(&mut out[24..32]);
+    let q4_4: i32x8 = Simd::from_slice(&qt[32..40]).cast::<i32>();
+    let m4: i32x8 = Simd::from_slice(&qt[224..232]).cast::<i32>();
+    let k4: i32x8 = Simd::from_slice(&qt[288..296]).cast::<i32>();
+    quant_row_bounded(c4, q4_4, m4, k4).copy_to_slice(&mut out[32..40]);
+    let q4_5: i32x8 = Simd::from_slice(&qt[40..48]).cast::<i32>();
+    let m5: i32x8 = Simd::from_slice(&qt[232..240]).cast::<i32>();
+    let k5: i32x8 = Simd::from_slice(&qt[296..304]).cast::<i32>();
+    quant_row_bounded(c5, q4_5, m5, k5).copy_to_slice(&mut out[40..48]);
+    let q4_6: i32x8 = Simd::from_slice(&qt[48..56]).cast::<i32>();
+    let m6: i32x8 = Simd::from_slice(&qt[240..248]).cast::<i32>();
+    let k6: i32x8 = Simd::from_slice(&qt[304..312]).cast::<i32>();
+    quant_row_bounded(c6, q4_6, m6, k6).copy_to_slice(&mut out[48..56]);
+    let q4_7: i32x8 = Simd::from_slice(&qt[56..64]).cast::<i32>();
+    let m7: i32x8 = Simd::from_slice(&qt[248..256]).cast::<i32>();
+    let k7: i32x8 = Simd::from_slice(&qt[312..320]).cast::<i32>();
+    quant_row_bounded(c7, q4_7, m7, k7).copy_to_slice(&mut out[56..64]);
 }
 
 /// Array-returning wrapper kept for the public verification entry: allocate
