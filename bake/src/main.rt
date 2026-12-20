@@ -13,48 +13,45 @@
 //! Pipeline mapping onto our pure `uhdr` APIs:
 //!   1. probe_plan(HDR input) -> ranges + gain-map metadata (stage must be 0);
 //!      primary dims parsed with parse_basic_jpeg.
-//!   2. render_hdr_linear / render_hdr_linear_f32: pure baseline decoders on
-//!      the input primary and scalar/RGB gain map (decode_color_jpeg /
-//!      decode_jpeg_gray_pure) plus GainLUT apply at full display weight,
-//!      producing linear HDR pixels normalized to the target peak.  The
-//!      multichannel path uses the float renderer (reference decoder's
-//!      integer-scale Shepard IDW gain-map sampling and 10-bit srgbInvOetfLUT
-//!      grid) so the two-pass observed extrema match reference metadata
-//!      semantics; the scalar path keeps the byte renderer for hash parity.
-//!   3. decode_color_jpeg(SDR JPEG) -> RGBA8888 sRGB pixels for gain-map
-//!      generation, mapped through a 256-entry LUT equal to the reference
-//!      10-bit `srgbInvOetfLUT` grid (no linearized copy).
-//!   4. HDR/SDR gamuts follow reference aspects: HDR primary ICC or BT.709
-//!      default; SDR ICC or Display P3 default; the multichannel generator
-//!      applies `hdr_cg -> sdr_cg` gamut conversion + negative clipping.
-//!   5. multichannel (default) uses the BestQuality two-pass generator
-//!      `prepare_two_pass_multi_f`: pass 1 computes/stores per-channel log2
-//!      `computeGain` (reference v2.0.2 offsets 1e-7, dark clamp 2.3, fast
-//!      table log2) with observed extrema; XMP merges channels; calibration
-//!      uses FLT_MIN/FLT_MAX sentinels and [-14.3, 15.6] clamp;
-//!      `meta_two_pass_from_extremes(true, true, ...)` builds metadata; pass 2
-//!      affine-maps stored gains (gamma 1, +0.5 truncation).  The provided SDR
-//!      JPEG bytes are passed through unchanged as the primary (reference
-//!      `set_compressed_image`; `--base-q` is unused on this path).  Single
-//!      channel (`--multichannel=false`) keeps the original one-pass byte
-//!      pipeline (`prepare_one_pass_fast` + `encode_jpeg_gray_fast` +
-//!      re-encoded 4:2:0 primary) so all pre-multichannel hashes are preserved.
+//!   2. Multichannel HDR decode `render_hdr_pq_gamma_f32` mirrors libultrahdr
+//!      `DECODE_TO_YCBCR_CS` + `applyGainMap`: primary `decode_color_jpeg_ycc`
+//!      planes (nearest chroma, no fancy upsample), float `p3YuvToRgb` +
+//!      10-bit `srgbInvOetfLUT`, gain-map sampling with ShepardsIDW (edge
+//!      tables) / float IDW, GainLUT apply, then 10-bit PQ quantization
+//!      (`colorToRgba1010102`).  The scalar path keeps byte `render_hdr_linear`
+//!      for hash parity.
+//!   3. Multichannel SDR base decode `decode_color_jpeg_ycc` planes ->
+//!      `sampleYuv420` block average (reference integer scale semantics) ->
+//!      float `p3YuvToRgb` + 10-bit `srgbInvOetfLUT`; scalar path keeps
+//!      `decode_color_jpeg` RGBA8888 pixels and one-pass generation.
+//!   4. HDR/SDR gamuts follow reference aspects: HDR primary/gain-map ICC or
+//!      BT.709 default; SDR ICC or Display P3 default; the multichannel
+//!      generator applies `hdr_cg -> sdr_cg` gamut conversion + negative clip.
+//!   5. Multichannel (default) uses the BestQuality two-pass generator
+//!      `prepare_two_pass_multi_f`: PQ gamma block average -> `pqInvOetfLUT`
+//!      -> gamut conversion + clip -> *10000 nits; SDR -> *203 nits; pass 1
+//!      stores per-channel log2 `computeGain` (v2.0.2 offsets 1e-7, dark clamp
+//!      2.3, fast table log2); XMP merges channels; calibration uses
+//!      FLT_MIN/FLT_MAX sentinels and [-14.3, 15.6] clamp; pass 2 affine-maps
+//!      stored gains (gamma 1).  The provided SDR JPEG bytes become the base;
+//!      if the base lacks ICC, the reference Display P3 sRGB ICC APP2 payload
+//!      is synthesized.  Single channel (`--multichannel=false`) preserves the
+//!      original one-pass byte pipeline (`prepare_one_pass_fast` +
+//!      `encode_jpeg_gray_fast` + re-encoded 4:2:0 primary) and its hashes.
 //!   6. RGB multichannel gain maps are encoded as 3-component 4:4:4 JPEG
-//!      (`encode_color_jpeg`, matching the reference RGB888 gain-map SOF);
-//!      `finalize_encode(primary, gainmap, stage)` -> full XMP+ISO JPEGR.
+//!      (`encode_color_jpeg`) with the reference COM marker inserted after
+//!      JFIF; `finalize_encode(primary, gainmap, stage)` -> XMP+ISO JPEGR.
 //!
 //! Honest scope/parity differences versus the reference CLI:
-//!   * output base JPEG now preserves the provided SDR JPEG bytes (incl.
-//!     EXIF/ICC/APP13/DRI/sampling) on the multichannel path; reference also
-//!     generates a fresh ICC profile when the base lacks one, ours does not;
-//!   * gain-map JPEG still omits the reference's APP0 JFIF/COM markers; our
-//!     XMP packet is a few bytes shorter;
-//!   * SDR base decode uses the pure libjpeg-style integer RGB path rounded to
-//!     8 bits, while reference keeps float YCbCr->RGB then 10-bit
-//!     srgbInvOetfLUT; on the real gallery photo this makes our two-pass map
-//!     smoother/smaller (metadata range matches, entropy lower) and leaves
-//!     512 dark-extreme max logs slightly below reference;
-//!   * no output ICC synthesis/EXIF preservation beyond preserving the base;
+//!   * base JPEG preserves SDR bytes incl. ICC/EXIF/APP13/DRI/sampling;
+//!     ICC APP2 is synthesized identically (614-byte P3 payload) when absent;
+//!   * secondary gain map has JFIF + the reference 72-byte COM segment;
+//!   * secondary/primary XMP packets use the proved float renderer, so
+//!     metadata floats render with more digits than C++ `%g`-6 (same values,
+//!     packet 10-11 bytes longer);
+//!   * our pure q100 4:4:4 RGB gain-map JPEG encoder is ~0.1% (512) / ~2.6%
+//!     (30MP/gallery) larger than reference libjpeg-turbo at the same map
+//!     bytes (FDCT/coefficient rounding differences visible at q100);
 //!   * malformed MPF/gain-map-missing "UltraHDR" inputs are diagnosed with an
 //!     error; pure decoders support baseline DRI intervals.
 //!
@@ -62,22 +59,21 @@
 
 #![dialect(Rust)]
 
-use uhdr::color::Color;
+use uhdr::color::{Color, clamp_pixel_float, clip_negatives, p3_yuv_to_rgb};
 use uhdr::decplan::probe_plan;
 use uhdr::encfinalize::finalize_encode;
 use uhdr::encstage::EncodeStage;
 use uhdr::apivalid::validate_meta_real;
 use uhdr::genmeta::{calibrate_gain_range, meta_one_pass, meta_two_pass_from_extremes};
-use uhdr::gain::compute_gain_log2;
 use uhdr::gainout::gamut_convert;
 use uhdr::icc::read_icc_color_gamut;
 use uhdr::gainlut::{apply_gain_lut_color, apply_gain_lut_scalar, build_gain_lut, get_gain_factor, GainLut};
-use uhdr::jpegcolordec::decode_color_jpeg;
+use uhdr::jpegcolordec::{decode_color_jpeg, decode_color_jpeg_ycc, YccImage};
 use uhdr::jpeggraydec::decode_jpeg_gray_pure;
 use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
 use uhdr::jpegmulti::parse_basic_jpeg;
 use uhdr::pixwr::quant_u8;
-use uhdr::transfer::srgb_inv_oetf;
+use uhdr::transfer::{srgb_inv_oetf, pq_oetf, pq_inv_oetf};
 use uhdr::GainMapMetaReal;
 use uhdr::jpegbits::{build_huff_table, flush_bits, huff_encode_symbol, HuffTable};
 use uhdr::jpegifdct::{fdct_islow, JIBlock};
@@ -217,20 +213,450 @@ fn build_srgb_norm_lut(srgb_lut: &[u8]) -> Vec<f32> {
     table
 }
 
-/// Direct f32 sRGB inverse OETF table (`srgb_inv_oetf(b / 255)`), matching
-/// the reference two-pass generator's `srgbInvOetfLUT` values without the
-/// intermediate 8-bit linearization quantization.
-fn build_srgb_lin_lut() -> Vec<f32> {
-    let mut table: Vec<f32> = Vec::with_capacity(256);
+
+/// Reference `srgbInvOetfLUT` table: 1024 entries at `idx / 1023`.
+fn build_srgb_inv_grid() -> Vec<f32> {
+    let mut table: Vec<f32> = Vec::with_capacity(1024);
     let mut i: usize = 0;
-    while i < 256 {
-        let v: f32 = (i as f32) / 255.0;
-        let ridx: i32 = (v * 1023.0 + 0.5) as i32;
-        let idx: i32 = if ridx < 0 { 0 } else if ridx > 1023 { 1023 } else { ridx };
-        table.push(srgb_inv_oetf((idx as f32) / 1023.0));
+    while i < 1024 {
+        table.push(srgb_inv_oetf((i as f32) / 1023.0));
         i = i + 1;
     }
     table
+}
+
+/// Reference `pqOetfLUT` table: 65536 entries at `idx / 65535`.
+fn build_pq_oetf_grid() -> Vec<f32> {
+    let mut table: Vec<f32> = Vec::with_capacity(65536);
+    let mut i: usize = 0;
+    while i < 65536 {
+        table.push(pq_oetf((i as f32) / 65535.0));
+        i = i + 1;
+    }
+    table
+}
+
+/// Reference `pqInvOetfLUT` table: 4096 entries at `idx / 4095`.
+fn build_pq_inv_grid() -> Vec<f32> {
+    let mut table: Vec<f32> = Vec::with_capacity(4096);
+    let mut i: usize = 0;
+    while i < 4096 {
+        table.push(pq_inv_oetf((i as f32) / 4095.0));
+        i = i + 1;
+    }
+    table
+}
+
+/// C++ `static_cast<int32_t>(v * maxv + 0.5f)` with `CLIP3(..., 0, maxv)`.
+#[inline(always)]
+fn grid_idx(v: f32, maxv: f32) -> usize {
+    let q: f32 = v * maxv + 0.5;
+    if q <= 0.0 {
+        0
+    } else if q >= maxv {
+        maxv as usize
+    } else {
+        q as usize
+    }
+}
+
+/// Precomputed float p3YuvToRgb -> 10-bit `srgbInvOetfLUT` tables indexed by
+/// raw YCbCr bytes (fast s=1 path), with the same binary32 operation order.
+#[derive(Drop)]
+struct P3Tables {
+    r_lin: Vec<f32>,
+    b_lin: Vec<f32>,
+    g_u: Vec<f32>,
+    g_v: Vec<f32>,
+}
+
+fn build_p3_tables(grid: &Vec<f32>) -> P3Tables {
+    let inv: f32 = 1.0 / 255.0;
+    let mut yn: Vec<f32> = Vec::with_capacity(256);
+    let mut un: Vec<f32> = Vec::with_capacity(256);
+    let mut vn: Vec<f32> = Vec::with_capacity(256);
+    let mut i: usize = 0;
+    while i < 256 {
+        yn.push((i as f32) * inv);
+        let uc: f32 = ((i as i32) - 128) as f32;
+        un.push(uc * inv);
+        vn.push(uc * inv);
+        i = i + 1;
+    }
+    let mut r_lin: Vec<f32> = Vec::with_capacity(65536);
+    let mut b_lin: Vec<f32> = Vec::with_capacity(65536);
+    let mut g_u: Vec<f32> = Vec::with_capacity(65536);
+    let mut y: usize = 0;
+    while y < 256 {
+        let mut c: usize = 0;
+        while c < 256 {
+            let rg: f32 = clamp_pixel_float(yn[y] + 1.402 * vn[c]);
+            r_lin.push(grid[grid_idx(rg, 1023.0)]);
+            let bg: f32 = clamp_pixel_float(yn[y] + 1.772 * un[c]);
+            b_lin.push(grid[grid_idx(bg, 1023.0)]);
+            g_u.push(yn[y] - 0.344136268 * un[c]);
+            c = c + 1;
+        }
+        y = y + 1;
+    }
+    let mut g_v: Vec<f32> = Vec::with_capacity(256);
+    let mut j: usize = 0;
+    while j < 256 {
+        g_v.push(0.714136243 * vn[j]);
+        j = j + 1;
+    }
+    P3Tables {
+        r_lin,
+        b_lin,
+        g_u,
+        g_v,
+    }
+}
+
+/// Fast `(y, cb, cr)` byte -> srgb linear using the precomputed tables.
+#[inline(always)]
+fn ycc_srgb_lin_fast(tables: &P3Tables, grid: &Vec<f32>, img: &YccImage, x: usize, y: usize) -> Color {
+    let yi: usize = y * img.stride_y + x;
+    let cx: usize = x / img.rh;
+    let cy: usize = y / img.rv;
+    let ci: usize = cy * img.stride_c + cx;
+    let yb: usize = img.y[yi] as usize;
+    let cb: usize = img.cb[ci] as usize;
+    let cr: usize = img.cr[ci] as usize;
+    let g_gamma: f32 = clamp_pixel_float(tables.g_u[yb * 256 + cb] - tables.g_v[cr]);
+    Color {
+        r: tables.r_lin[yb * 256 + cr],
+        g: grid[grid_idx(g_gamma, 1023.0)],
+        b: tables.b_lin[yb * 256 + cb],
+    }
+}
+
+/// Fast gain-factor lookup matching `GainLUT::getGainFactor` (gamma=1 fast
+/// branch, exact table bits from `build_gain_lut`).
+#[inline(always)]
+fn lut_factor_fast(lut: &GainLut, ch: u32, gain: f32) -> f32 {
+    if ch == 0 {
+        if lut.gamma_inv0 == 1.0 {
+            f32::from_bits(lut.table0[grid_idx(gain, 1023.0)])
+        } else {
+            get_gain_factor(lut, 0, gain)
+        }
+    } else if ch == 1 {
+        if lut.gamma_inv1 == 1.0 {
+            f32::from_bits(lut.table1[grid_idx(gain, 1023.0)])
+        } else {
+            get_gain_factor(lut, 1, gain)
+        }
+    } else if lut.gamma_inv2 == 1.0 {
+        f32::from_bits(lut.table2[grid_idx(gain, 1023.0)])
+    } else {
+        get_gain_factor(lut, 2, gain)
+    }
+}
+
+/// Reference YCbCr sample at `(x, y)`: Y full-res, Cb/Cr nearest (no fancy
+/// chroma upsampling), normalized with `(1/255.0f)` factors.
+#[inline(always)]
+fn ycc_yuv_at(img: &YccImage, x: usize, y: usize) -> (f32, f32, f32) {
+    let yi: usize = y * img.stride_y + x;
+    let cx: usize = x / img.rh;
+    let cy: usize = y / img.rv;
+    let ci: usize = cy * img.stride_c + cx;
+    let inv: f32 = 1.0 / 255.0;
+    let yv: f32 = (img.y[yi] as f32) * inv;
+    let uv: f32 = ((img.cb[ci] as i32 - 128) as f32) * inv;
+    let vv: f32 = ((img.cr[ci] as i32 - 128) as f32) * inv;
+    (yv, uv, vv)
+}
+
+/// Reference `sampleYuv420(image, scale, x, y)`: average `scale x scale`
+/// nearest-chroma Y/ Cb/Cr samples over the block at map pixel `(x, y)`.
+/// Sums run dy-outer/dx-inner and divide by `float(scale*scale)`.
+fn ycc_sample_yuv(img: &YccImage, x: usize, y: usize, s: usize) -> (f32, f32, f32) {
+    if s == 1 {
+        return ycc_yuv_at(img, x, y);
+    }
+    let mut sy: f32 = 0.0;
+    let mut su: f32 = 0.0;
+    let mut sv: f32 = 0.0;
+    let bx: usize = x * s;
+    let by: usize = y * s;
+    let mut dy: usize = 0;
+    while dy < s {
+        let py: usize = by + dy;
+        let mut dx: usize = 0;
+        while dx < s {
+            let px: usize = bx + dx;
+            let (yv, uv, vv) = ycc_yuv_at(img, px, py);
+            sy = sy + yv;
+            su = su + uv;
+            sv = sv + vv;
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    let k: f32 = (s * s) as f32;
+    (sy / k, su / k, sv / k)
+}
+
+/// `p3YuvToRgb` then per-channel `srgbInvOetfLUT` on the reference 10-bit grid.
+#[inline(always)]
+fn yuv_to_srgb_lin(yu: (f32, f32, f32), grid: &Vec<f32>) -> Color {
+    let g = p3_yuv_to_rgb(Color { r: yu.0, g: yu.1, b: yu.2 });
+    Color {
+        r: grid[grid_idx(g.r, 1023.0)],
+        g: grid[grid_idx(g.g, 1023.0)],
+        b: grid[grid_idx(g.b, 1023.0)],
+    }
+}
+
+/// Fill a `ShepardsIDW` weight table (`gainmapmath.cpp:26-66`): `next` is
+/// `curr + (inc_r, inc_b)` so edge tables (0) reuse identical neighbour
+/// weights as the C++ special cases.
+fn build_shep_table(s: usize, inc_r: usize, inc_b: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(s * s * 4);
+    let sf: f32 = s as f32;
+    let nx: f32 = inc_r as f32;
+    let ny: f32 = inc_b as f32;
+    let mut oy: usize = 0;
+    while oy < s {
+        let py: f32 = (oy as f32) / sf;
+        let mut ox: usize = 0;
+        while ox < s {
+            let px: f32 = (ox as f32) / sf;
+            let dy1: f32 = 0.0 - py;
+            let dx1: f32 = 0.0 - px;
+            let d1: f32 = (dy1 * dy1 + dx1 * dx1).sqrt();
+            if d1 == 0.0 {
+                out.push(1.0);
+                out.push(0.0);
+                out.push(0.0);
+                out.push(0.0);
+            } else {
+                let dy2: f32 = ny - py;
+                let dx2: f32 = 0.0 - px;
+                let d2: f32 = (dy2 * dy2 + dx2 * dx2).sqrt();
+                let dy3: f32 = 0.0 - py;
+                let dx3: f32 = nx - px;
+                let d3: f32 = (dy3 * dy3 + dx3 * dx3).sqrt();
+                let dy4: f32 = ny - py;
+                let dx4: f32 = nx - px;
+                let d4: f32 = (dy4 * dy4 + dx4 * dx4).sqrt();
+                let i1: f32 = 1.0 / d1;
+                let i2: f32 = 1.0 / d2;
+                let i3: f32 = 1.0 / d3;
+                let i4: f32 = 1.0 / d4;
+                let total: f32 = i1 + i2 + i3 + i4;
+                out.push(i1 / total);
+                out.push(i2 / total);
+                out.push(i3 / total);
+                out.push(i4 / total);
+            }
+            ox = ox + 1;
+        }
+        oy = oy + 1;
+    }
+    out
+}
+
+/// Reference integer-scale `sampleMap` for a scalar 8-bit gain map using the
+/// `ShepardsIDW` edge-aware weight tables.
+#[inline(always)]
+fn sample_gain_scalar_shep(
+    gm: &[u8], norm: &Vec<f32>, gw: usize, gh: usize, x: usize, y: usize, s: usize,
+    wd: &Vec<f32>, wnr: &Vec<f32>, wnb: &Vec<f32>, wc: &Vec<f32>,
+) -> f32 {
+    let xl0: usize = x / s;
+    let yl0: usize = y / s;
+    let xl: usize = if xl0 < gw - 1 { xl0 } else { gw - 1 };
+    let yl: usize = if yl0 < gh - 1 { yl0 } else { gh - 1 };
+    let xu: usize = if xl + 1 < gw { xl + 1 } else { gw - 1 };
+    let yu: usize = if yl + 1 < gh { yl + 1 } else { gh - 1 };
+    let weights: &Vec<f32> = if xl == xu && yl == yu {
+        wc
+    } else if xl == xu {
+        wnr
+    } else if yl == yu {
+        wnb
+    } else {
+        wd
+    };
+    let off: usize = ((y % s) * s + (x % s)) * 4;
+    let e1: f32 = norm[gm[xl + yl * gw] as usize];
+    let e2: f32 = norm[gm[xl + yu * gw] as usize];
+    let e3: f32 = norm[gm[xu + yl * gw] as usize];
+    let e4: f32 = norm[gm[xu + yu * gw] as usize];
+    e1 * weights[off] + e2 * weights[off + 1] + e3 * weights[off + 2] + e4 * weights[off + 3]
+}
+
+/// Reference non-integer-scale `sampleMap(map, float map_scale_factor, x, y)`
+/// (inverse-distance weights computed per pixel).
+fn sample_gain_scalar_float(gm: &[u8], norm: &Vec<f32>, gw: usize, gh: usize, x: usize, y: usize, scale_f: f32) -> f32 {
+    let x_map: f32 = (x as f32) / scale_f;
+    let y_map: f32 = (y as f32) / scale_f;
+    let xl0: usize = x_map as usize;
+    let yl0: usize = y_map as usize;
+    let xl: usize = if xl0 < gw - 1 { xl0 } else { gw - 1 };
+    let yl: usize = if yl0 < gh - 1 { yl0 } else { gh - 1 };
+    let xu: usize = if xl + 1 < gw { xl + 1 } else { gw - 1 };
+    let yu: usize = if yl + 1 < gh { yl + 1 } else { gh - 1 };
+    let e1: f32 = norm[gm[xl + yl * gw] as usize];
+    let dx1: f32 = x_map - (xl as f32);
+    let dy1: f32 = y_map - (yl as f32);
+    let d1: f32 = (dy1 * dy1 + dx1 * dx1).sqrt();
+    if d1 == 0.0 {
+        return e1;
+    }
+    let e2: f32 = norm[gm[xl + yu * gw] as usize];
+    let dy2: f32 = y_map - (yu as f32);
+    let d2: f32 = (dy2 * dy2 + dx1 * dx1).sqrt();
+    if d2 == 0.0 {
+        return e2;
+    }
+    let e3: f32 = norm[gm[xu + yl * gw] as usize];
+    let dx3: f32 = x_map - (xu as f32);
+    let d3: f32 = (dy1 * dy1 + dx3 * dx3).sqrt();
+    if d3 == 0.0 {
+        return e3;
+    }
+    let e4: f32 = norm[gm[xu + yu * gw] as usize];
+    let d4: f32 = (dy2 * dy2 + dx3 * dx3).sqrt();
+    if d4 == 0.0 {
+        return e2;
+    }
+    let w1: f32 = 1.0 / d1;
+    let w2: f32 = 1.0 / d2;
+    let w3: f32 = 1.0 / d3;
+    let w4: f32 = 1.0 / d4;
+    let total: f32 = w1 + w2 + w3 + w4;
+    e1 * (w1 / total) + e2 * (w2 / total) + e3 * (w3 / total) + e4 * (w4 / total)
+}
+
+/// Reference integer-scale `sampleMap3Channel` for an interleaved RGB888 gain map.
+#[inline(always)]
+fn sample_gain_rgb_shep(
+    gm: &[u8], norm: &Vec<f32>, gw: usize, gh: usize, x: usize, y: usize, s: usize,
+    wd: &Vec<f32>, wnr: &Vec<f32>, wnb: &Vec<f32>, wc: &Vec<f32>,
+) -> Color {
+    let xl0: usize = x / s;
+    let yl0: usize = y / s;
+    let xl: usize = if xl0 < gw - 1 { xl0 } else { gw - 1 };
+    let yl: usize = if yl0 < gh - 1 { yl0 } else { gh - 1 };
+    let xu: usize = if xl + 1 < gw { xl + 1 } else { gw - 1 };
+    let yu: usize = if yl + 1 < gh { yl + 1 } else { gh - 1 };
+    let weights: &Vec<f32> = if xl == xu && yl == yu {
+        wc
+    } else if xl == xu {
+        wnr
+    } else if yl == yu {
+        wnb
+    } else {
+        wd
+    };
+    let off: usize = ((y % s) * s + (x % s)) * 4;
+    let p1: usize = (xl + yl * gw) * 3;
+    let p2: usize = (xl + yu * gw) * 3;
+    let p3: usize = (xu + yl * gw) * 3;
+    let p4: usize = (xu + yu * gw) * 3;
+    let w0: f32 = weights[off];
+    let w1: f32 = weights[off + 1];
+    let w2: f32 = weights[off + 2];
+    let w3: f32 = weights[off + 3];
+    let r1: f32 = norm[gm[p1] as usize];
+    let r2: f32 = norm[gm[p2] as usize];
+    let r3: f32 = norm[gm[p3] as usize];
+    let r4: f32 = norm[gm[p4] as usize];
+    let g1: f32 = norm[gm[p1 + 1] as usize];
+    let g2: f32 = norm[gm[p2 + 1] as usize];
+    let g3: f32 = norm[gm[p3 + 1] as usize];
+    let g4: f32 = norm[gm[p4 + 1] as usize];
+    let b1: f32 = norm[gm[p1 + 2] as usize];
+    let b2: f32 = norm[gm[p2 + 2] as usize];
+    let b3: f32 = norm[gm[p3 + 2] as usize];
+    let b4: f32 = norm[gm[p4 + 2] as usize];
+    Color {
+        r: r1 * w0 + r2 * w1 + r3 * w2 + r4 * w3,
+        g: g1 * w0 + g2 * w1 + g3 * w2 + g4 * w3,
+        b: b1 * w0 + b2 * w1 + b3 * w2 + b4 * w3,
+    }
+}
+
+/// Reference non-integer-scale `sampleMap3Channel`.
+fn sample_gain_rgb_float(gm: &[u8], norm: &Vec<f32>, gw: usize, gh: usize, x: usize, y: usize, scale_f: f32) -> Color {
+    let x_map: f32 = (x as f32) / scale_f;
+    let y_map: f32 = (y as f32) / scale_f;
+    let xl0: usize = x_map as usize;
+    let yl0: usize = y_map as usize;
+    let xl: usize = if xl0 < gw - 1 { xl0 } else { gw - 1 };
+    let yl: usize = if yl0 < gh - 1 { yl0 } else { gh - 1 };
+    let xu: usize = if xl + 1 < gw { xl + 1 } else { gw - 1 };
+    let yu: usize = if yl + 1 < gh { yl + 1 } else { gh - 1 };
+    let p1: usize = (xl + yl * gw) * 3;
+    let p2: usize = (xl + yu * gw) * 3;
+    let p3: usize = (xu + yl * gw) * 3;
+    let p4: usize = (xu + yu * gw) * 3;
+    let dx1: f32 = x_map - (xl as f32);
+    let dy1: f32 = y_map - (yl as f32);
+    let d1: f32 = (dy1 * dy1 + dx1 * dx1).sqrt();
+    if d1 == 0.0 {
+        return Color {
+            r: norm[gm[p1] as usize],
+            g: norm[gm[p1 + 1] as usize],
+            b: norm[gm[p1 + 2] as usize],
+        };
+    }
+    let dy2: f32 = y_map - (yu as f32);
+    let d2: f32 = (dy2 * dy2 + dx1 * dx1).sqrt();
+    if d2 == 0.0 {
+        return Color {
+            r: norm[gm[p2] as usize],
+            g: norm[gm[p2 + 1] as usize],
+            b: norm[gm[p2 + 2] as usize],
+        };
+    }
+    let dx3: f32 = x_map - (xu as f32);
+    let d3: f32 = (dy1 * dy1 + dx3 * dx3).sqrt();
+    if d3 == 0.0 {
+        return Color {
+            r: norm[gm[p3] as usize],
+            g: norm[gm[p3 + 1] as usize],
+            b: norm[gm[p3 + 2] as usize],
+        };
+    }
+    let d4: f32 = (dy2 * dy2 + dx3 * dx3).sqrt();
+    if d4 == 0.0 {
+        return Color {
+            r: norm[gm[p2] as usize],
+            g: norm[gm[p2 + 1] as usize],
+            b: norm[gm[p2 + 2] as usize],
+        };
+    }
+    let w1: f32 = 1.0 / d1;
+    let w2: f32 = 1.0 / d2;
+    let w3: f32 = 1.0 / d3;
+    let w4: f32 = 1.0 / d4;
+    let total: f32 = w1 + w2 + w3 + w4;
+    let q1: f32 = w1 / total;
+    let q2: f32 = w2 / total;
+    let q3: f32 = w3 / total;
+    let q4: f32 = w4 / total;
+    let r1: f32 = norm[gm[p1] as usize];
+    let r2: f32 = norm[gm[p2] as usize];
+    let r3: f32 = norm[gm[p3] as usize];
+    let r4: f32 = norm[gm[p4] as usize];
+    let g1: f32 = norm[gm[p1 + 1] as usize];
+    let g2: f32 = norm[gm[p2 + 1] as usize];
+    let g3: f32 = norm[gm[p3 + 1] as usize];
+    let g4: f32 = norm[gm[p4 + 1] as usize];
+    let b1: f32 = norm[gm[p1 + 2] as usize];
+    let b2: f32 = norm[gm[p2 + 2] as usize];
+    let b3: f32 = norm[gm[p3 + 2] as usize];
+    let b4: f32 = norm[gm[p4 + 2] as usize];
+    Color {
+        r: r1 * q1 + r2 * q2 + r3 * q3 + r4 * q4,
+        g: g1 * q1 + g2 * q2 + g3 * q3 + g4 * q4,
+        b: b1 * q1 + b2 * q2 + b3 * q3 + b4 * q4,
+    }
 }
 
 /// f32 std::min / std::max loop step.
@@ -286,12 +712,122 @@ fn jpeg_icc_gamut(jpeg: &[u8]) -> u32 {
     255
 }
 
+/// Whether a JPEG carries an APP2 ICC_PROFILE segment (any ICC profile).
+fn jpeg_has_icc(jpeg: &[u8]) -> bool {
+    let n = jpeg.len();
+    if n < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return false;
+    }
+    let mut pos: usize = 2;
+    while pos + 4 <= n {
+        if jpeg[pos] != 0xFF {
+            return false;
+        }
+        let marker = jpeg[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            return false;
+        }
+        if marker == 0xD8 {
+            pos = pos + 2;
+            continue;
+        }
+        let seg_len = ((jpeg[pos + 2] as usize) << 8) | (jpeg[pos + 3] as usize);
+        if seg_len < 2 || pos + 2 + seg_len > n {
+            return false;
+        }
+        if marker == 0xE2 && seg_len >= 16 {
+            let p = &jpeg[pos + 4..pos + 2 + seg_len];
+            if p[0] == 0x49 && p[1] == 0x43 && p[2] == 0x43 && p[3] == 0x5F
+                && p[4] == 0x50 && p[5] == 0x52 && p[6] == 0x4F && p[7] == 0x46
+                && p[8] == 0x49 && p[9] == 0x4C && p[10] == 0x45 && p[11] == 0
+            {
+                return true;
+            }
+        }
+        pos = pos + 2 + seg_len;
+    }
+    false
+}
+
+/// APP2 ICC payload generated by libultrahdr `IccHelper::writeIccProfile(
+/// UHDR_CT_SRGB, UHDR_CG_DISPLAY_P3)` (chunk header + 600-byte profile).
+fn display_p3_srgb_icc_payload() -> Vec<u8> {
+    let data: [u8; 614] = [73, 67, 67, 95, 80, 82, 79, 70, 73, 76, 69, 0, 1, 1, 0, 0, 2, 88, 0, 0, 0, 0, 4, 48, 0, 0, 109, 110, 116, 114, 82, 71, 66, 32, 88, 89, 90, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 97, 99, 115, 112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 246, 214, 0, 1, 0, 0, 0, 0, 211, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 100, 101, 115, 99, 0, 0, 0, 240, 0, 0, 0, 100, 114, 88, 89, 90, 0, 0, 1, 84, 0, 0, 0, 20, 103, 88, 89, 90, 0, 0, 1, 104, 0, 0, 0, 20, 98, 88, 89, 90, 0, 0, 1, 124, 0, 0, 0, 20, 119, 116, 112, 116, 0, 0, 1, 144, 0, 0, 0, 20, 114, 84, 82, 67, 0, 0, 1, 164, 0, 0, 0, 40, 103, 84, 82, 67, 0, 0, 1, 204, 0, 0, 0, 40, 98, 84, 82, 67, 0, 0, 1, 244, 0, 0, 0, 40, 99, 112, 114, 116, 0, 0, 2, 28, 0, 0, 0, 60, 109, 108, 117, 99, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 12, 101, 110, 85, 83, 0, 0, 0, 70, 0, 0, 0, 28, 0, 68, 0, 105, 0, 115, 0, 112, 0, 108, 0, 97, 0, 121, 0, 32, 0, 80, 0, 51, 0, 32, 0, 71, 0, 97, 0, 109, 0, 117, 0, 116, 0, 32, 0, 119, 0, 105, 0, 116, 0, 104, 0, 32, 0, 115, 0, 82, 0, 71, 0, 66, 0, 32, 0, 84, 0, 114, 0, 97, 0, 110, 0, 115, 0, 102, 0, 101, 0, 114, 0, 0, 88, 89, 90, 32, 0, 0, 0, 0, 0, 0, 131, 222, 0, 0, 61, 190, 255, 255, 255, 187, 88, 89, 90, 32, 0, 0, 0, 0, 0, 0, 74, 190, 0, 0, 177, 54, 0, 0, 10, 185, 88, 89, 90, 32, 0, 0, 0, 0, 0, 0, 40, 59, 0, 0, 17, 12, 0, 0, 200, 205, 88, 89, 90, 32, 0, 0, 0, 0, 0, 0, 246, 214, 0, 1, 0, 0, 0, 0, 211, 45, 112, 97, 114, 97, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2, 102, 102, 0, 0, 242, 167, 0, 0, 13, 89, 0, 0, 19, 208, 0, 0, 10, 91, 0, 0, 0, 0, 0, 0, 0, 0, 112, 97, 114, 97, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2, 102, 102, 0, 0, 242, 167, 0, 0, 13, 89, 0, 0, 19, 208, 0, 0, 10, 91, 0, 0, 0, 0, 0, 0, 0, 0, 112, 97, 114, 97, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2, 102, 102, 0, 0, 242, 167, 0, 0, 13, 89, 0, 0, 19, 208, 0, 0, 10, 91, 0, 0, 0, 0, 0, 0, 0, 0, 109, 108, 117, 99, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 12, 101, 110, 85, 83, 0, 0, 0, 32, 0, 0, 0, 28, 0, 71, 0, 111, 0, 111, 0, 103, 0, 108, 0, 101, 0, 32, 0, 73, 0, 110, 0, 99, 0, 46, 0, 32, 0, 50, 0, 48, 0, 50, 0, 50];
+    let mut out: Vec<u8> = Vec::with_capacity(614);
+    let mut i: usize = 0;
+    while i < 614 {
+        out.push(data[i]);
+        i = i + 1;
+    }
+    out
+}
+
+/// Insert a raw APP2 ICC segment (marker+length+payload) after the leading
+/// APP0/JFIF segment (or SOI), preserving the base JPEG's APP0 order so
+/// `finalize_encode`'s `app0_bytes`/`base_segments` still see it at offset 2.
+fn with_icc_app2(base: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut off: usize = 2;
+    if base.len() >= 6 && base[2] == 0xFF && base[3] == 0xE0 {
+        let l = ((base[4] as usize) << 8) | (base[5] as usize);
+        if l >= 2 && 4 + l <= base.len() {
+            off = 4 + l;
+        }
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(base.len() + payload.len() + 4);
+    out.extend_from_bytes(&base[..off]);
+    out.push(0xFF);
+    out.push(0xE2);
+    let seg_len = payload.len() + 2;
+    out.push(((seg_len / 256) & 0xFF) as u8);
+    out.push((seg_len & 0xFF) as u8);
+    out.extend_from_bytes(payload);
+    out.extend_from_bytes(&base[off..]);
+    out
+}
+
+/// Insert the reference gain-map COM segment (`Source: google libuhdr
+/// v2.0.2, Coder: libjpeg v62, Attrib: GainMap Image`) into a gain-map JPEG
+/// after the leading APP0/JFIF segment (or SOI).
+fn with_gainmap_com(gm: &[u8]) -> Vec<u8> {
+    let mut off: usize = 2;
+    if gm.len() >= 6 && gm[2] == 0xFF && gm[3] == 0xE0 {
+        let l = ((gm[4] as usize) << 8) | (gm[5] as usize);
+        if l >= 2 && 4 + l <= gm.len() {
+            off = 4 + l;
+        }
+    }
+    let msg: &[u8] = b"Source: google libuhdr v2.0.2, Coder: libjpeg v62, Attrib: GainMap Image";
+    let mut out: Vec<u8> = Vec::with_capacity(gm.len() + msg.len() + 4);
+    out.extend_from_bytes(&gm[..off]);
+    out.push(0xFF);
+    out.push(0xFE);
+    let seg_len = msg.len() + 2;
+    out.push(((seg_len / 256) & 0xFF) as u8);
+    out.push((seg_len & 0xFF) as u8);
+    out.extend_from_bytes(msg);
+    out.extend_from_bytes(&gm[off..]);
+    out
+}
+
 /// `computeGain` with the fixed two-pass offsets (`kSdrOffset = kHdrOffset =
 /// 1e-7f` in the reference libultrahdr v2.0.2 sources vendored by the
 /// reference CLI; newer libultrahdr scales those offsets to nits).
 #[inline(always)]
-fn compute_gain_nits(sdr_nits: f32, hdr_nits: f32) -> f32 {
-    compute_gain_log2(sdr_nits, hdr_nits, 1e-7, 1e-7)
+
+/// Inline binary32 gamut conversion for the common BT.709 -> Display P3
+/// matrix used when an ICC-less HDR input is paired with the default P3 SDR
+/// base.  Matches `ConvertGamut` left-associative f32 order; other pairs use
+/// the proved `gamut_convert`.
+#[inline(always)]
+fn hdr_conv_fast(hr: f32, hg: f32, hb: f32, hdr_cg: u32, sdr_cg: u32) -> (f32, f32, f32) {
+    if hdr_cg == 0 && sdr_cg == 1 {
+        let r: f32 = (0.822462 * hr + 0.177537 * hg) + 0.000001 * hb;
+        let g: f32 = (0.033194 * hr + 0.966807 * hg) - 0.000001 * hb;
+        let b: f32 = (0.017083 * hr + 0.072398 * hg) + 0.91052 * hb;
+        (clip_negatives(r), clip_negatives(g), clip_negatives(b))
+    } else {
+        hdr_conv_channels(hr, hg, hb, hdr_cg, sdr_cg)
+    }
 }
 
 /// Apply the reference HDR gamut conversion `hdr_cg -> sdr_cg` to one linear
@@ -575,445 +1111,9 @@ fn prepare_one_pass_fast(
     Some(EncodeStage { meta, map_bytes: out })
 }
 
-/// Inline exact encodeGain byte mapping (gamma=1.0): bucket table lookup when
-/// the adaptive exact table is available, otherwise the direct f32 log2 chain.
-#[inline(always)]
-fn gain_byte_from(
-    gain: f32, tab_ok: bool, tab_shift: u32, tab_base: u32,
-    tab: &[u8], cut: &[u32], log_min: f32, span: f32,
-) -> u8 {
-    if tab_ok {
-        let gb: u32 = gain.to_bits();
-        let idx: usize = ((gb >> tab_shift) - tab_base) as usize;
-        if gb >= cut[idx] {
-            tab[idx] + 1
-        } else {
-            tab[idx]
-        }
-    } else {
-        ((((gain.log2() - log_min) / span) * 255.0) as u8)
-    }
-}
 
-/// Per-channel gain byte for a sampled SDR/HDR channel value pair: nits
-/// `sdr * 203.0f`, `hdr * target`, clamped ratio, then exact encodeGain byte
-/// (gamma=1.0).  Matches the proved `gen_gainmap_rgba8888_multi` per-channel
-/// arithmetic on finite normalized samples.
-#[inline(always)]
-fn gain_byte_channel(
-    sv: f32, hv: f32, target: f32, min_b: f32, max_b: f32,
-    tab_ok: bool, tab_shift: u32, tab_base: u32,
-    tab: &[u8], cut: &[u32], log_min: f32, span: f32,
-) -> u8 {
-    let sdr_y: f32 = sv * 203.0;
-    let hdr_y: f32 = hv * target;
-    let mut gain: f32 = 1.0;
-    if sdr_y > 0.0 {
-        gain = hdr_y / sdr_y;
-    }
-    if gain < min_b {
-        gain = min_b;
-    }
-    if gain > max_b {
-        gain = max_b;
-    }
-    gain_byte_from(gain, tab_ok, tab_shift, tab_base, tab, cut, log_min, span)
-}
 
-/// Fast bake-local equivalent of `gen_gainmap_rgba8888_multi` for the one-pass
-/// realtime/gamma=1 stage over raw sRGB SDR bytes (mapped through
-/// `sdr_f == nlut[srgb_lut[b]]`) + linear HDR RGBA bytes.  Produces interleaved
-/// R,G,B map bytes (length 3*(w/s)*(h/s)); avoids building the linearized SDR
-/// copy and uses the same exact encodeGain bit-bucket table as the scalar fast
-/// path.  Byte-identical output to the proved core function is verified by
-/// full-output hashes on all fixtures (512, 30MP, real gallery).
-fn prepare_one_pass_fast_multi(
-    sdr_pixels: &[u8], hdr_rgba: &[u8],
-    width: usize, height: usize, s: usize,
-    target: f32,
-    sdr_f: &[f32], norm_f: &[f32],
-) -> Option<EncodeStage> {
-    if s == 0 || s > width || s > height {
-        return None;
-    }
-    if s >= 4096 || s * s >= 16777216 {
-        return None;
-    }
-    if width >= 1073741824 || height >= 1073741824 {
-        return None;
-    }
-    let need = width * height * 4;
-    if need >= 4294967296 {
-        return None;
-    }
-    if sdr_pixels.len() < need || hdr_rgba.len() < need {
-        return None;
-    }
-    let meta = meta_one_pass(target, target, 1.0, true);
-    if validate_meta_real(&meta) != 0 {
-        return None;
-    }
-    let min_b = meta.min_content_boost.0;
-    let max_b = meta.max_content_boost.0;
-    let log_min = min_b.log2();
-    let log_max = max_b.log2();
-    let span = log_max - log_min;
-    let mut tab: Vec<u8> = Vec::new();
-    let mut cut: Vec<u32> = Vec::new();
-    let mut tab_shift: u32 = 0;
-    let mut tab_base: u32 = 0;
-    let mut tab_ok: bool = false;
-    if span > 0.0 && min_b > 0.0 && max_b >= min_b {
-        let limit = span * 7600.0;
-        let mut sh: u32 = 0;
-        while sh < 24 && ((1u32 << (sh + 1)) as f32) <= limit {
-            sh = sh + 1;
-        }
-        let bmin: u32 = min_b.to_bits();
-        let bmax: u32 = max_b.to_bits();
-        let base_b: u32 = bmin >> sh;
-        let top_b: u32 = bmax >> sh;
-        let nb: usize = (top_b - base_b) as usize + 1;
-        let mut ok: bool = true;
-        let mut bi: usize = 0;
-        while bi < nb {
-            let b: u32 = base_b + (bi as u32);
-            let lo_bits: u32 = if b == base_b { bmin } else { b << sh };
-            let hi_bits: u32 = if b == top_b { bmax } else { ((b + 1) << sh) - 1 };
-            let lo_g: f32 = f32::from_bits(lo_bits);
-            let hi_g: f32 = f32::from_bits(hi_bits);
-            let lo_byte: u8 = (((lo_g.log2() - log_min) / span) * 255.0) as u8;
-            let hi_byte: u8 = (((hi_g.log2() - log_min) / span) * 255.0) as u8;
-            if hi_byte > lo_byte + 1 {
-                ok = false;
-                break;
-            }
-            tab.push(lo_byte);
-            if hi_byte == lo_byte + 1 {
-                let mut l: u32 = lo_bits;
-                let mut h: u32 = hi_bits;
-                while l + 1 < h {
-                    let mid: u32 = l + (h - l) / 2;
-                    let mg: f32 = f32::from_bits(mid);
-                    let mb: u8 = (((mg.log2() - log_min) / span) * 255.0) as u8;
-                    if mb >= hi_byte {
-                        h = mid;
-                    } else {
-                        l = mid;
-                    }
-                }
-                cut.push(h);
-            } else {
-                cut.push(0xFFFFFFFFu32);
-            }
-            bi = bi + 1;
-        }
-        if ok {
-            tab_shift = sh;
-            tab_base = base_b;
-            tab_ok = true;
-        }
-    }
-    let mw = width / s;
-    let mh = height / s;
-    let mut out: Vec<u8> = Vec::with_capacity(mw * mh * 3);
-    if s == 1 {
-        let mut y: usize = 0;
-        while y < mh {
-            let row = y * width;
-            let mut x: usize = 0;
-            while x < mw {
-                let off = (row + x) * 4;
-                let sr = gain_byte_channel(
-                    sdr_f[sdr_pixels[off] as usize], norm_f[hdr_rgba[off] as usize],
-                    target, min_b, max_b, tab_ok, tab_shift, tab_base,
-                    &tab, &cut, log_min, span,
-                );
-                let sg = gain_byte_channel(
-                    sdr_f[sdr_pixels[off + 1] as usize], norm_f[hdr_rgba[off + 1] as usize],
-                    target, min_b, max_b, tab_ok, tab_shift, tab_base,
-                    &tab, &cut, log_min, span,
-                );
-                let sb = gain_byte_channel(
-                    sdr_f[sdr_pixels[off + 2] as usize], norm_f[hdr_rgba[off + 2] as usize],
-                    target, min_b, max_b, tab_ok, tab_shift, tab_base,
-                    &tab, &cut, log_min, span,
-                );
-                out.push(sr);
-                out.push(sg);
-                out.push(sb);
-                x = x + 1;
-            }
-            y = y + 1;
-        }
-        return Some(EncodeStage { meta, map_bytes: out });
-    }
-    let k_block: f32 = (s * s) as f32;
-    let mut y: usize = 0;
-    while y < mh {
-        let mut x: usize = 0;
-        while x < mw {
-            let mut sr: f32 = 0.0;
-            let mut sg: f32 = 0.0;
-            let mut sb: f32 = 0.0;
-            let mut hr: f32 = 0.0;
-            let mut hg: f32 = 0.0;
-            let mut hb: f32 = 0.0;
-            let mut dy: usize = 0;
-            while dy < s {
-                let base_off = ((y * s + dy) * width + x * s) * 4;
-                let mut dx: usize = 0;
-                while dx < s {
-                    let off = base_off + dx * 4;
-                    sr = sr + sdr_f[sdr_pixels[off] as usize];
-                    sg = sg + sdr_f[sdr_pixels[off + 1] as usize];
-                    sb = sb + sdr_f[sdr_pixels[off + 2] as usize];
-                    hr = hr + norm_f[hdr_rgba[off] as usize];
-                    hg = hg + norm_f[hdr_rgba[off + 1] as usize];
-                    hb = hb + norm_f[hdr_rgba[off + 2] as usize];
-                    dx = dx + 1;
-                }
-                dy = dy + 1;
-            }
-            sr = sr / k_block;
-            sg = sg / k_block;
-            sb = sb / k_block;
-            hr = hr / k_block;
-            hg = hg / k_block;
-            hb = hb / k_block;
-            let br = gain_byte_channel(
-                sr, hr, target, min_b, max_b, tab_ok, tab_shift, tab_base,
-                &tab, &cut, log_min, span,
-            );
-            let bg = gain_byte_channel(
-                sg, hg, target, min_b, max_b, tab_ok, tab_shift, tab_base,
-                &tab, &cut, log_min, span,
-            );
-            let bb = gain_byte_channel(
-                sb, hb, target, min_b, max_b, tab_ok, tab_shift, tab_base,
-                &tab, &cut, log_min, span,
-            );
-            out.push(br);
-            out.push(bg);
-            out.push(bb);
-            x = x + 1;
-        }
-        y = y + 1;
-    }
-    Some(EncodeStage { meta, map_bytes: out })
-}
 
-/// Fast bake-local BestQuality (`UHDR_USAGE_BEST_QUALITY`) two-pass
-/// multichannel gain-map generator mirroring libultrahdr
-/// `generateGainMapTwoPass` (jpegr.cpp:939-1162):
-///   1. pass 1 computes per-channel log2 `computeGain` extrema over the map
-///      samples with the fixed 1/64 SDR/HDR offsets (`3.171875` nits);
-///   2. with XMP metadata enabled (our finalizer always writes XMP) the three
-///      channels are merged by min-of-mins / max-of-maxs like
-///      jpegr.cpp:1068-1076;
-///   3. `calibrate_gain_range` clamps to [-14.3, 15.6] and applies the
-///      FLT_MIN/FLT_MAX recommendation sentinels (no tightening);
-///   4. `meta_two_pass_from_extremes(true, true, ...)` builds the identical
-///      channel float metadata (exp2 bounds, gamma, 1/64 offsets, capacity);
-///   5. pass 2 maps each log2 gain through `affineMapGain` gamma=1 to a byte.
-/// For scale == 1 the 256x256 (sdr_byte, hdr_byte) log2-gain table makes both
-/// passes table lookups instead of per-channel f32 log2 calls.  For s > 1 the
-/// block-averaged values are recomputed in pass 2 (reference keeps a float map
-/// buffer; recomputing avoids a 12-byte/map-pixel allocation).
-fn prepare_two_pass_fast_multi(
-    sdr_pixels: &[u8], hdr_rgba: &[u8],
-    width: usize, height: usize, s: usize,
-    target: f32,
-    hdr_cg: u32, sdr_cg: u32,
-    sdr_lin: &[f32], norm_f: &[f32],
-) -> Option<EncodeStage> {
-    if s == 0 || s > width || s > height {
-        return None;
-    }
-    if s >= 4096 || s * s >= 16777216 {
-        return None;
-    }
-    if width >= 1073741824 || height >= 1073741824 {
-        return None;
-    }
-    let need = width * height * 4;
-    if need >= 4294967296 {
-        return None;
-    }
-    if sdr_pixels.len() < need || hdr_rgba.len() < need {
-        return None;
-    }
-    let mw = width / s;
-    let mh = height / s;
-    let mut mn0: f32 = 127.0;
-    let mut mn1: f32 = 127.0;
-    let mut mn2: f32 = 127.0;
-    let mut mx0: f32 = -128.0;
-    let mut mx1: f32 = -128.0;
-    let mut mx2: f32 = -128.0;
-    let mut tab: Vec<f32> = Vec::new();
-    let same_cg: bool = hdr_cg == sdr_cg || hdr_cg > 2 || sdr_cg > 2;
-    let table_ok: bool = s == 1 && same_cg;
-    if table_ok {
-        tab.reserve(65536);
-        let mut sb: usize = 0;
-        while sb < 256 {
-            let sdr_n: f32 = sdr_lin[sb] * 203.0;
-            let mut hb: usize = 0;
-            while hb < 256 {
-                tab.push(compute_gain_nits(sdr_n, norm_f[hb] * target));
-                hb = hb + 1;
-            }
-            sb = sb + 1;
-        }
-        let mut y: usize = 0;
-        while y < mh {
-            let row = y * width;
-            let mut x: usize = 0;
-            while x < mw {
-                let off = (row + x) * 4;
-                let t0 = (sdr_pixels[off] as usize) * 256 + (hdr_rgba[off] as usize);
-                let t1 = (sdr_pixels[off + 1] as usize) * 256 + (hdr_rgba[off + 1] as usize);
-                let t2 = (sdr_pixels[off + 2] as usize) * 256 + (hdr_rgba[off + 2] as usize);
-                let g0: f32 = tab[t0];
-                let g1: f32 = tab[t1];
-                let g2: f32 = tab[t2];
-                mn0 = fmin_step(mn0, g0);
-                mx0 = fmax_step(mx0, g0);
-                mn1 = fmin_step(mn1, g1);
-                mx1 = fmax_step(mx1, g1);
-                mn2 = fmin_step(mn2, g2);
-                mx2 = fmax_step(mx2, g2);
-                x = x + 1;
-            }
-            y = y + 1;
-        }
-    } else {
-        let k_block: f32 = (s * s) as f32;
-        let mut y: usize = 0;
-        while y < mh {
-            let mut x: usize = 0;
-            while x < mw {
-                let mut sr: f32 = 0.0;
-                let mut sg: f32 = 0.0;
-                let mut sb: f32 = 0.0;
-                let mut hr: f32 = 0.0;
-                let mut hg: f32 = 0.0;
-                let mut hb: f32 = 0.0;
-                let mut dy: usize = 0;
-                while dy < s {
-                    let base_off = ((y * s + dy) * width + x * s) * 4;
-                    let mut dx: usize = 0;
-                    while dx < s {
-                        let off = base_off + dx * 4;
-                        sr = sr + sdr_lin[sdr_pixels[off] as usize];
-                        sb = sb + sdr_lin[sdr_pixels[off + 2] as usize];
-                        sg = sg + sdr_lin[sdr_pixels[off + 1] as usize];
-                        hr = hr + norm_f[hdr_rgba[off] as usize];
-                        hg = hg + norm_f[hdr_rgba[off + 1] as usize];
-                        hb = hb + norm_f[hdr_rgba[off + 2] as usize];
-                        dx = dx + 1;
-                    }
-                    dy = dy + 1;
-                }
-                sr = sr / k_block;
-                sg = sg / k_block;
-                sb = sb / k_block;
-                hr = hr / k_block;
-                hg = hg / k_block;
-                hb = hb / k_block;
-                let (cr, cg, cb) = hdr_conv_channels(hr, hg, hb, hdr_cg, sdr_cg);
-                let g0: f32 = compute_gain_nits(sr * 203.0, cr * target);
-                let g1: f32 = compute_gain_nits(sg * 203.0, cg * target);
-                let g2: f32 = compute_gain_nits(sb * 203.0, cb * target);
-                mn0 = fmin_step(mn0, g0);
-                mx0 = fmax_step(mx0, g0);
-                mn1 = fmin_step(mn1, g1);
-                mx1 = fmax_step(mx1, g1);
-                mn2 = fmin_step(mn2, g2);
-                mx2 = fmax_step(mx2, g2);
-                x = x + 1;
-            }
-            y = y + 1;
-        }
-    }
-    let flt_min: f32 = 1.1754943508222875e-38;
-    let flt_max: f32 = 3.4028234663852886e38;
-    let mmin: f32 = fmin_step(fmin_step(mn0, mn1), mn2);
-    let mmax: f32 = fmax_step(fmax_step(mx0, mx1), mx2);
-    let meta = meta_two_pass_from_extremes(
-        true, true,
-        mn0, mn1, mn2, mx0, mx1, mx2,
-        flt_min, flt_max,
-        1.0, target, target, true,
-    );
-    if validate_meta_real(&meta) != 0 {
-        return None;
-    }
-    let (cmin, cmax) = calibrate_gain_range(mmin, mmax, flt_min, flt_max);
-    let mut out: Vec<u8> = Vec::with_capacity(mw * mh * 3);
-    if table_ok {
-        let mut y: usize = 0;
-        while y < mh {
-            let row = y * width;
-            let mut x: usize = 0;
-            while x < mw {
-                let off = (row + x) * 4;
-                let t0 = (sdr_pixels[off] as usize) * 256 + (hdr_rgba[off] as usize);
-                let t1 = (sdr_pixels[off + 1] as usize) * 256 + (hdr_rgba[off + 1] as usize);
-                let t2 = (sdr_pixels[off + 2] as usize) * 256 + (hdr_rgba[off + 2] as usize);
-                out.push(affine_byte(tab[t0], cmin, cmax));
-                out.push(affine_byte(tab[t1], cmin, cmax));
-                out.push(affine_byte(tab[t2], cmin, cmax));
-                x = x + 1;
-            }
-            y = y + 1;
-        }
-        return Some(EncodeStage { meta, map_bytes: out });
-    }
-    let k_block: f32 = (s * s) as f32;
-    let mut y: usize = 0;
-    while y < mh {
-        let mut x: usize = 0;
-        while x < mw {
-            let mut sr: f32 = 0.0;
-            let mut sg: f32 = 0.0;
-            let mut sb: f32 = 0.0;
-            let mut hr: f32 = 0.0;
-            let mut hg: f32 = 0.0;
-            let mut hb: f32 = 0.0;
-            let mut dy: usize = 0;
-            while dy < s {
-                let base_off = ((y * s + dy) * width + x * s) * 4;
-                let mut dx: usize = 0;
-                while dx < s {
-                    let off = base_off + dx * 4;
-                    sr = sr + sdr_lin[sdr_pixels[off] as usize];
-                    sg = sg + sdr_lin[sdr_pixels[off + 1] as usize];
-                    sb = sb + sdr_lin[sdr_pixels[off + 2] as usize];
-                    hr = hr + norm_f[hdr_rgba[off] as usize];
-                    hg = hg + norm_f[hdr_rgba[off + 1] as usize];
-                    hb = hb + norm_f[hdr_rgba[off + 2] as usize];
-                    dx = dx + 1;
-                }
-                dy = dy + 1;
-            }
-            sr = sr / k_block;
-            sg = sg / k_block;
-            sb = sb / k_block;
-            hr = hr / k_block;
-            hg = hg / k_block;
-            hb = hb / k_block;
-            let (cr, cg, cb) = hdr_conv_channels(hr, hg, hb, hdr_cg, sdr_cg);
-            out.push(affine_byte(compute_gain_nits(sr * 203.0, cr * target), cmin, cmax));
-            out.push(affine_byte(compute_gain_nits(sg * 203.0, cg * target), cmin, cmax));
-            out.push(affine_byte(compute_gain_nits(sb * 203.0, cb * target), cmin, cmax));
-            x = x + 1;
-        }
-        y = y + 1;
-    }
-    Some(EncodeStage { meta, map_bytes: out })
-}
 
 /// 1024-segment linear-interpolation log2 table for mantissa in [1,2).
 fn build_log2_tab() -> Vec<f32> {
@@ -1066,19 +1166,23 @@ fn compute_gain_fast(sdr_nits: f32, hdr_nits: f32, logtab: &[f32]) -> f32 {
     gain
 }
 
-/// BestQuality two-pass multichannel generator over the float HDR renderer
-/// output (`hdr_f`, interleaved RGB normalized to `target`), the SDR sRGB
-/// pixels, reference HDR/SDR gamut codes, and a precomputed log2 table.
-/// Pass 1 computes and stores per-channel log2 gains (three f32 per map pixel)
-/// while tracking observed extrema; channels are XMP-merged and calibrated;
-/// pass 2 affine-maps the stored gains with gamma=1.  Storing gains avoids a
-/// second log2/gamut pass (and avoids recomputing block averages for s > 1).
+/// BestQuality two-pass multichannel generator matching libultrahdr v2.0.2's
+/// generateGainMap over the reference decode path:
+///  * SDR: `sampleYuv420` block average of YCbCr planes -> float `p3YuvToRgb`
+///    -> `srgbInvOetfLUT` -> identity SDR gamut -> *203 nits.
+///  * HDR: average the decoded 10-bit PQ gamma values over the block ->
+///    `pqInvOetfLUT` -> `hdr_cg -> sdr_cg` gamut conversion + negative clip ->
+///    *10000 nits.
+/// Pass 1 stores per-channel computeGain log2 values and observes channel
+/// extrema; channels are XMP-merged and calibrated; pass 2 affine-maps with
+/// gamma=1.  The returned map is interleaved R,G,B bytes.
 fn prepare_two_pass_multi_f(
-    sdr_pixels: &[u8], hdr_f: &[f32],
+    sdr_ycc: &YccImage,
+    hdr_pq: &[u16],
     width: usize, height: usize, s: usize,
     target: f32,
     hdr_cg: u32, sdr_cg: u32,
-    sdr_lin: &[f32], logtab: &[f32],
+    srgb_grid: &Vec<f32>, pq_inv_grid: &Vec<f32>, p3t: &P3Tables, logtab: &Vec<f32>,
 ) -> Option<EncodeStage> {
     if s == 0 || s > width || s > height {
         return None;
@@ -1089,16 +1193,38 @@ fn prepare_two_pass_multi_f(
     if width >= 1073741824 || height >= 1073741824 {
         return None;
     }
+    if sdr_ycc.width != width || sdr_ycc.height != height {
+        return None;
+    }
     let need4 = width * height * 4;
     let need3 = width * height * 3;
     if need4 >= 4294967296 || need3 >= 4294967296 {
         return None;
     }
-    if sdr_pixels.len() < need4 || hdr_f.len() < need3 {
+    if hdr_pq.len() < need3 {
+        return None;
+    }
+    let ch_rows: usize = (height + sdr_ycc.rv - 1) / sdr_ycc.rv;
+    let ch_cols: usize = (width + sdr_ycc.rh - 1) / sdr_ycc.rh;
+    if sdr_ycc.y.len() < sdr_ycc.stride_y * height
+        || sdr_ycc.cb.len() < sdr_ycc.stride_c * ch_rows
+        || sdr_ycc.cr.len() < sdr_ycc.stride_c * ch_rows
+        || sdr_ycc.stride_y < width
+        || sdr_ycc.stride_c < ch_cols
+    {
         return None;
     }
     let mw = width / s;
     let mh = height / s;
+    let mut gammas: Vec<f32> = Vec::with_capacity(1024);
+    let mut pq_from_q: Vec<f32> = Vec::with_capacity(1024);
+    let mut qi: usize = 0;
+    while qi < 1024 {
+        let g: f32 = (qi as f32) / 1023.0;
+        gammas.push(g);
+        pq_from_q.push(pq_inv_grid[grid_idx(g, 4095.0)]);
+        qi = qi + 1;
+    }
     let mut mn0: f32 = 127.0;
     let mut mn1: f32 = 127.0;
     let mut mn2: f32 = 127.0;
@@ -1106,89 +1232,73 @@ fn prepare_two_pass_multi_f(
     let mut mx1: f32 = -128.0;
     let mut mx2: f32 = -128.0;
     let mut gains: Vec<f32> = Vec::with_capacity(mw * mh * 3);
-    if s == 1 {
-        let mut y: usize = 0;
-        while y < mh {
-            let row = y * width;
-            let mut x: usize = 0;
-            while x < mw {
-                let off4 = (row + x) * 4;
-                let off3 = (row + x) * 3;
-                let sr: f32 = sdr_lin[sdr_pixels[off4] as usize];
-                let sg: f32 = sdr_lin[sdr_pixels[off4 + 1] as usize];
-                let sb: f32 = sdr_lin[sdr_pixels[off4 + 2] as usize];
-                let (cr, cg, cb) = hdr_conv_channels(
-                    hdr_f[off3], hdr_f[off3 + 1], hdr_f[off3 + 2], hdr_cg, sdr_cg,
-                );
-                let g0: f32 = compute_gain_fast(sr * 203.0, cr * target, logtab);
-                let g1: f32 = compute_gain_fast(sg * 203.0, cg * target, logtab);
-                let g2: f32 = compute_gain_fast(sb * 203.0, cb * target, logtab);
-                gains.push(g0);
-                gains.push(g1);
-                gains.push(g2);
-                mn0 = fmin_step(mn0, g0);
-                mx0 = fmax_step(mx0, g0);
-                mn1 = fmin_step(mn1, g1);
-                mx1 = fmax_step(mx1, g1);
-                mn2 = fmin_step(mn2, g2);
-                mx2 = fmax_step(mx2, g2);
-                x = x + 1;
-            }
-            y = y + 1;
-        }
-    } else {
-        let k_block: f32 = (s * s) as f32;
-        let mut y: usize = 0;
-        while y < mh {
-            let mut x: usize = 0;
-            while x < mw {
-                let mut sr: f32 = 0.0;
-                let mut sg: f32 = 0.0;
-                let mut sb: f32 = 0.0;
+    let k_block: f32 = (s * s) as f32;
+    let mut y: usize = 0;
+    while y < mh {
+        let mut x: usize = 0;
+        while x < mw {
+            let hlin: Color;
+            let sdr: Color;
+            if s == 1 {
+                let off3 = (y * width + x) * 3;
+                hlin = Color {
+                    r: pq_from_q[hdr_pq[off3] as usize],
+                    g: pq_from_q[hdr_pq[off3 + 1] as usize],
+                    b: pq_from_q[hdr_pq[off3 + 2] as usize],
+                };
+                sdr = ycc_srgb_lin_fast(p3t, srgb_grid, sdr_ycc, x, y);
+            } else {
                 let mut hr: f32 = 0.0;
                 let mut hg: f32 = 0.0;
                 let mut hb: f32 = 0.0;
                 let mut dy: usize = 0;
                 while dy < s {
-                    let base_px = ((y * s + dy) * width + x * s);
+                    let py: usize = y * s + dy;
                     let mut dx: usize = 0;
                     while dx < s {
-                        let px = base_px + dx;
-                        let off4 = px * 4;
-                        let off3 = px * 3;
-                        sr = sr + sdr_lin[sdr_pixels[off4] as usize];
-                        sg = sg + sdr_lin[sdr_pixels[off4 + 1] as usize];
-                        sb = sb + sdr_lin[sdr_pixels[off4 + 2] as usize];
-                        hr = hr + hdr_f[off3];
-                        hg = hg + hdr_f[off3 + 1];
-                        hb = hb + hdr_f[off3 + 2];
+                        let px: usize = x * s + dx;
+                        let off3 = (py * width + px) * 3;
+                        hr = hr + gammas[hdr_pq[off3] as usize];
+                        hg = hg + gammas[hdr_pq[off3 + 1] as usize];
+                        hb = hb + gammas[hdr_pq[off3 + 2] as usize];
                         dx = dx + 1;
                     }
                     dy = dy + 1;
                 }
-                sr = sr / k_block;
-                sg = sg / k_block;
-                sb = sb / k_block;
-                hr = hr / k_block;
-                hg = hg / k_block;
-                hb = hb / k_block;
-                let (cr, cg, cb) = hdr_conv_channels(hr, hg, hb, hdr_cg, sdr_cg);
-                let g0: f32 = compute_gain_fast(sr * 203.0, cr * target, logtab);
-                let g1: f32 = compute_gain_fast(sg * 203.0, cg * target, logtab);
-                let g2: f32 = compute_gain_fast(sb * 203.0, cb * target, logtab);
-                gains.push(g0);
-                gains.push(g1);
-                gains.push(g2);
-                mn0 = fmin_step(mn0, g0);
-                mx0 = fmax_step(mx0, g0);
-                mn1 = fmin_step(mn1, g1);
-                mx1 = fmax_step(mx1, g1);
-                mn2 = fmin_step(mn2, g2);
-                mx2 = fmax_step(mx2, g2);
-                x = x + 1;
+                hlin = Color {
+                    r: pq_inv_grid[grid_idx(hr / k_block, 4095.0)],
+                    g: pq_inv_grid[grid_idx(hg / k_block, 4095.0)],
+                    b: pq_inv_grid[grid_idx(hb / k_block, 4095.0)],
+                };
+                let yu = ycc_sample_yuv(sdr_ycc, x, y, s);
+                sdr = yuv_to_srgb_lin(yu, srgb_grid);
             }
-            y = y + 1;
+            let (hr, hg, hb) = if hdr_cg != sdr_cg && hdr_cg <= 2 && sdr_cg <= 2 {
+                hdr_conv_fast(hlin.r, hlin.g, hlin.b, hdr_cg, sdr_cg)
+            } else {
+                (hlin.r, hlin.g, hlin.b)
+            };
+            let hdr_r_nits: f32 = hr * 10000.0;
+            let hdr_g_nits: f32 = hg * 10000.0;
+            let hdr_b_nits: f32 = hb * 10000.0;
+            let sdr_r_nits: f32 = sdr.r * 203.0;
+            let sdr_g_nits: f32 = sdr.g * 203.0;
+            let sdr_b_nits: f32 = sdr.b * 203.0;
+            let g0: f32 = compute_gain_fast(sdr_r_nits, hdr_r_nits, logtab);
+            let g1: f32 = compute_gain_fast(sdr_g_nits, hdr_g_nits, logtab);
+            let g2: f32 = compute_gain_fast(sdr_b_nits, hdr_b_nits, logtab);
+            gains.push(g0);
+            gains.push(g1);
+            gains.push(g2);
+            mn0 = fmin_step(mn0, g0);
+            mx0 = fmax_step(mx0, g0);
+            mn1 = fmin_step(mn1, g1);
+            mx1 = fmax_step(mx1, g1);
+            mn2 = fmin_step(mn2, g2);
+            mx2 = fmax_step(mx2, g2);
+            x = x + 1;
         }
+        y = y + 1;
     }
     let flt_min: f32 = 1.1754943508222875e-38;
     let flt_max: f32 = 3.4028234663852886e38;
@@ -1589,54 +1699,31 @@ fn render_hdr_linear(
     Some(out)
 }
 
-/// 256x256 precomputed f32 output table for same-size scalar/RGB source gain
-/// maps: index `gain_byte * 256 + base_gamma_byte` -> linear HDR channel
-/// normalized to target peak (clamped, unquantized).  Companion to
-/// `build_apply_table` used by the float HDR renderer for the BestQuality
-/// multichannel path.
-fn build_apply_table_f32(
-    lin_lut: &Vec<f32>, lut: &GainLut, ch: u32,
-    off_sdr: f32, off_hdr: f32, scale_to_peak: f32,
-) -> Vec<f32> {
-    let mut table: Vec<f32> = Vec::with_capacity(65536);
-    let mut g: usize = 0;
-    while g < 256 {
-        let gv: f32 = (g as f32) / 255.0;
-        let factor: f32 = get_gain_factor(lut, ch, gv);
-        let mut b: usize = 0;
-        while b < 256 {
-            let e: f32 = lin_lut[b];
-            let mut res: f32 = (e + off_sdr) * factor - off_hdr;
-            res = res * scale_to_peak;
-            if res > 1.0 {
-                res = 1.0;
-            } else if res < 0.0 {
-                res = 0.0;
-            }
-            table.push(res);
-            b = b + 1;
-        }
-        g = g + 1;
-    }
-    table
-}
 
-/// Float companion of `render_hdr_linear`: same pure decode + GainLUT apply
-/// paths, emitting interleaved RGB f32 linear HDR pixels normalized to
-/// `target` (3 floats per pixel) without the 8-bit linear quantization that
-/// discards dark highlights needed by the reference's BestQuality two-pass
-/// observed-extrema metadata.  Used only by the multichannel path; the scalar
-/// path keeps byte-identical `render_hdr_linear`.
-fn render_hdr_linear_f32(
+/// Reference HDR UltraHDR decode to the encoder's PQ gamma representation:
+/// decodes the primary to YCbCr planes and the gain map (scalar gray or RGB),
+/// applies the source metadata through the float `p3YuvToRgb` + 10-bit
+/// `srgbInvOetfLUT` + `GainLUT` chain, then emits the 10-bit PQ quantized
+/// channel values (`colorToRgba1010102`, 0..1023, one u16 per channel) that
+/// libultrahdr's encoder receives.  Interleaved R,G,B, 3 u16 per pixel.
+fn render_hdr_pq_gamma_f32(
     primary: &[u8], secondary: &[u8],
     meta: &GainMapMetaReal,
-    width: usize, height: usize, target: f32,
-) -> Option<Vec<f32>> {
-    let base = decode_color_jpeg(primary)?;
-    if base.width != width || base.height != height {
+    width: usize, height: usize,
+    srgb_grid: &Vec<f32>, pq_oetf_grid: &Vec<f32>, p3t: &P3Tables,
+) -> Option<Vec<u16>> {
+    let ycc = decode_color_jpeg_ycc(primary)?;
+    if ycc.width != width || ycc.height != height {
         return None;
     }
-    if base.pixels.len() != width * height * 4 {
+    let ch_rows: usize = (height + ycc.rv - 1) / ycc.rv;
+    let ch_cols: usize = (width + ycc.rh - 1) / ycc.rh;
+    if ycc.y.len() < ycc.stride_y * height
+        || ycc.cb.len() < ycc.stride_c * ch_rows
+        || ycc.cr.len() < ycc.stride_c * ch_rows
+        || ycc.stride_y < width
+        || ycc.stride_c < ch_cols
+    {
         return None;
     }
     let basic2 = parse_basic_jpeg(secondary)?;
@@ -1674,254 +1761,115 @@ fn render_hdr_linear_f32(
     if channels == 3 && gm_bytes.len() < gm_w * gm_h * 3 {
         return None;
     }
-    let mut lin_lut: Vec<f32> = Vec::with_capacity(256);
-    let mut li: usize = 0;
-    while li < 256 {
-        let v: f32 = (li as f32) / 255.0;
-        let ridx: i32 = (v * 1023.0 + 0.5) as i32;
-        let idx: i32 = if ridx < 0 { 0 } else if ridx > 1023 { 1023 } else { ridx };
-        lin_lut.push(srgb_inv_oetf((idx as f32) / 1023.0));
-        li = li + 1;
-    }
+    let p_icc = jpeg_icc_gamut(primary);
+    let sdr_src: u32 = if p_icc <= 2 { p_icc } else { 0 };
+    let g_icc = jpeg_icc_gamut(secondary);
+    let hdr_src: u32 = if g_icc <= 2 { g_icc } else { sdr_src };
+    let use_base = meta.use_base_cg;
+    let need_sdr_conv: bool = !use_base && sdr_src != hdr_src && sdr_src <= 2 && hdr_src <= 2;
+    let need_hdr_conv: bool = use_base && sdr_src != hdr_src && sdr_src <= 2 && hdr_src <= 2;
     let lut = build_gain_lut(meta, 1.0);
-    let sx: f32 = (gm_w as f32) / (width as f32);
-    let sy: f32 = (gm_h as f32) / (height as f32);
-    let max_xf: f32 = (gm_w - 1) as f32;
-    let max_yf: f32 = (gm_h - 1) as f32;
-    let max_xi: usize = gm_w - 1;
-    let max_yi: usize = gm_h - 1;
-    let scale_to_peak: f32 = SDR_WHITE_NITS / target;
-    if gm_w == width && gm_h == height {
-        let np: usize = width * height;
-        let mut out: Vec<f32> = Vec::with_capacity(np * 3);
-        if channels == 1 {
-            let table = build_apply_table_f32(
-                &lin_lut, &lut, 0, meta.offset_sdr.0, meta.offset_hdr.0, scale_to_peak,
-            );
-            let mut p: usize = 0;
-            while p < np {
-                let off = p * 4;
-                let rb: usize = (gm_bytes[p] as usize) * 256;
-                out.push(table[rb + base.pixels[off] as usize]);
-                out.push(table[rb + base.pixels[off + 1] as usize]);
-                out.push(table[rb + base.pixels[off + 2] as usize]);
-                p = p + 1;
-            }
-            return Some(out);
-        } else {
-            let t0 = build_apply_table_f32(
-                &lin_lut, &lut, 0, meta.offset_sdr.0, meta.offset_hdr.0, scale_to_peak,
-            );
-            let t1 = build_apply_table_f32(
-                &lin_lut, &lut, 1, meta.offset_sdr.1, meta.offset_hdr.1, scale_to_peak,
-            );
-            let t2 = build_apply_table_f32(
-                &lin_lut, &lut, 2, meta.offset_sdr.2, meta.offset_hdr.2, scale_to_peak,
-            );
-            let mut p: usize = 0;
-            while p < np {
-                let off = p * 4;
-                let goff = p * 3;
-                let rb0: usize = (gm_bytes[goff] as usize) * 256;
-                let rb1: usize = (gm_bytes[goff + 1] as usize) * 256;
-                let rb2: usize = (gm_bytes[goff + 2] as usize) * 256;
-                out.push(t0[rb0 + base.pixels[off] as usize]);
-                out.push(t1[rb1 + base.pixels[off + 1] as usize]);
-                out.push(t2[rb2 + base.pixels[off + 2] as usize]);
-                p = p + 1;
-            }
-            return Some(out);
-        }
+    let norm8 = build_norm_f32_lut();
+    let is_same: bool = gm_w == width && gm_h == height;
+    let int_scale: bool = !is_same && width % gm_w == 0 && height % gm_h == 0
+        && width / gm_w == height / gm_h;
+    let s_int: usize = if int_scale { width / gm_w } else { 1 };
+    let scale_f: f32 = (width as f32) / (gm_w as f32);
+    let mut wd: Vec<f32> = Vec::new();
+    let mut wnr: Vec<f32> = Vec::new();
+    let mut wnb: Vec<f32> = Vec::new();
+    let mut wc: Vec<f32> = Vec::new();
+    if int_scale && s_int > 1 {
+        wd = build_shep_table(s_int, 1, 1);
+        wnr = build_shep_table(s_int, 0, 1);
+        wnb = build_shep_table(s_int, 1, 0);
+        wc = build_shep_table(s_int, 0, 0);
     }
-    if channels == 1 && lut.gamma_inv0 == 1.0
-        && gm_w > 0 && gm_h > 0
-        && width % gm_w == 0 && height % gm_h == 0
-        && width / gm_w == height / gm_h
-    {
-        let s_int: usize = width / gm_w;
-        let sf: f32 = s_int as f32;
-        let mut w00: Vec<f32> = Vec::with_capacity(s_int * s_int);
-        let mut w01: Vec<f32> = Vec::with_capacity(s_int * s_int);
-        let mut w10: Vec<f32> = Vec::with_capacity(s_int * s_int);
-        let mut w11: Vec<f32> = Vec::with_capacity(s_int * s_int);
-        let mut oy: usize = 0;
-        while oy < s_int {
-            let py: f32 = (oy as f32) / sf;
-            let mut ox: usize = 0;
-            while ox < s_int {
-                let px: f32 = (ox as f32) / sf;
-                let d1: f32 = (py * py + px * px).sqrt();
-                let d2: f32 = ((1.0 - py) * (1.0 - py) + px * px).sqrt();
-                let d3: f32 = (py * py + (1.0 - px) * (1.0 - px)).sqrt();
-                let d4: f32 = ((1.0 - py) * (1.0 - py) + (1.0 - px) * (1.0 - px)).sqrt();
-                if d1 == 0.0 {
-                    w00.push(1.0);
-                    w01.push(0.0);
-                    w10.push(0.0);
-                    w11.push(0.0);
-                } else {
-                    let i1: f32 = 1.0 / d1;
-                    let i2: f32 = 1.0 / d2;
-                    let i3: f32 = 1.0 / d3;
-                    let i4: f32 = 1.0 / d4;
-                    let total: f32 = i1 + i2 + i3 + i4;
-                    w00.push(i1 / total);
-                    w01.push(i2 / total);
-                    w10.push(i3 / total);
-                    w11.push(i4 / total);
-                }
-                ox = ox + 1;
-            }
-            oy = oy + 1;
-        }
-        let mut gf0: Vec<f32> = Vec::with_capacity(1024);
-        let mut ti: usize = 0;
-        while ti < 1024 {
-            gf0.push(f32::from_bits(lut.table0[ti]));
-            ti = ti + 1;
-        }
-        let off_sdr = meta.offset_sdr.0;
-        let off_hdr = meta.offset_hdr.0;
-        let nlut = build_norm_f32_lut();
-        let gm_n = gm_w * gm_h;
-        let mut gm_f: Vec<f32> = Vec::with_capacity(gm_n);
-        let mut gi0: usize = 0;
-        while gi0 < gm_n {
-            gm_f.push(nlut[gm_bytes[gi0] as usize]);
-            gi0 = gi0 + 1;
-        }
-        let mut out_tab: Vec<f32> = Vec::with_capacity(262144);
-        let mut ti2: usize = 0;
-        while ti2 < 1024 {
-            let f: f32 = gf0[ti2];
-            let mut bi: usize = 0;
-            while bi < 256 {
-                let e: f32 = lin_lut[bi];
-                let mut res: f32 = (e + off_sdr) * f - off_hdr;
-                res = res * scale_to_peak;
-                if res > 1.0 {
-                    res = 1.0;
-                } else if res < 0.0 {
-                    res = 0.0;
-                }
-                out_tab.push(res);
-                bi = bi + 1;
-            }
-            ti2 = ti2 + 1;
-        }
-        let mut out: Vec<f32> = Vec::with_capacity(width * height * 3);
-        let mut y: usize = 0;
-        while y < height {
-            let yl: usize = y / s_int;
-            let yl_c: usize = if yl < max_yi { yl } else { max_yi };
-            let yu_t: usize = yl_c + 1;
-            let yu: usize = if yu_t < max_yi { yu_t } else { max_yi };
-            let oy_off: usize = (y % s_int) * s_int;
-            let row0 = yl_c * gm_w;
-            let row1 = yu * gm_w;
-            let mut x: usize = 0;
-            while x < width {
-                let xl: usize = x / s_int;
-                let xl_c: usize = if xl < max_xi { xl } else { max_xi };
-                let xu_t: usize = xl_c + 1;
-                let xu: usize = if xu_t < max_xi { xu_t } else { max_xi };
-                let widx: usize = oy_off + (x % s_int);
-                let a0: f32 = gm_f[xl_c + row0];
-                let a1: f32 = gm_f[xl_c + row1];
-                let a2: f32 = gm_f[xu + row0];
-                let a3: f32 = gm_f[xu + row1];
-                let g: f32 = a0 * w00[widx] + a1 * w01[widx] + a2 * w10[widx] + a3 * w11[widx];
-                let mut gi: f32 = g * 1023.0 + 0.5;
-                if gi < 0.0 {
-                    gi = 0.0;
-                } else if gi > 1023.0 {
-                    gi = 1023.0;
-                }
-                let gbase: usize = (gi as usize) * 256;
-                let off = (y * width + x) * 4;
-                out.push(out_tab[gbase + base.pixels[off] as usize]);
-                out.push(out_tab[gbase + base.pixels[off + 1] as usize]);
-                out.push(out_tab[gbase + base.pixels[off + 2] as usize]);
-                x = x + 1;
-            }
-            y = y + 1;
-        }
-        return Some(out);
-    }
-    let mut out: Vec<f32> = Vec::with_capacity(width * height * 3);
+    let off_sr: f32 = meta.offset_sdr.0;
+    let off_sg: f32 = meta.offset_sdr.1;
+    let off_sb: f32 = meta.offset_sdr.2;
+    let off_hr: f32 = meta.offset_hdr.0;
+    let off_hg: f32 = meta.offset_hdr.1;
+    let off_hb: f32 = meta.offset_hdr.2;
+    let np: usize = width * height;
+    let mut out: Vec<u16> = Vec::with_capacity(np * 3);
     let mut y: usize = 0;
     while y < height {
-        let yf: f32 = y as f32;
-        let mut map_y: f32 = (yf + 0.5) * sy - 0.5;
-        if map_y < 0.0 {
-            map_y = 0.0;
-        }
-        if map_y > max_yf {
-            map_y = max_yf;
-        }
-        let y0t: usize = map_y as usize;
-        let y0: usize = if y0t < max_yi { y0t } else { max_yi };
-        let y1t: usize = y0 + 1;
-        let y1: usize = if y1t < max_yi { y1t } else { max_yi };
-        let fy: f32 = map_y - (y0 as f32);
         let mut x: usize = 0;
         while x < width {
-            let xf: f32 = x as f32;
-            let mut map_x: f32 = (xf + 0.5) * sx - 0.5;
-            if map_x < 0.0 {
-                map_x = 0.0;
+            let mut srgb = ycc_srgb_lin_fast(p3t, srgb_grid, &ycc, x, y);
+            if need_sdr_conv {
+                srgb = gamut_convert(srgb, sdr_src, hdr_src);
+                srgb = Color {
+                    r: clip_negatives(srgb.r),
+                    g: clip_negatives(srgb.g),
+                    b: clip_negatives(srgb.b),
+                };
             }
-            if map_x > max_xf {
-                map_x = max_xf;
-            }
-            let x0t: usize = map_x as usize;
-            let x0: usize = if x0t < max_xi { x0t } else { max_xi };
-            let x1t: usize = x0 + 1;
-            let x1: usize = if x1t < max_xi { x1t } else { max_xi };
-            let fx: f32 = map_x - (x0 as f32);
-            let off = (y * width + x) * 4;
-            let e = Color {
-                r: lin_lut[base.pixels[off] as usize],
-                g: lin_lut[base.pixels[off + 1] as usize],
-                b: lin_lut[base.pixels[off + 2] as usize],
-            };
-            let res = if channels == 1 {
-                let s00: f32 = (gm_bytes[x0 + y0 * gm_w] as f32) / 255.0;
-                let s10: f32 = (gm_bytes[x1 + y0 * gm_w] as f32) / 255.0;
-                let s01: f32 = (gm_bytes[x0 + y1 * gm_w] as f32) / 255.0;
-                let s11: f32 = (gm_bytes[x1 + y1 * gm_w] as f32) / 255.0;
-                let top = s00 * (1.0 - fx) + s10 * fx;
-                let bot = s01 * (1.0 - fx) + s11 * fx;
-                let g: f32 = top * (1.0 - fy) + bot * fy;
-                apply_gain_lut_scalar(e, g, &lut, meta)
+            let gc: Color;
+            if is_same {
+                if channels == 1 {
+                    let g0: f32 = norm8[gm_bytes[y * width + x] as usize];
+                    gc = Color { r: g0, g: g0, b: g0 };
+                } else {
+                    let p0: usize = (y * width + x) * 3;
+                    gc = Color {
+                        r: norm8[gm_bytes[p0] as usize],
+                        g: norm8[gm_bytes[p0 + 1] as usize],
+                        b: norm8[gm_bytes[p0 + 2] as usize],
+                    };
+                }
+            } else if int_scale {
+                if channels == 1 {
+                    let g0 = sample_gain_scalar_shep(
+                        &gm_bytes, &norm8, gm_w, gm_h, x, y, s_int, &wd, &wnr, &wnb, &wc,
+                    );
+                    gc = Color { r: g0, g: g0, b: g0 };
+                } else {
+                    gc = sample_gain_rgb_shep(
+                        &gm_bytes, &norm8, gm_w, gm_h, x, y, s_int, &wd, &wnr, &wnb, &wc,
+                    );
+                }
+            } else if channels == 1 {
+                let g0 = sample_gain_scalar_float(&gm_bytes, &norm8, gm_w, gm_h, x, y, scale_f);
+                gc = Color { r: g0, g: g0, b: g0 };
             } else {
-                let gr = bilinear_gain_channel3(&gm_bytes, gm_w, x0, x1, y0, y1, fx, fy, 0);
-                let gg = bilinear_gain_channel3(&gm_bytes, gm_w, x0, x1, y0, y1, fx, fy, 1);
-                let gb = bilinear_gain_channel3(&gm_bytes, gm_w, x0, x1, y0, y1, fx, fy, 2);
-                let gc = Color { r: gr, g: gg, b: gb };
-                apply_gain_lut_color(e, gc, &lut, meta)
-            };
-            let mut rr: f32 = res.r * scale_to_peak;
-            let mut rg: f32 = res.g * scale_to_peak;
-            let mut rb: f32 = res.b * scale_to_peak;
-            if rr > 1.0 {
-                rr = 1.0;
-            } else if rr < 0.0 {
-                rr = 0.0;
+                gc = sample_gain_rgb_float(&gm_bytes, &norm8, gm_w, gm_h, x, y, scale_f);
             }
-            if rg > 1.0 {
-                rg = 1.0;
-            } else if rg < 0.0 {
-                rg = 0.0;
+            let ar: f32;
+            let ag: f32;
+            let ab: f32;
+            if channels == 1 {
+                let f0 = lut_factor_fast(&lut, 0, gc.r);
+                ar = (srgb.r + off_sr) * f0 - off_hr;
+                ag = (srgb.g + off_sr) * f0 - off_hr;
+                ab = (srgb.b + off_sr) * f0 - off_hr;
+            } else {
+                let f0 = lut_factor_fast(&lut, 0, gc.r);
+                let f1 = lut_factor_fast(&lut, 1, gc.g);
+                let f2 = lut_factor_fast(&lut, 2, gc.b);
+                ar = (srgb.r + off_sr) * f0 - off_hr;
+                ag = (srgb.g + off_sg) * f1 - off_hg;
+                ab = (srgb.b + off_sb) * f2 - off_hb;
             }
-            if rb > 1.0 {
-                rb = 1.0;
-            } else if rb < 0.0 {
-                rb = 0.0;
+            let mut sr: f32 = (ar * 203.0) / 10000.0;
+            let mut sg: f32 = (ag * 203.0) / 10000.0;
+            let mut sb: f32 = (ab * 203.0) / 10000.0;
+            if need_hdr_conv {
+                let c = gamut_convert(Color { r: sr, g: sg, b: sb }, sdr_src, hdr_src);
+                sr = c.r;
+                sg = c.g;
+                sb = c.b;
             }
-            out.push(rr);
-            out.push(rg);
-            out.push(rb);
+            sr = clamp_pixel_float(sr);
+            sg = clamp_pixel_float(sg);
+            sb = clamp_pixel_float(sb);
+            let pr: f32 = pq_oetf_grid[grid_idx(sr, 65535.0)];
+            let pg: f32 = pq_oetf_grid[grid_idx(sg, 65535.0)];
+            let pb: f32 = pq_oetf_grid[grid_idx(sb, 65535.0)];
+            out.push(grid_idx(pr, 1023.0) as u16);
+            out.push(grid_idx(pg, 1023.0) as u16);
+            out.push(grid_idx(pb, 1023.0) as u16);
             x = x + 1;
         }
         y = y + 1;
@@ -3772,11 +3720,24 @@ fn main() -> u8 {
         hdr_path, width, height, meta.hdr_capacity_max, target
     );
 
-    let mut hdr_f_lut: Vec<f32> = Vec::new();
+    let srgb_grid: Vec<f32> = if multichannel { build_srgb_inv_grid() } else { Vec::new() };
+    let pq_oetf_grid: Vec<f32> = if multichannel { build_pq_oetf_grid() } else { Vec::new() };
+    let pq_inv_grid: Vec<f32> = if multichannel { build_pq_inv_grid() } else { Vec::new() };
+    let p3_tables: P3Tables = if multichannel {
+        build_p3_tables(&srgb_grid)
+    } else {
+        P3Tables {
+            r_lin: Vec::new(), b_lin: Vec::new(), g_u: Vec::new(), g_v: Vec::new(),
+        }
+    };
+    let mut hdr_f_lut: Vec<u16> = Vec::new();
     let mut hdr_lin: Vec<u8> = Vec::new();
     let px: usize = width * height;
     if multichannel {
-        let Some(hf) = render_hdr_linear_f32(primary_in, secondary_in, &meta, width, height, target) else {
+        let Some(hf) = render_hdr_pq_gamma_f32(
+            primary_in, secondary_in, &meta, width, height,
+            &srgb_grid, &pq_oetf_grid, &p3_tables,
+        ) else {
             println!("Error: pure HDR UltraHDR decode failed (unsupported JPEG sampling or corrupt stream)");
             return 1;
         };
@@ -3797,28 +3758,46 @@ fn main() -> u8 {
         hdr_lin = hl;
     }
 
-    // Decode the external SDR base JPEG to RGBA8888 sRGB.
-    let Some(sdr_img) = decode_color_jpeg(&sdr_bytes) else {
-        println!("Error: pure SDR JPEG decode failed for {} (requires baseline 3-component JPEG with supported sampling)", sdr_path);
-        return 1;
-    };
-    if sdr_img.width != width || sdr_img.height != height {
-        println!(
-            "Error: SDR JPEG is {}x{} but HDR input primary is {}x{}",
-            sdr_img.width, sdr_img.height, width, height
-        );
-        return 1;
-    }
-    if sdr_img.pixels.len() != px * 4 {
-        println!("Error: decoded SDR pixel buffer has unexpected length");
-        return 1;
+    // Decode the external SDR base JPEG: RGB bytes for the legacy scalar
+    // path, YCbCr planes for the reference float decoder path.
+    let mut sdr_pixels: Vec<u8> = Vec::new();
+    let mut sdr_ycc_holder: Option<YccImage> = None;
+    if multichannel {
+        let Some(ycc) = decode_color_jpeg_ycc(&sdr_bytes) else {
+            println!("Error: pure SDR JPEG decode failed for {} (requires baseline 3-component JPEG with supported sampling)", sdr_path);
+            return 1;
+        };
+        if ycc.width != width || ycc.height != height {
+            println!(
+                "Error: SDR JPEG is {}x{} but HDR input primary is {}x{}",
+                ycc.width, ycc.height, width, height
+            );
+            return 1;
+        }
+        sdr_ycc_holder = Some(ycc);
+    } else {
+        let Some(sdr_img) = decode_color_jpeg(&sdr_bytes) else {
+            println!("Error: pure SDR JPEG decode failed for {} (requires baseline 3-component JPEG with supported sampling)", sdr_path);
+            return 1;
+        };
+        if sdr_img.width != width || sdr_img.height != height {
+            println!(
+                "Error: SDR JPEG is {}x{} but HDR input primary is {}x{}",
+                sdr_img.width, sdr_img.height, width, height
+            );
+            return 1;
+        }
+        if sdr_img.pixels.len() != px * 4 {
+            println!("Error: decoded SDR pixel buffer has unexpected length");
+            return 1;
+        }
+        sdr_pixels = sdr_img.pixels;
     }
     println!("SDR input: {} ({}x{})", sdr_path, width, height);
 
     let srgb_lut = build_srgb_lut();
     let sdr_f_lut = build_srgb_norm_lut(&srgb_lut);
     let norm_f_lut = build_norm_f32_lut();
-    let sdr_lin_lut = build_srgb_lin_lut();
     let log2_tab = build_log2_tab();
 
     if scale > width || scale > height {
@@ -3834,15 +3813,26 @@ fn main() -> u8 {
     // profile from the HDR primary when present, else BT.709.  SDR uses its
     // own ICC gamut when present, else Display P3 (reference encode.rs).
     let hdr_icc_raw = jpeg_icc_gamut(primary_in);
-    let hdr_cg: u32 = if hdr_icc_raw <= 2 { hdr_icc_raw } else { 0 };
+    let gm_icc_raw = jpeg_icc_gamut(secondary_in);
+    let hdr_cg: u32 = if hdr_icc_raw <= 2 {
+        hdr_icc_raw
+    } else if gm_icc_raw <= 2 {
+        gm_icc_raw
+    } else {
+        0
+    };
     let sdr_icc_raw = jpeg_icc_gamut(&sdr_bytes);
     let sdr_cg: u32 = if sdr_icc_raw <= 2 { sdr_icc_raw } else { 1 };
 
     let stage = if multichannel {
+        let Some(sdr_ycc) = sdr_ycc_holder.as_ref() else {
+            println!("Error: SDR decode missing for multichannel path");
+            return 1;
+        };
         match prepare_two_pass_multi_f(
-            &sdr_img.pixels, &hdr_f_lut, width, height, scale, target,
+            sdr_ycc, &hdr_f_lut, width, height, scale, target,
             hdr_cg, sdr_cg,
-            &sdr_lin_lut, &log2_tab,
+            &srgb_grid, &pq_inv_grid, &p3_tables, &log2_tab,
         ) {
             Some(st) => st,
             None => {
@@ -3852,7 +3842,7 @@ fn main() -> u8 {
         }
     } else {
         match prepare_one_pass_fast(
-            &sdr_img.pixels, &hdr_lin, width, height, scale, target,
+            &sdr_pixels, &hdr_lin, width, height, scale, target,
             &sdr_f_lut, &norm_f_lut,
         ) {
             Some(st) => st,
@@ -3870,9 +3860,15 @@ fn main() -> u8 {
     let base_qv: u32 = base_q;
     let mut primary: Vec<u8> = Vec::new();
     if multichannel {
-        primary.extend_from_bytes(&sdr_bytes);
+        if jpeg_has_icc(&sdr_bytes) {
+            primary.extend_from_bytes(&sdr_bytes);
+        } else {
+            let icc_payload = display_p3_srgb_icc_payload();
+            let with_icc = with_icc_app2(&sdr_bytes, &icc_payload);
+            primary = with_icc;
+        }
     } else {
-        match encode_color_jpeg_420(&sdr_img.pixels, width, height, base_qv) {
+        match encode_color_jpeg_420(&sdr_pixels, width, height, base_qv) {
             Some(p) => {
                 primary = p;
             }
@@ -3903,7 +3899,7 @@ fn main() -> u8 {
         }
         // Reference encodes RGB888 gain maps as 3-component 4:4:4 JPEG.
         match encode_color_jpeg(&rgba, mw, mh, gm_qv) {
-            Some(gm) => gm,
+            Some(gm) => with_gainmap_com(&gm),
             None => {
                 println!("Error: pure RGB gain-map JPEG encode failed (gm-q {})", gm_qv);
                 return 1;
