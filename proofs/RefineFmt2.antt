@@ -1,0 +1,1251 @@
+-- Refinement bridge lemmas for the `%g`-6 binary32 formatter (`src/xmpfmt.rt`).
+--
+-- This file advances the universal refinement `fmt_g6 x ≡ fmtG6 x` by
+-- connecting the widened binary64 bits of a binary32 value to the spec
+-- magnitude `magOfBits`, and begins the `render_six` -> `renderSix`
+-- correspondence.
+--
+-- Status: honest partial.
+-- Closed here:
+--   * binary64 magnitude bridge `magnitude_of (to_bits binary64 (of_bits binary32 b))
+--     ≡ magOfBits b` for finite `b` (`refineWideBits`, `pattern_magnitude`,
+--     `refineMagnitude_of`);
+--   * decimal text / last-digit / trailing-zero / fracDigits support lemmas;
+--   * `render_six` -> `renderSix` correspondence for the scientific
+--     (`p' ≤ 303` or `p' ≥ 314`) and less-than-one (`p' ∈ 310..313`) branches,
+--     proved via the conditional `ensures` on `src/xmpfmt.rt::render_six`.
+-- Still open:
+--   * the fixed-integer `p' ∈ 304..309` branch of `render_six` (excluded in the
+--     contract premise `(303 < normP r_in p_in → normP r_in p_in ≤ 309 → ⊥)`);
+--   * `fmt_g6 x ≡ fmtG6 x` universal refinement and `fmt_g6`'s own ensures.
+
+from RattleGenerated.Prelude use ThisTarget
+mod RefineFmt2 ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use
+    ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, ◌⊎◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌, ◌∣◌, compare
+from RattleIeee.Float use Float, Format, binary32, binary64, fin, inf, nan, prec, low, up, down
+from RattleIeee.Bits use hid, ones, of_bits, of_fields, to_bits, top
+from RattleIeee.Round use minus, odd, size
+from RattleSep.Proofs.Ieee.Exact use HasValue, odd_sign
+from RattleSep.Proofs.Ieee.Fields use pattern_of, InFields
+from RattleSep.Proofs.Ieee.Digits use size-gt, size-le, size-lt, size_reaches, size_exact
+from RattleSep.Proofs.Ieee.Numbers use pow_pos, pow_mono, cond_no
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from Rattle.core.specs.Numbers.FloatPlaces use magnitude_of
+from Rattle.core.specs.Numbers.FloatDigits use unit
+from Rattle.core.specs.Numbers.Decimal use digit, minus as dminus, plus, of_natural, digits_within
+from Rattle.core.specs.Lemmas.Numbers.Decimal use last_digit
+from Rattle.core.specs.Numbers.FloatDigits use last_digits
+from Rattle.uhdr.specs.XmpFmt use
+    magOfBits, firstPlaceOf, renderSix, stripTens, trailingZeros, sigDigits,
+    fracDigits, padTwo, expTail, normR, normP, zerosOf, fmtG6
+from Rattle.uhdr.crate.proofs.RefineFmt use
+    refineMagBits_split, refineHasValue, wideQ, wideK, magSign, magField, magFrac
+from Rattle.uhdr.crate.needs use
+    xmpfmt-render_six-returns-then-p-ge314-goal,
+    xmpfmt-render_six-returns-then-p-le309-goal,
+    xmpfmt-render_six-returns-goal
+from native.Bool use
+    eqb, is_eq, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff,
+    ltb-eq-true_iff, ltb-eq-false_iff
+from native.Nat use
+    div-add-mod, div-add-mod', mod-lt, mul-pos, one-mul, one-le-pow,
+    eq-zero-or-pos, mul_assoc, mul-le-mul_right, mul-lt-mul_of_pos_right,
+    pow-suc, pow-add, eq_of_mul-eq-mul_right, div-eq_of_eq-mul_left,
+    mul-div_cancel, mul-div_cancel', pow-zero, mul-one, mod-eq_of_lt, div-div-eq-div-mul, mul_comm,
+    dvd-mul_left, dvd-mul_left_of_dvd, dvd-mul_right, mod-mod_of_dvd, mod-eq-sub-mul-div, mul-mod_right, mul-mod_left,
+    dvd_of_mod-eq-zero, dvd_trans, dvd_of_mul-dvd-mul_left, mod-eq-zero_of_dvd, zero-mod,
+    suc-le-suc_iff, le_of_suc-le-suc
+from std.Bool use cond, not, ◌&&◌, ◌||◌
+from std.List use append-nil, append_assoc
+from native.List use take, drop, length, take_of_length-le, take-append_of_le, take-take, length-take_of_le, length-append, length-take, take-append-drop, drop_of_length-le, take_left, drop_left, drop-append_of_le, length-drop
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+
+-- ---- Exact magnitude of a binary32 value, widened to binary64 bits ----
+
+frac_below : (b : ℕ) → b < 2 ^ 32 → magFrac b < 8388608
+frac_below b within = omega only within
+
+frac_below23 : (b : ℕ) → b < 2 ^ 32 → magFrac b < 2 ^ 23
+frac_below23 b within = omega only (frac_below b within)
+
+-- The widened 53-bit significand quotient `wideQ b` is 0 only for zero, and
+-- otherwise lies in [2^52, 2^53).
+pub wideQ_zero_k :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255 → wideQ b ≡ 0
+    → wideK b ≡ 0
+unfolding wideQ wideK magField magFrac cond
+wideQ_zero_k b within below w0 =
+    let field = magField b in
+    let frac = magFrac b in
+    elim (eq-zero-or-pos field) [
+      | inl f0 ↦
+          let z0 : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+          elim (eq-zero-or-pos frac) [
+            | inl r0 ↦
+                let r0b : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+                simp (f0, z0, r0, r0b, cond) refl
+            | inr rpos ↦
+                let nr : eqb frac 0 ≡ false =
+                  (eqb-eq-false_iff frac 0).1
+                    (λ same. absurd (omega only (rpos, same))) in
+                let flt : frac < 2 ^ 23 = frac_below23 b within in
+                let z = size frac in
+                let zle : z ≤ 23 = size-le frac 23 flt in
+                let prod : 0 < frac * 2 ^ (53 - z) =
+                  mul-pos rpos (pow_pos (53 - z)) in
+                let qeq : wideQ b ≡ frac * 2 ^ (53 - size frac) =
+                  simp (f0, z0, nr, cond) refl in
+                let w0' : frac * 2 ^ (53 - size frac) ≡ 0 = sym qeq ∙ w0 in
+                absurd (omega only (prod, w0'))
+          ]
+      | inr fpos ↦
+          let nf : eqb field 0 ≡ false =
+            (eqb-eq-false_iff field 0).1
+              (λ same. absurd (omega only (fpos, same))) in
+          let prod : 0 < (8388608 + frac) * 2 ^ 29 =
+            mul-pos (omega only fpos) (pow_pos 29) in
+          let qeq : wideQ b ≡ (8388608 + frac) * 2 ^ 29 =
+            simp (nf, cond) refl in
+          let w0' : (8388608 + frac) * 2 ^ 29 ≡ 0 = sym qeq ∙ w0 in
+          absurd (omega only (prod, w0'))
+    ]
+
+pub wideQ_bounds :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255 → 0 < wideQ b
+    → (2 ^ 52 ≤ wideQ b) × (wideQ b < 2 ^ 53)
+unfolding wideQ magField magFrac cond
+wideQ_bounds b within below pos =
+    let field = magField b in
+    let frac = magFrac b in
+    elim (eq-zero-or-pos field) [
+      | inl f0 ↦
+          let z0 : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+          elim (eq-zero-or-pos frac) [
+            | inl r0 ↦
+                let r0b : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+                let q0 : wideQ b ≡ 0 =
+                  simp (f0, z0, r0, r0b, cond) refl in
+                simp (f0, z0, r0, r0b, cond)
+                  (absurd (omega only (subst (λ x. 0 < x) q0 pos)))
+            | inr rpos ↦
+                let nr : eqb frac 0 ≡ false =
+                  (eqb-eq-false_iff frac 0).1
+                    (λ same. absurd (omega only (rpos, same))) in
+                let flt23 : frac < 2 ^ 23 = frac_below23 b within in
+                let z = size frac in
+                let zle : z ≤ 23 = size-le frac 23 flt23 in
+                let zpos : 0 < z = size-gt frac 0 (omega only rpos) in
+                let zrec : 2 ^ (z - 1) ≤ frac =
+                  size_reaches frac (z - 1) (omega only zpos) in
+                let exlo : z - 1 + (53 - z) ≡ 52 = omega only (zpos, zle) in
+                let exhi : z + (53 - z) ≡ 53 = omega only (zpos, zle) in
+                let loPow : 2 ^ (z - 1) * 2 ^ (53 - z) ≡ 2 ^ 52 =
+                  sym (pow-add 2 (z - 1) (53 - z)) ∙ ap (λ e. 2 ^ e) exlo in
+                let hiPow : 2 ^ z * 2 ^ (53 - z) ≡ 2 ^ 53 =
+                  sym (pow-add 2 z (53 - z)) ∙ ap (λ e. 2 ^ e) exhi in
+                let lower : 2 ^ (z - 1) * 2 ^ (53 - z) ≤ frac * 2 ^ (53 - z) =
+                  mul-le-mul_right (2 ^ (53 - z)) zrec in
+                let upper : frac * 2 ^ (53 - z) < 2 ^ z * 2 ^ (53 - z) =
+                  mul-lt-mul_of_pos_right (size-lt frac) (pow_pos (53 - z)) in
+                let low : 2 ^ 52 ≤ frac * 2 ^ (53 - z) =
+                  subst (λ x. x ≤ frac * 2 ^ (53 - z)) loPow lower in
+                let high : frac * 2 ^ (53 - z) < 2 ^ 53 =
+                  subst (λ x. frac * 2 ^ (53 - z) < x) hiPow upper in
+                simp (f0, z0, nr, cond) (low, high)
+          ]
+      | inr fpos ↦
+          let nf : eqb field 0 ≡ false =
+            (eqb-eq-false_iff field 0).1
+              (λ same. absurd (omega only (fpos, same))) in
+          let flt : frac < 8388608 = frac_below b within in
+          let c23 : 8388608 ≡ 2 ^ 23 = omega only in
+          let c24 : 16777216 ≡ 2 ^ 24 = omega only in
+          let rlo : 8388608 ≤ 8388608 + frac = omega only in
+          let lo0 : 8388608 * 2 ^ 29 ≤ (8388608 + frac) * 2 ^ 29 =
+            mul-le-mul_right (2 ^ 29) rlo in
+          let loPow : 8388608 * 2 ^ 29 ≡ 2 ^ 52 =
+            ap (λ x. x * 2 ^ 29) c23 ∙ sym (pow-add 2 23 29) in
+          let low : 2 ^ 52 ≤ (8388608 + frac) * 2 ^ 29 =
+            subst (λ x. x ≤ (8388608 + frac) * 2 ^ 29) loPow lo0 in
+          let rhi : 8388608 + frac < 2 ^ 24 =
+            subst (λ x. 8388608 + frac < x) c24 (omega only flt) in
+          let up0 : (8388608 + frac) * 2 ^ 29 < 2 ^ 24 * 2 ^ 29 =
+            mul-lt-mul_of_pos_right rhi (pow_pos 29) in
+          let upPow : 2 ^ 24 * 2 ^ 29 ≡ 2 ^ 53 = sym (pow-add 2 24 29) in
+          let high : (8388608 + frac) * 2 ^ 29 < 2 ^ 53 =
+            subst (λ x. (8388608 + frac) * 2 ^ 29 < x) upPow up0 in
+          simp (nf, cond) (low, high)
+    ]
+
+pub wideQ_size :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255 → 0 < wideQ b
+    → size (wideQ b) ≡ 53
+wideQ_size b within below pos =
+    let qb = wideQ_bounds b within below pos in
+    let ex : 53 ≡ suc 52 = omega only in
+    let arith : 2 ^ 53 ≡ 2 ^ suc 52 = ap (λ e. 2 ^ e) ex in
+    let upper : wideQ b < 2 ^ suc 52 =
+      subst (λ x. wideQ b < x) arith qb.1 in
+    let sz = size_exact (wideQ b) 52 qb.0 upper in
+    let arith2 : suc 52 ≡ 53 = omega only in
+    rw (← arith2) sz
+
+pub wideQ_shift_size :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255 → 0 < wideQ b
+    → size (wideQ b * 2 ^ wideK b) ≡ 53 + wideK b
+wideQ_shift_size b within below pos =
+    let qb = wideQ_bounds b within below pos in
+    let k = wideK b in
+    let from : 2 ^ (52 + k) ≤ wideQ b * 2 ^ k =
+      subst (λ x. x ≤ wideQ b * 2 ^ k) (sym (pow-add 2 52 k))
+        (mul-le-mul_right (2 ^ k) qb.0) in
+    let upper0 : wideQ b * 2 ^ k < 2 ^ 53 * 2 ^ k =
+      mul-lt-mul_of_pos_right qb.1 (pow_pos k) in
+    let upArith : 53 + k ≡ suc (52 + k) = omega only in
+    let upEq : 2 ^ 53 * 2 ^ k ≡ 2 ^ suc (52 + k) =
+      sym (pow-add 2 53 k) ∙ ap (λ e. 2 ^ e) upArith in
+    let upper : wideQ b * 2 ^ k < 2 ^ suc (52 + k) =
+      subst (λ x. wideQ b * 2 ^ k < x) upEq upper0 in
+    let sz = size_exact (wideQ b * 2 ^ k) (52 + k) from upper in
+    let arith : suc (52 + k) ≡ 53 + k = omega only in
+    rw (← arith) sz
+
+pub refineWideDropped :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255
+    → size (wideQ b * 2 ^ wideK b) - prec binary64 ≡ wideK b
+refineWideDropped b within below =
+    elim (eq-zero-or-pos (wideQ b)) [
+      | inl w0 ↦
+          let wk0 : wideK b ≡ 0 = wideQ_zero_k b within below w0 in
+          let sq : size (wideQ b * 2 ^ wideK b) ≡ 0 =
+            simp (w0, wk0) (omega only) in
+          rw sq (rw wk0 (omega only))
+      | inr wpos ↦
+          let sz : size (wideQ b * 2 ^ wideK b) ≡ 53 + wideK b =
+            wideQ_shift_size b within below wpos in
+          rw sz (omega only)
+    ]
+
+-- Local copy of the private core bridge from a value to its pattern.
+to_bits_from_value : (f : Format) (v : Float) (s : Bool) (q k : ℕ)
+    → HasValue v s (q * 2 ^ k) (2 ^ low f)
+    → size (q * 2 ^ k) - prec f ≡ k
+    → to_bits f v ≡ pattern_of f s k q
+unfolding to_bits
+to_bits_from_value _ (nan _ _ _) _ _ _ never _ = absurd never
+to_bits_from_value _ (inf _) _ _ _ never _ = absurd never
+to_bits_from_value f (fin _ _ e) _ q k value dropped =
+    rw (div-eq_of_eq-mul_left (down_pos e) value.1, dropped, mul-div_cancel q (pow_pos k), value.0)
+      (omega only)
+
+pub refineWideBits :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255
+    → to_bits binary64 (of_bits binary32 b)
+      ≡ pattern_of binary64 (magSign b) (wideK b) (wideQ b)
+refineWideBits b within below =
+    let x = of_bits binary32 b in
+    let s = magSign b in
+    let hv : HasValue x s (magOfBits b) (2 ^ 1074) =
+      refineHasValue b within below in
+    let split : magOfBits b ≡ wideQ b * 2 ^ wideK b =
+      refineMagBits_split b within below in
+    let hv2 : HasValue x s (wideQ b * 2 ^ wideK b) (2 ^ 1074) =
+      subst (λ a. HasValue x s a (2 ^ 1074)) split hv in
+    let lowEq : low binary64 ≡ 1074 = refl in
+    let denEq : 2 ^ 1074 ≡ 2 ^ low binary64 =
+      ap (λ e. 2 ^ e) (sym lowEq) in
+    let hvLow : HasValue x s (wideQ b * 2 ^ wideK b) (2 ^ low binary64) =
+      subst (λ d. HasValue x s (wideQ b * 2 ^ wideK b) d) denEq hv2 in
+    let dropped : size (wideQ b * 2 ^ wideK b) - prec binary64 ≡ wideK b =
+      refineWideDropped b within below in
+    to_bits_from_value binary64 x s (wideQ b) (wideK b) hvLow dropped
+
+pub wideK_le :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255 → wideK b ≤ 1149
+unfolding wideK magField magFrac cond
+wideK_le b within below =
+    let field = magField b in
+    let frac = magFrac b in
+    elim (eq-zero-or-pos field) [
+      | inl f0 ↦
+          let z0 : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+          elim (eq-zero-or-pos frac) [
+            | inl r0 ↦
+                let r0b : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+                simp (f0, z0, r0, r0b, cond) (omega only)
+            | inr rpos ↦
+                let nr : eqb frac 0 ≡ false =
+                  (eqb-eq-false_iff frac 0).1
+                    (λ same. absurd (omega only (rpos, same))) in
+                let flt23 : frac < 2 ^ 23 = frac_below23 b within in
+                let zle : size frac ≤ 23 = size-le frac 23 flt23 in
+                simp (f0, z0, nr, cond) (omega only zle)
+          ]
+      | inr fpos ↦
+          let nf : eqb field 0 ≡ false =
+            (eqb-eq-false_iff field 0).1
+              (λ same. absurd (omega only (fpos, same))) in
+          simp (nf, cond) (omega only (fpos, below))
+    ]
+
+-- The unsigned written bits of a finite shifted magnitude equal `q * 2 ^ k`.
+pub pattern_magnitude :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255 → 0 < wideQ b
+    → magnitude_of (pattern_of binary64 (magSign b) (wideK b) (wideQ b))
+      ≡ wideQ b * 2 ^ wideK b
+unfolding pattern_of magnitude_of cond hid ones top
+pattern_magnitude b within below pos =
+    let q = wideQ b in
+    let x = wideK b in
+    let s = magSign b in
+    let qb = wideQ_bounds b within below pos in
+    let xle : x ≤ 1149 = wideK_le b within below in
+    let hidEq : hid binary64 ≡ 2 ^ 52 = omega only in
+    let topEq : top binary64 ≡ 2 ^ 63 = omega only in
+    let q0 : 2 ^ 52 ≤ q = qb.0 in
+    let q1 : q < 2 ^ 53 = qb.1 in
+    let r : ℕ = q - 2 ^ 52 in
+    let rlt : r < 2 ^ 52 = omega only (q0, q1) in
+    let qeq : q ≡ 2 ^ 52 + r = omega only q0 in
+    let val : ℕ = x * 2 ^ 52 + q in
+    let valEq : val ≡ (x + 1) * 2 ^ 52 + r = omega only qeq in
+    let valTop : val < 2 ^ 63 = omega only (xle, q0, q1) in
+    let bareBits : (cond s (2 ^ 63) 0 + val) % 2 ^ 63 ≡ val =
+      elim s as (λ b0. (cond b0 (2 ^ 63) 0 + val) % 2 ^ 63 ≡ val) [
+        | true ↦ omega only valTop
+        | false ↦ omega only valTop
+      ] in
+    let Ptop : Bool → ℕ → ℕ = λ b0 t0. (cond b0 t0 0 + val) % t0 in
+    let bitsEq : Ptop s (top binary64) ≡ val =
+      sym (ap (Ptop s) (sym topEq)) ∙ bareBits in
+    let bareFracBase : (cond s (2 ^ 63) 0 + val) % 2 ^ 52 ≡ r =
+      elim s as (λ b0. (cond b0 (2 ^ 63) 0 + val) % 2 ^ 52 ≡ r) [
+        | true ↦ omega only (valEq, rlt)
+        | false ↦ omega only (valEq, rlt)
+      ] in
+    let Pmod : Bool → Bool → ℕ → ℕ = λ b0 b1 d. (cond b0 (cond b1 (2 ^ 63) 0 + val) d) in
+    let Pad : Bool → Bool → ℕ → ℕ = λ b0 b1 d. (cond b0 (2 ^ 63) 0 + val) % d in
+    let fracEq : Pad s s (hid binary64) ≡ r =
+      sym (ap (Pad s s) (sym hidEq)) ∙ bareFracBase in
+    let bareField : val / 2 ^ 52 ≡ x + 1 =
+      elim s as (λ b0. val / 2 ^ 52 ≡ x + 1) [
+        | true ↦ omega only (valEq, rlt)
+        | false ↦ omega only (valEq, rlt)
+      ] in
+    let Qad : ℕ → ℕ = λ d. val / d in
+    let fieldEq : Qad (hid binary64) ≡ x + 1 =
+      sym (ap Qad (sym hidEq)) ∙ bareField in
+    let nfield : eqb (x + 1) 0 ≡ false =
+      (eqb-eq-false_iff (x + 1) 0).1
+        (λ same. absurd (omega only same)) in
+    let qeqH : q ≡ hid binary64 + r =
+      qeq ∙ ap (λ d. d + r) (sym hidEq) in
+    let p0 : (hid binary64 + r) * 2 ^ x ≡ q * 2 ^ x =
+      sym (ap (λ z. z * 2 ^ x) qeqH) in
+    let ex : x + 1 - 1 ≡ x = omega only in
+    simp (bitsEq, fracEq, fieldEq, nfield, pattern_of, cond)
+      (ap (λ e0. (hid binary64 + r) * 2 ^ e0) ex ∙ p0)
+
+pub zeroPatternMag : (s : Bool) → magnitude_of (pattern_of binary64 s 0 0) ≡ 0
+unfolding pattern_of magnitude_of cond hid ones top
+zeroPatternMag s =
+    elim s as (λ b0. magnitude_of (pattern_of binary64 b0 0 0) ≡ 0) [
+      | true ↦ refl
+      | false ↦ refl
+    ]
+
+pub refineMagnitude_of :
+    (b : ℕ) → b < 2 ^ 32 → magField b < 255
+    → magnitude_of (to_bits binary64 (of_bits binary32 b)) ≡ magOfBits b
+refineMagnitude_of b within below =
+    let bitsEq : to_bits binary64 (of_bits binary32 b)
+        ≡ pattern_of binary64 (magSign b) (wideK b) (wideQ b) =
+      refineWideBits b within below in
+    elim (eq-zero-or-pos (wideQ b)) [
+      | inl w0 ↦
+          let wk0 : wideK b ≡ 0 = wideQ_zero_k b within below w0 in
+          let zpm : magnitude_of
+              (pattern_of binary64 (magSign b) (wideK b) (wideQ b)) ≡ 0 =
+            rw (w0, wk0) (zeroPatternMag (magSign b)) in
+          let split : magOfBits b ≡ wideQ b * 2 ^ wideK b =
+            refineMagBits_split b within below in
+          let m0 : magOfBits b ≡ 0 =
+            simp (split, w0, wk0) (omega only) in
+          rw (bitsEq, zpm, m0) refl
+      | inr wpos ↦
+          let pm = pattern_magnitude b within below wpos in
+          let split : magOfBits b ≡ wideQ b * 2 ^ wideK b =
+            refineMagBits_split b within below in
+          rw (bitsEq, pm, split) refl
+    ]
+
+-- ---- Decimal text of a natural ----
+
+order_le : (a b : ℕ) → a < b ⊎ b ≤ a
+order_le a b = omega
+
+ofNat_short : (n : ℕ) → n < 10 → of_natural n ≡ [ digit n ]
+ofNat_short n small =
+  let tb : ltb n 10 ≡ true =
+    (ltb-eq-true_iff n 10).1 small in
+  let m : n % 10 ≡ n = mod-eq_of_lt small in
+  rw (tb, m, cond) at (last_digit n)
+
+ofNat_long : (n : ℕ) → 10 ≤ n → of_natural n ≡ of_natural (n / 10) ++ [ digit (n % 10) ]
+ofNat_long n large =
+  let nb : ltb n 10 ≡ false =
+    (ltb-eq-false_iff n 10).1 large in
+  rw (nb, cond) at (last_digit n)
+
+ofNat6_expr : (n : ℕ) → 100000 ≤ n → n < 1000000
+    → of_natural n ≡ [
+        digit (n / 100000 % 10), digit (n / 10000 % 10), digit (n / 1000 % 10),
+        digit (n / 100 % 10), digit (n / 10 % 10), digit (n % 10) ]
+ofNat6_expr n low high =
+    let e1 : of_natural n ≡ of_natural (n / 10) ++ [ digit (n % 10) ] =
+      ofNat_long n (omega only low) in
+    let q2 : n / 10 / 10 ≡ n / 100 =
+      div-div-eq-div-mul n 10 10 ∙ ap (λ d. n / d) (omega only) in
+    let t2 : of_natural (n / 10) ≡ of_natural (n / 100) ++ [ digit (n / 10 % 10) ] =
+      ofNat_long (n / 10) (omega only low)
+      ∙ ap (λ front. front ++ [ digit (n / 10 % 10) ]) (ap (λ q. of_natural q) q2) in
+    let e2 : of_natural n ≡ (of_natural (n / 100) ++ [ digit (n / 10 % 10) ]) ++ [ digit (n % 10) ] =
+      e1 ∙ ap (λ front. front ++ [ digit (n % 10) ]) t2 in
+    let q3 : n / 100 / 10 ≡ n / 1000 =
+      div-div-eq-div-mul n 100 10 ∙ ap (λ d. n / d) (omega only) in
+    let t3 : of_natural (n / 100) ≡ of_natural (n / 1000) ++ [ digit (n / 100 % 10) ] =
+      ofNat_long (n / 100) (omega only low)
+      ∙ ap (λ front. front ++ [ digit (n / 100 % 10) ]) (ap (λ q. of_natural q) q3) in
+    let e3 : of_natural n ≡ ((of_natural (n / 1000) ++ [ digit (n / 100 % 10) ])
+          ++ [ digit (n / 10 % 10) ]) ++ [ digit (n % 10) ] =
+      e2 ∙ ap (λ front. (front ++ [ digit (n / 10 % 10) ]) ++ [ digit (n % 10) ]) t3 in
+    let q4 : n / 1000 / 10 ≡ n / 10000 =
+      div-div-eq-div-mul n 1000 10 ∙ ap (λ d. n / d) (omega only) in
+    let t4 : of_natural (n / 1000) ≡ of_natural (n / 10000) ++ [ digit (n / 1000 % 10) ] =
+      ofNat_long (n / 1000) (omega only low)
+      ∙ ap (λ front. front ++ [ digit (n / 1000 % 10) ]) (ap (λ q. of_natural q) q4) in
+    let e4 : of_natural n ≡ (((of_natural (n / 10000) ++ [ digit (n / 1000 % 10) ])
+          ++ [ digit (n / 100 % 10) ]) ++ [ digit (n / 10 % 10) ]) ++ [ digit (n % 10) ] =
+      e3 ∙ ap (λ front. ((front ++ [ digit (n / 100 % 10) ])
+          ++ [ digit (n / 10 % 10) ]) ++ [ digit (n % 10) ]) t4 in
+    let q5 : n / 10000 / 10 ≡ n / 100000 =
+      div-div-eq-div-mul n 10000 10 ∙ ap (λ d. n / d) (omega only) in
+    let t5 : of_natural (n / 10000) ≡ of_natural (n / 100000) ++ [ digit (n / 10000 % 10) ] =
+      ofNat_long (n / 10000) (omega only low)
+      ∙ ap (λ front. front ++ [ digit (n / 10000 % 10) ]) (ap (λ q. of_natural q) q5) in
+    let e5 : of_natural n ≡ ((((of_natural (n / 100000) ++ [ digit (n / 10000 % 10) ])
+          ++ [ digit (n / 1000 % 10) ]) ++ [ digit (n / 100 % 10) ])
+          ++ [ digit (n / 10 % 10) ]) ++ [ digit (n % 10) ] =
+      e4 ∙ ap (λ front. (((front ++ [ digit (n / 1000 % 10) ])
+          ++ [ digit (n / 100 % 10) ]) ++ [ digit (n / 10 % 10) ]) ++ [ digit (n % 10) ]) t5 in
+    let leaf_lt : n / 100000 < 10 = omega only high in
+    let leaf : of_natural (n / 100000) ≡ [ digit (n / 100000 % 10) ] =
+      ofNat_short (n / 100000) leaf_lt
+      ∙ ap (λ d. [ digit d ]) (sym (mod-eq_of_lt leaf_lt)) in
+    grind only (e5, leaf, append_assoc, append-nil)
+
+ofNat_len2_large : (n : ℕ) → 2 ≤ length (of_natural n) → 10 ≤ n
+ofNat_len2_large n big =
+    elim (order_le n 10) [
+      | inl small ↦ absurd (omega only (big, ap length (ofNat_short n small)))
+      | inr large ↦ large
+    ]
+
+ofNat_step : (n l : ℕ) (L : List ℕ)
+    → of_natural n ≡ L → length L ≡ l → 2 ≤ l
+    → of_natural (n / 10) ≡ take (l - 1) L
+ofNat_step n l L eqL lenEq big =
+    let lenNat : length (of_natural n) ≡ l = ap length eqL ∙ lenEq in
+    let bigNat : 2 ≤ length (of_natural n) = subst (λ z. 2 ≤ z) (sym lenNat) big in
+    let large : 10 ≤ n = ofNat_len2_large n bigNat in
+    let front = of_natural (n / 10) in
+    let tail = [ digit (n % 10) ] in
+    let splitEq : L ≡ front ++ tail = sym eqL ∙ ofNat_long n large in
+    let lenSplit : length L ≡ length front + 1 =
+      ap length splitEq ∙ length-append front tail
+      ∙ ap (λ z. length front + z) (omega only) in
+    let lenFront : length front ≡ l - 1 = omega only (lenSplit, lenEq) in
+    let hle : l - 1 ≤ length front = subst (λ z. l - 1 ≤ z) (sym lenFront) (omega only) in
+    let hleB : length front ≤ l - 1 = subst (λ z. z ≤ l - 1) (sym lenFront) (omega only) in
+    let takeEq : take (l - 1) L ≡ take (l - 1) (front ++ tail) =
+      ap (λ x. take (l - 1) x) splitEq in
+    let cut : take (l - 1) (front ++ tail) ≡ take (l - 1) front =
+      take-append_of_le (l - 1) front tail hle in
+    let full : take (l - 1) front ≡ front =
+      take_of_length-le front {i = l - 1} hleB in
+    sym (takeEq ∙ cut ∙ full)
+
+ofNat_prefix : (t : ℕ) (n l : ℕ) (L : List ℕ)
+    → of_natural n ≡ L → length L ≡ l → t < l
+    → of_natural (n / 10 ^ t) ≡ take (l - t) L
+ofNat_prefix zero n l L eqL lenEq _ =
+    let divOne : n / 10 ^ 0 ≡ n = omega only in
+    let first : of_natural (n / 10 ^ 0) ≡ of_natural n = ap (λ q. of_natural q) divOne in
+    let htake : length L ≤ l - 0 = subst (λ z. z ≤ l - 0) (sym lenEq) (omega only) in
+    let takeL : take (l - 0) L ≡ L =
+      take_of_length-le L {i = l - 0} htake in
+    first ∙ eqL ∙ sym takeL
+ofNat_prefix (suc t) n l L eqL lenEq below =
+    let prev = ofNat_prefix t n l L eqL lenEq (omega only below) in
+    let qt = n / 10 ^ t in
+    let lt = l - t in
+    let hle : lt ≤ length L = subst (λ z. lt ≤ z) (sym lenEq) (omega only below) in
+    let lenTake : length (take lt L) ≡ lt =
+      length-take_of_le lt L hle in
+    let big : 2 ≤ lt = omega only below in
+    let step = ofNat_step qt lt (take lt L) prev lenTake big in
+    let divStep : qt / 10 ≡ n / 10 ^ suc t =
+      div-div-eq-div-mul n (10 ^ t) 10 ∙ ap (λ d. n / d) (sym (pow-suc 10 t)) in
+    let ttake : take (lt - 1) (take lt L) ≡ take (l - suc t) L =
+      take-take (lt - 1) lt L ∙ ap (λ i. take i L) (omega only below) in
+    sym (ap (λ q. of_natural q) divStep) ∙ step ∙ ttake
+
+ofNat_len_pos : (n : ℕ) → 0 < length (of_natural n)
+ofNat_len_pos n =
+    elim (order_le n 10) [
+      | inl small ↦
+          let e : length (of_natural n) ≡ 1 = ap length (ofNat_short n small) in
+          omega only e
+      | inr large ↦
+          let e : length (of_natural n) ≡ length (of_natural (n / 10)) + 1 =
+            ap length (ofNat_long n large)
+            ∙ length-append (of_natural (n / 10)) [ digit (n % 10) ]
+            ∙ ap (λ z. length (of_natural (n / 10)) + z) (omega only) in
+          omega only e
+    ]
+
+last_digits_slice : (k n l : ℕ) (L : List ℕ)
+    → of_natural n ≡ L → length L ≡ l → k ≤ l
+    → last_digits k n ≡ drop (l - k) L
+unfolding last_digits
+last_digits_slice zero n l L eqL lenEq _ =
+    let h : length L ≤ l - 0 = subst (λ z. z ≤ l - 0) (sym lenEq) (omega only) in
+    sym (drop_of_length-le L {i = l - 0} h)
+last_digits_slice (suc k) n l L eqL lenEq below =
+    let lenK : suc k ≤ l = below in
+    elim (order_le n 10) [
+      | inl small ↦
+          let one : length (of_natural n) ≡ 1 = ap length (ofNat_short n small) in
+          let l1 : l ≡ 1 = sym lenEq ∙ sym (ap length eqL) ∙ one in
+          let k0 : k ≡ 0 = omega only (lenK, l1) in
+          let iEq : l - suc k ≡ 0 = omega only (lenK, l1) in
+          let d : drop (l - suc k) L ≡ [ digit n ] =
+            ap (λ i. drop i L) iEq ∙ sym eqL ∙ ofNat_short n small in
+          let lhs : last_digits (suc k) n ≡ last_digits 1 n =
+            ap (λ q. last_digits (suc q) n) k0 in
+          let oneLast : last_digits 1 n ≡ [ digit n ] =
+            let m : n % 10 ≡ n = mod-eq_of_lt small in
+            ap (λ x. [ digit x ]) m in
+          lhs ∙ oneLast ∙ sym d
+      | inr large ↦
+          let lenNat : length (of_natural n) ≡ l = ap length eqL ∙ lenEq in
+          let front = of_natural (n / 10) in
+          let tail = [ digit (n % 10) ] in
+          let lenLong : length (of_natural n) ≡ length front + 1 =
+            ap length (ofNat_long n large) ∙ length-append front tail
+            ∙ ap (λ z. length front + z) (omega only) in
+          let posFront : 0 < length front = ofNat_len_pos (n / 10) in
+          let big2 : 2 ≤ l = omega only (lenNat, lenLong, posFront) in
+          let step : front ≡ take (l - 1) L = ofNat_step n l L eqL lenEq big2 in
+          let hle : l - 1 ≤ length L = subst (λ z. l - 1 ≤ z) (sym lenEq) (omega only lenK) in
+          let lenTake : length (take (l - 1) L) ≡ l - 1 = length-take_of_le (l - 1) L hle in
+          let rec = last_digits_slice k (n / 10) (l - 1) (take (l - 1) L)
+            step lenTake (omega only lenK) in
+          let splitL : L ≡ take (l - 1) L ++ tail =
+            sym eqL ∙ ofNat_long n large ∙ ap (λ x. x ++ tail) step in
+          let idx : l - suc k ≡ (l - 1) - k = omega only lenK in
+          let dropR : drop (l - suc k) L ≡ drop ((l - 1) - k) (take (l - 1) L) ++ tail =
+            ap (λ i. drop i L) idx
+            ∙ ap (λ x. drop ((l - 1) - k) x) splitL
+            ∙ drop-append_of_le ((l - 1) - k) (take (l - 1) L) tail (omega only lenTake) in
+          let def : last_digits (suc k) n ≡ last_digits k (n / 10) ++ tail = refl in
+          def ∙ ap (λ x. x ++ tail) rec ∙ sym dropR
+    ]
+
+mod_pow_div : (n k : ℕ) → (n % 10 ^ suc k) / 10 ≡ (n / 10) % 10 ^ k
+mod_pow_div n k =
+    let m = 10 ^ suc k in
+    let qn = n / m in
+    let rn = n % m in
+    let t = n / 10 in
+    let u = n % 10 in
+    let hdiv : 10 ∣ m =
+      subst (λ z. 10 ∣ z) (sym (pow-suc 10 k)) (dvd-mul_left 10 (10 ^ k)) in
+    let b : rn % 10 ≡ u = mod-mod_of_dvd 10 {b = m} n hdiv in
+    let e0 : 10 * (rn / 10) + rn % 10 ≡ rn = div-add-mod rn 10 in
+    let e1 : rn ≡ n - m * qn = mod-eq-sub-mul-div n m in
+    let e2 : 10 * t + u ≡ n = div-add-mod n 10 in
+    let mp : m ≡ 10 * 10 ^ k = pow-suc 10 k ∙ mul_comm (10 ^ k) 10 in
+    let assoc : 10 * 10 ^ k * qn ≡ 10 * (10 ^ k * qn) = mul_assoc 10 (10 ^ k) qn in
+    let h10 : (rn / 10) * 10 ≡ (t - 10 ^ k * qn) * 10 =
+      omega only (e0, e1, e2, b, mp, assoc) in
+    let rq : rn / 10 ≡ t - 10 ^ k * qn =
+      eq_of_mul-eq-mul_right 10 (omega only) (rn / 10) (t - 10 ^ k * qn) h10 in
+    let denEq : 10 * 10 ^ k ≡ 10 ^ suc k =
+      mul_comm 10 (10 ^ k) ∙ sym (pow-suc 10 k) in
+    let qEq : t / 10 ^ k ≡ qn =
+      div-div-eq-div-mul n 10 (10 ^ k) ∙ ap (λ d. n / d) denEq in
+    let modEq : t % 10 ^ k ≡ t - 10 ^ k * (t / 10 ^ k) = mod-eq-sub-mul-div t (10 ^ k) in
+    rq ∙ sym (modEq ∙ ap (λ q. t - 10 ^ k * q) qEq)
+
+last_digits_mod : (k n : ℕ) → last_digits k (n % 10 ^ k) ≡ last_digits k n
+unfolding last_digits
+last_digits_mod zero n = refl
+last_digits_mod (suc k) n =
+    let a : (n % 10 ^ suc k) / 10 ≡ (n / 10) % 10 ^ k = mod_pow_div n k in
+    let hdiv : 10 ∣ 10 ^ suc k =
+      subst (λ z. 10 ∣ z) (sym (pow-suc 10 k)) (dvd-mul_left 10 (10 ^ k)) in
+    let b : (n % 10 ^ suc k) % 10 ≡ n % 10 = mod-mod_of_dvd 10 {b = 10 ^ suc k} n hdiv in
+    let frontEq : last_digits k ((n % 10 ^ suc k) / 10) ≡ last_digits k (n / 10) =
+      ap (λ y. last_digits k y) a ∙ last_digits_mod k (n / 10) in
+    ap (λ front. front ++ [ digit ((n % 10 ^ suc k) % 10) ]) frontEq
+    ∙ ap (λ byte. last_digits k (n / 10) ++ [ digit byte ]) b
+
+last_digits_len : (c n : ℕ) → length (last_digits c n) ≡ c
+unfolding last_digits
+last_digits_len zero n = refl
+last_digits_len (suc c) n =
+    let front = last_digits c (n / 10) in
+    let tail = [ digit (n % 10) ] in
+    let e : last_digits (suc c) n ≡ front ++ tail = refl in
+    let ih : length front ≡ c = last_digits_len c (n / 10) in
+    let l : length (last_digits (suc c) n) ≡ c + 1 =
+      ap length e ∙ length-append front tail
+      ∙ ap (λ z. length front + z) (omega only)
+      ∙ ap (λ z. z + 1) ih in
+    omega only l
+
+last_digits_split : (k t n : ℕ) → t ≤ k
+    → last_digits k n ≡ last_digits (k - t) (n / 10 ^ t) ++ last_digits t n
+unfolding last_digits
+last_digits_split k zero n hle =
+    let one : n / 10 ^ 0 ≡ n = omega only in
+    let k0 : k - 0 ≡ k = omega only in
+    let t0 : last_digits 0 n ≡ [] = refl in
+    rw (one, k0, append-nil) refl
+last_digits_split k (suc t) n hle =
+    let ks : k ≡ suc (k - 1) = omega only hle in
+    let lhsUnfold : last_digits k n ≡ last_digits (k - 1) (n / 10) ++ [ digit (n % 10) ] =
+      ap (λ q. last_digits q n) ks in
+    let rec = last_digits_split (k - 1) t (n / 10) (omega only hle) in
+    let qEq : (n / 10) / 10 ^ t ≡ n / 10 ^ suc t =
+      div-div-eq-div-mul n 10 (10 ^ t)
+      ∙ ap (λ d. n / d) (mul_comm 10 (10 ^ t) ∙ sym (pow-suc 10 t)) in
+    let rec2 : last_digits (k - 1) (n / 10) ≡
+        last_digits ((k - 1) - t) (n / 10 ^ suc t) ++ last_digits t (n / 10) =
+      rec ∙ ap (λ q. last_digits ((k - 1) - t) q ++ last_digits t (n / 10)) qEq in
+    let idx : (k - 1) - t ≡ k - suc t = omega only hle in
+    let rec3 : last_digits (k - 1) (n / 10) ≡
+        last_digits (k - suc t) (n / 10 ^ suc t) ++ last_digits t (n / 10) =
+      rec2 ∙ ap (λ i. last_digits i (n / 10 ^ suc t) ++ last_digits t (n / 10)) idx in
+    lhsUnfold
+    ∙ (ap (λ x. x ++ [ digit (n % 10) ]) rec3
+       ∙ append_assoc (last_digits (k - suc t) (n / 10 ^ suc t))
+           (last_digits t (n / 10)) [ digit (n % 10) ])
+
+mod_pow_step : (t r : ℕ) → r % 10 ^ t ≡ 0 → (r / 10 ^ t) % 10 ≡ 0
+    → r % 10 ^ suc t ≡ 0
+mod_pow_step t r h1 h2 =
+    let a = 10 ^ t in
+    let m = 10 ^ suc t in
+    let Q = (r / a) / 10 in
+    let h1' : (r / a) * a ≡ r = omega only (div-add-mod' r a, h1) in
+    let h2' : Q * 10 ≡ r / a = omega only (div-add-mod' (r / a) 10, h2) in
+    let mEq : 10 * a ≡ m = mul_comm 10 a ∙ sym (pow-suc 10 t) in
+    let chain : r ≡ Q * m =
+      sym h1'
+      ∙ sym (ap (λ x. x * a) h2')
+      ∙ mul_assoc Q 10 a
+      ∙ ap (λ x. Q * x) mEq in
+    let qEq : Q ≡ r / m =
+      div-div-eq-div-mul r a 10 ∙ ap (λ d. r / d) (sym (pow-suc 10 t)) in
+    let rQ : r ≡ (r / m) * m =
+      chain ∙ ap (λ x. x * m) qEq in
+    let res : r % m ≡ (r / m) * m % m =
+      ap (λ x. x % m) rQ in
+    res ∙ mul-mod_left (r / m) m
+
+last_digits_trim : (k t n : ℕ) → t ≤ k
+    → last_digits (k - t) (n / 10 ^ t) ≡ take (k - t) (last_digits k n)
+last_digits_trim k t n hle =
+    let split = last_digits_split k t n hle in
+    let front = last_digits (k - t) (n / 10 ^ t) in
+    let back = last_digits t n in
+    let lenFront : length front ≡ k - t = last_digits_len (k - t) (n / 10 ^ t) in
+    let chain : take (k - t) (last_digits k n) ≡ front =
+      ap (λ x. take (k - t) x) split
+      ∙ ap (λ i. take i (front ++ back)) (sym lenFront)
+      ∙ take_left front back in
+    sym chain
+
+tz_le : (fuel n : ℕ) → trailingZeros fuel n ≤ fuel
+unfolding trailingZeros cond
+tz_le zero n = omega only
+tz_le (suc f) n =
+    let ih : trailingZeros f (n / 10) ≤ f = tz_le f (n / 10) in
+    grind only (ih)
+
+leb_suc_suc : (a b : ℕ) → leb (suc a) (suc b) ≡ leb a b
+leb_suc_suc a b = grind only (suc-le-suc_iff, leb-eq-true_iff, leb-eq-false_iff)
+
+cond_add_one : (b : Bool) (x y : ℕ) → 1 + cond b x y ≡ cond b (suc x) (suc y)
+cond_add_one true x y = omega only
+cond_add_one false x y = omega only
+
+trailingZeros_mod : (k t r : ℕ) → r % 10 ^ t ≡ 0
+    → ¬ ((r / 10 ^ t) % 10 ≡ 0)
+    → trailingZeros k (r % 10 ^ k) ≡ cond (leb k t) k t
+unfolding trailingZeros cond
+trailingZeros_mod zero t r h0 nz =
+    let lebT : leb 0 t ≡ true = (leb-eq-true_iff 0 t).1 (omega only) in
+    simp (lebT, cond) refl
+trailingZeros_mod (suc k) zero r h0 nz =
+    let f = r % 10 ^ suc k in
+    let hdiv : 10 ∣ 10 ^ suc k =
+      subst (λ z. 10 ∣ z) (sym (pow-suc 10 k)) (dvd-mul_left 10 (10 ^ k)) in
+    let mf : f % 10 ≡ r % 10 = mod-mod_of_dvd 10 {b = 10 ^ suc k} r hdiv in
+    let nzR : ¬ (r % 10 ≡ 0) =
+      λ h. nz (ap (λ q. q % 10) (omega only) ∙ h) in
+    let nzF : ¬ (f % 10 ≡ 0) = λ h. nzR (sym mf ∙ h) in
+    let ef : eqb (f % 10) 0 ≡ false = (eqb-eq-false_iff (f % 10) 0).1 nzF in
+    let lf : leb (suc k) 0 ≡ false = (leb-eq-false_iff (suc k) 0).1 (omega only) in
+    simp (ef, lf, cond) refl
+trailingZeros_mod (suc k) (suc t) r h0 nz =
+    let f = r % 10 ^ suc k in
+    let hdivT : 10 ∣ 10 ^ suc t =
+      subst (λ z. 10 ∣ z) (sym (pow-suc 10 t)) (dvd-mul_left 10 (10 ^ t)) in
+    let hdivK : 10 ∣ 10 ^ suc k =
+      subst (λ z. 10 ∣ z) (sym (pow-suc 10 k)) (dvd-mul_left 10 (10 ^ k)) in
+    let mm : r % 10 ^ suc t % 10 ≡ r % 10 = mod-mod_of_dvd 10 {b = 10 ^ suc t} r hdivT in
+    let hh : r % 10 ^ suc t % 10 ≡ 0 = ap (λ x. x % 10) h0 in
+    let r10 : r % 10 ≡ 0 = sym mm ∙ hh in
+    let mf : f % 10 ≡ r % 10 = mod-mod_of_dvd 10 {b = 10 ^ suc k} r hdivK in
+    let ef : eqb (f % 10) 0 ≡ true = (eqb-eq-true_iff (f % 10) 0).1 (mf ∙ r10) in
+    let divf : f / 10 ≡ (r / 10) % 10 ^ k = mod_pow_div r k in
+    let h' : (r / 10) % 10 ^ t ≡ 0 =
+      sym (mod_pow_div r t) ∙ ap (λ x. x / 10) h0 in
+    let denEq : 10 * 10 ^ t ≡ 10 ^ suc t =
+      mul_comm 10 (10 ^ t) ∙ sym (pow-suc 10 t) in
+    let qEq : (r / 10) / 10 ^ t ≡ r / 10 ^ suc t =
+      div-div-eq-div-mul r 10 (10 ^ t) ∙ ap (λ d. r / d) denEq in
+    let nz' : ¬ (((r / 10) / 10 ^ t) % 10 ≡ 0) =
+      λ h. nz (sym (ap (λ x. x % 10) qEq) ∙ h) in
+    let ih = trailingZeros_mod k t (r / 10) h' nz' in
+    let ih2 : trailingZeros k (f / 10) ≡ cond (leb k t) k t =
+      ap (λ x. trailingZeros k x) divf ∙ ih in
+    let lebEq : leb (suc k) (suc t) ≡ leb k t = leb_suc_suc k t in
+    let c1 : 1 + cond (leb k t) k t ≡ cond (leb (suc k) (suc t)) (suc k) (suc t) =
+      ap (λ b. 1 + cond b k t) (sym lebEq) ∙ cond_add_one (leb (suc k) (suc t)) k t in
+    simp (ef, cond) (ap (λ x. 1 + x) ih2 ∙ c1)
+
+frac_trim : (k f : ℕ) → fracDigits k f ≡ take (k - trailingZeros k f) (last_digits k f)
+frac_trim k f =
+    let t = trailingZeros k f in
+    let h : t ≤ k = tz_le k f in
+    last_digits_trim k t f h
+
+pow_dvd10 : (a b : ℕ) → a ≤ b → 10 ^ a ∣ 10 ^ b
+pow_dvd10 a b hle =
+    let sumEq : b ≡ a + (b - a) = omega only hle in
+    let powEq : 10 ^ b ≡ 10 ^ a * 10 ^ (b - a) =
+      sym (ap (λ x. 10 ^ x) (sym sumEq)) ∙ pow-add 10 a (b - a) in
+    subst (λ z. 10 ^ a ∣ z) (sym powEq) (dvd-mul_right (10 ^ a) (10 ^ (b - a)))
+
+frac_zero_cond : (k t r : ℕ) → r % 10 ^ t ≡ 0
+    → ¬ ((r / 10 ^ t) % 10 ≡ 0)
+    → eqb (r % 10 ^ k) 0 ≡ leb k t
+frac_zero_cond k t r h0 nz =
+    elim (order_le t k) [
+      | inr hle ↦
+          let hdiv = pow_dvd10 k t hle in
+          let mm = mod-mod_of_dvd (10 ^ k) {b = 10 ^ t} r hdiv in
+          let hh : r % 10 ^ t % 10 ^ k ≡ 0 = ap (λ x. x % 10 ^ k) h0 ∙ zero-mod (10 ^ k) in
+          let fz : r % 10 ^ k ≡ 0 = sym mm ∙ hh in
+          let eqbT : eqb (r % 10 ^ k) 0 ≡ true =
+            (eqb-eq-true_iff (r % 10 ^ k) 0).1 fz in
+          let lebT : leb k t ≡ true = (leb-eq-true_iff k t).1 hle in
+          eqbT ∙ sym lebT
+      | inl hlt ↦
+          let hdivT : 10 ^ t ∣ r = dvd_of_mod-eq-zero (10 ^ t) h0 in
+          let qdiv : 10 ^ t * (r / 10 ^ t) ≡ r = mul-div_cancel' (10 ^ t) hdivT in
+          let le' : t ≤ k = omega only hlt in
+          let sumEq : k ≡ t + (k - t) = omega only le' in
+          let powK : 10 ^ k ≡ 10 ^ t * 10 ^ (k - t) =
+            sym (ap (λ x. 10 ^ x) (sym sumEq)) ∙ pow-add 10 t (k - t) in
+          let nzF : ¬ (r % 10 ^ k ≡ 0) =
+            λ hf. nz
+              (let hdivk : 10 ^ k ∣ r = dvd_of_mod-eq-zero (10 ^ k) hf in
+               let hprod : 10 ^ t * 10 ^ (k - t) ∣ 10 ^ t * (r / 10 ^ t) =
+                 subst (λ z. z ∣ (10 ^ t) * (r / 10 ^ t)) powK
+                   (subst (λ z. 10 ^ k ∣ z) (sym qdiv) hdivk) in
+               let posT : 0 < 10 ^ t = omega only (one-le-pow t 10 (omega only)) in
+               let hq : 10 ^ (k - t) ∣ r / 10 ^ t =
+                 dvd_of_mul-dvd-mul_left {k = 10 ^ t} (10 ^ (k - t)) posT hprod in
+               let step : 1 ≤ k - t = omega only hlt in
+               let pow1 : 10 ^ 1 ≡ 10 =
+                 pow-suc 10 0 ∙ ap (λ x. x * 10) (pow-zero 10) ∙ one-mul 10 in
+               let h10 : 10 ∣ 10 ^ (k - t) =
+                 subst (λ z. z ∣ 10 ^ (k - t)) pow1 (pow_dvd10 1 (k - t) step) in
+               let hten : 10 ∣ r / 10 ^ t = dvd_trans 10 h10 hq in
+               mod-eq-zero_of_dvd 10 hten) in
+          let eqbF : eqb (r % 10 ^ k) 0 ≡ false =
+            (eqb-eq-false_iff (r % 10 ^ k) 0).1 nzF in
+          let lebF : leb k t ≡ false = (leb-eq-false_iff k t).1 hlt in
+          eqbF ∙ sym lebF
+    ]
+
+frac_exact_eq : (k t r : ℕ) → k ≤ 6
+    → r % 10 ^ t ≡ 0 → ¬ ((r / 10 ^ t) % 10 ≡ 0)
+    → length (of_natural r) ≡ 6
+    → fracDigits k (r % 10 ^ k) ≡
+        take (k - cond (leb k t) k t) (drop (6 - k) (of_natural r))
+frac_exact_eq k t r kBound h0 nz lenNat =
+    let f = r % 10 ^ k in
+    let tz = trailingZeros k f in
+    let tzEq : tz ≡ cond (leb k t) k t = trailingZeros_mod k t r h0 nz in
+    let base = frac_trim k f in
+    let lm = last_digits_mod k r in
+    let sl = last_digits_slice k r 6 (of_natural r) refl lenNat kBound in
+    base
+    ∙ ap (λ x. take (k - tz) x) lm
+    ∙ ap (λ z. take (k - z) (last_digits k r)) tzEq
+    ∙ ap (λ x. take (k - cond (leb k t) k t) x) sl
+
+strip_stop : (fuel r : ℕ) → ¬ (r % 10 ≡ 0) → stripTens fuel r ≡ r
+unfolding stripTens cond
+strip_stop fuel r nz =
+    let ef : eqb (r % 10) 0 ≡ false =
+      (eqb-eq-false_iff (r % 10) 0).1 nz in
+    elim fuel as (λ k. stripTens k r ≡ r) [
+      | zero ↦ refl
+      | suc f ↦ simp (ef, cond) refl
+    ]
+
+strip_zero : (fuel r : ℕ) → 0 < fuel → r % 10 ≡ 0
+    → stripTens fuel r ≡ stripTens (fuel - 1) (r / 10)
+unfolding stripTens cond
+strip_zero fuel r fpos m0 =
+    let et : eqb (r % 10) 0 ≡ true =
+      (eqb-eq-true_iff (r % 10) 0).1 m0 in
+    let h : 0 < fuel → stripTens fuel r ≡ stripTens (fuel - 1) (r / 10) =
+      elim fuel as (λ k. 0 < k → stripTens k r ≡ stripTens (k - 1) (r / 10)) [
+        | zero ↦ λ p. absurd (omega only p)
+        | suc f ↦ λ p.
+            let arith : suc f - 1 ≡ f = omega only in
+            simp (et, cond, arith) refl
+      ] in
+    h fpos
+
+strip_t1 : (n : ℕ) → n % 10 ≡ 0 → ¬ ((n / 10) % 10 ≡ 0)
+    → stripTens 6 n ≡ n / 10
+strip_t1 n m0 m1 =
+    strip_zero 6 n (omega only) m0 ∙ strip_stop 5 (n / 10) m1
+
+strip_t2 : (n : ℕ) → n % 10 ≡ 0 → (n / 10) % 10 ≡ 0
+    → ¬ ((n / 100) % 10 ≡ 0)
+    → stripTens 6 n ≡ n / 100
+strip_t2 n m0 m1 m2 =
+    let a = strip_zero 6 n (omega only) m0 in
+    let b = strip_zero 5 (n / 10) (omega only) m1 in
+    let c : stripTens 4 (n / 10 / 10) ≡ stripTens 4 (n / 100) =
+      ap (λ x. stripTens 4 x) (div-div-eq-div-mul n 10 10 ∙ ap (λ d. n / d) (omega only)) in
+    let d = strip_stop 4 (n / 100) m2 in
+    a ∙ b ∙ c ∙ d
+
+strip_t3 : (n : ℕ) → n % 10 ≡ 0 → (n / 10) % 10 ≡ 0
+    → (n / 100) % 10 ≡ 0 → ¬ ((n / 1000) % 10 ≡ 0)
+    → stripTens 6 n ≡ n / 1000
+strip_t3 n m0 m1 m2 m3 =
+    let a = strip_zero 6 n (omega only) m0 in
+    let b = strip_zero 5 (n / 10) (omega only) m1 in
+    let c : stripTens 4 (n / 10 / 10) ≡ stripTens 4 (n / 100) =
+      ap (λ x. stripTens 4 x) (div-div-eq-div-mul n 10 10 ∙ ap (λ d. n / d) (omega only)) in
+    let e : stripTens 4 (n / 100) ≡ stripTens 3 ((n / 100) / 10) =
+      strip_zero 4 (n / 100) (omega only) m2 in
+    let f : stripTens 3 ((n / 100) / 10) ≡ stripTens 3 (n / 1000) =
+      ap (λ x. stripTens 3 x) (div-div-eq-div-mul n 100 10 ∙ ap (λ d. n / d) (omega only)) in
+    let g = strip_stop 3 (n / 1000) m3 in
+    a ∙ b ∙ c ∙ e ∙ f ∙ g
+
+strip_t4 : (n : ℕ) → n % 10 ≡ 0 → (n / 10) % 10 ≡ 0
+    → (n / 100) % 10 ≡ 0 → (n / 1000) % 10 ≡ 0
+    → ¬ ((n / 10000) % 10 ≡ 0)
+    → stripTens 6 n ≡ n / 10000
+strip_t4 n m0 m1 m2 m3 m4 =
+    let a = strip_zero 6 n (omega only) m0 in
+    let b = strip_zero 5 (n / 10) (omega only) m1 in
+    let c : stripTens 4 (n / 10 / 10) ≡ stripTens 4 (n / 100) =
+      ap (λ x. stripTens 4 x) (div-div-eq-div-mul n 10 10 ∙ ap (λ d. n / d) (omega only)) in
+    let e : stripTens 4 (n / 100) ≡ stripTens 3 ((n / 100) / 10) =
+      strip_zero 4 (n / 100) (omega only) m2 in
+    let f : stripTens 3 ((n / 100) / 10) ≡ stripTens 3 (n / 1000) =
+      ap (λ x. stripTens 3 x) (div-div-eq-div-mul n 100 10 ∙ ap (λ d. n / d) (omega only)) in
+    let h : stripTens 3 (n / 1000) ≡ stripTens 2 ((n / 1000) / 10) =
+      strip_zero 3 (n / 1000) (omega only) m3 in
+    let i : stripTens 2 ((n / 1000) / 10) ≡ stripTens 2 (n / 10000) =
+      ap (λ x. stripTens 2 x) (div-div-eq-div-mul n 1000 10 ∙ ap (λ d. n / d) (omega only)) in
+    let j = strip_stop 2 (n / 10000) m4 in
+    a ∙ b ∙ c ∙ e ∙ f ∙ h ∙ i ∙ j
+
+strip_t5 : (n : ℕ) → n % 10 ≡ 0 → (n / 10) % 10 ≡ 0
+    → (n / 100) % 10 ≡ 0 → (n / 1000) % 10 ≡ 0
+    → (n / 10000) % 10 ≡ 0 → ¬ ((n / 100000) % 10 ≡ 0)
+    → stripTens 6 n ≡ n / 100000
+strip_t5 n m0 m1 m2 m3 m4 m5 =
+    let a = strip_zero 6 n (omega only) m0 in
+    let b = strip_zero 5 (n / 10) (omega only) m1 in
+    let c : stripTens 4 (n / 10 / 10) ≡ stripTens 4 (n / 100) =
+      ap (λ x. stripTens 4 x) (div-div-eq-div-mul n 10 10 ∙ ap (λ d. n / d) (omega only)) in
+    let e : stripTens 4 (n / 100) ≡ stripTens 3 ((n / 100) / 10) =
+      strip_zero 4 (n / 100) (omega only) m2 in
+    let f : stripTens 3 ((n / 100) / 10) ≡ stripTens 3 (n / 1000) =
+      ap (λ x. stripTens 3 x) (div-div-eq-div-mul n 100 10 ∙ ap (λ d. n / d) (omega only)) in
+    let h : stripTens 3 (n / 1000) ≡ stripTens 2 ((n / 1000) / 10) =
+      strip_zero 3 (n / 1000) (omega only) m3 in
+    let i : stripTens 2 ((n / 1000) / 10) ≡ stripTens 2 (n / 10000) =
+      ap (λ x. stripTens 2 x) (div-div-eq-div-mul n 1000 10 ∙ ap (λ d. n / d) (omega only)) in
+    let k : stripTens 2 (n / 10000) ≡ stripTens 1 ((n / 10000) / 10) =
+      strip_zero 2 (n / 10000) (omega only) m4 in
+    let l : stripTens 1 ((n / 10000) / 10) ≡ stripTens 1 (n / 100000) =
+      ap (λ x. stripTens 1 x) (div-div-eq-div-mul n 10000 10 ∙ ap (λ d. n / d) (omega only)) in
+    let m = strip_stop 1 (n / 100000) m5 in
+    a ∙ b ∙ c ∙ e ∙ f ∙ h ∙ i ∙ k ∙ l ∙ m
+
+sig_take : (t r last : ℕ) → last ≡ 6 - t → t < 6
+    → length (of_natural r) ≡ 6
+    → stripTens 6 r ≡ r / 10 ^ t
+    → of_natural (stripTens 6 r) ≡ take last (of_natural r)
+sig_take t r last lastEq below lenNat stripEq =
+    let prefix = ofNat_prefix t r 6 (of_natural r) refl lenNat below in
+    ap (λ q. of_natural q) stripEq ∙ prefix
+      ∙ ap (λ i. take i (of_natural r)) (sym lastEq)
+
+-- ---- Runtime `render_six` matches spec `renderSix` on six-digit inputs ----
+
+pub xmpfmt-render_six-returns-then-p-ge314 {𝓁} :
+    xmpfmt-render_six-returns-then-p-ge314-goal {𝓁}
+unfolding renderSix normR normP sigDigits stripTens trailingZeros fracDigits padTwo expTail zerosOf last_digits of_natural digits_within eqb
+xmpfmt-render_six-returns-then-p-ge314 known = λ hlo hhi hcond.
+    let r = known.if-carry.r in
+    let rb : (100000 ≤ r) × (r < 1000000) =
+      elim known.if-carry.branch [
+        | inl way ↦
+            let carryT : known.carry.result ≡ true = way.if-carry.is in
+            let lebT : leb 1000000 known.args.r_in ≡ true =
+              sym known.carry.is ∙ carryT in
+            let ge : 1000000 ≤ known.args.r_in =
+              (leb-eq-true_iff 1000000 known.args.r_in).0 lebT in
+            let same : known.args.r_in ≡ 1000000 = omega only (ge, hhi) in
+            let divc : 1000000 / 10 ≡ 100000 = omega only in
+            let rEq : r ≡ 100000 =
+              way.r-is ∙ way.r.is ∙ ap (λ x. x / 10) same ∙ divc in
+            (subst (λ x. 100000 ≤ x) (sym rEq) (omega only),
+             subst (λ x. x < 1000000) (sym rEq) (omega only))
+        | inr way ↦
+            let carryF : known.carry.result ≡ false = way.if-carry.is in
+            let lebF : leb 1000000 known.args.r_in ≡ false =
+              sym known.carry.is ∙ carryF in
+            let lt : known.args.r_in < 1000000 =
+              (leb-eq-false_iff 1000000 known.args.r_in).0 lebF in
+            let rEq : r ≡ known.args.r_in = way.r-is in
+            (subst (λ x. 100000 ≤ x) (sym rEq) hlo,
+             subst (λ x. x < 1000000) (sym rEq) lt)
+      ] in
+    let ofn = ofNat6_expr r (rb.0) (rb.1) in
+    let lenNat : length (of_natural r) ≡ 6 = ap length ofn in
+    let leafLt : r / 100000 < 10 = omega only (rb.1) in
+    let leafMod : r / 100000 % 10 ≡ r / 100000 = mod-eq_of_lt leafLt in
+    let leafPos : 1 ≤ r / 100000 = omega only (rb.0) in
+    let sigEq : of_natural (stripTens 6 r) ≡ take known.if-d6-ne0.last (of_natural r) =
+      elim known.if-d6-ne0.branch [
+        | inl way6 ↦
+            let nz6 : ¬ (r % 10 ≡ 0) =
+              λ h. way6.if-d6-ne0.is (known.d6.is ∙ h) in
+            let se = strip_stop 6 r nz6 in
+            let se0 : stripTens 6 r ≡ r / 10 ^ 0 = se ∙ (omega only) in
+            let leq : known.if-d6-ne0.last ≡ 6 - 0 = omega only (way6.last-is) in
+            sig_take 0 r known.if-d6-ne0.last leq (omega only) lenNat se0
+        | inr way6 ↦
+            let m6 : r % 10 ≡ 0 = sym known.d6.is ∙ way6.if-d6-ne0.is in
+            elim way6.if-d5-ne0.branch [
+              | inl way5 ↦
+                  let nz5 : ¬ ((r / 10) % 10 ≡ 0) =
+                    λ h. way5.if-d5-ne0.is (known.d5.is ∙ h) in
+                  let se = strip_t1 r m6 nz5 in
+                  let leq : known.if-d6-ne0.last ≡ 6 - 1 = way6.last-is ∙ way5.last-is in
+                  sig_take 1 r known.if-d6-ne0.last leq (omega only) lenNat se
+              | inr way5 ↦
+                  let m5 : (r / 10) % 10 ≡ 0 = sym known.d5.is ∙ way5.if-d5-ne0.is in
+                  elim way5.if-d4-ne0.branch [
+                    | inl way4 ↦
+                        let nz4 : ¬ ((r / 100) % 10 ≡ 0) =
+                          λ h. way4.if-d4-ne0.is (known.d4.is ∙ h) in
+                        let se = strip_t2 r m6 m5 nz4 in
+                        let leq : known.if-d6-ne0.last ≡ 6 - 2 = way6.last-is ∙ way5.last-is ∙ way4.last-is in
+                        sig_take 2 r known.if-d6-ne0.last leq (omega only) lenNat se
+                    | inr way4 ↦
+                        let m4 : (r / 100) % 10 ≡ 0 = sym known.d4.is ∙ way4.if-d4-ne0.is in
+                        elim way4.if-d3-ne0.branch [
+                          | inl way3 ↦
+                              let nz3 : ¬ ((r / 1000) % 10 ≡ 0) =
+                                λ h. way3.if-d3-ne0.is (known.d3.is ∙ h) in
+                              let se = strip_t3 r m6 m5 m4 nz3 in
+                              let leq : known.if-d6-ne0.last ≡ 6 - 3 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is in
+                              sig_take 3 r known.if-d6-ne0.last leq (omega only) lenNat se
+                          | inr way3 ↦
+                              let m3 : (r / 1000) % 10 ≡ 0 = sym known.d3.is ∙ way3.if-d3-ne0.is in
+                              elim way3.if-d2-ne0.branch [
+                                | inl way2 ↦
+                                    let nz2 : ¬ ((r / 10000) % 10 ≡ 0) =
+                                      λ h. way2.if-d2-ne0.is (known.d2.is ∙ h) in
+                                    let se = strip_t4 r m6 m5 m4 m3 nz2 in
+                                    let leq : known.if-d6-ne0.last ≡ 6 - 4 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is ∙ way2.last-is in
+                                    sig_take 4 r known.if-d6-ne0.last leq (omega only) lenNat se
+                                | inr way2 ↦
+                                    let m2 : (r / 10000) % 10 ≡ 0 = sym known.d2.is ∙ way2.if-d2-ne0.is in
+                                    let nz1 : ¬ ((r / 100000) % 10 ≡ 0) =
+                                      λ h. absurd (omega only (leafPos, sym leafMod ∙ h)) in
+                                    let se = strip_t5 r m6 m5 m4 m3 m2 nz1 in
+                                    let leq : known.if-d6-ne0.last ≡ 6 - 5 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is ∙ way2.last-is in
+                                    sig_take 5 r known.if-d6-ne0.last leq (omega only) lenNat se
+                              ]
+                        ]
+                  ]
+            ]
+      ] in
+    grind_qf (hlo, hhi, hcond, ofn, sigEq, known.d1.is, known.d2.is, known.d3.is,
+      known.d4.is, known.d5.is, known.d6.is)
+
+pub xmpfmt-render_six-returns-then-p-le309 {𝓁} :
+    xmpfmt-render_six-returns-then-p-le309-goal {𝓁}
+unfolding renderSix normR normP sigDigits stripTens trailingZeros fracDigits padTwo expTail zerosOf last_digits of_natural digits_within eqb
+xmpfmt-render_six-returns-then-p-le309 known = λ hlo hhi hcond.
+    let r = known.if-carry.r in
+    let rb : (100000 ≤ r) × (r < 1000000) =
+      elim known.if-carry.branch [
+        | inl way ↦
+            let carryT : known.carry.result ≡ true = way.if-carry.is in
+            let lebT : leb 1000000 known.args.r_in ≡ true =
+              sym known.carry.is ∙ carryT in
+            let ge : 1000000 ≤ known.args.r_in =
+              (leb-eq-true_iff 1000000 known.args.r_in).0 lebT in
+            let same : known.args.r_in ≡ 1000000 = omega only (ge, hhi) in
+            let divc : 1000000 / 10 ≡ 100000 = omega only in
+            let rEq : r ≡ 100000 =
+              way.r-is ∙ way.r.is ∙ ap (λ x. x / 10) same ∙ divc in
+            (subst (λ x. 100000 ≤ x) (sym rEq) (omega only),
+             subst (λ x. x < 1000000) (sym rEq) (omega only))
+        | inr way ↦
+            let carryF : known.carry.result ≡ false = way.if-carry.is in
+            let lebF : leb 1000000 known.args.r_in ≡ false =
+              sym known.carry.is ∙ carryF in
+            let lt : known.args.r_in < 1000000 =
+              (leb-eq-false_iff 1000000 known.args.r_in).0 lebF in
+            let rEq : r ≡ known.args.r_in = way.r-is in
+            (subst (λ x. 100000 ≤ x) (sym rEq) hlo,
+             subst (λ x. x < 1000000) (sym rEq) lt)
+      ] in
+    let p = known.if-carry-2.p in
+    let specRel : (normR known.args.r_in ≡ r) × (normP known.args.r_in known.args.p_in ≡ p) =
+      elim known.if-carry.branch [
+        | inl way ↦
+            let carryT : known.carry.result ≡ true = way.if-carry.is in
+            let lebT : leb 1000000 known.args.r_in ≡ true =
+              sym known.carry.is ∙ carryT in
+            let nR0 : normR known.args.r_in ≡ known.args.r_in / 10 =
+              simp (lebT, cond) refl in
+            let rEq : r ≡ known.args.r_in / 10 = way.r-is ∙ way.r.is in
+            let nR : normR known.args.r_in ≡ r = nR0 ∙ sym rEq in
+            elim known.if-carry-2.branch [
+              | inl wayp ↦
+                  let nP0 : normP known.args.r_in known.args.p_in ≡ known.args.p_in - 1 =
+                    simp (lebT, cond) refl in
+                  let pEq : p ≡ known.args.p_in - 1 =
+                    wayp.p-is ∙ wayp.saturating_sub-p.ensures.value in
+                  (nR, nP0 ∙ sym pEq)
+              | inr wayp ↦
+                  absurd (grind only (carryT, wayp.if-carry-2.is))
+            ]
+        | inr way ↦
+            let carryF : known.carry.result ≡ false = way.if-carry.is in
+            let lebF : leb 1000000 known.args.r_in ≡ false =
+              sym known.carry.is ∙ carryF in
+            let nR0 : normR known.args.r_in ≡ known.args.r_in =
+              simp (lebF, cond) refl in
+            let nR : normR known.args.r_in ≡ r = nR0 ∙ sym way.r-is in
+            elim known.if-carry-2.branch [
+              | inl wayp ↦
+                  absurd (grind only (carryF, wayp.if-carry-2.is))
+              | inr wayp ↦
+                  let nP0 : normP known.args.r_in known.args.p_in ≡ known.args.p_in =
+                    simp (lebF, cond) refl in
+                  let pEq : p ≡ known.args.p_in = wayp.p-is in
+                  (nR, nP0 ∙ sym pEq)
+            ]
+      ] in
+    let ks = normP known.args.r_in known.args.p_in - 304 in
+    let kBound : ks ≤ 6 = omega only (specRel.1, known.if-p-le303.is, known.if-p-le309.is) in
+    let ofn = ofNat6_expr r (rb.0) (rb.1) in
+    let lenNat : length (of_natural r) ≡ 6 = ap length ofn in
+    let leafLt : r / 100000 < 10 = omega only (rb.1) in
+    let leafMod : r / 100000 % 10 ≡ r / 100000 = mod-eq_of_lt leafLt in
+    let leafPos : 1 ≤ r / 100000 = omega only (rb.0) in
+    let sigEq : of_natural (stripTens 6 r) ≡ take known.if-d6-ne0.last (of_natural r) =
+      elim known.if-d6-ne0.branch [
+        | inl way6 ↦
+            let nz6 : ¬ (r % 10 ≡ 0) =
+              λ h. way6.if-d6-ne0.is (known.d6.is ∙ h) in
+            let se = strip_stop 6 r nz6 in
+            let se0 : stripTens 6 r ≡ r / 10 ^ 0 = se ∙ (omega only) in
+            let leq : known.if-d6-ne0.last ≡ 6 - 0 = omega only (way6.last-is) in
+            sig_take 0 r known.if-d6-ne0.last leq (omega only) lenNat se0
+        | inr way6 ↦
+            let m6 : r % 10 ≡ 0 = sym known.d6.is ∙ way6.if-d6-ne0.is in
+            elim way6.if-d5-ne0.branch [
+              | inl way5 ↦
+                  let nz5 : ¬ ((r / 10) % 10 ≡ 0) =
+                    λ h. way5.if-d5-ne0.is (known.d5.is ∙ h) in
+                  let se = strip_t1 r m6 nz5 in
+                  let leq : known.if-d6-ne0.last ≡ 6 - 1 = way6.last-is ∙ way5.last-is in
+                  sig_take 1 r known.if-d6-ne0.last leq (omega only) lenNat se
+              | inr way5 ↦
+                  let m5 : (r / 10) % 10 ≡ 0 = sym known.d5.is ∙ way5.if-d5-ne0.is in
+                  elim way5.if-d4-ne0.branch [
+                    | inl way4 ↦
+                        let nz4 : ¬ ((r / 100) % 10 ≡ 0) =
+                          λ h. way4.if-d4-ne0.is (known.d4.is ∙ h) in
+                        let se = strip_t2 r m6 m5 nz4 in
+                        let leq : known.if-d6-ne0.last ≡ 6 - 2 = way6.last-is ∙ way5.last-is ∙ way4.last-is in
+                        sig_take 2 r known.if-d6-ne0.last leq (omega only) lenNat se
+                    | inr way4 ↦
+                        let m4 : (r / 100) % 10 ≡ 0 = sym known.d4.is ∙ way4.if-d4-ne0.is in
+                        elim way4.if-d3-ne0.branch [
+                          | inl way3 ↦
+                              let nz3 : ¬ ((r / 1000) % 10 ≡ 0) =
+                                λ h. way3.if-d3-ne0.is (known.d3.is ∙ h) in
+                              let se = strip_t3 r m6 m5 m4 nz3 in
+                              let leq : known.if-d6-ne0.last ≡ 6 - 3 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is in
+                              sig_take 3 r known.if-d6-ne0.last leq (omega only) lenNat se
+                          | inr way3 ↦
+                              let m3 : (r / 1000) % 10 ≡ 0 = sym known.d3.is ∙ way3.if-d3-ne0.is in
+                              elim way3.if-d2-ne0.branch [
+                                | inl way2 ↦
+                                    let nz2 : ¬ ((r / 10000) % 10 ≡ 0) =
+                                      λ h. way2.if-d2-ne0.is (known.d2.is ∙ h) in
+                                    let se = strip_t4 r m6 m5 m4 m3 nz2 in
+                                    let leq : known.if-d6-ne0.last ≡ 6 - 4 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is ∙ way2.last-is in
+                                    sig_take 4 r known.if-d6-ne0.last leq (omega only) lenNat se
+                                | inr way2 ↦
+                                    let m2 : (r / 10000) % 10 ≡ 0 = sym known.d2.is ∙ way2.if-d2-ne0.is in
+                                    let nz1 : ¬ ((r / 100000) % 10 ≡ 0) =
+                                      λ h. absurd (omega only (leafPos, sym leafMod ∙ h)) in
+                                    let se = strip_t5 r m6 m5 m4 m3 m2 nz1 in
+                                    let leq : known.if-d6-ne0.last ≡ 6 - 5 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is ∙ way2.last-is in
+                                    sig_take 5 r known.if-d6-ne0.last leq (omega only) lenNat se
+                              ]
+                        ]
+                  ]
+            ]
+      ] in
+    let gt : 303 < normP known.args.r_in known.args.p_in =
+      subst (λ x. 303 < x) (sym specRel.1) known.if-p-le303.is in
+    let le : normP known.args.r_in known.args.p_in ≤ 309 =
+      subst (λ x. x ≤ 309) (sym specRel.1) known.if-p-le309.is in
+    absurd (hcond gt le)
+
+pub xmpfmt-render_six-returns {𝓁} :
+    xmpfmt-render_six-returns-goal {𝓁}
+unfolding renderSix normR normP sigDigits stripTens trailingZeros fracDigits padTwo expTail zerosOf last_digits of_natural digits_within eqb
+xmpfmt-render_six-returns known = λ hlo hhi hcond.
+    let r = known.if-carry.r in
+    let rb : (100000 ≤ r) × (r < 1000000) =
+      elim known.if-carry.branch [
+        | inl way ↦
+            let carryT : known.carry.result ≡ true = way.if-carry.is in
+            let lebT : leb 1000000 known.args.r_in ≡ true =
+              sym known.carry.is ∙ carryT in
+            let ge : 1000000 ≤ known.args.r_in =
+              (leb-eq-true_iff 1000000 known.args.r_in).0 lebT in
+            let same : known.args.r_in ≡ 1000000 = omega only (ge, hhi) in
+            let divc : 1000000 / 10 ≡ 100000 = omega only in
+            let rEq : r ≡ 100000 =
+              way.r-is ∙ way.r.is ∙ ap (λ x. x / 10) same ∙ divc in
+            (subst (λ x. 100000 ≤ x) (sym rEq) (omega only),
+             subst (λ x. x < 1000000) (sym rEq) (omega only))
+        | inr way ↦
+            let carryF : known.carry.result ≡ false = way.if-carry.is in
+            let lebF : leb 1000000 known.args.r_in ≡ false =
+              sym known.carry.is ∙ carryF in
+            let lt : known.args.r_in < 1000000 =
+              (leb-eq-false_iff 1000000 known.args.r_in).0 lebF in
+            let rEq : r ≡ known.args.r_in = way.r-is in
+            (subst (λ x. 100000 ≤ x) (sym rEq) hlo,
+             subst (λ x. x < 1000000) (sym rEq) lt)
+      ] in
+    let ofn = ofNat6_expr r (rb.0) (rb.1) in
+    let lenNat : length (of_natural r) ≡ 6 = ap length ofn in
+    let leafLt : r / 100000 < 10 = omega only (rb.1) in
+    let leafMod : r / 100000 % 10 ≡ r / 100000 = mod-eq_of_lt leafLt in
+    let leafPos : 1 ≤ r / 100000 = omega only (rb.0) in
+    let sigEq : of_natural (stripTens 6 r) ≡ take known.if-d6-ne0.last (of_natural r) =
+      elim known.if-d6-ne0.branch [
+        | inl way6 ↦
+            let nz6 : ¬ (r % 10 ≡ 0) =
+              λ h. way6.if-d6-ne0.is (known.d6.is ∙ h) in
+            let se = strip_stop 6 r nz6 in
+            let se0 : stripTens 6 r ≡ r / 10 ^ 0 = se ∙ (omega only) in
+            let leq : known.if-d6-ne0.last ≡ 6 - 0 = omega only (way6.last-is) in
+            sig_take 0 r known.if-d6-ne0.last leq (omega only) lenNat se0
+        | inr way6 ↦
+            let m6 : r % 10 ≡ 0 = sym known.d6.is ∙ way6.if-d6-ne0.is in
+            elim way6.if-d5-ne0.branch [
+              | inl way5 ↦
+                  let nz5 : ¬ ((r / 10) % 10 ≡ 0) =
+                    λ h. way5.if-d5-ne0.is (known.d5.is ∙ h) in
+                  let se = strip_t1 r m6 nz5 in
+                  let leq : known.if-d6-ne0.last ≡ 6 - 1 = way6.last-is ∙ way5.last-is in
+                  sig_take 1 r known.if-d6-ne0.last leq (omega only) lenNat se
+              | inr way5 ↦
+                  let m5 : (r / 10) % 10 ≡ 0 = sym known.d5.is ∙ way5.if-d5-ne0.is in
+                  elim way5.if-d4-ne0.branch [
+                    | inl way4 ↦
+                        let nz4 : ¬ ((r / 100) % 10 ≡ 0) =
+                          λ h. way4.if-d4-ne0.is (known.d4.is ∙ h) in
+                        let se = strip_t2 r m6 m5 nz4 in
+                        let leq : known.if-d6-ne0.last ≡ 6 - 2 = way6.last-is ∙ way5.last-is ∙ way4.last-is in
+                        sig_take 2 r known.if-d6-ne0.last leq (omega only) lenNat se
+                    | inr way4 ↦
+                        let m4 : (r / 100) % 10 ≡ 0 = sym known.d4.is ∙ way4.if-d4-ne0.is in
+                        elim way4.if-d3-ne0.branch [
+                          | inl way3 ↦
+                              let nz3 : ¬ ((r / 1000) % 10 ≡ 0) =
+                                λ h. way3.if-d3-ne0.is (known.d3.is ∙ h) in
+                              let se = strip_t3 r m6 m5 m4 nz3 in
+                              let leq : known.if-d6-ne0.last ≡ 6 - 3 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is in
+                              sig_take 3 r known.if-d6-ne0.last leq (omega only) lenNat se
+                          | inr way3 ↦
+                              let m3 : (r / 1000) % 10 ≡ 0 = sym known.d3.is ∙ way3.if-d3-ne0.is in
+                              elim way3.if-d2-ne0.branch [
+                                | inl way2 ↦
+                                    let nz2 : ¬ ((r / 10000) % 10 ≡ 0) =
+                                      λ h. way2.if-d2-ne0.is (known.d2.is ∙ h) in
+                                    let se = strip_t4 r m6 m5 m4 m3 nz2 in
+                                    let leq : known.if-d6-ne0.last ≡ 6 - 4 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is ∙ way2.last-is in
+                                    sig_take 4 r known.if-d6-ne0.last leq (omega only) lenNat se
+                                | inr way2 ↦
+                                    let m2 : (r / 10000) % 10 ≡ 0 = sym known.d2.is ∙ way2.if-d2-ne0.is in
+                                    let nz1 : ¬ ((r / 100000) % 10 ≡ 0) =
+                                      λ h. absurd (omega only (leafPos, sym leafMod ∙ h)) in
+                                    let se = strip_t5 r m6 m5 m4 m3 m2 nz1 in
+                                    let leq : known.if-d6-ne0.last ≡ 6 - 5 = way6.last-is ∙ way5.last-is ∙ way4.last-is ∙ way3.last-is ∙ way2.last-is in
+                                    sig_take 5 r known.if-d6-ne0.last leq (omega only) lenNat se
+                              ]
+                        ]
+                  ]
+            ]
+      ] in
+    grind_qf (hlo, hhi, hcond, ofn, sigEq, known.d1.is, known.d2.is, known.d3.is,
+      known.d4.is, known.d5.is, known.d6.is)

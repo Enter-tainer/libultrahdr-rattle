@@ -17,30 +17,39 @@
 //! `None` arm is a defensive total fallback that binary32 inputs never reach.
 //!
 //! Proof status (honest partial): the formal rules in `specs/XmpFmt.antt` and the
-//! g++ libstdc++ stringstream vectors in `proofs/XmpFmt.antt` are proved; the
-//! formatter itself is total and was vector-tested against the same g++ outputs,
-//! but the universal refinement theorem `fmt_g6 x ≡ fmtG6 x` is still open
-//! (linking the runtime `Magnitude::of (x as f64)` magnitude to `magOfBits`, and
-//! the `render_six` byte construction to `renderSix`).
+//! g++ libstdc++ stringstream vectors in `proofs/XmpFmt.antt` are proved.  In
+//! `proofs/RefineFmt2.antt` the widened-magnitude bridge
+//! `magnitude_of (to_bits binary64 (of_bits binary32 b)) ≡ magOfBits b` is
+//! proved (`refineMagnitude_of`), and the conditional `render_six` contract
+//! below is proved for the scientific (`p' ≤ 303` or `p' ≥ 314`) and
+//! less-than-one (`p' ∈ 310..313`) branches.  The fixed-integer branch
+//! (`p' ∈ 304..309`) is explicitly excluded in the contract premise and is
+//! still open; the universal `fmt_g6 x ≡ fmtG6 x` theorem remains open.
 
 use core::str::print_float::Magnitude;
+
+ghost { from Rattle.uhdr.specs.XmpFmt use renderSix, normP };
+ghost { from Rattle.core.specs.Numbers.Decimal use of_natural, digit };
 
 // ---- Decimal byte helpers ----
 
 #[total]
 fn u64_text(n: u64) -> Vec<u8>
+    ensures { result ≡ of_natural n }
 {
     format!("{}", n).into_bytes()
 }
 
 #[total]
 fn usize_text(n: usize) -> Vec<u8>
+    ensures { result ≡ of_natural n }
 {
     format!("{}", n).into_bytes()
 }
 
 #[total]
 fn push_digit(out: &mut Vec<u8>, d: u8)
+    ensures { d < 10 → out.new ≡ out.old ++ [ digit d ] }
 {
     out.push(d.wrapping_add(48));
 }
@@ -54,6 +63,11 @@ fn push_digit(out: &mut Vec<u8>, d: u8)
 
 #[total]
 fn render_six(r_in: u64, p_in: usize, neg: bool) -> Vec<u8>
+    ensures {
+      100000 ≤ r_in → r_in ≤ 1000000 →
+      (303 < normP r_in p_in → normP r_in p_in ≤ 309 → ⊥) →
+      result ≡ renderSix r_in p_in neg
+    }
 {
     let carry: bool = r_in >= 1000000;
     let r: u64 = if carry { r_in / 10 } else { r_in };
