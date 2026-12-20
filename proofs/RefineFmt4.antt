@@ -1,0 +1,134 @@
+-- RefineFmt4: actual widening conversion and binary32 finite-field bridge
+-- for the C++ `%g`-6 binary32 formatter (`src/xmpfmt.rt`).
+--
+-- Closed here:
+--   * `converted_widen_result`: the runtime `x as f64` cast, represented in
+--     proof terms as `converted exactly ... binary32 ... binary64 x`, has
+--     `.result ≡ x` (the ghost `from_float` of `RattleTyping.Scalars`
+--     returns the value itself).
+--   * `finite_field_bounds`: a finite binary32 value (fits, not NaN, not
+--     infinite) has raw exponent field < 255 and fraction < 8388608.
+--   * `widenBits_of`: `to_bits binary64 x ≡ pattern_of binary64
+--     (magSign b) (wideK b) (wideQ b)` where `b = to_bits binary32 x`, for
+--     finite binary32 values `x` (bridges the runtime cast result to
+--     `RefineFmt2.refineWideBits`).
+--   * `magnitude_of_widen`: `magnitude_of (to_bits binary64 x) ≡ magOfBits b`
+--     for finite binary32 `x` (so `Magnitude::of` on the widened value agrees
+--     with the spec magnitude).
+-- Still open (not derivable from current core contracts):
+--   * core `Magnitude::rounded_word` ensures does not rule out returning
+--     `None`: for `significand != 0` it returns `None` exactly when
+--     `place > finest_place(self.twos)`.  For finite-nonzero binary32 the
+--     six-digit place `p + 5` is well below that bound (documented margin
+--     ≥ 12), but the bound is an internal implementation detail and no
+--     contract/lemma exposing it exists, so `fmt_g6`'s `None` match arm
+--     cannot be shown unreachable from the caller.  Exact missing lemma:
+--     a core ensures such as `place ≤ lastWordPlace self → result ≡ Some
+--     (rounded_at self place)` (or exposing `finest_place twos` with an
+--     `IsNearPlace` guarantee), together with the binary32 place-margin
+--     proof `firstPlaceOf m + 5 ≤ lastWordPlace ...`.
+-- Consequently `fmt_g6` still has no formal ensures.
+
+from RattleGenerated.Prelude use ThisTarget
+mod RefineFmt4 ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, ℤ, Bool, true, false, ⊤, ◌≡◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleIeee.Float use Float, Format, binary32, binary64, fin, inf, nan, is_nan
+from RattleIeee.Bits use hid, ones, of_bits, of_fields, to_bits, top
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits, to_bits-lt
+from RattleSep.Proofs.Ieee.Fields use pattern_of, InFields, to_bits-of_fields, fields_of
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Numbers use eqb-suc-zero
+from RattleTriples.Tests use T
+from Rattle.core.specs.Numbers.FloatPlaces use magnitude_of
+from Rattle.core.specs.Numbers.F64.Plain use is_infinite
+from Rattle.uhdr.specs.XmpFmt use magOfBits
+from Rattle.uhdr.crate.proofs.RefineFmt use wideQ, wideK, magSign, magField, magFrac
+from Rattle.uhdr.crate.proofs.RefineFmt2 use refineWideBits, refineMagnitude_of
+from RattleTyping.Scalars {0} use converted, exactly, floats
+from RattleOwnership.Values use plain
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Nat use eq-zero-or-pos, le_of_lt, lt_of_not-le
+from std.Bool use cond
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, subst, ◌∙◌
+
+-- The runtime cast `x as f64` is `converted exactly`; its result is `x`.
+pub converted_widen_result :
+    (x : Float) →
+    (converted exactly (floats (plain binary32)) (floats (plain binary64)) x).result ≡ x
+converted_widen_result x = refl
+
+ones_not_fin : (sf : Bool) (t : ℕ) (s : Bool) (m : ℕ) (e : ℤ)
+    → of_fields binary32 sf 255 t ≡ fin s m e → ⊥
+unfolding of_fields cond eqb ones
+ones_not_fin sf zero s m e eqv = absurd (cc only eqv)
+ones_not_fin sf (suc k) s m e eqv =
+    let nb : eqb (suc k) 0 ≡ false = eqb-suc-zero k in
+    absurd (grind_qf only (eqv, nb))
+
+-- A finite binary32 value has exponent field < 255 and fraction < 2^23.
+pub finite_field_bounds :
+    (x : Float) → T (fits binary32 x) → is_nan x ≡ false
+    → is_infinite x ≡ false
+    → (magField (to_bits binary32 x) < 255) × (magFrac (to_bits binary32 x) < 8388608)
+unfolding of_fields cond eqb ones magField magFrac pattern_of is_nan is_infinite
+finite_field_bounds (nan s q p) _ hn _ = absurd (grind_qf only hn)
+finite_field_bounds (inf s) _ _ hi = absurd (grind_qf only hi)
+finite_field_bounds (fin s m e) fits hn hi =
+    let fields = fields_of binary32 (fin s m e) fits in
+    let sf = fields.0 in
+    let xf = fields.1 in
+    let t = fields.2 in
+    let within : InFields binary32 xf t = fields.3 in
+    let sameVal : of_fields binary32 sf xf t ≡ fin s m e = fields.4 in
+    let xfLe : xf ≤ 255 = within.0 in
+    let tlt : t < 8388608 = within.1 in
+    let xfNe : ¬ (xf ≡ 255) =
+      λ (same : xf ≡ 255).
+        let clash : of_fields binary32 sf 255 t ≡ fin s m e =
+          subst (λ z. of_fields binary32 sf z t ≡ fin s m e) same sameVal in
+        ones_not_fin sf t s m e clash in
+    let xfLt : xf < 255 = lt_of_not-le (λ ge. xfNe (omega only (ge, xfLe))) in
+    let tobitsEq0 : to_bits binary32 (of_fields binary32 sf xf t)
+        ≡ pattern_of binary32 sf xf t =
+      to_bits-of_fields binary32 sf xf t within in
+    let tobitsEq : to_bits binary32 (fin s m e) ≡ pattern_of binary32 sf xf t =
+      ap (to_bits binary32) (sym sameVal) ∙ tobitsEq0 in
+    let b = to_bits binary32 (fin s m e) in
+    let fieldB : magField b ≡ xf =
+      let raw : b ≡ pattern_of binary32 sf xf t = tobitsEq in
+      grind only (raw, xfLt, tlt) in
+    let fracB : magFrac b ≡ t =
+      let raw : b ≡ pattern_of binary32 sf xf t = tobitsEq in
+      grind only (raw, xfLt, tlt) in
+    (subst (λ z. z < 255) (sym fieldB) xfLt,
+     subst (λ z. z < 8388608) (sym fracB) tlt)
+
+-- Widened bits of a finite binary32 value.
+pub widenBits_of :
+    (x : Float) → T (fits binary32 x) → is_nan x ≡ false → is_infinite x ≡ false
+    → to_bits binary64 x
+      ≡ pattern_of binary64 (magSign (to_bits binary32 x))
+          (wideK (to_bits binary32 x)) (wideQ (to_bits binary32 x))
+widenBits_of x fits hn hi =
+    let b = to_bits binary32 x in
+    let fb = finite_field_bounds x fits hn hi in
+    let within : b < 2 ^ 32 = to_bits-lt binary32 x fits in
+    let back : x ≡ of_bits binary32 b = sym (of_bits-to_bits binary32 x fits) in
+    let bitsEq : to_bits binary64 x ≡ to_bits binary64 (of_bits binary32 b) =
+      ap (to_bits binary64) back in
+    bitsEq ∙ refineWideBits b within fb.0
+
+pub magnitude_of_widen :
+    (x : Float) → T (fits binary32 x) → is_nan x ≡ false → is_infinite x ≡ false
+    → magnitude_of (to_bits binary64 x) ≡ magOfBits (to_bits binary32 x)
+magnitude_of_widen x fits hn hi =
+    let b = to_bits binary32 x in
+    let back : x ≡ of_bits binary32 b = sym (of_bits-to_bits binary32 x fits) in
+    let bitsEq : to_bits binary64 x ≡ to_bits binary64 (of_bits binary32 b) =
+      ap (to_bits binary64) back in
+    let magEq = refineMagnitude_of b (to_bits-lt binary32 x fits)
+      (finite_field_bounds x fits hn hi).0 in
+    rw bitsEq magEq
