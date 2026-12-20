@@ -38,7 +38,8 @@ enum {
 };
 
 #define SHIM_MAX_DIM 8192u
-#define SHIM_OUT_FMT_RGBA8888 3u /* uhdr_img_fmt_t RGBA8888 */
+#define SHIM_OUT_FMT_RGBA8888 3u /* uhdr_img_fmt_t 32bppRGBA8888 */
+#define SHIM_OUT_FMT_GRAY8 2u    /* uhdr_img_fmt_t 8bppYCbCr400 */
 
 typedef struct ShimJpegHeaderInfo {
     uint32_t width;
@@ -328,6 +329,101 @@ uint32_t shim_jpeg_decode_rgba8888(const uint8_t *data, size_t len,
     return SHIM_OK;
 }
 
+/* Decode any baseline/extended JPEG into packed 1-channel grayscale
+ * (libjpeg-turbo JCS_GRAYSCALE): grayscale sources stay 1 byte/pixel, 3-channel
+ * sources are converted to gray by libjpeg (YCbCr luminance).  out_dims is
+ * zeroed on entry and filled with {width, height, num_components, out_fmt=2}
+ * where num_components is the SOURCE component count and out_fmt=2 is
+ * 8bppYCbCr400.  Returns SHIM_OK=0 with *out_written = width*height <= out_cap,
+ * or SHIM_MEM_ERROR=4 with *out_written = required bytes > out_cap and dims
+ * filled; 1 on libjpeg/malformed-header errors or C heap failure; 3 on null /
+ * short inputs.  No write goes past out_buf[0..out_cap).  All C allocations
+ * are freed before return. */
+uint32_t shim_jpeg_decode_gray8(const uint8_t *data, size_t len,
+                                uint32_t *out_dims,
+                                uint8_t *out_buf, size_t out_cap,
+                                uint32_t *out_written) {
+    if (out_dims == NULL || out_written == NULL) {
+        return SHIM_INVALID_PARAM;
+    }
+    memset(out_dims, 0, sizeof(ShimJpegDecodeDims));
+    *out_written = 0;
+    if (data == NULL || len < 2 || out_buf == NULL) {
+        return SHIM_INVALID_PARAM;
+    }
+    if (len > (size_t)ULONG_MAX) {
+        return SHIM_INVALID_PARAM;
+    }
+
+    ShimDecodeCtx *ctx = (ShimDecodeCtx *)calloc(1, sizeof(*ctx));
+    if (ctx == NULL) {
+        return SHIM_CODEC_ERROR;
+    }
+    ctx->cinfo.err = jpeg_std_error(&ctx->err.pub);
+    ctx->err.pub.error_exit = shim_error_exit;
+    ctx->err.pub.output_message = shim_output_message;
+    ctx->err.pub.emit_message = shim_emit_message;
+
+    if (setjmp(ctx->err.jump)) {
+        shim_decode_cleanup(ctx);
+        *out_written = 0;
+        return SHIM_CODEC_ERROR;
+    }
+
+    jpeg_create_decompress(&ctx->cinfo);
+    ctx->created = 1;
+    jpeg_mem_src(&ctx->cinfo, data, (unsigned long)len);
+    if (jpeg_read_header(&ctx->cinfo, TRUE) != JPEG_HEADER_OK) {
+        shim_decode_cleanup(ctx);
+        return SHIM_CODEC_ERROR;
+    }
+
+    uint32_t w = (uint32_t)ctx->cinfo.image_width;
+    uint32_t h = (uint32_t)ctx->cinfo.image_height;
+    uint32_t nc = (uint32_t)ctx->cinfo.num_components;
+    if (w < 1 || w > SHIM_MAX_DIM || h < 1 || h > SHIM_MAX_DIM
+        || (nc != 1 && nc != 3)) {
+        shim_decode_cleanup(ctx);
+        return SHIM_CODEC_ERROR;
+    }
+
+    uint64_t need64 = (uint64_t)w * (uint64_t)h;
+    uint32_t need = (uint32_t)need64;
+    out_dims[0] = w;
+    out_dims[1] = h;
+    out_dims[2] = nc;
+    out_dims[3] = SHIM_OUT_FMT_GRAY8;
+    if ((uint64_t)out_cap < need64) {
+        *out_written = need;
+        shim_decode_cleanup(ctx);
+        return SHIM_MEM_ERROR;
+    }
+
+    ctx->cinfo.out_color_space = JCS_GRAYSCALE;
+    ctx->cinfo.dct_method = JDCT_ISLOW;
+    ctx->cinfo.do_fancy_upsampling = TRUE;
+    jpeg_start_decompress(&ctx->cinfo);
+    if ((uint32_t)ctx->cinfo.output_width != w
+        || (uint32_t)ctx->cinfo.output_height != h
+        || ctx->cinfo.output_components != 1) {
+        shim_decode_cleanup(ctx);
+        return SHIM_CODEC_ERROR;
+    }
+
+    size_t row_bytes = (size_t)w;
+    while (ctx->cinfo.output_scanline < ctx->cinfo.output_height) {
+        JSAMPROW row = out_buf + (size_t)ctx->cinfo.output_scanline * row_bytes;
+        if (jpeg_read_scanlines(&ctx->cinfo, &row, 1) != 1) {
+            shim_decode_cleanup(ctx);
+            return SHIM_CODEC_ERROR;
+        }
+    }
+    jpeg_finish_decompress(&ctx->cinfo);
+    shim_decode_cleanup(ctx);
+    *out_written = need;
+    return SHIM_OK;
+}
+
 typedef struct ShimDestMgr {
     struct jpeg_destination_mgr pub; /* must stay first */
     unsigned char *buf;
@@ -450,6 +546,92 @@ uint32_t shim_jpeg_encode_rgba8888(const uint8_t *rgba, size_t len,
     size_t row_bytes = (size_t)width * 4;
     while (ctx->cinfo.next_scanline < ctx->cinfo.image_height) {
         JSAMPROW row = (JSAMPROW)(rgba + (size_t)ctx->cinfo.next_scanline * row_bytes);
+        if (jpeg_write_scanlines(&ctx->cinfo, &row, 1) != 1) {
+            shim_encode_cleanup(ctx);
+            return SHIM_CODEC_ERROR;
+        }
+    }
+    jpeg_finish_compress(&ctx->cinfo);
+
+    size_t sz = ctx->dest.written;
+    if (sz < 4) {
+        shim_encode_cleanup(ctx);
+        return SHIM_CODEC_ERROR;
+    }
+    if (out_cap < sz) {
+        *out_len = sz;
+        shim_encode_cleanup(ctx);
+        return SHIM_MEM_ERROR;
+    }
+    memcpy(out, ctx->dest.buf, sz);
+    *out_len = sz;
+    shim_encode_cleanup(ctx);
+    return SHIM_OK;
+}
+
+/* Encode packed 1-channel grayscale (1 byte/pixel) to a baseline grayscale
+ * JPEG (JCS_GRAYSCALE, 1 component) with libjpeg defaults (JDCT_ISLOW,
+ * standard tables via jpeg_set_quality(quality, TRUE)).  out_len is zeroed on
+ * entry.  Returns SHIM_OK=0 with 4 <= *out_len <= out_cap and the first
+ * *out_len bytes of out written; SHIM_MEM_ERROR=4 with *out_len = required
+ * capacity > out_cap and no output bytes used; 1 on libjpeg/internal errors;
+ * 3 on invalid params.  Never writes outside out[0..out_cap); no exit/longjmp
+ * across the caller; heap destination buffer is freed before return. */
+uint32_t shim_jpeg_encode_gray8(const uint8_t *gray, size_t len,
+                                uint32_t width, uint32_t height,
+                                uint32_t quality,
+                                uint8_t *out, size_t out_cap,
+                                size_t *out_len) {
+    if (out_len == NULL) {
+        return SHIM_INVALID_PARAM;
+    }
+    *out_len = 0;
+    if (gray == NULL || out == NULL) {
+        return SHIM_INVALID_PARAM;
+    }
+    if (width < 1 || width > SHIM_MAX_DIM || height < 1 || height > SHIM_MAX_DIM
+        || quality > 100) {
+        return SHIM_INVALID_PARAM;
+    }
+    uint64_t need_in64 = (uint64_t)width * (uint64_t)height;
+    if (need_in64 > (uint64_t)SIZE_MAX || len < (size_t)need_in64) {
+        return SHIM_INVALID_PARAM;
+    }
+
+    ShimEncodeCtx *ctx = (ShimEncodeCtx *)calloc(1, sizeof(*ctx));
+    if (ctx == NULL) {
+        return SHIM_CODEC_ERROR;
+    }
+    ctx->cinfo.err = jpeg_std_error(&ctx->err.pub);
+    ctx->err.pub.error_exit = shim_error_exit;
+    ctx->err.pub.output_message = shim_output_message;
+    ctx->err.pub.emit_message = shim_emit_message;
+
+    if (setjmp(ctx->err.jump)) {
+        shim_encode_cleanup(ctx);
+        *out_len = 0;
+        return SHIM_CODEC_ERROR;
+    }
+
+    jpeg_create_compress(&ctx->cinfo);
+    ctx->created = 1;
+    ctx->cinfo.dest = &ctx->dest.pub;
+    ctx->dest.pub.init_destination = shim_dest_init;
+    ctx->dest.pub.empty_output_buffer = shim_dest_empty;
+    ctx->dest.pub.term_destination = shim_dest_term;
+    ctx->cinfo.image_width = (JDIMENSION)width;
+    ctx->cinfo.image_height = (JDIMENSION)height;
+    ctx->cinfo.input_components = 1;
+    ctx->cinfo.in_color_space = JCS_GRAYSCALE;
+    jpeg_set_defaults(&ctx->cinfo);
+    jpeg_set_colorspace(&ctx->cinfo, JCS_GRAYSCALE);
+    jpeg_set_quality(&ctx->cinfo, (int)quality, TRUE);
+    ctx->cinfo.dct_method = JDCT_ISLOW;
+
+    jpeg_start_compress(&ctx->cinfo, TRUE);
+    size_t row_bytes = (size_t)width;
+    while (ctx->cinfo.next_scanline < ctx->cinfo.image_height) {
+        JSAMPROW row = (JSAMPROW)(gray + (size_t)ctx->cinfo.next_scanline * row_bytes);
         if (jpeg_write_scanlines(&ctx->cinfo, &row, 1) != 1) {
             shim_encode_cleanup(ctx);
             return SHIM_CODEC_ERROR;

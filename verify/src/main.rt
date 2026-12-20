@@ -10,13 +10,22 @@
 //!     8x8/3/out_fmt=3, written=256, alpha 255 and RGB within lossy tolerance;
 //!   - capacity probes return status 4 with required byte count > capacity
 //!     for both encode and decode;
+//!   - an 8x8 synthetic grayscale gradient encodes via libjpeg to a 1-component
+//!     gray JPEG (status 0, probe num_components=1/color_space=1), decodes back
+//!     via grayscale decode with status 0, dims 8x8/1/out_fmt=2, written=64 and
+//!     lossy pixels in tolerance; encode/decode capacity probes return 4;
+//!   - a 3-component JPEG decoded to gray reports source components=3,
+//!     out_fmt=2, written=64 and converted luminance;
 //! otherwise exit 1.  The proved contract only says the result is 0 or 1 and
 //! that the foreign calls total under their listed axioms.
 
 #![total]
 
 use uhdr::codeciface::{JpegDecodeDims, JpegHeaderInfo, jpeg_envelope_ok};
-use uhdr::codecshim::{jpeg_decode_rgba, jpeg_encode_rgba, jpeg_parse, jpeg_probe, jpeg_soi_ok};
+use uhdr::codecshim::{
+    jpeg_decode_gray, jpeg_decode_rgba, jpeg_encode_gray, jpeg_encode_rgba, jpeg_parse,
+    jpeg_probe, jpeg_soi_ok,
+};
 
 fn main() -> u8
     ensures { result ≡ 0 ⊎ result ≡ 1 }
@@ -183,5 +192,141 @@ fn main() -> u8
         && tiny_dims.out_fmt == 3
         && tiny_written == 256;
 
-    if probe_ok && roundtrip_ok { 0 } else { 1 }
+    // 8x8 grayscale gradient: value = 16*(x+y), range 0..224.
+    let gray: [u8; 64] = [
+        0, 16, 32, 48, 64, 80, 96, 112,
+        16, 32, 48, 64, 80, 96, 112, 128,
+        32, 48, 64, 80, 96, 112, 128, 144,
+        48, 64, 80, 96, 112, 128, 144, 160,
+        64, 80, 96, 112, 128, 144, 160, 176,
+        80, 96, 112, 128, 144, 160, 176, 192,
+        96, 112, 128, 144, 160, 176, 192, 208,
+        112, 128, 144, 160, 176, 192, 208, 224,
+    ];
+
+    // Real gray8 -> grayscale baseline JPEG encode.
+    let mut gray_jpeg_buf = [0u8; 4096];
+    let mut gray_jpeg_len: usize = 0;
+    let gray_enc_code = jpeg_encode_gray(&gray, 8, 8, 85, &mut gray_jpeg_buf, &mut gray_jpeg_len);
+    if gray_enc_code != 0 {
+        return 1;
+    }
+    let gn = gray_jpeg_len;
+    if gn < 4 || gn > 4096 {
+        return 1;
+    }
+    let gray_jpeg_bytes = &gray_jpeg_buf[..gn];
+
+    // Probe gray header: 8x8, 1 component, color_space=1 (JCS_GRAYSCALE).
+    let mut gray_info = JpegHeaderInfo {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        max_h_samp: 0,
+        max_v_samp: 0,
+        h_samp: [0, 0, 0],
+        v_samp: [0, 0, 0],
+        plane_width: [0, 0, 0],
+        plane_height: [0, 0, 0],
+        color_space: 0,
+        out_fmt: 0,
+    };
+    let gray_parse_code = jpeg_parse(gray_jpeg_bytes, &mut gray_info);
+    let gray_parse_ok = gray_parse_code == 0
+        && gray_info.width == 8
+        && gray_info.height == 8
+        && gray_info.num_components == 1
+        && gray_info.max_h_samp == 1
+        && gray_info.max_v_samp == 1
+        && gray_info.h_samp[0] == 1
+        && gray_info.v_samp[0] == 1
+        && gray_info.plane_width[0] == 8
+        && gray_info.plane_height[0] == 8
+        && gray_info.color_space == 1
+        && jpeg_envelope_ok(gray_jpeg_bytes);
+
+    // Gray encode capacity probe: 8 bytes -> status 4, needed > 8.
+    let mut gray_tiny_buf = [0u8; 8];
+    let mut gray_tiny_len: usize = 0;
+    let gray_tiny_enc_code =
+        jpeg_encode_gray(&gray, 8, 8, 85, &mut gray_tiny_buf, &mut gray_tiny_len);
+
+    // Decode gray JPEG back to 1-channel gray.
+    let mut gray_dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut gray_decoded = [0u8; 64];
+    let mut gray_written: u32 = 0;
+    let gray_dec_code = jpeg_decode_gray(
+        gray_jpeg_bytes,
+        &mut gray_dims,
+        &mut gray_decoded,
+        &mut gray_written,
+    );
+    let gray_rt_ok = gray_parse_ok
+        && gray_tiny_enc_code == 4
+        && gray_tiny_len > 8
+        && gray_dec_code == 0
+        && gray_dims.width == 8
+        && gray_dims.height == 8
+        && gray_dims.num_components == 1
+        && gray_dims.out_fmt == 2
+        && gray_written == 64
+        && gray_decoded[0] <= 40
+        && gray_decoded[36] >= 90
+        && gray_decoded[36] <= 170
+        && gray_decoded[63] >= 180;
+
+    // Gray decode capacity probe: 16 bytes needs 64 -> status 4, written=64.
+    let mut gray_tiny_dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut gray_tiny_dec = [0u8; 16];
+    let mut gray_tiny_written: u32 = 0;
+    let gray_tiny_dec_code = jpeg_decode_gray(
+        gray_jpeg_bytes,
+        &mut gray_tiny_dims,
+        &mut gray_tiny_dec,
+        &mut gray_tiny_written,
+    );
+    let gray_cap_ok = gray_tiny_dec_code == 4
+        && gray_tiny_dims.out_fmt == 2
+        && gray_tiny_written == 64;
+
+    // 3-component (RGBA-encoded) JPEG decoded to gray: libjpeg converts
+    // YCbCr->gray, source components=3, out_fmt=2, 64 bytes written.
+    let mut conv_dims = JpegDecodeDims {
+        width: 0,
+        height: 0,
+        num_components: 0,
+        out_fmt: 0,
+    };
+    let mut conv_decoded = [0u8; 64];
+    let mut conv_written: u32 = 0;
+    let conv_code = jpeg_decode_gray(
+        jpeg_bytes,
+        &mut conv_dims,
+        &mut conv_decoded,
+        &mut conv_written,
+    );
+    let conv_ok = conv_code == 0
+        && conv_dims.width == 8
+        && conv_dims.height == 8
+        && conv_dims.num_components == 3
+        && conv_dims.out_fmt == 2
+        && conv_written == 64
+        && conv_decoded[0] <= 60
+        && conv_decoded[63] >= 150;
+
+    if probe_ok && roundtrip_ok && gray_rt_ok && gray_cap_ok && conv_ok {
+        0
+    } else {
+        1
+    }
 }
