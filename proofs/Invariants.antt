@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌, ◌≤◌, ◌<◌, ◌^◌, ◌*◌
+from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌, ◌≤◌, ◌<◌, ◌^◌
 from native.List use length
 from std.Bool use Bool
 from RattleIntegers.Integer use ℤ
@@ -13,6 +14,16 @@ from Rattle.uhdr.crate.given use
     pixloop-rgba8888_row_lut-given, pixloop-rgba8888_rows_lut-given,
     jpegbits-put_bits-given
 from Rattle.uhdr.specs.JpegBits use bwPutBits
+    jpeggraydec-write_block-given, jpeggraydec-decode_blocks-given,
+    jpeggraydec-fill_ac-given, jpegcolordec-fill_ac-given,
+    jpegcolordec-write_plane_block-given, jpegcolordec-decode_comp_blocks-given,
+    jpegcolordec-decode_mcus-given, jpegcolordec-render_row-given,
+    jpegcolordec-render_rows-given, jpegcolordec-render_rows_420-given,
+    jpegbits-get_bits_fast-given, jpegbits-huff_decode_symbol_fast-given,
+    jpegbits-fb_fill_up_to-given, jpegbits-huff_decode_fb_fast-given,
+    jpeggraydec-fill_ac_fast-given, jpeggraydec-decode_blocks_fast-given,
+    jpegcolordec-fill_ac_fast-given, jpegcolordec-decode_comp_blocks_fast-given,
+    jpegcolordec-decode_mcus_fast-given
 
 -- Termination measure for the RGBA8888 -> RGB888 gain-map repack: the number
 -- of pixels still to repack, which decreases by one on each recursive call.
@@ -392,6 +403,8 @@ jpegbits-put_bits = record {
 -- loop counts down remaining length levels `fuel`.
 abbrev pub jpegbits-get_bits-size {𝓁} : given.jpegbits-get_bits-size-type {𝓁}
 jpegbits-get_bits-size bytes st n = n
+abbrev pub jpegbits-put_bits-size {𝓁} : given.jpegbits-put_bits-size-type {𝓁}
+jpegbits-put_bits-size state bits n = n
 abbrev pub jpegbits-canonical_at-size {𝓁} : given.jpegbits-canonical_at-size-type {𝓁}
 jpegbits-canonical_at-size counts idx lvl k code = 16 - idx
 abbrev pub jpegbits-build_codes_loop-size {𝓁} : given.jpegbits-build_codes_loop-size-type {𝓁}
@@ -414,17 +427,99 @@ abbrev pub jpeggraydec-sum_from_idx-size {𝓁} :
     given.jpeggraydec-sum_from_idx-size-type {𝓁}
 jpeggraydec-sum_from_idx-size counts i rem = rem
 
-abbrev pub jpeggraydec-fill_ac-size {𝓁} :
-    given.jpeggraydec-fill_ac-size-type {𝓁}
-jpeggraydec-fill_ac-size k bytes st ac coeff = 64 - k
+abbrev pub jpeggraydec-fill_ac {𝓁} : jpeggraydec-fill_ac-given {𝓁, _}
+jpeggraydec-fill_ac = record {
+  loop-kk = λ now.
+    (now.kk ≤ 64)
+    × (now.st_l.pos ≤ length now.bytes.now)
+    × (now.st_l.nbits ≤ 8)
+    × (now.st_l.buf < 2 ^ now.st_l.nbits);
+  loop-kk-measure = λ now. 64 - now.kk;
+}
 
-abbrev pub jpeggraydec-write_block-size {𝓁} :
-    given.jpeggraydec-write_block-size-type {𝓁}
-jpeggraydec-write_block-size k samples out width height bx by = 64 - k
+-- Loop invariants for the iterative grayscale block writer and MCU block loop.
+abbrev pub jpeggraydec-write_block {𝓁} : jpeggraydec-write_block-given {𝓁, _}
+jpeggraydec-write_block = record {
+  loop-kk = λ now. now.kk ≤ 64;
+  loop-kk-measure = λ now. 64 - now.kk;
+  loop-y = λ now. now.y ≤ 8;
+  loop-y-measure = λ now. 8 - now.y;
+  loop-x = λ now. now.x ≤ 8;
+  loop-x-measure = λ now. 8 - now.x;
+}
 
-abbrev pub jpeggraydec-decode_blocks-size {𝓁} :
-    given.jpeggraydec-decode_blocks-size-type {𝓁}
-jpeggraydec-decode_blocks-size rem bi bytes st prev_dc quant dc ac width height num_mcu_x num_mcu_y out = rem
+abbrev pub jpeggraydec-fill_ac_fast {𝓁} : jpeggraydec-fill_ac_fast-given {𝓁, _}
+jpeggraydec-fill_ac_fast = record {
+  loop-kk = λ now.
+    (now.kk ≤ 64)
+    × (now.fb_l.pos ≤ length now.bytes.now)
+    × (now.fb_l.nbits ≤ 32)
+    × (now.fb_l.buf < 2 ^ now.fb_l.nbits);
+  loop-kk-measure = λ now. 64 - now.kk;
+}
+
+abbrev pub jpeggraydec-decode_blocks_fast {𝓁} : jpeggraydec-decode_blocks_fast-given {𝓁, _}
+jpeggraydec-decode_blocks_fast = record {
+  loop-rem_l = λ now.
+    (now.fb_l.pos ≤ length now.bytes.now)
+    × (now.fb_l.nbits ≤ 32)
+    × (now.fb_l.buf < 2 ^ now.fb_l.nbits);
+  loop-rem_l-measure = λ now. now.rem_l;
+}
+
+abbrev pub jpeggraydec-decode_blocks {𝓁} : jpeggraydec-decode_blocks-given {𝓁, _}
+jpeggraydec-decode_blocks = record {
+  loop-rem_l = λ now.
+    (now.st_l.pos ≤ length now.bytes.now)
+    × (now.st_l.nbits ≤ 8)
+    × (now.st_l.buf < 2 ^ now.st_l.nbits);
+  loop-rem_l-measure = λ now. now.rem_l;
+}
+
+-- Loop invariant for the iterative entropy bit reader fast path: the reader
+-- cursor stays valid and remaining bits count down to zero.
+abbrev pub jpegbits-get_bits_fast {𝓁} : jpegbits-get_bits_fast-given {𝓁, _}
+jpegbits-get_bits_fast = record {
+  loop-nl = λ now.
+    (now.st_l.pos ≤ length now.bytes.now)
+    × (now.st_l.nbits ≤ 8)
+    × (now.st_l.buf < 2 ^ now.st_l.nbits);
+  loop-nl-measure = λ now. now.nl;
+}
+
+-- Loop invariant for the iterative canonical Huffman decode fast path.
+abbrev pub jpegbits-huff_decode_symbol_fast {𝓁} : jpegbits-huff_decode_symbol_fast-given {𝓁, _}
+jpegbits-huff_decode_symbol_fast = record {
+  loop-fuel_l = λ now.
+    (now.len_l ≤ 16)
+    × (now.st_l.pos ≤ length now.bytes.now)
+    × (now.st_l.nbits ≤ 8)
+    × (now.st_l.buf < 2 ^ now.st_l.nbits);
+  loop-fuel_l-measure = λ now. now.fuel_l;
+}
+
+abbrev pub jpegbits-fb_fill_up_to {𝓁} : jpegbits-fb_fill_up_to-given {𝓁, _}
+jpegbits-fb_fill_up_to = record {
+  loop-nbits = λ now.
+    (now.pos ≤ length now.bytes.now)
+    × (now.nbits ≤ 32)
+    × (now.buf < 2 ^ now.nbits);
+  loop-nbits-measure = λ now. now.want - now.nbits;
+}
+
+abbrev pub jpegbits-huff_decode_fb_fast {𝓁} : jpegbits-huff_decode_fb_fast-given {𝓁, _}
+jpegbits-huff_decode_fb_fast = record {
+  loop-fuel_l = λ now.
+    (now.len_l ≤ 16)
+    × (now.fb_l.pos ≤ length now.bytes.now)
+    × (now.fb_l.nbits ≤ 32)
+    × (now.fb_l.buf < 2 ^ now.fb_l.nbits);
+  loop-fuel_l-measure = λ now. now.fuel_l;
+}
+
+-- Termination measure for the recursive bit reader (counts down n).
+abbrev pub jpegbits-get_bits-size {𝓁} : given.jpegbits-get_bits-size-type {𝓁}
+jpegbits-get_bits-size bytes st n = n
 
 -- Termination measures for the grayscale JPEG encoder helpers: the table
 -- builder consumes `rem` base entries, the AC run scan consumes `64 - k`
@@ -500,29 +595,91 @@ abbrev pub jpegcolordec-sum_from_idx-size {𝓁} :
     given.jpegcolordec-sum_from_idx-size-type {𝓁}
 jpegcolordec-sum_from_idx-size counts i rem = rem
 
-abbrev pub jpegcolordec-fill_ac-size {𝓁} :
-    given.jpegcolordec-fill_ac-size-type {𝓁}
-jpegcolordec-fill_ac-size k bytes st ac coeff = 64 - k
+abbrev pub jpegcolordec-fill_ac {𝓁} : jpegcolordec-fill_ac-given {𝓁, _}
+jpegcolordec-fill_ac = record {
+  loop-kk = λ now.
+    (now.kk ≤ 64)
+    × (now.st_l.pos ≤ length now.bytes.now)
+    × (now.st_l.nbits ≤ 8)
+    × (now.st_l.buf < 2 ^ now.st_l.nbits);
+  loop-kk-measure = λ now. 64 - now.kk;
+}
 
-abbrev pub jpegcolordec-write_plane_block-size {𝓁} :
-    given.jpegcolordec-write_plane_block-size-type {𝓁}
-jpegcolordec-write_plane_block-size k samples plane pw ph x0 y0 = 64 - k
+abbrev pub jpegcolordec-fill_ac_fast {𝓁} : jpegcolordec-fill_ac_fast-given {𝓁, _}
+jpegcolordec-fill_ac_fast = record {
+  loop-kk = λ now.
+    (now.kk ≤ 64)
+    × (now.fb_l.pos ≤ length now.bytes.now)
+    × (now.fb_l.nbits ≤ 32)
+    × (now.fb_l.buf < 2 ^ now.fb_l.nbits);
+  loop-kk-measure = λ now. 64 - now.kk;
+}
 
-abbrev pub jpegcolordec-decode_comp_blocks-size {𝓁} :
-    given.jpegcolordec-decode_comp_blocks-size-type {𝓁}
-jpegcolordec-decode_comp_blocks-size rem bi mcu_x mcu_y bytes st prev_dc quant dc ac geom plane = rem
+abbrev pub jpegcolordec-decode_comp_blocks_fast {𝓁} : jpegcolordec-decode_comp_blocks_fast-given {𝓁, _}
+jpegcolordec-decode_comp_blocks_fast = record {
+  loop-rem_l = λ now.
+    (now.fb_l.pos ≤ length now.bytes.now)
+    × (now.fb_l.nbits ≤ 32)
+    × (now.fb_l.buf < 2 ^ now.fb_l.nbits);
+  loop-rem_l-measure = λ now. now.rem_l;
+}
 
-abbrev pub jpegcolordec-decode_mcus-size {𝓁} :
-    given.jpegcolordec-decode_mcus-size-type {𝓁}
-jpegcolordec-decode_mcus-size rem mcu_idx bytes st dc0p dc1p dc2p q0 q1 q2 dc0 ac0 dc1 ac1 dc2 ac2 g0 g1 g2 nx nmy plane0 plane1 plane2 = rem
+abbrev pub jpegcolordec-decode_mcus_fast {𝓁} : jpegcolordec-decode_mcus_fast-given {𝓁, _}
+jpegcolordec-decode_mcus_fast = record {
+  loop-rem_l = λ now.
+    (now.fb_l.pos ≤ length now.bytes.now)
+    × (now.fb_l.nbits ≤ 32)
+    × (now.fb_l.buf < 2 ^ now.fb_l.nbits);
+  loop-rem_l-measure = λ now. now.rem_l;
+}
 
-abbrev pub jpegcolordec-render_row-size {𝓁} :
-    given.jpegcolordec-render_row-size-type {𝓁}
-jpegcolordec-render_row-size rem_x x y width height plane0 g0 plane1 g1 plane2 g2 out = rem_x
+abbrev pub jpegcolordec-write_plane_block {𝓁} : jpegcolordec-write_plane_block-given {𝓁, _}
+jpegcolordec-write_plane_block = record {
+  loop-kk = λ now. now.kk ≤ 64;
+  loop-kk-measure = λ now. 64 - now.kk;
+  loop-y = λ now. now.y ≤ 8;
+  loop-y-measure = λ now. 8 - now.y;
+  loop-x = λ now. now.x ≤ 8;
+  loop-x-measure = λ now. 8 - now.x;
+}
 
-abbrev pub jpegcolordec-render_rows-size {𝓁} :
-    given.jpegcolordec-render_rows-size-type {𝓁}
-jpegcolordec-render_rows-size rem_y y width height plane0 g0 plane1 g1 plane2 g2 out = rem_y
+abbrev pub jpegcolordec-decode_comp_blocks {𝓁} : jpegcolordec-decode_comp_blocks-given {𝓁, _}
+jpegcolordec-decode_comp_blocks = record {
+  loop-rem_l = λ now.
+    (now.st_l.pos ≤ length now.bytes.now)
+    × (now.st_l.nbits ≤ 8)
+    × (now.st_l.buf < 2 ^ now.st_l.nbits);
+  loop-rem_l-measure = λ now. now.rem_l;
+}
+
+abbrev pub jpegcolordec-decode_mcus {𝓁} : jpegcolordec-decode_mcus-given {𝓁, _}
+jpegcolordec-decode_mcus = record {
+  loop-rem_l = λ now.
+    (now.st_l.pos ≤ length now.bytes.now)
+    × (now.st_l.nbits ≤ 8)
+    × (now.st_l.buf < 2 ^ now.st_l.nbits);
+  loop-rem_l-measure = λ now. now.rem_l;
+}
+
+abbrev pub jpegcolordec-render_row {𝓁} : jpegcolordec-render_row-given {𝓁, _}
+jpegcolordec-render_row = record {
+  loop-rl = λ now. now.rl ≤ now.rem_x;
+  loop-rl-measure = λ now. now.rl;
+}
+
+abbrev pub jpegcolordec-render_rows {𝓁} : jpegcolordec-render_rows-given {𝓁, _}
+jpegcolordec-render_rows = record {
+  loop-ry = λ now. now.ry ≤ now.rem_y;
+  loop-ry-measure = λ now. now.ry;
+}
+
+abbrev pub jpegcolordec-render_rows_420 {𝓁} : jpegcolordec-render_rows_420-given {𝓁, _}
+jpegcolordec-render_rows_420 = record {
+  loop-y = λ now. now.y ≤ now.height;
+  loop-y-measure = λ now. now.height - now.y;
+  loop-x = λ now. now.x ≤ now.width;
+  loop-x-measure = λ now. now.width - now.x;
+}
 -- Termination measures for the color JPEG encoder helpers: row and row-set
 -- scans count down remaining MCUs.
 abbrev pub jpegcolorenc-scan_row_color-size {𝓁} :

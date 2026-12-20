@@ -29,7 +29,8 @@ use crate::jpegmulti::{DhtTable, DqtTable, parse_basic_jpeg};
 use crate::jpegseg::{SofComp, zigzag_to_natural};
 use crate::jpegislow::idct_islow;
 use crate::jpegbits::{
-    BitReader, HuffTable, build_huff_table, get_bits, huff_decode_symbol,
+    BitReader, FastBits, HuffTable, build_huff_table, fb_read_bits, get_bits_fast,
+    huff_decode_fb_fast, huff_decode_symbol_fast,
 };
 
 ghost {
@@ -89,6 +90,7 @@ fn ceil_div(a: usize, b: usize) -> usize {
 
 /// Branch-guarded i64 -> u8 clamp to [0,255].
 #[total]
+#[inline(always)]
 fn clamp_i64_u8(v: i64) -> u8
     ensures { result ≡ clampZNat v }
 {
@@ -103,6 +105,7 @@ fn clamp_i64_u8(v: i64) -> u8
 
 /// Clamp a non-negative u32 to u8 (used by the integer upsampling filters).
 #[total]
+#[inline(always)]
 fn narrow_u32(v: u32) -> u8 {
     if v > 255 {
         255u8
@@ -114,6 +117,7 @@ fn narrow_u32(v: u32) -> u8 {
 /// Bounds-safe plane sample access at `(x, y)` with row stride `pw`; returns 0
 /// when any coordinate or product is out of range.
 #[total]
+#[inline(always)]
 fn plane_sample(plane: &[u8], pw: usize, x: usize, y: usize) -> u8 {
     if pw == 0 {
         return 0;
@@ -298,6 +302,7 @@ fn select_dht(
 
 /// Test the BitReader cursor invariants: pos in slice, nbits ≤ 8, buf < 2^nbits.
 #[total]
+#[inline(always)]
 fn reader_ok(bytes: &[u8], st: BitReader) -> bool
     ensures { result ≡ true → st.nbits ≤ 8 }
     ensures { result ≡ true → st.pos ≤ length bytes.now }
@@ -323,6 +328,7 @@ struct HuffStep {
 /// Decode one Huffman symbol and validate the returned BitReader cursor
 /// invariants.
 #[total]
+#[inline(always)]
 fn huff_decode_checked(
     table: &HuffTable,
     bytes: &[u8],
@@ -346,7 +352,7 @@ fn huff_decode_checked(
         ]
     }
 {
-    let Some((sym, rest)) = huff_decode_symbol(table, bytes, st) else {
+    let Some((sym, rest)) = huff_decode_symbol_fast(table, bytes, st) else {
         return None;
     };
     if !reader_ok(bytes, rest) {
@@ -360,6 +366,7 @@ fn huff_decode_checked(
 /// Sign-extend a `size`-bit magnitude `value` (0..=15 bits) to i16 per T.81
 /// F.2.2.1.
 #[total]
+#[inline(always)]
 fn extend_signed(value: u32, size: u32) -> i16
     requires size_lim { size ≤ 15 }
     requires value_lim { value ≤ 32767 }
@@ -389,6 +396,7 @@ struct ExtStep {
 }
 
 #[total]
+#[inline(always)]
 fn read_ext(bytes: &[u8], st: BitReader, size: u32) -> Option<ExtStep>
     requires {
         st.pos ≤ length bytes.now
@@ -406,7 +414,7 @@ fn read_ext(bytes: &[u8], st: BitReader, size: u32) -> Option<ExtStep>
         ]
     }
 {
-    let r = get_bits(bytes, st, size);
+    let r = get_bits_fast(bytes, st, size);
     if r.status != 0 {
         return None;
     }
@@ -435,6 +443,7 @@ fn read_ext(bytes: &[u8], st: BitReader, size: u32) -> Option<ExtStep>
 /// Decode AC coefficients starting at zigzag index `k` into `coeff` (natural
 /// order); returns the reader state at EOB or k=64.
 #[total]
+#[inline(always)]
 fn fill_ac(
     k: usize,
     bytes: &[u8],
@@ -461,40 +470,46 @@ fn fill_ac(
         ]
     }
 {
-    if k >= 64 {
-        return Some(st);
-    }
-    let Some(step) = huff_decode_checked(ac, bytes, st) else {
-        return None;
-    };
-    if step.sym > 255 {
-        return None;
-    }
-    let run: usize = (step.sym >> 4) as usize;
-    let size: u32 = (step.sym & 15) as u32;
-    if size == 0 {
-        if run == 15 {
-            if k + 16 > 64 {
+    let mut kk: usize = k;
+    let mut st_l: BitReader = st;
+    while kk < 64 {
+        let Some(step) = huff_decode_checked(ac, bytes, st_l) else {
+            return None;
+        };
+        if step.sym > 255 {
+            return None;
+        }
+        let run: usize = (step.sym >> 4) as usize;
+        let size: u32 = (step.sym & 15) as u32;
+        if size == 0 {
+            if run == 15 {
+                if kk + 16 > 64 {
+                    return None;
+                }
+                st_l = step.rest;
+                kk = kk + 16;
+            } else {
+                return Some(step.rest);
+            }
+        } else {
+            if kk + run >= 64 {
                 return None;
             }
-            return fill_ac(k + 16, bytes, step.rest, ac, coeff);
+            let k2 = kk + run;
+            let Some(ext) = read_ext(bytes, step.rest, size) else {
+                return None;
+            };
+            let nat0 = zigzag_to_natural(k2 as u8);
+            let nat: usize = nat0 as usize;
+            if nat >= 64 {
+                return None;
+            }
+            coeff[nat] = ext.diff;
+            st_l = ext.rest;
+            kk = k2 + 1;
         }
-        return Some(step.rest);
     }
-    if k + run >= 64 {
-        return None;
-    }
-    let k2 = k + run;
-    let Some(ext) = read_ext(bytes, step.rest, size) else {
-        return None;
-    };
-    let nat0 = zigzag_to_natural(k2 as u8);
-    let nat: usize = nat0 as usize;
-    if nat >= 64 {
-        return None;
-    }
-    coeff[nat] = ext.diff;
-    fill_ac(k2 + 1, bytes, ext.rest, ac, coeff)
+    Some(st_l)
 }
 
 // ---- One 8x8 block: DC+AC -> dequant -> IDCT ------------------------------
@@ -512,6 +527,7 @@ struct BlockOut {
 /// coefficient scan, dequantisation with the natural-order 8-bit quantization
 /// table, and 8x8 IDCT.
 #[total]
+#[inline(always)]
 fn decode_block(
     bytes: &[u8],
     st: BitReader,
@@ -586,6 +602,7 @@ fn decode_block(
 /// Copy all 64 samples of one 8x8 block into the padded component plane at
 /// block origin (x0, y0), with bounds guards making the helper total.
 #[total]
+#[inline(always)]
 fn write_plane_block(
     k: usize,
     samples: &[u8; 64],
@@ -597,29 +614,59 @@ fn write_plane_block(
 ) -> ()
     requires { k ≤ 64 }
 {
-    if k == 64 {
-        return;
-    }
-    let x: usize = k % 8;
-    let y: usize = k / 8;
-    let Some(px) = x0.checked_add(x) else {
-        return;
-    };
-    let Some(py) = y0.checked_add(y) else {
-        return;
-    };
-    if px < pw && py < ph {
-        let Some(row) = py.checked_mul(pw) else {
-            return;
-        };
-        let Some(idx) = row.checked_add(px) else {
-            return;
-        };
-        if idx < plane.len() {
-            plane[idx] = samples[k];
+    if k == 0 {
+        let mut y: usize = 0;
+        while y < 8 {
+            let Some(py) = y0.checked_add(y) else {
+                return;
+            };
+            if py < ph {
+                let Some(row) = py.checked_mul(pw) else {
+                    return;
+                };
+                let mut x: usize = 0;
+                while x < 8 {
+                    let Some(px) = x0.checked_add(x) else {
+                        return;
+                    };
+                    if px < pw {
+                        let Some(idx) = row.checked_add(px) else {
+                            return;
+                        };
+                        if idx < plane.len() {
+                            plane[idx] = samples[y * 8 + x];
+                        }
+                    }
+                    x = x + 1;
+                }
+            }
+            y = y + 1;
         }
+        return;
     }
-    write_plane_block(k + 1, samples, plane, pw, ph, x0, y0)
+    let mut kk: usize = k;
+    while kk < 64 {
+        let x: usize = kk % 8;
+        let y: usize = kk / 8;
+        let Some(px) = x0.checked_add(x) else {
+            return;
+        };
+        let Some(py) = y0.checked_add(y) else {
+            return;
+        };
+        if px < pw && py < ph {
+            let Some(row) = py.checked_mul(pw) else {
+                return;
+            };
+            let Some(idx) = row.checked_add(px) else {
+                return;
+            };
+            if idx < plane.len() {
+                plane[idx] = samples[kk];
+            }
+        }
+        kk = kk + 1;
+    }
 }
 
 // ---- Per-component blocks within one MCU ----------------------------------
@@ -627,6 +674,7 @@ fn write_plane_block(
 /// Decode `rem` blocks (block index `bi` in MCU row-major order) of one
 /// component within one MCU, writing each block into `plane`.
 #[total]
+#[inline(always)]
 fn decode_comp_blocks(
     rem: usize,
     bi: usize,
@@ -663,53 +711,423 @@ fn decode_comp_blocks(
         ]
     }
 {
-    if rem == 0 {
-        return Some((st, prev_dc));
+    let mut rem_l: usize = rem;
+    let mut bi_l: usize = bi;
+    let mut st_l: BitReader = st;
+    let mut dc_l: i16 = prev_dc;
+    while rem_l > 0 {
+        if geom.h == 0 || geom.v == 0 {
+            return None;
+        }
+        let Some(blk) = decode_block(bytes, st_l, dc_l, quant, dc, ac) else {
+            return None;
+        };
+        let bx: usize = bi_l % geom.h;
+        let by: usize = bi_l / geom.h;
+        let Some(mx_h) = mcu_x.checked_mul(geom.h) else {
+            return None;
+        };
+        let Some(block_col) = mx_h.checked_add(bx) else {
+            return None;
+        };
+        let Some(x0) = block_col.checked_mul(8) else {
+            return None;
+        };
+        let Some(my_v) = mcu_y.checked_mul(geom.v) else {
+            return None;
+        };
+        let Some(block_row) = my_v.checked_add(by) else {
+            return None;
+        };
+        let Some(y0) = block_row.checked_mul(8) else {
+            return None;
+        };
+        write_plane_block(0, &blk.block, plane, geom.pw, geom.ph, x0, y0);
+        let Some(nbi) = bi_l.checked_add(1) else {
+            return None;
+        };
+        bi_l = nbi;
+        st_l = blk.rest;
+        dc_l = blk.dc;
+        rem_l = rem_l - 1;
     }
-    if geom.h == 0 || geom.v == 0 {
+    Some((st_l, dc_l))
+}
+
+// ---- Fast decoder path (wider bit buffer, same bit semantics) -------------
+
+/// Read `size` bits and sign-extend, matching `read_ext` over the wider bit
+/// state; None on marker/end-of-data or out-of-range magnitude.
+#[total]
+#[inline(always)]
+fn read_ext_fb(bytes: &[u8], fb: FastBits, size: u32) -> Option<(i16, FastBits)>
+    requires {
+        fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × size ≤ 15
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 32)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if size == 0 {
+        let z: i16 = 0;
+        return Some((z, fb));
+    }
+    let Some((val, fb1)) = fb_read_bits(bytes, fb, size) else {
+        return None;
+    };
+    if val >= (1u32 << size) {
         return None;
     }
-    let Some(blk) = decode_block(bytes, st, prev_dc, quant, dc, ac) else {
+    if val > 32767 {
+        return None;
+    }
+    let diff = extend_signed(val, size);
+    Some((diff, fb1))
+}
+
+/// Decode AC coefficients over the wider bit state, matching `fill_ac`.
+#[total]
+#[inline(always)]
+fn fill_ac_fast(
+    k: usize,
+    bytes: &[u8],
+    fb: FastBits,
+    ac: &HuffTable,
+    coeff: &mut [i16; 64],
+) -> Option<FastBits>
+    requires {
+        k ≤ 64
+        × fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≤ 32)
+              × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let mut kk: usize = k;
+    let mut fb_l: FastBits = fb;
+    while kk < 64 {
+        let Some((sym, fb1)) = huff_decode_fb_fast(ac, bytes, fb_l) else {
+            return None;
+        };
+        fb_l = fb1;
+        if sym > 255 {
+            return None;
+        }
+        let run: usize = (sym >> 4) as usize;
+        let size: u32 = (sym & 15) as u32;
+        if size == 0 {
+            if run == 15 {
+                if kk + 16 > 64 {
+                    return None;
+                }
+                kk = kk + 16;
+            } else {
+                return Some(fb_l);
+            }
+        } else {
+            if kk + run >= 64 {
+                return None;
+            }
+            let k2 = kk + run;
+            let Some((diff, fb2)) = read_ext_fb(bytes, fb_l, size) else {
+                return None;
+            };
+            let nat0 = zigzag_to_natural(k2 as u8);
+            let nat: usize = nat0 as usize;
+            if nat >= 64 {
+                return None;
+            }
+            coeff[nat] = diff;
+            fb_l = fb2;
+            kk = k2 + 1;
+        }
+    }
+    Some(fb_l)
+}
+
+/// Decode one baseline block over the wider bit state, matching `decode_block`.
+#[total]
+#[inline(always)]
+fn decode_block_fast(
+    bytes: &[u8],
+    fb: FastBits,
+    prev_dc: i16,
+    quant: &[u8],
+    dc: &HuffTable,
+    ac: &HuffTable,
+) -> Option<(i16, [u8; 64], FastBits)>
+    requires {
+        fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × length quant.now ≡ 64
+        × length dc.now.counts ≡ 16
+        × length dc.now.symbols ≤ 256
+        × sumCounts dc.now.counts ≡ length dc.now.symbols
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.2.pos ≤ length bytes.now)
+              × (p.2.nbits ≤ 32)
+              × (p.2.buf < 2 ^ p.2.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let Some((hdc, fb1)) = huff_decode_fb_fast(dc, bytes, fb) else {
         return None;
     };
-    let bx: usize = bi % geom.h;
-    let by: usize = bi / geom.h;
-    let Some(mx_h) = mcu_x.checked_mul(geom.h) else {
+    if hdc > 15 {
+        return None;
+    }
+    let cat: u32 = hdc;
+    let Some((diff, fb2)) = read_ext_fb(bytes, fb1, cat) else {
         return None;
     };
-    let Some(block_col) = mx_h.checked_add(bx) else {
+    let p32: i32 = i32::from(prev_dc);
+    let d32: i32 = i32::from(diff);
+    let sum32: i32 = p32 + d32;
+    let dc_val: i16 = match i16::try_from(sum32) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let mut coeff: [i16; 64] = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    coeff[0] = dc_val;
+    let Some(fb3) = fill_ac_fast(1, bytes, fb2, ac, &mut coeff) else {
         return None;
     };
-    let Some(x0) = block_col.checked_mul(8) else {
-        return None;
-    };
-    let Some(my_v) = mcu_y.checked_mul(geom.v) else {
-        return None;
-    };
-    let Some(block_row) = my_v.checked_add(by) else {
-        return None;
-    };
-    let Some(y0) = block_row.checked_mul(8) else {
-        return None;
-    };
-    write_plane_block(0, &blk.block, plane, geom.pw, geom.ph, x0, y0);
-    let Some(nbi) = bi.checked_add(1) else {
-        return None;
-    };
-    decode_comp_blocks(
-        rem - 1,
-        nbi,
-        mcu_x,
-        mcu_y,
-        bytes,
-        blk.rest,
-        blk.dc,
-        quant,
-        dc,
-        ac,
-        geom,
-        plane,
-    )
+    let spatial = idct_islow(&coeff, quant);
+    Some((dc_val, spatial, fb3))
+}
+
+/// Decode `rem` component blocks over the wider bit state, matching
+/// `decode_comp_blocks`.
+#[total]
+#[inline(always)]
+fn decode_comp_blocks_fast(
+    rem: usize,
+    bi: usize,
+    mcu_x: usize,
+    mcu_y: usize,
+    bytes: &[u8],
+    fb: FastBits,
+    prev_dc: i16,
+    quant: &[u8],
+    dc: &HuffTable,
+    ac: &HuffTable,
+    geom: CompGeom,
+    plane: &mut Vec<u8>,
+) -> Option<(FastBits, i16)>
+    requires {
+        fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × length quant.now ≡ 64
+        × length dc.now.counts ≡ 16
+        × length dc.now.symbols ≤ 256
+        × sumCounts dc.now.counts ≡ length dc.now.symbols
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.0.pos ≤ length bytes.now)
+              × (p.0.nbits ≤ 32)
+              × (p.0.buf < 2 ^ p.0.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let mut rem_l: usize = rem;
+    let mut bi_l: usize = bi;
+    let mut fb_l: FastBits = fb;
+    let mut dc_l: i16 = prev_dc;
+    while rem_l > 0 {
+        if geom.h == 0 || geom.v == 0 {
+            return None;
+        }
+        let Some((d, blk, fb1)) = decode_block_fast(bytes, fb_l, dc_l, quant, dc, ac) else {
+            return None;
+        };
+        let bx: usize = bi_l % geom.h;
+        let by: usize = bi_l / geom.h;
+        let Some(mx_h) = mcu_x.checked_mul(geom.h) else {
+            return None;
+        };
+        let Some(block_col) = mx_h.checked_add(bx) else {
+            return None;
+        };
+        let Some(x0) = block_col.checked_mul(8) else {
+            return None;
+        };
+        let Some(my_v) = mcu_y.checked_mul(geom.v) else {
+            return None;
+        };
+        let Some(block_row) = my_v.checked_add(by) else {
+            return None;
+        };
+        let Some(y0) = block_row.checked_mul(8) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane, geom.pw, geom.ph, x0, y0);
+        let Some(nbi) = bi_l.checked_add(1) else {
+            return None;
+        };
+        bi_l = nbi;
+        fb_l = fb1;
+        dc_l = d;
+        rem_l = rem_l - 1;
+    }
+    Some((fb_l, dc_l))
+}
+
+/// Decode all MCUs over the wider bit state, matching `decode_mcus`.
+#[total]
+#[inline(always)]
+fn decode_mcus_fast(
+    rem: usize,
+    mcu_idx: usize,
+    bytes: &[u8],
+    fb: FastBits,
+    dc0p: i16,
+    dc1p: i16,
+    dc2p: i16,
+    q0: &[u8],
+    q1: &[u8],
+    q2: &[u8],
+    dc0: &HuffTable,
+    ac0: &HuffTable,
+    dc1: &HuffTable,
+    ac1: &HuffTable,
+    dc2: &HuffTable,
+    ac2: &HuffTable,
+    g0: CompGeom,
+    g1: CompGeom,
+    g2: CompGeom,
+    nx: usize,
+    nmy: usize,
+    plane0: &mut Vec<u8>,
+    plane1: &mut Vec<u8>,
+    plane2: &mut Vec<u8>,
+) -> Option<FastBits>
+    requires {
+        fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × length q0.now ≡ 64
+        × length q1.now ≡ 64
+        × length q2.now ≡ 64
+        × length dc0.now.counts ≡ 16
+        × length dc0.now.symbols ≤ 256
+        × sumCounts dc0.now.counts ≡ length dc0.now.symbols
+        × length ac0.now.counts ≡ 16
+        × length ac0.now.symbols ≤ 256
+        × sumCounts ac0.now.counts ≡ length ac0.now.symbols
+        × length dc1.now.counts ≡ 16
+        × length dc1.now.symbols ≤ 256
+        × sumCounts dc1.now.counts ≡ length dc1.now.symbols
+        × length ac1.now.counts ≡ 16
+        × length ac1.now.symbols ≤ 256
+        × sumCounts ac1.now.counts ≡ length ac1.now.symbols
+        × length dc2.now.counts ≡ 16
+        × length dc2.now.symbols ≤ 256
+        × sumCounts dc2.now.counts ≡ length dc2.now.symbols
+        × length ac2.now.counts ≡ 16
+        × length ac2.now.symbols ≤ 256
+        × sumCounts ac2.now.counts ≡ length ac2.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≤ 32)
+              × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let mut rem_l: usize = rem;
+    let mut mcu_l: usize = mcu_idx;
+    let mut fb_l: FastBits = fb;
+    let mut dc0_l: i16 = dc0p;
+    let mut dc1_l: i16 = dc1p;
+    let mut dc2_l: i16 = dc2p;
+    while rem_l > 0 {
+        if nx == 0 {
+            return None;
+        }
+        let mx: usize = mcu_l % nx;
+        let my: usize = mcu_l / nx;
+        let Some(c0n) = g0.h.checked_mul(g0.v) else {
+            return None;
+        };
+        let Some((fb1, d0)) = decode_comp_blocks_fast(
+            0 + c0n, 0, mx, my, bytes, fb_l, dc0_l, q0, dc0, ac0, g0, plane0,
+        ) else {
+            return None;
+        };
+        let Some(c1n) = g1.h.checked_mul(g1.v) else {
+            return None;
+        };
+        let Some((fb2, d1)) = decode_comp_blocks_fast(
+            0 + c1n, 0, mx, my, bytes, fb1, dc1_l, q1, dc1, ac1, g1, plane1,
+        ) else {
+            return None;
+        };
+        let Some(c2n) = g2.h.checked_mul(g2.v) else {
+            return None;
+        };
+        let Some((fb3, d2)) = decode_comp_blocks_fast(
+            0 + c2n, 0, mx, my, bytes, fb2, dc2_l, q2, dc2, ac2, g2, plane2,
+        ) else {
+            return None;
+        };
+        let Some(nidx) = mcu_l.checked_add(1) else {
+            return None;
+        };
+        mcu_l = nidx;
+        fb_l = fb3;
+        dc0_l = d0;
+        dc1_l = d1;
+        dc2_l = d2;
+        rem_l = rem_l - 1;
+    }
+    Some(fb_l)
 }
 
 // ---- Interleaved MCU loop -------------------------------------------------
@@ -718,6 +1136,7 @@ fn decode_comp_blocks(
 /// component 0 (Y), component 1 (Cb), component 2 (Cr), each contributing
 /// h*v blocks with its own DC predictor and tables.
 #[total]
+#[inline(always)]
 fn decode_mcus(
     rem: usize,
     mcu_idx: usize,
@@ -780,73 +1199,60 @@ fn decode_mcus(
         ]
     }
 {
-    if rem == 0 {
-        return Some(st);
+    let mut rem_l: usize = rem;
+    let mut mcu_l: usize = mcu_idx;
+    let mut st_l: BitReader = st;
+    let mut dc0_l: i16 = dc0p;
+    let mut dc1_l: i16 = dc1p;
+    let mut dc2_l: i16 = dc2p;
+    while rem_l > 0 {
+        if nx == 0 {
+            return None;
+        }
+        let mx: usize = mcu_l % nx;
+        let my: usize = mcu_l / nx;
+        let Some(c0n) = g0.h.checked_mul(g0.v) else {
+            return None;
+        };
+        let Some((st1, d0)) = decode_comp_blocks(
+            0 + c0n, 0, mx, my, bytes, st_l, dc0_l, q0, dc0, ac0, g0, plane0,
+        ) else {
+            return None;
+        };
+        let Some(c1n) = g1.h.checked_mul(g1.v) else {
+            return None;
+        };
+        let Some((st2, d1)) = decode_comp_blocks(
+            0 + c1n, 0, mx, my, bytes, st1, dc1_l, q1, dc1, ac1, g1, plane1,
+        ) else {
+            return None;
+        };
+        let Some(c2n) = g2.h.checked_mul(g2.v) else {
+            return None;
+        };
+        let Some((st3, d2)) = decode_comp_blocks(
+            0 + c2n, 0, mx, my, bytes, st2, dc2_l, q2, dc2, ac2, g2, plane2,
+        ) else {
+            return None;
+        };
+        let Some(nidx) = mcu_l.checked_add(1) else {
+            return None;
+        };
+        mcu_l = nidx;
+        st_l = st3;
+        dc0_l = d0;
+        dc1_l = d1;
+        dc2_l = d2;
+        rem_l = rem_l - 1;
     }
-    if nx == 0 {
-        return None;
-    }
-    let mx: usize = mcu_idx % nx;
-    let my: usize = mcu_idx / nx;
-    let Some(c0n) = g0.h.checked_mul(g0.v) else {
-        return None;
-    };
-    let Some((st1, d0)) = decode_comp_blocks(
-        0 + c0n, 0, mx, my, bytes, st, dc0p, q0, dc0, ac0, g0, plane0,
-    ) else {
-        return None;
-    };
-    let Some(c1n) = g1.h.checked_mul(g1.v) else {
-        return None;
-    };
-    let Some((st2, d1)) = decode_comp_blocks(
-        0 + c1n, 0, mx, my, bytes, st1, dc1p, q1, dc1, ac1, g1, plane1,
-    ) else {
-        return None;
-    };
-    let Some(c2n) = g2.h.checked_mul(g2.v) else {
-        return None;
-    };
-    let Some((st3, d2)) = decode_comp_blocks(
-        0 + c2n, 0, mx, my, bytes, st2, dc2p, q2, dc2, ac2, g2, plane2,
-    ) else {
-        return None;
-    };
-    let Some(nidx) = mcu_idx.checked_add(1) else {
-        return None;
-    };
-    decode_mcus(
-        rem - 1,
-        nidx,
-        bytes,
-        st3,
-        d0,
-        d1,
-        d2,
-        q0,
-        q1,
-        q2,
-        dc0,
-        ac0,
-        dc1,
-        ac1,
-        dc2,
-        ac2,
-        g0,
-        g1,
-        g2,
-        nx,
-        nmy,
-        plane0,
-        plane1,
-        plane2,
-    )
+    Some(st_l)
 }
 
 // ---- Chroma upsampling (libjpeg fancy triangle filter) --------------------
 
 /// Clamped previous row/column index (`0` stays `0`).
 #[total]
+#[inline(always)]
 fn prev_clamped(r: usize) -> usize {
     if r == 0 {
         0
@@ -857,6 +1263,7 @@ fn prev_clamped(r: usize) -> usize {
 
 /// Clamped next row/column index (`rp >= h` clamps to `h-1`, or `0` if h=0).
 #[total]
+#[inline(always)]
 fn next_clamped(rp: usize, h: usize) -> usize {
     if rp < h {
         rp
@@ -869,6 +1276,7 @@ fn next_clamped(rp: usize, h: usize) -> usize {
 
 /// Vertical 3:1 column sum for h2v2 fancy upsampling: `3*row0[c]+row1[c]`.
 #[total]
+#[inline(always)]
 fn colsum_v(plane: &[u8], pw: usize, ra: usize, rb: usize, c: usize) -> u32 {
     let a = plane_sample(plane, pw, c, ra) as u32;
     let b = plane_sample(plane, pw, c, rb) as u32;
@@ -879,6 +1287,7 @@ fn colsum_v(plane: &[u8], pw: usize, ra: usize, rb: usize, c: usize) -> u32 {
 /// libjpeg fancy upsampling (or box replication when `dw <= 2` for the 2h
 /// cases, mirroring `jinit_upsampler`).
 #[total]
+#[inline(always)]
 fn upsample_at(plane: &[u8], g: CompGeom, x: usize, y: usize) -> u8 {
     if g.rh == 1 && g.rv == 1 {
         return plane_sample(plane, g.pw, x, y);
@@ -1009,6 +1418,7 @@ fn upsample_at(plane: &[u8], g: CompGeom, x: usize, y: usize) -> u8 {
 // ---- YCbCr -> RGB (libjpeg jdcolor.c integer tables) ----------------------
 
 #[total]
+#[inline(always)]
 fn add_i64(x: i64, y: i64) -> i64
     ensures { result ≡ add64 x y }
 {
@@ -1016,6 +1426,7 @@ fn add_i64(x: i64, y: i64) -> i64
 }
 
 #[total]
+#[inline(always)]
 fn sub_i64(x: i64, y: i64) -> i64
     ensures { result ≡ sub64 x y }
 {
@@ -1023,6 +1434,7 @@ fn sub_i64(x: i64, y: i64) -> i64
 }
 
 #[total]
+#[inline(always)]
 fn mul_i64(x: i64, y: i64) -> i64
     ensures { result ≡ mul64 x y }
 {
@@ -1030,6 +1442,7 @@ fn mul_i64(x: i64, y: i64) -> i64
 }
 
 #[total]
+#[inline(always)]
 fn shr_i64(x: i64, n: u32) -> i64
     ensures { result ≡ shr64 x n }
 {
@@ -1042,6 +1455,7 @@ fn shr_i64(x: i64, n: u32) -> i64
 /// `B = Y + (116130*Cbx + 32768)>>16`, with Cbx/Crx = Cb/Cr - 128 and
 /// clamping to 0..255.
 #[total]
+#[inline(always)]
 fn rgb_from_ycbcr(y: u8, cb: u8, cr: u8) -> (u8, u8, u8)
     ensures {
         (result.0 ≡ yccRInt y cb cr)
@@ -1068,6 +1482,7 @@ fn rgb_from_ycbcr(y: u8, cb: u8, cr: u8) -> (u8, u8, u8)
 
 /// Render one output row: pixels x = 0..width-1 at row y, pushing RGBA bytes.
 #[total]
+#[inline(always)]
 fn render_row(
     rem_x: usize,
     x: usize,
@@ -1083,29 +1498,30 @@ fn render_row(
     out: &mut Vec<u8>,
 ) -> ()
 {
-    if rem_x == 0 {
-        return;
+    let mut rl: usize = rem_x;
+    let mut xl: usize = x;
+    while rl > 0 {
+        if xl < width && y < height {
+            let yy = upsample_at(plane0, g0, xl, y);
+            let cb = upsample_at(plane1, g1, xl, y);
+            let cr = upsample_at(plane2, g2, xl, y);
+            let (r, g, b) = rgb_from_ycbcr(yy, cb, cr);
+            out.push(r);
+            out.push(g);
+            out.push(b);
+            out.push(255u8);
+        }
+        let Some(nx) = xl.checked_add(1) else {
+            return;
+        };
+        xl = nx;
+        rl = rl - 1;
     }
-    if x < width && y < height {
-        let yy = upsample_at(plane0, g0, x, y);
-        let cb = upsample_at(plane1, g1, x, y);
-        let cr = upsample_at(plane2, g2, x, y);
-        let (r, g, b) = rgb_from_ycbcr(yy, cb, cr);
-        out.push(r);
-        out.push(g);
-        out.push(b);
-        out.push(255u8);
-    }
-    let Some(nx) = x.checked_add(1) else {
-        return;
-    };
-    render_row(
-        rem_x - 1, nx, y, width, height, plane0, g0, plane1, g1, plane2, g2, out,
-    )
 }
 
 /// Render all output rows y = 0..height-1, each through `render_row`.
 #[total]
+#[inline(always)]
 fn render_rows(
     rem_y: usize,
     y: usize,
@@ -1120,18 +1536,130 @@ fn render_rows(
     out: &mut Vec<u8>,
 ) -> ()
 {
-    if rem_y == 0 {
-        return;
+    let mut ry: usize = rem_y;
+    let mut yl: usize = y;
+    while ry > 0 {
+        if yl < height {
+            render_row(width, 0, yl, width, height, plane0, g0, plane1, g1, plane2, g2, out);
+        }
+        let Some(ny) = yl.checked_add(1) else {
+            return;
+        };
+        yl = ny;
+        ry = ry - 1;
     }
-    if y < height {
-        render_row(width, 0, y, width, height, plane0, g0, plane1, g1, plane2, g2, out);
+}
+
+// ---- Fast 4:2:0 row renderer ----------------------------------------------
+
+/// Fast row renderer for the common 4:2:0 case (Y 1x1, both chroma 2x2 with
+/// dw > 2): precomputes each chroma column sum once per output row instead of
+/// re-reading it for every output pixel.  Byte-identical to `upsample_at`'s
+/// h2v2 fancy triangle filter and the YCbCr->RGBA packing of `render_row`.
+#[total]
+fn render_rows_420(
+    width: usize,
+    height: usize,
+    plane0: &[u8],
+    g0: CompGeom,
+    plane1: &[u8],
+    g1: CompGeom,
+    plane2: &[u8],
+    g2: CompGeom,
+    out: &mut Vec<u8>,
+) -> ()
+{
+    let mut y: usize = 0;
+    while y < height {
+        let r1: usize = y / 2;
+        let r2: usize = y / 2;
+        let Some(r1p) = r1.checked_add(1) else {
+            return;
+        };
+        let Some(r2p) = r2.checked_add(1) else {
+            return;
+        };
+        let other1: usize = if y % 2 == 0 {
+            prev_clamped(r1)
+        } else {
+            next_clamped(r1p, g1.dh)
+        };
+        let other2: usize = if y % 2 == 0 {
+            prev_clamped(r2)
+        } else {
+            next_clamped(r2p, g2.dh)
+        };
+        let mut x: usize = 0;
+        if width > 0 {
+            let s10 = colsum_v(plane1, g1.pw, r1, other1, 0);
+            let s20 = colsum_v(plane2, g2.pw, r2, other2, 0);
+            let yy0 = plane_sample(plane0, g0.pw, 0, y);
+            let cb0 = narrow_u32(s10.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
+            let cr0 = narrow_u32(s20.wrapping_mul(4).wrapping_add(8).wrapping_shr(4));
+            let (rr0, gg0, bb0) = rgb_from_ycbcr(yy0, cb0, cr0);
+            out.push(rr0);
+            out.push(gg0);
+            out.push(bb0);
+            out.push(255u8);
+            let mut s1_prev: u32 = s10;
+            let mut s2_prev: u32 = s20;
+            x = 1;
+            let Some(w2) = g1.dw.checked_mul(2) else {
+                return;
+            };
+            let Some(last) = w2.checked_sub(1) else {
+                return;
+            };
+            while x < width {
+                if x == last {
+                    let cb = narrow_u32(s1_prev.wrapping_mul(4).wrapping_add(7).wrapping_shr(4));
+                    let cr = narrow_u32(s2_prev.wrapping_mul(4).wrapping_add(7).wrapping_shr(4));
+                    let yy = plane_sample(plane0, g0.pw, x, y);
+                    let (rr, gg, bb) = rgb_from_ycbcr(yy, cb, cr);
+                    out.push(rr);
+                    out.push(gg);
+                    out.push(bb);
+                    out.push(255u8);
+                    x = x + 1;
+                } else {
+                    let c: usize = x / 2 + 1;
+                    let s1_cur = colsum_v(plane1, g1.pw, r1, other1, c);
+                    let s2_cur = colsum_v(plane2, g2.pw, r2, other2, c);
+                    let cb1 = narrow_u32(
+                        s1_prev.wrapping_mul(3).wrapping_add(s1_cur).wrapping_add(7).wrapping_shr(4),
+                    );
+                    let cr1 = narrow_u32(
+                        s2_prev.wrapping_mul(3).wrapping_add(s2_cur).wrapping_add(7).wrapping_shr(4),
+                    );
+                    let yy1 = plane_sample(plane0, g0.pw, x, y);
+                    let (rr1, gg1, bb1) = rgb_from_ycbcr(yy1, cb1, cr1);
+                    out.push(rr1);
+                    out.push(gg1);
+                    out.push(bb1);
+                    out.push(255u8);
+                    x = x + 1;
+                    if x < width {
+                        let cb2 = narrow_u32(
+                            s1_cur.wrapping_mul(3).wrapping_add(s1_prev).wrapping_add(8).wrapping_shr(4),
+                        );
+                        let cr2 = narrow_u32(
+                            s2_cur.wrapping_mul(3).wrapping_add(s2_prev).wrapping_add(8).wrapping_shr(4),
+                        );
+                        let yy2 = plane_sample(plane0, g0.pw, x, y);
+                        let (rr2, gg2, bb2) = rgb_from_ycbcr(yy2, cb2, cr2);
+                        out.push(rr2);
+                        out.push(gg2);
+                        out.push(bb2);
+                        out.push(255u8);
+                        x = x + 1;
+                        s1_prev = s1_cur;
+                        s2_prev = s2_cur;
+                    }
+                }
+            }
+        }
+        y = y + 1;
     }
-    let Some(ny) = y.checked_add(1) else {
-        return;
-    };
-    render_rows(
-        rem_y - 1, ny, width, height, plane0, g0, plane1, g1, plane2, g2, out,
-    )
 }
 
 // ---- Geometry construction ------------------------------------------------
@@ -1352,16 +1880,16 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
     let mut plane0: Vec<u8> = vec![0u8; len0];
     let mut plane1: Vec<u8> = vec![0u8; len1];
     let mut plane2: Vec<u8> = vec![0u8; len2];
-    let start = BitReader {
+    let start_fb = FastBits {
         pos: basic.entropy_start,
         buf: 0,
         nbits: 0,
     };
-    let Some(_end) = decode_mcus(
+    let Some(_end) = decode_mcus_fast(
         total_mcus,
         0,
         bytes,
-        start,
+        start_fb,
         0,
         0,
         0,
@@ -1385,23 +1913,41 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
     ) else {
         return None;
     };
-    let mut pixels: Vec<u8> = Vec::new();
-    render_rows(
-        height,
-        0,
-        width,
-        height,
-        &plane0,
-        g0,
-        &plane1,
-        g1,
-        &plane2,
-        g2,
-        &mut pixels,
-    );
     let Some(pix_bytes) = (4 * width).checked_mul(height) else {
         return None;
     };
+    let mut pixels: Vec<u8> = Vec::with_capacity(pix_bytes);
+    if g0.rh == 1 && g0.rv == 1
+        && g1.rh == 2 && g1.rv == 2 && g1.dw > 2
+        && g2.rh == 2 && g2.rv == 2 && g2.dw > 2
+        && g1.dw == g2.dw
+    {
+        render_rows_420(
+            width,
+            height,
+            &plane0,
+            g0,
+            &plane1,
+            g1,
+            &plane2,
+            g2,
+            &mut pixels,
+        );
+    } else {
+        render_rows(
+            height,
+            0,
+            width,
+            height,
+            &plane0,
+            g0,
+            &plane1,
+            g1,
+            &plane2,
+            g2,
+            &mut pixels,
+        );
+    }
     if pixels.len() != pix_bytes {
         return None;
     }

@@ -16,7 +16,8 @@ use crate::jpegseg::{
     parse_dht_at, parse_dqt_at, parse_sof0_at, parse_sos_at, zigzag_to_natural,
 };
 use crate::jpegbits::{
-    BitReader, HuffTable, build_huff_table, get_bits, huff_decode_symbol, reader_start,
+    BitReader, FastBits, HuffTable, build_huff_table, fb_read_bits, get_bits_fast,
+    huff_decode_fb_fast, huff_decode_symbol_fast, reader_start,
 };
 use crate::misc::{byte_at, rd16_be};
 
@@ -310,6 +311,7 @@ fn make_huff_table(counts_v: &[u8], syms: &[u8]) -> Option<HuffTable>
 
 /// Test the BitReader cursor invariants: pos in slice, nbits ≤ 8, buf < 2^nbits.
 #[total]
+#[inline(always)]
 fn reader_ok(bytes: &[u8], st: BitReader) -> bool
     ensures { result ≡ true → st.nbits ≤ 8 }
     ensures { result ≡ true → st.pos ≤ length bytes.now }
@@ -336,6 +338,7 @@ struct HuffStep {
 /// invariants (needed because `huff_decode_symbol` only returns the spec
 /// equality, not per-construction state bounds).
 #[total]
+#[inline(always)]
 fn huff_decode_checked(
     table: &HuffTable,
     bytes: &[u8],
@@ -359,7 +362,7 @@ fn huff_decode_checked(
         ]
     }
 {
-    let Some((sym, rest)) = huff_decode_symbol(table, bytes, st) else {
+    let Some((sym, rest)) = huff_decode_symbol_fast(table, bytes, st) else {
         return None;
     };
     if !reader_ok(bytes, rest) {
@@ -373,6 +376,7 @@ fn huff_decode_checked(
 /// Sign-extend a `size`-bit magnitude `value` (0..=15 bits) to i16 per T.81
 /// F.2.2.1: size 0 -> 0; below 2^(size-1) -> value - (2^size - 1); else value.
 #[total]
+#[inline(always)]
 fn extend_signed(value: u32, size: u32) -> i16
     requires size_lim { size ≤ 15 }
     requires value_lim { value ≤ 32767 }
@@ -403,6 +407,7 @@ struct ExtStep {
 }
 
 #[total]
+#[inline(always)]
 fn read_ext(bytes: &[u8], st: BitReader, size: u32) -> Option<ExtStep>
     requires {
         st.pos ≤ length bytes.now
@@ -420,7 +425,7 @@ fn read_ext(bytes: &[u8], st: BitReader, size: u32) -> Option<ExtStep>
         ]
     }
 {
-    let r = get_bits(bytes, st, size);
+    let r = get_bits_fast(bytes, st, size);
     if r.status != 0 {
         return None;
     }
@@ -451,6 +456,7 @@ fn read_ext(bytes: &[u8], st: BitReader, size: u32) -> Option<ExtStep>
 /// 16-zero run), EOB (size 0, other run) and normal (run, size) symbols;
 /// rejects coefficients/bounds beyond the 64-entry block.
 #[total]
+#[inline(always)]
 fn fill_ac(
     k: usize,
     bytes: &[u8],
@@ -477,41 +483,46 @@ fn fill_ac(
         ]
     }
 {
-    if k >= 64 {
-        return Some(st);
-    }
-    let Some(step) = huff_decode_checked(ac, bytes, st) else {
-        return None;
-    };
-    if step.sym > 255 {
-        return None;
-    }
-    let run: usize = (step.sym >> 4) as usize;
-    let size: u32 = (step.sym & 15) as u32;
-    if size == 0 {
-        if run == 15 {
-            if k + 16 > 64 {
+    let mut kk: usize = k;
+    let mut st_l: BitReader = st;
+    while kk < 64 {
+        let Some(step) = huff_decode_checked(ac, bytes, st_l) else {
+            return None;
+        };
+        if step.sym > 255 {
+            return None;
+        }
+        let run: usize = (step.sym >> 4) as usize;
+        let size: u32 = (step.sym & 15) as u32;
+        if size == 0 {
+            if run == 15 {
+                if kk + 16 > 64 {
+                    return None;
+                }
+                st_l = step.rest;
+                kk = kk + 16;
+            } else {
+                return Some(step.rest);
+            }
+        } else {
+            if kk + run >= 64 {
                 return None;
             }
-            return fill_ac(k + 16, bytes, step.rest, ac, coeff);
+            let k2 = kk + run;
+            let Some(ext) = read_ext(bytes, step.rest, size) else {
+                return None;
+            };
+            let nat0 = zigzag_to_natural(k2 as u8);
+            let nat: usize = nat0 as usize;
+            if nat >= 64 {
+                return None;
+            }
+            coeff[nat] = ext.diff;
+            st_l = ext.rest;
+            kk = k2 + 1;
         }
-        return Some(step.rest);
     }
-    if k + run >= 64 {
-        return None;
-    }
-    let k2 = k + run;
-    let Some(ext) = read_ext(bytes, step.rest, size) else {
-        return None;
-    };
-    let nat0 = zigzag_to_natural(k2 as u8);
-    let nat: usize = nat0 as usize;
-    if nat >= 64 {
-        return None;
-    }
-    // libjpeg natural order (row-major v*8+u) is the islow input layout.
-    coeff[nat] = ext.diff;
-    fill_ac(k2 + 1, bytes, ext.rest, ac, coeff)
+    Some(st_l)
 }
 
 // ---- One 8x8 block: DC+AC -> dequant -> IDCT ------------------------------
@@ -530,6 +541,7 @@ struct BlockOut {
 /// quantization table, and 8x8 IDCT.  Rejects out-of-range DC/coefficient
 /// values and invalid Huffman/bit syntax.
 #[total]
+#[inline(always)]
 fn decode_block(
     bytes: &[u8],
     st: BitReader,
@@ -603,6 +615,7 @@ fn decode_block(
 
 /// Write one pixel when its index is in bounds (guard makes it total).
 #[total]
+#[inline(always)]
 fn put_pixel(out: &mut Vec<u8>, idx: usize, value: u8)
     requires { idx < length out.old }
 {
@@ -612,6 +625,7 @@ fn put_pixel(out: &mut Vec<u8>, idx: usize, value: u8)
 /// Copy the visible part of one spatial 8x8 block (k = 0..64 samples) into
 /// the output image at block origin (bx, by), cropping to width/height.
 #[total]
+#[inline(always)]
 fn write_block(
     k: usize,
     samples: &[u8; 64],
@@ -623,36 +637,307 @@ fn write_block(
 ) -> ()
     requires { k ≤ 64 }
 {
-    if k == 64 {
+    if k == 0 {
+        let Some(bx8) = bx.checked_mul(8) else {
+            return;
+        };
+        let Some(by8) = by.checked_mul(8) else {
+            return;
+        };
+        let mut y: usize = 0;
+        while y < 8 {
+            let Some(py) = by8.checked_add(y) else {
+                return;
+            };
+            if py < height {
+                let Some(row) = py.checked_mul(width) else {
+                    return;
+                };
+                let mut x: usize = 0;
+                while x < 8 {
+                    let Some(px) = bx8.checked_add(x) else {
+                        return;
+                    };
+                    if px < width {
+                        let Some(idx) = row.checked_add(px) else {
+                            return;
+                        };
+                        if idx < out.len() {
+                            put_pixel(out, idx, samples[y * 8 + x]);
+                        }
+                    }
+                    x = x + 1;
+                }
+            }
+            y = y + 1;
+        }
         return;
     }
-    let x: usize = k % 8;
-    let y: usize = k / 8;
     let Some(bx8) = bx.checked_mul(8) else {
-        return;
-    };
-    let Some(px) = bx8.checked_add(x) else {
         return;
     };
     let Some(by8) = by.checked_mul(8) else {
         return;
     };
-    let Some(py) = by8.checked_add(y) else {
-        return;
+    let mut kk: usize = k;
+    while kk < 64 {
+        let x: usize = kk % 8;
+        let y: usize = kk / 8;
+        let Some(px) = bx8.checked_add(x) else {
+            return;
+        };
+        let Some(py) = by8.checked_add(y) else {
+            return;
+        };
+        if px < width && py < height {
+            let Some(row) = py.checked_mul(width) else {
+                return;
+            };
+            let Some(idx) = row.checked_add(px) else {
+                return;
+            };
+            if idx < out.len() {
+                let v = samples[kk];
+                put_pixel(out, idx, v);
+            }
+        }
+        kk = kk + 1;
+    }
+}
+
+// ---- Fast decoder path (wider bit buffer, same bit semantics) -------------
+
+/// Read `size` bits and sign-extend, matching `read_ext` over the wider bit
+/// state; None on marker/end-of-data or out-of-range magnitude.
+#[total]
+#[inline(always)]
+fn read_ext_fb(bytes: &[u8], fb: FastBits, size: u32) -> Option<(i16, FastBits)>
+    requires {
+        fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × size ≤ 15
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 32)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if size == 0 {
+        let z: i16 = 0;
+        return Some((z, fb));
+    }
+    let Some((val, fb1)) = fb_read_bits(bytes, fb, size) else {
+        return None;
     };
-    if px < width && py < height {
-        let Some(row) = py.checked_mul(width) else {
-            return;
+    if val >= (1u32 << size) {
+        return None;
+    }
+    if val > 32767 {
+        return None;
+    }
+    let diff = extend_signed(val, size);
+    Some((diff, fb1))
+}
+
+/// Decode AC coefficients over the wider bit state, matching `fill_ac`.
+#[total]
+#[inline(always)]
+fn fill_ac_fast(
+    k: usize,
+    bytes: &[u8],
+    fb: FastBits,
+    ac: &HuffTable,
+    coeff: &mut [i16; 64],
+) -> Option<FastBits>
+    requires {
+        k ≤ 64
+        × fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≤ 32)
+              × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let mut kk: usize = k;
+    let mut fb_l: FastBits = fb;
+    while kk < 64 {
+        let Some((sym, fb1)) = huff_decode_fb_fast(ac, bytes, fb_l) else {
+            return None;
         };
-        let Some(idx) = row.checked_add(px) else {
-            return;
-        };
-        if idx < out.len() {
-            let v = samples[k];
-            put_pixel(out, idx, v);
+        fb_l = fb1;
+        if sym > 255 {
+            return None;
+        }
+        let run: usize = (sym >> 4) as usize;
+        let size: u32 = (sym & 15) as u32;
+        if size == 0 {
+            if run == 15 {
+                if kk + 16 > 64 {
+                    return None;
+                }
+                kk = kk + 16;
+            } else {
+                return Some(fb_l);
+            }
+        } else {
+            if kk + run >= 64 {
+                return None;
+            }
+            let k2 = kk + run;
+            let Some((diff, fb2)) = read_ext_fb(bytes, fb_l, size) else {
+                return None;
+            };
+            let nat0 = zigzag_to_natural(k2 as u8);
+            let nat: usize = nat0 as usize;
+            if nat >= 64 {
+                return None;
+            }
+            coeff[nat] = diff;
+            fb_l = fb2;
+            kk = k2 + 1;
         }
     }
-    write_block(k + 1, samples, out, width, height, bx, by);
+    Some(fb_l)
+}
+
+/// Decode one baseline block over the wider bit state, matching `decode_block`.
+#[total]
+#[inline(always)]
+fn decode_block_fast(
+    bytes: &[u8],
+    fb: FastBits,
+    prev_dc: i16,
+    quant: &[u8],
+    dc: &HuffTable,
+    ac: &HuffTable,
+) -> Option<(i16, [u8; 64], FastBits)>
+    requires {
+        fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × length quant.now ≡ 64
+        × length dc.now.counts ≡ 16
+        × length dc.now.symbols ≤ 256
+        × sumCounts dc.now.counts ≡ length dc.now.symbols
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.2.pos ≤ length bytes.now)
+              × (p.2.nbits ≤ 32)
+              × (p.2.buf < 2 ^ p.2.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let Some((hdc, fb1)) = huff_decode_fb_fast(dc, bytes, fb) else {
+        return None;
+    };
+    if hdc > 15 {
+        return None;
+    }
+    let cat: u32 = hdc;
+    let Some((diff, fb2)) = read_ext_fb(bytes, fb1, cat) else {
+        return None;
+    };
+    let p32: i32 = i32::from(prev_dc);
+    let d32: i32 = i32::from(diff);
+    let sum32: i32 = p32 + d32;
+    let dc_val: i16 = match i16::try_from(sum32) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let mut coeff: [i16; 64] = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    coeff[0] = dc_val;
+    let Some(fb3) = fill_ac_fast(1, bytes, fb2, ac, &mut coeff) else {
+        return None;
+    };
+    let spatial = idct_islow(&coeff, quant);
+    Some((dc_val, spatial, fb3))
+}
+
+/// Decode all MCU blocks over the wider bit state, writing through `write_block`.
+#[total]
+#[inline(always)]
+fn decode_blocks_fast(
+    rem: usize,
+    bi: usize,
+    bytes: &[u8],
+    fb: FastBits,
+    prev_dc: i16,
+    quant: &[u8],
+    dc: &HuffTable,
+    ac: &HuffTable,
+    width: usize,
+    height: usize,
+    num_mcu_x: usize,
+    num_mcu_y: usize,
+    out: &mut Vec<u8>,
+) -> Option<bool>
+    requires {
+        fb.pos ≤ length bytes.now
+        × fb.nbits ≤ 32
+        × fb.buf < 2 ^ fb.nbits
+        × length quant.now ≡ 64
+        × length dc.now.counts ≡ 16
+        × length dc.now.symbols ≤ 256
+        × sumCounts dc.now.counts ≡ length dc.now.symbols
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+{
+    let mut rem_l: usize = rem;
+    let mut bi_l: usize = bi;
+    let mut fb_l: FastBits = fb;
+    let mut dc_l: i16 = prev_dc;
+    while rem_l > 0 {
+        if num_mcu_x == 0 {
+            return None;
+        }
+        let Some((d, blk, fb1)) = decode_block_fast(bytes, fb_l, dc_l, quant, dc, ac) else {
+            return None;
+        };
+        let bx: usize = bi_l % num_mcu_x;
+        let by: usize = bi_l / num_mcu_x;
+        write_block(0, &blk, out, width, height, bx, by);
+        let Some(nbi) = bi_l.checked_add(1) else {
+            return None;
+        };
+        bi_l = nbi;
+        fb_l = fb1;
+        dc_l = d;
+        rem_l = rem_l - 1;
+    }
+    Some(true)
 }
 
 // ---- Block loop over MCUs --------------------------------------------------
@@ -668,6 +953,7 @@ struct ScanEnd {
 /// 8x8 because the frame is single-component with 1x1 sampling.  Fuel/measure
 /// `rem` decreases by one per block.
 #[total]
+#[inline(always)]
 fn decode_blocks(
     rem: usize,
     bi: usize,
@@ -705,36 +991,29 @@ fn decode_blocks(
         ]
     }
 {
-    if rem == 0 {
-        return Some(ScanEnd { rest: st, dc: prev_dc });
+    let mut rem_l: usize = rem;
+    let mut bi_l: usize = bi;
+    let mut st_l: BitReader = st;
+    let mut dc_l: i16 = prev_dc;
+    while rem_l > 0 {
+        if num_mcu_x == 0 {
+            return None;
+        }
+        let Some(blk) = decode_block(bytes, st_l, dc_l, quant, dc, ac) else {
+            return None;
+        };
+        let bx: usize = bi_l % num_mcu_x;
+        let by: usize = bi_l / num_mcu_x;
+        write_block(0, &blk.block, out, width, height, bx, by);
+        let Some(nbi) = bi_l.checked_add(1) else {
+            return None;
+        };
+        bi_l = nbi;
+        st_l = blk.rest;
+        dc_l = blk.dc;
+        rem_l = rem_l - 1;
     }
-    if num_mcu_x == 0 {
-        return None;
-    }
-    let Some(blk) = decode_block(bytes, st, prev_dc, quant, dc, ac) else {
-        return None;
-    };
-    let bx: usize = bi % num_mcu_x;
-    let by: usize = bi / num_mcu_x;
-    write_block(0, &blk.block, out, width, height, bx, by);
-    let Some(nbi) = bi.checked_add(1) else {
-        return None;
-    };
-    decode_blocks(
-        rem - 1,
-        nbi,
-        bytes,
-        blk.rest,
-        blk.dc,
-        quant,
-        dc,
-        ac,
-        width,
-        height,
-        num_mcu_x,
-        num_mcu_y,
-        out,
-    )
+    Some(ScanEnd { rest: st_l, dc: dc_l })
 }
 
 // ---- Whole-file baseline grayscale decoder --------------------------------
@@ -809,16 +1088,16 @@ pub fn decode_jpeg_gray_pure(bytes: &[u8]) -> Option<GrayImage>
     if pixels.len() != width * height {
         return None;
     }
-    let start = BitReader {
+    let start_fb = FastBits {
         pos: hd.entropy_pos,
         buf: 0,
         nbits: 0,
     };
-    let Some(_end) = decode_blocks(
+    let Some(_end) = decode_blocks_fast(
         total,
         0,
         bytes,
-        start,
+        start_fb,
         0,
         &quant,
         &dc_tbl,
