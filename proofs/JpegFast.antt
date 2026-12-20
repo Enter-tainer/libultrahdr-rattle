@@ -32,24 +32,36 @@
 --    block_from_rows / blockRows_fast_eq / sample_block_fast_eq: the full
 --    row-major 64-entry fast sample block list equals blockZFrom (blockZF);
 --    base_add_w_eq connects the repeated +w row-base chain to the formula.
+--  * gray_put_value_fast_eq / value_bits_lt_pow: the gray encoder
+--    huff_put_value combined guard (len <= 32 && cat < 32 && len+cat <= 32)
+--    equals putSymFastF for positive code lengths, and valueBitsF amplitude
+--    bits fit below 2^cat.
+--  * flat_sample_eq_get / plane_sample_eq_get / idx_lt_len /
+--    row444_fast_eq / rows444_fast_eq / render_rows_444_eq /
+--    store_rgba_offset_lt: guarded flat reads equal indexed get_or reads,
+--    1x1 plane-sample reads equal them in bounds, and the 4:4:4 fast row /
+--    image byte list equals the old plane-sample reference list; every
+--    rendered pixel store offset is within the pre-sized output.
+--  * rgb_fast_chain_eq: the fast RGB->YCbCr model's three projections equal
+--    rgbToYcbcrF's projections as soon as the pointwise cast equality holds,
+--    so the chain grouping and constants themselves are definitional.
 --
 -- Remaining exact goals (honest partial):
---  * rgb_to_ycbcr_fast chain equals rgbToYcbcrF once fast saturating float->u8
---    cast equals clampRoundU8F: need Float lemma for finite x,
---    cast(round(x+0.5)) = clampRoundU8F x; chain grouping/constants are
---    definitional.
+--  * rgb_to_ycbcr_fast pointwise cast: fast saturating float->u8 cast equals
+--    clampRoundU8F for finite x, i.e. cast(round(x+0.5)) = clampRoundU8F x
+--    on the finite fit binary32 inputs of the chain.
 --  * huff_decode_fb_fast 8-bit LUT vs old recursive decode: need
 --    build_huff_table invariants (lut_dec/dec_first9/dec_valptr8 are canonical
 --    exact length/value pointer), then LUT lookup equals huffDecodeStepF and
 --    bulk refill equals bit loop.
---  * render_rows_420/444/440 fast loops/flat_sample/store_rgba vs old render
---    specs: need old render list maps/placement predicates per subsample.
+--  * render_rows_422/440/420 fast loops vs old vertical/horizontal fancy
+--    upsample render specs (4:4:4 row/image model is proved above): need
+--    old render list maps/placement predicates per subsample.
 --  * fill_blocks_color_420 fast quadrant fill vs old per-component block spec
 --    (#94).
---  * jpeggrayenc huff_put_value source helper (combined guard cat<32) is not
---    separately modeled; it has the same packed-vs-sequential structure and
---    follows from packed_low / bwPutBits_concat once its branch guard is
---    instantiated.
+--  * the render/store lemmas above are byte-list/arithmetic models; lifting
+--    them through the runtime Vec mutation/checked-index contracts of
+--    render_rows_444 and store_rgba is left as the contract-lift step.
 
 from RattleGenerated.Prelude use ThisTarget
 mod JpegFast ⦃this_target : ThisTarget⦄ where
@@ -62,10 +74,11 @@ from RattleIntegers.Integer use
     pos, negsuc, magnitude, neg_ℤ, floor_div, modulo, ltb_ℤ, leb_ℤ, eqb_ℤ,
     ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from std.Bool use cond, not, ◌&&◌, ◌||◌
+from Rattle.uhdr.crate.proofs.JpegGrayEnc use mag_lt_two_pow_cat
 from std.Path use refl, sym, ap, subst, ◌∙◌
-from native.List use length, get_or
+from native.List use length, get_or, get_or-eq_default
 from native.Nat use div-add-mod', mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
-    mul-add, mul_assoc, mul_comm, add_assoc, add_comm, mod-one, add-zero, mul-one, mul-le-mul_right,
+    mul-add, mul_assoc, mul_comm, add_assoc, add_comm, mod-one, add-zero, mul-one, mul-le-mul_right, mul-le-mul_left,
     mod-le, add-div_left, add-mod_right, zero-add
 from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-two-pow-sub-one
 from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
@@ -79,12 +92,20 @@ from Rattle.uhdr.specs.JpegIslow use
 from Rattle.uhdr.specs.JpegIfdct use quantISLOWF, quantSafeISLOWF, clampI16F
 from Rattle.uhdr.specs.JpegGrayEnc use sampleAtF, clampX, blockZF, blockZFrom, levelShiftZ, dcCategoryF, valueBitsF
 from Rattle.uhdr.specs.JpegColorDec use
-    yccRZ, yccGZ, yccBZ, rAdjZ, bAdjZ, gCbZ, gCrZ, ZLutOut
+    yccRZ, yccGZ, yccBZ, yccRInt, yccGInt, yccBInt, rAdjZ, bAdjZ, gCbZ, gCrZ, ZLutOut
 from std.Option use Option, some, none
 from Rattle.uhdr.specs.JpegBits use
     huffEncodeSymbol, optCode, optLen, optHas, lookupCodeList, lookupLenList,
     lookupHasList, buildCodeList, buildLensList, canonicalAt
 from Rattle.core.specs.Numbers.Int use wrapped, signed, unsigned, Fits, least, greatest
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Arithmetic use add
+from RattleIeee.Convert use of_int
+from Rattle.uhdr.specs.JpegColor use
+    rgbToYcbcrF, rgbToYF, rgbToCbF, rgbToCrF, clampRoundU8F, rowF,
+    kHalfF, k128F, kYRF, kYGF, kYBF,
+    kCbRF, kCbGF, kCbBF, kCrRF, kCrGF, kCrBF
 
 -- ---- Post-IDCT range mask (src/jpegislow.rt::range_mask_i64) ---------------
 
@@ -1251,4 +1272,424 @@ base_add_w_eq : (b y0 w x0 k : ℕ)
 base_add_w_eq b y0 w x0 k hb =
   grind only (hb, mul-add, mul_comm, add_assoc, add_comm)
 
+-- ---- Gray encoder combined symbol+amplitude guard -------------------------
+-- src/jpeggrayenc.rt::huff_put_value: a present symbol combines code and
+-- amplitude bits in one writer call only when `len <= 32 && cat < 32 &&
+-- len + cat <= 32`; otherwise it writes the code and amplitude in two
+-- sequential calls (guarding each at 32).  Absent symbols write only the
+-- amplitude.  `grayPutValueFastF` mirrors that guard shape.
+
+abbrev grayPutValueFastF : (bs : List ℕ) (buf nb has code len amp cat : ℕ)
+    → List ℕ × ℕ × ℕ
+grayPutValueFastF bs buf nb has code len amp cat =
+  let state : List ℕ × ℕ × ℕ = (bs, buf, nb) in
+  cond (eqb has 0)
+    (cond (leb cat 32) (putFastF bs buf nb amp cat) state)
+    (cond ((leb len 32 && ltb cat 32) && leb (len + cat) 32)
+      (putFastF bs buf nb (code * 2 ^ cat + amp) (len + cat))
+      (let st1 = cond (leb len 32) (putFastF bs buf nb code len) state in
+       cond (leb cat 32) (putFastF st1.0 st1.1 st1.2 amp cat) st1))
+
+and_false_right : (x : Bool) → (x && false) ≡ false
+and_false_right true = refl
+and_false_right false = refl
+
+-- When the combined guard fails due to a too-long total, the runtime's
+-- outer-let sequential form equals the packed model's nested-cond form.
+gray_seq_nested_eq : (bs : List ℕ) (buf nb code len amp cat : ℕ)
+  → (let state : List ℕ × ℕ × ℕ = (bs, buf, nb) in
+     cond (leb len 32)
+       (let st1 = putFastF bs buf nb code len in
+        cond (leb cat 32) (putFastF st1.0 st1.1 st1.2 amp cat) st1)
+       (cond (leb cat 32) (putFastF bs buf nb amp cat) state))
+    ≡ (let state : List ℕ × ℕ × ℕ = (bs, buf, nb) in
+       let st1 = cond (leb len 32) (putFastF bs buf nb code len) state in
+       cond (leb cat 32) (putFastF st1.0 st1.1 st1.2 amp cat) st1)
+gray_seq_nested_eq bs buf nb code len amp cat =
+  (elim (leb len 32) as (λ k. (leb len 32 ≡ k)
+      → (let state : List ℕ × ℕ × ℕ = (bs, buf, nb) in
+         cond (leb len 32)
+           (let st1 = putFastF bs buf nb code len in
+            cond (leb cat 32) (putFastF st1.0 st1.1 st1.2 amp cat) st1)
+           (cond (leb cat 32) (putFastF bs buf nb amp cat) state))
+        ≡ (let state : List ℕ × ℕ × ℕ = (bs, buf, nb) in
+           let st1 = cond (leb len 32) (putFastF bs buf nb code len) state in
+           cond (leb cat 32) (putFastF st1.0 st1.1 st1.2 amp cat) st1)) [
+    | true ↦ λ hk. rw hk refl
+    | false ↦ λ hk. rw hk refl
+  ]) refl
+
+-- `huff_put_value` equals the packed model whenever the matched canonical
+-- code length is positive (valid Huffman tables have length 1..16): then
+-- `len + cat <= 32` implies both `len <= 32` and `cat < 32`.
+pub gray_put_value_fast_eq :
+    (bs : List ℕ) (buf nb has code len amp cat : ℕ)
+  → 1 ≤ len → nb ≤ 7 → buf < 2 ^ nb → amp < 2 ^ cat
+  → grayPutValueFastF bs buf nb has code len amp cat
+    ≡ putSymFastF bs buf nb has code len amp cat
+gray_put_value_fast_eq bs buf nb has code len amp cat hlen hnb hbuf hamp =
+  let state : List ℕ × ℕ × ℕ = (bs, buf, nb) in
+  let L = grayPutValueFastF bs buf nb has code len amp cat in
+  let R = putSymFastF bs buf nb has code len amp cat in
+  (elim (eqb has 0) as (λ kh. (eqb has 0 ≡ kh) → L ≡ R) [
+    | true ↦ λ hk. rw hk refl
+    | false ↦ λ hk.
+        (elim (leb (len + cat) 32) as (λ ks. (leb (len + cat) 32 ≡ ks)
+            → L ≡ R) [
+          | true ↦ λ hs.
+              let hsum : len + cat ≤ 32 = (leb-eq-true_iff _ 32).0 hs in
+              let hlen32 : len ≤ 32 = omega only (hsum, hlen) in
+              let hcatlt : cat < 32 = omega only (hsum, hlen) in
+              let hle : leb len 32 ≡ true =
+                (leb-eq-true_iff len 32).1 hlen32 in
+              let hlt : ltb cat 32 ≡ true =
+                (ltb-eq-true_iff cat 32).1 hcatlt in
+              rw (hk, hs, hle, hlt) refl
+          | false ↦ λ hs.
+              let hguard : ((leb len 32 && ltb cat 32) && leb (len + cat) 32)
+                  ≡ false =
+                ap (λ z. (leb len 32 && ltb cat 32) && z) hs
+                  ∙ and_false_right (leb len 32 && ltb cat 32) in
+              let hstruct :
+                  (let state : List ℕ × ℕ × ℕ = (bs, buf, nb) in
+                   cond (leb len 32)
+                     (let st1 = putFastF bs buf nb code len in
+                      cond (leb cat 32)
+                        (putFastF st1.0 st1.1 st1.2 amp cat) st1)
+                     (cond (leb cat 32)
+                        (putFastF bs buf nb amp cat) state))
+                ≡ (let state : List ℕ × ℕ × ℕ = (bs, buf, nb) in
+                   let st1 = cond (leb len 32)
+                       (putFastF bs buf nb code len) state in
+                   cond (leb cat 32)
+                     (putFastF st1.0 st1.1 st1.2 amp cat) st1) =
+                gray_seq_nested_eq bs buf nb code len amp cat in
+              rw (hk, hguard, hs, hstruct) refl
+        ]) refl
+  ]) refl
+
+-- `valueBitsF` amplitude bits for category `cat` fit below `2 ^ cat`.
+pub value_bits_lt_pow : (v : ℤ) (cat : ℕ) → cat ≡ dcCategoryF v
+  → valueBitsF v cat < 2 ^ cat
+unfolding valueBitsF
+value_bits_lt_pow v cat hcat =
+  let hmag : magnitude v < 2 ^ cat =
+    subst (λ c. magnitude v < 2 ^ c) (sym hcat) (mag_lt_two_pow_cat v) in
+  let hpos : 0 < 2 ^ cat = two-pow-pos cat in
+  (elim (ltb 31 cat) as (λ k. (ltb 31 cat ≡ k)
+      → cond k 0
+          (cond (ltb_ℤ v (pos 0)) ((2 ^ cat - 1) - magnitude v) (magnitude v))
+        < 2 ^ cat) [
+    | true ↦ λ hk. grind only (hk, hpos)
+    | false ↦ λ hk. grind only (hk, hmag, hpos)
+  ]) refl
+
+-- ---- Fast flush sample / row renderer models -----------------------------
+-- `flat_sample` on a slice list is the guarded indexed read, while the old
+-- `plane_sample` adds the coordinates/geometry checks before the same read.
+-- Under in-bounds coordinates they both equal `get_or plane (y*pw+x) 0`.
+
+abbrev flatSampleOld : (plane : List ℕ) (idx : ℕ) → ℕ
+flatSampleOld plane idx =
+  cond (ltb idx (length plane)) (get_or plane idx 0) 0
+
+abbrev planeSampleOld : (plane : List ℕ) (pw x y : ℕ) → ℕ
+planeSampleOld plane pw x y =
+  cond (eqb pw 0) 0
+    (cond (leb pw x) 0
+      (let idx : ℕ = y * pw + x in
+       cond (ltb idx (length plane)) (get_or plane idx 0) 0))
+
+pub flat_sample_eq_get : (plane : List ℕ) (idx : ℕ)
+  → flatSampleOld plane idx ≡ get_or plane idx 0
+flat_sample_eq_get plane idx =
+  (elim (ltb idx (length plane)) as (λ k. (ltb idx (length plane) ≡ k)
+      → flatSampleOld plane idx ≡ get_or plane idx 0) [
+    | true ↦ λ hk. rw hk refl
+    | false ↦ λ hk.
+        let hge : length plane ≤ idx = (ltb-eq-false_iff _ _).0 hk in
+        let hdef : get_or plane idx 0 ≡ 0 = get_or-eq_default plane 0 hge in
+        rw hk (sym hdef)
+  ]) refl
+
+pub plane_sample_eq_get : (plane : List ℕ) (pw x y : ℕ)
+  → 0 < pw → x < pw → y * pw + x < length plane
+  → planeSampleOld plane pw x y ≡ get_or plane (y * pw + x) 0
+plane_sample_eq_get plane pw x y hpw hx hidx =
+  let hzero : eqb pw 0 ≡ false =
+    (eqb-eq-false_iff pw 0).1 (omega only hpw) in
+  let hleb : leb pw x ≡ false =
+    (leb-eq-false_iff pw x).1 (omega only hx) in
+  let hlt : ltb (y * pw + x) (length plane) ≡ true =
+    (ltb-eq-true_iff _ _).1 hidx in
+  rw (hzero, hleb, hlt) refl
+
+pub idx_lt_len : (plane : List ℕ) (pw ph y x : ℕ)
+  → y < ph → x < pw → length plane ≡ pw * ph
+  → y * pw + x < length plane
+idx_lt_len plane pw ph y x hy hx hlen =
+  let h1 : (y + 1) * pw ≤ ph * pw = mul-le-mul_right pw (omega only hy) in
+  let h2 : y * pw + x < (y + 1) * pw = omega only hx in
+  let h3 : y * pw + x < ph * pw = omega only (h1, h2) in
+  let h3c : y * pw + x < pw * ph =
+    subst (λ z. y * pw + x < z) (mul_comm ph pw) h3 in
+  subst (λ z. y * pw + x < z) (sym hlen) h3c
+
+-- RGBA bytes of one pixel from the libjpeg fixed-point YCbCr -> RGB terms.
+abbrev rgbaPixel : (y cb cr : ℕ) → List ℕ
+rgbaPixel y cb cr =
+  [ yccRInt y cb cr, yccGInt y cb cr, yccBInt y cb cr, 255 ]
+
+rgba_pixel_eq : (y1 y2 cb1 cb2 cr1 cr2 : ℕ)
+  → y1 ≡ y2 → cb1 ≡ cb2 → cr1 ≡ cr2
+  → rgbaPixel y1 cb1 cr1 ≡ rgbaPixel y2 cb2 cr2
+rgba_pixel_eq y1 y2 cb1 cb2 cr1 cr2 hy hcb hcr =
+  rw (hy, hcb, hcr) refl
+
+-- Fast 4:4:4 row list: flat plane reads through one index and the RGB values.
+abbrev row444Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (y x : ℕ) → ℕ → List ℕ
+row444Fast plane0 pw0 plane1 pw1 plane2 pw2 y x zero = []
+row444Fast plane0 pw0 plane1 pw1 plane2 pw2 y x (suc n) =
+  rgbaPixel (get_or plane0 (y * pw0 + x) 0)
+            (get_or plane1 (y * pw1 + x) 0)
+            (get_or plane2 (y * pw2 + x) 0)
+    ++ row444Fast plane0 pw0 plane1 pw1 plane2 pw2 y (x + 1) n
+
+-- Old general renderer specialised to 1x1 sampling: plane-sample reads.
+abbrev row444Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (y x : ℕ) → ℕ → List ℕ
+row444Old plane0 pw0 plane1 pw1 plane2 pw2 y x zero = []
+row444Old plane0 pw0 plane1 pw1 plane2 pw2 y x (suc n) =
+  rgbaPixel (planeSampleOld plane0 pw0 x y)
+            (planeSampleOld plane1 pw1 x y)
+            (planeSampleOld plane2 pw2 x y)
+    ++ row444Old plane0 pw0 plane1 pw1 plane2 pw2 y (x + 1) n
+
+pub row444_fast_eq :
+    (plane0 : List ℕ) (pw0 ph0 : ℕ)
+  → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+  → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+  → (width height y x n : ℕ)
+  → 0 < pw0 → 0 < pw1 → 0 < pw2
+  → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+  → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+  → length plane0 ≡ pw0 * ph0
+  → length plane1 ≡ pw1 * ph1
+  → length plane2 ≡ pw2 * ph2
+  → y < height → x + n ≤ width
+  → row444Fast plane0 pw0 plane1 pw1 plane2 pw2 y x n
+    ≡ row444Old plane0 pw0 plane1 pw1 plane2 pw2 y x n
+unfolding row444Fast row444Old rgbaPixel
+row444_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+    width height y x zero hpw0 hpw1 hpw2 hw0 hw1 hw2
+    hh0 hh1 hh2 hl0 hl1 hl2 hy hxn = refl
+row444_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+    width height y x (suc m) hpw0 hpw1 hpw2 hw0 hw1 hw2
+    hh0 hh1 hh2 hl0 hl1 hl2 hy hxn =
+  let hx : x < width = omega only hxn in
+  let hxpw0 : x < pw0 = omega only (hx, hw0) in
+  let hxpw1 : x < pw1 = omega only (hx, hw1) in
+  let hxpw2 : x < pw2 = omega only (hx, hw2) in
+  let hyph0 : y < ph0 = omega only (hy, hh0) in
+  let hyph1 : y < ph1 = omega only (hy, hh1) in
+  let hyph2 : y < ph2 = omega only (hy, hh2) in
+  let hidx0 : y * pw0 + x < length plane0 =
+    idx_lt_len plane0 pw0 ph0 y x hyph0 hxpw0 hl0 in
+  let hidx1 : y * pw1 + x < length plane1 =
+    idx_lt_len plane1 pw1 ph1 y x hyph1 hxpw1 hl1 in
+  let hidx2 : y * pw2 + x < length plane2 =
+    idx_lt_len plane2 pw2 ph2 y x hyph2 hxpw2 hl2 in
+  let heq0 : get_or plane0 (y * pw0 + x) 0
+      ≡ planeSampleOld plane0 pw0 x y =
+    sym (plane_sample_eq_get plane0 pw0 x y hpw0 hxpw0 hidx0) in
+  let heq1 : get_or plane1 (y * pw1 + x) 0
+      ≡ planeSampleOld plane1 pw1 x y =
+    sym (plane_sample_eq_get plane1 pw1 x y hpw1 hxpw1 hidx1) in
+  let heq2 : get_or plane2 (y * pw2 + x) 0
+      ≡ planeSampleOld plane2 pw2 x y =
+    sym (plane_sample_eq_get plane2 pw2 x y hpw2 hxpw2 hidx2) in
+  let htail : (x + 1) + m ≤ width = omega only hxn in
+  let ih = row444_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height y (x + 1) m hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hl0 hl1 hl2 hy htail in
+  let hpx : rgbaPixel (get_or plane0 (y * pw0 + x) 0)
+                      (get_or plane1 (y * pw1 + x) 0)
+                      (get_or plane2 (y * pw2 + x) 0)
+      ≡ rgbaPixel (planeSampleOld plane0 pw0 x y)
+                  (planeSampleOld plane1 pw1 x y)
+                  (planeSampleOld plane2 pw2 x y) =
+    rgba_pixel_eq _ _ _ _ _ _ heq0 heq1 heq2 in
+  let h1 : row444Fast plane0 pw0 plane1 pw1 plane2 pw2 y x (suc m)
+      ≡ rgbaPixel (planeSampleOld plane0 pw0 x y)
+                  (planeSampleOld plane1 pw1 x y)
+                  (planeSampleOld plane2 pw2 x y)
+        ++ row444Fast plane0 pw0 plane1 pw1 plane2 pw2 y (x + 1) m =
+    ap (λ p. p ++ row444Fast plane0 pw0 plane1 pw1 plane2 pw2 y (x + 1) m)
+      hpx in
+  let h2 : rgbaPixel (planeSampleOld plane0 pw0 x y)
+                     (planeSampleOld plane1 pw1 x y)
+                     (planeSampleOld plane2 pw2 x y)
+        ++ row444Fast plane0 pw0 plane1 pw1 plane2 pw2 y (x + 1) m
+      ≡ row444Old plane0 pw0 plane1 pw1 plane2 pw2 y x (suc m) =
+    (ap (λ l. rgbaPixel (planeSampleOld plane0 pw0 x y)
+                        (planeSampleOld plane1 pw1 x y)
+                        (planeSampleOld plane2 pw2 x y) ++ l) ih) in
+  h1 ∙ h2
+
+-- Whole-image 4:4:4 row lists.
+abbrev rows444Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (width height y : ℕ) → ℕ → List ℕ
+rows444Fast plane0 pw0 plane1 pw1 plane2 pw2 width height y zero = []
+rows444Fast plane0 pw0 plane1 pw1 plane2 pw2 width height y (suc n) =
+  row444Fast plane0 pw0 plane1 pw1 plane2 pw2 y 0 width
+    ++ rows444Fast plane0 pw0 plane1 pw1 plane2 pw2 width height
+         (y + 1) n
+
+abbrev rows444Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (width height y : ℕ) → ℕ → List ℕ
+rows444Old plane0 pw0 plane1 pw1 plane2 pw2 width height y zero = []
+rows444Old plane0 pw0 plane1 pw1 plane2 pw2 width height y (suc n) =
+  row444Old plane0 pw0 plane1 pw1 plane2 pw2 y 0 width
+    ++ rows444Old plane0 pw0 plane1 pw1 plane2 pw2 width height
+         (y + 1) n
+
+pub rows444_fast_eq :
+    (plane0 : List ℕ) (pw0 ph0 : ℕ)
+  → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+  → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+  → (width height y n : ℕ)
+  → 0 < pw0 → 0 < pw1 → 0 < pw2
+  → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+  → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+  → length plane0 ≡ pw0 * ph0
+  → length plane1 ≡ pw1 * ph1
+  → length plane2 ≡ pw2 * ph2
+  → y + n ≤ height
+  → rows444Fast plane0 pw0 plane1 pw1 plane2 pw2 width height y n
+    ≡ rows444Old plane0 pw0 plane1 pw1 plane2 pw2 width height y n
+unfolding rows444Fast rows444Old row444Fast row444Old rgbaPixel
+rows444_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+    width height y zero hpw0 hpw1 hpw2 hw0 hw1 hw2
+    hh0 hh1 hh2 hl0 hl1 hl2 hyn = refl
+rows444_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+    width height y (suc m) hpw0 hpw1 hpw2 hw0 hw1 hw2
+    hh0 hh1 hh2 hl0 hl1 hl2 hyn =
+  let hy : y < height = omega only hyn in
+  let hrow = row444_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height y 0 width hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hl0 hl1 hl2 hy (omega only) in
+  let htail : (y + 1) + m ≤ height = omega only hyn in
+  let ih = rows444_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height (y + 1) m hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hl0 hl1 hl2 htail in
+  let h1 :
+      rows444Fast plane0 pw0 plane1 pw1 plane2 pw2 width height y (suc m)
+      ≡ row444Old plane0 pw0 plane1 pw1 plane2 pw2 y 0 width
+        ++ rows444Fast plane0 pw0 plane1 pw1 plane2 pw2 width height
+             (y + 1) m =
+    ap (λ l. l ++ rows444Fast plane0 pw0 plane1 pw1 plane2 pw2 width height
+                    (y + 1) m) hrow in
+  let h2 :
+      row444Old plane0 pw0 plane1 pw1 plane2 pw2 y 0 width
+        ++ rows444Fast plane0 pw0 plane1 pw1 plane2 pw2 width height
+             (y + 1) m
+      ≡ rows444Old plane0 pw0 plane1 pw1 plane2 pw2 width height y (suc m) =
+    ap (λ l. row444Old plane0 pw0 plane1 pw1 plane2 pw2 y 0 width ++ l) ih in
+  h1 ∙ h2
+
+-- Every rendered 4:4:4 pixel store offset is inside the pre-sized output.
+pub store_rgba_offset_lt : (width height y x : ℕ)
+  → 0 < width → 0 < height → y < height → x < width
+  → 4 * (y * width + x) + 3 < 4 * (width * height)
+store_rgba_offset_lt width height y x hw hh hy hx =
+  let h1 : (y + 1) * width ≤ height * width =
+    mul-le-mul_right width (omega only hy) in
+  let h2 : y * width + x < (y + 1) * width = omega only hx in
+  let h3 : y * width + x < height * width = omega only (h1, h2) in
+  let h4 : y * width + x < width * height =
+    subst (λ z. y * width + x < z) (mul_comm height width) h3 in
+  let h5 : y * width + x + 1 ≤ width * height = omega only h4 in
+  let h6 : 4 * (y * width + x + 1) ≤ 4 * (width * height) =
+    mul-le-mul_left 4 h5 in
+  let h7 : 4 * (y * width + x) + 4 ≤ 4 * (width * height) =
+    subst (λ z. z ≤ 4 * (width * height))
+      (mul-add 4 (y * width + x) 1) h6 in
+  omega only h7
+
+-- ---- RGB->YCbCr fast chain: cast reduction --------------------------------
+-- The fast model uses the same binary32 operation chain and constants as
+-- `specs/JpegColor.antt`, with the saturating cast directly after `+0.5`.
+-- Grouping and constants are definitional; the remaining obligation is the
+-- pointwise cast lemma `fastRoundU8F x ≡ clampRoundU8F x`.
+
+abbrev fastRoundU8F : Float → ℕ
+fastRoundU8F x = float_as_unsigned 8 (add binary32 x kHalfF)
+
+abbrev fastRgbChainF : (r g b : ℕ) → ℕ × ℕ × ℕ
+fastRgbChainF r g b =
+  let rf = of_int binary32 (pos r) in
+  let gf = of_int binary32 (pos g) in
+  let bf = of_int binary32 (pos b) in
+  ( fastRoundU8F (rowF kYRF kYGF kYBF rf gf bf),
+    fastRoundU8F (add binary32 (rowF kCbRF kCbGF kCbBF rf gf bf) k128F),
+    fastRoundU8F (add binary32 (rowF kCrRF kCrGF kCrBF rf gf bf) k128F))
+
+mod _ where
+  unfolding fastRgbChainF fastRoundU8F rgbToYcbcrF rgbToYF rgbToCbF rgbToCrF
+  pub rgb_fast_chain_eq : (r g b : ℕ)
+    → ((x : Float) → fastRoundU8F x ≡ clampRoundU8F x)
+    → ((fastRgbChainF r g b).0 ≡ (rgbToYcbcrF r g b).0)
+      × ((fastRgbChainF r g b).1 ≡ (rgbToYcbcrF r g b).1)
+      × ((fastRgbChainF r g b).2 ≡ (rgbToYcbcrF r g b).2)
+  rgb_fast_chain_eq r g b hcast =
+    let rf = of_int binary32 (pos r) in
+    let gf = of_int binary32 (pos g) in
+    let bf = of_int binary32 (pos b) in
+    let hY : fastRoundU8F (rowF kYRF kYGF kYBF rf gf bf)
+        ≡ clampRoundU8F (rowF kYRF kYGF kYBF rf gf bf) =
+      hcast (rowF kYRF kYGF kYBF rf gf bf) in
+    let hCb : fastRoundU8F
+          (add binary32 (rowF kCbRF kCbGF kCbBF rf gf bf) k128F)
+        ≡ clampRoundU8F
+          (add binary32 (rowF kCbRF kCbGF kCbBF rf gf bf) k128F) =
+      hcast (add binary32 (rowF kCbRF kCbGF kCbBF rf gf bf) k128F) in
+    let hCr : fastRoundU8F
+          (add binary32 (rowF kCrRF kCrGF kCrBF rf gf bf) k128F)
+        ≡ clampRoundU8F
+          (add binary32 (rowF kCrRF kCrGF kCrBF rf gf bf) k128F) =
+      hcast (add binary32 (rowF kCrRF kCrGF kCrBF rf gf bf) k128F) in
+    (hY, hCb, hCr)
+
+-- Full 4:4:4 image output bytes (fast model equals old row-sampled model).
+pub render_rows_444_eq :
+    (plane0 : List ℕ) (pw0 ph0 : ℕ)
+  → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+  → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+  → (width height : ℕ)
+  → 0 < pw0 → 0 < pw1 → 0 < pw2
+  → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+  → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+  → length plane0 ≡ pw0 * ph0
+  → length plane1 ≡ pw1 * ph1
+  → length plane2 ≡ pw2 * ph2
+  → rows444Fast plane0 pw0 plane1 pw1 plane2 pw2 width height 0 height
+    ≡ rows444Old plane0 pw0 plane1 pw1 plane2 pw2 width height 0 height
+render_rows_444_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+    width height hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hh1 hh2 hl0 hl1 hl2 =
+  rows444_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+    width height 0 height hpw0 hpw1 hpw2 hw0 hw1 hw2 hh0 hh1 hh2
+    hl0 hl1 hl2 (omega only)
 
