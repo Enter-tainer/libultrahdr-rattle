@@ -79,28 +79,27 @@ mod JpegFast ⦃this_target : ThisTarget⦄ where
 from RattleGenerated.Prelude use
     ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, ◌≢◌
 from Prim.Native.Nat use
-    zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and, min
+    zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and, min, log2
 from RattleIntegers.Integer use
     pos, negsuc, magnitude, neg_ℤ, floor_div, modulo, ltb_ℤ, leb_ℤ, eqb_ℤ,
     ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
-from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true
-from Rattle.uhdr.crate.proofs.JpegGrayEnc use mag_lt_two_pow_cat
+from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff
 from std.Path use refl, sym, ap, subst, ◌∙◌
 from native.List use length, get_or, get_or-eq_default
 from native.Nat use div-add-mod', mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
     mul-add, mul_assoc, mul_comm, add_assoc, add_comm, mod-one, add-zero, mul-one, mul-le-mul_right, mul-le-mul_left,
     mod-le, add-div_left, add-mod_right, zero-add
-from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-two-pow-sub-one
+from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-two-pow-sub-one, lt-log2_self
 from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
     ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
 from native.Decide use dec_le, dec_lt
-from native.Nat use le-div_iff_mul-le, div-eq_of_lt-le, div-eq_of_lt, div-le_of_le-mul, div-lt_iff_lt-mul
+from native.Nat use le-div_iff_mul-le, div-eq_of_lt-le, div-eq_of_lt, div-le_of_le-mul, div-lt_iff_lt-mul, mul-lt-mul_of_pos_left, mul-lt-mul_of_pos_right, eq-zero-or-pos, zero-mul
 from std.List use append-nil, append_assoc
 from Rattle.uhdr.specs.JpegBits use bwPutBits, bwPushBit
 from Rattle.uhdr.specs.JpegIslow use
     add64, sub64, shl64, shr64, rangeMaskF
 from Rattle.uhdr.specs.JpegIfdct use quantISLOWF, quantSafeISLOWF, clampI16F
-from Rattle.uhdr.specs.JpegGrayEnc use sampleAtF, clampX, blockZF, blockZFrom, levelShiftZ, dcCategoryF, valueBitsF
+from Rattle.uhdr.specs.JpegGrayEnc use sampleAtF, clampX, blockZF, blockZFrom, levelShiftZ, dcCategoryF, valueBitsF, quantMagicF, kQuantMagic
 from Rattle.uhdr.specs.JpegColorDec use
     yccRZ, yccGZ, yccBZ, yccRInt, yccGInt, yccBInt, rAdjZ, bAdjZ, gCbZ, gCrZ, ZLutOut,
     h1v2EvenF, h1v2OddF
@@ -224,6 +223,20 @@ range_mask_i64_eq x fit =
   let R : rangeMaskF x ≡ rangeMaskF (pos (modulo x 1024)) = rangeMaskF_mod x in
   rw (me, R) (fastRangeMaskM_eq (modulo x 1024) hlt)
 
+pub mag_lt_two_pow_cat : (z : ℤ) → magnitude z < 2 ^ dcCategoryF z
+mag_lt_two_pow_cat z =
+  let n = magnitude z in
+  (elim (eqb n 0) as (λ k. (eqb n 0 ≡ k)
+      → n < 2 ^ cond k 0 (log2 n + 1))
+    [ true ↦ λ hk.
+        let hn : n ≡ 0 = (eqb-eq-true_iff n 0).0 hk in
+        rw hn (omega)
+    | false ↦ λ hk.
+        let h : n < 2 ^ suc (log2 n) = lt-log2_self n in
+        let s : suc (log2 n) ≡ log2 n + 1 = omega in
+        subst (λ e. n < 2 ^ e) s h
+    ]) refl
+
 -- ---- Fast exact ISLOW quantiser -------------------------------------------
 -- src/jpeggrayenc.rt::quantize_islow_fast: q=0 -> 0; |c| < 4q -> 0;
 -- |c| >= 262140q -> i16 saturating end; else sign * floor((|c|+4q)/(8q)).
@@ -247,25 +260,25 @@ abbrev quantFastISLOW : ℤ → ℕ → ℤ
 quantFastISLOW (pos m) q = quantFastPos m q
 quantFastISLOW (negsuc m) q = quantFastNeg m q
 
-clamp_pos_le : (z : ℕ) → z ≤ 32767 → clampI16F (pos z) ≡ pos z
+pub clamp_pos_le : (z : ℕ) → z ≤ 32767 → clampI16F (pos z) ≡ pos z
 clamp_pos_le z hz = grind only (hz)
 
-clamp_pos_gt : (z : ℕ) → 32768 ≤ z → clampI16F (pos z) ≡ pos 32767
+pub clamp_pos_gt : (z : ℕ) → 32768 ≤ z → clampI16F (pos z) ≡ pos 32767
 clamp_pos_gt z hz = grind only (hz)
 
-clamp_neg_le : (z : ℕ) → 1 ≤ z → z ≤ 32767
+pub clamp_neg_le : (z : ℕ) → 1 ≤ z → z ≤ 32767
   → clampI16F (pos 0 -ℤ pos z) ≡ pos 0 -ℤ pos z
 clamp_neg_le z h1 hle = grind only (h1, hle)
 
-clamp_neg_gt : (z : ℕ) → 32768 ≤ z
+pub clamp_neg_gt : (z : ℕ) → 32768 ≤ z
   → clampI16F (pos 0 -ℤ pos z) ≡ negsuc 32767
 clamp_neg_gt z hz = grind only (hz)
 
-quantISLOWF_pos : (m q : ℕ)
+pub quantISLOWF_pos : (m q : ℕ)
   → quantISLOWF (pos m) q ≡ pos ((m + 4 * q) / (8 * q))
 quantISLOWF_pos m q = grind
 
-quantISLOWF_neg : (m q : ℕ)
+pub quantISLOWF_neg : (m q : ℕ)
   → quantISLOWF (negsuc m) q ≡ pos 0 -ℤ pos ((suc m + 4 * q) / (8 * q))
 quantISLOWF_neg m q = grind
 
@@ -365,6 +378,249 @@ quant_islow_fast_eq (negsuc m) q fit hq = quantFastNeg_eq m q hq
 pub quantFastISLOW_zero : (c : ℤ) → quantFastISLOW c 0 ≡ pos 0
 quantFastISLOW_zero (pos m) = refl
 quantFastISLOW_zero (negsuc m) = refl
+
+-- ---- Exact reciprocal table and correction lemma ---------------------------
+-- `quantMagicF q` is the concrete 256-entry table entry ceil(2^32/(8*q)).
+-- A finite 256-case check (like zigzagCheck) proves every table entry equals
+-- that ceil division; then for 1 <= q <= 255 and n < 32768*(8q), the reciprocal
+-- multiply `z0 = (n * quantMagicF q) / 2^32` followed by the `z0*(8q) > n`
+-- decrement equals `n / (8q)` exactly.
+
+abbrev magicOkAt : ℕ → Bool
+magicOkAt q =
+  cond (eqb q 0) true
+    (eqb (get_or kQuantMagic q 0) ((2 ^ 32 + 8 * q - 1) / (8 * q)))
+
+abbrev magicOkRange : (from : ℕ) → (rem : ℕ) → Bool
+magicOkRange from zero = true
+magicOkRange from (suc rem) = magicOkAt from && magicOkRange (from + 1) rem
+
+pub magicCheck : magicOkRange 0 256 ≡ true
+magicCheck = refl
+
+magicRangeAll : (from i rem : ℕ) → from ≤ i → i < from + rem
+    → magicOkRange from rem ≡ true → magicOkAt i ≡ true
+unfolding magicOkRange
+magicRangeAll from i zero hle hlt h =
+  absurd (omega only (hle, hlt))
+magicRangeAll from i (suc r) hle hlt h =
+  let both : (magicOkAt from ≡ true) × (magicOkRange (from + 1) r ≡ true) =
+    (and-eq-true_iff (magicOkAt from) (magicOkRange (from + 1) r)).0 h in
+  elim (dec_lt i (from + 1)) [
+    | yes hlt1 ↦
+        let ieq : i ≡ from = omega only (hle, hlt1) in
+        subst (λ x. magicOkAt x ≡ true) (sym ieq) both.0
+    | no hge ↦
+        let hle1 : from + 1 ≤ i = omega only hge in
+        let hlt1 : i < (from + 1) + r = omega only hlt in
+        magicRangeAll (from + 1) i r hle1 hlt1 both.1
+  ]
+
+pub quantMagicF_eq : (q : ℕ) → 1 ≤ q → q < 256
+  → quantMagicF q ≡ (2 ^ 32 + 8 * q - 1) / (8 * q)
+quantMagicF_eq q hq1 hq256 =
+  let hrange : magicOkAt q ≡ true =
+    magicRangeAll 0 q 256 (omega only) hq256 magicCheck in
+  let hq0 : eqb q 0 ≡ false =
+    (eqb-eq-false_iff q 0).1 (omega only hq1) in
+  let hcond : cond (eqb q 0) true
+      (eqb (get_or kQuantMagic q 0) ((2 ^ 32 + 8 * q - 1) / (8 * q)))
+      ≡ eqb (get_or kQuantMagic q 0) ((2 ^ 32 + 8 * q - 1) / (8 * q)) =
+    rw hq0 refl in
+  let heqb : eqb (get_or kQuantMagic q 0)
+      ((2 ^ 32 + 8 * q - 1) / (8 * q)) ≡ true =
+    sym hcond ∙ hrange in
+  (eqb-eq-true_iff (get_or kQuantMagic q 0)
+      ((2 ^ 32 + 8 * q - 1) / (8 * q))).0 heqb
+
+-- Bounds of the ceil reciprocal: T <= m*d < T + d, T = 2^32, d = 8*q.
+pub magic_bounds : (q : ℕ) → 1 ≤ q → q ≤ 255
+  → 2 ^ 32 ≤ quantMagicF q * (8 * q)
+    × quantMagicF q * (8 * q) < 2 ^ 32 + 8 * q
+magic_bounds q hq1 hq255 =
+  let d = 8 * q in
+  let T = 2 ^ 32 in
+  let X = T + d - 1 in
+  let hdpos : 0 < d = omega only hq1 in
+  let hqlt : q < 256 = omega only hq255 in
+  let heq : quantMagicF q ≡ X / d = quantMagicF_eq q hq1 hqlt in
+  let hdm : (X / d) * d + X % d ≡ X = div-add-mod' X d in
+  let hrlt : X % d < d = mod-lt X hdpos in
+  let hprod : quantMagicF q * d ≡ (X / d) * d =
+    ap (λ z. z * d) heq in
+  grind only (hprod, hdm, hrlt, hq1)
+
+-- Reciprocal quotient equals floor(n/d) under n < 32768*d.
+pub quant_recipidexact : (n q : ℕ) → 1 ≤ q → q ≤ 255 → n < 32768 * (8 * q)
+  → cond (ltb n (((n * quantMagicF q) / (2 ^ 32)) * (8 * q)))
+      (((n * quantMagicF q) / (2 ^ 32)) - 1)
+      ((n * quantMagicF q) / (2 ^ 32))
+    ≡ n / (8 * q)
+quant_recipidexact n q hq1 hq255 hn =
+  let hdpos : 0 < 8 * q = omega only hq1 in
+  let hTpos : 0 < 2 ^ 32 = two-pow-pos 32 in
+  let hnd : (n / (8 * q)) * (8 * q) + n % (8 * q) ≡ n =
+    div-add-mod' n (8 * q) in
+  let hrnlt : n % (8 * q) < 8 * q = mod-lt n hdpos in
+  let hmb : 2 ^ 32 ≤ quantMagicF q * (8 * q)
+      × quantMagicF q * (8 * q) < 2 ^ 32 + 8 * q =
+    magic_bounds q hq1 hq255 in
+  let hmT : 2 ^ 32 ≤ quantMagicF q * (8 * q) = hmb.0 in
+  let hmTlt : quantMagicF q * (8 * q) < 2 ^ 32 + 8 * q = hmb.1 in
+  let hmpos : 0 < quantMagicF q =
+    elim (eq-zero-or-pos (quantMagicF q)) [
+      | inl hm0 ↦
+          let hmd0 : quantMagicF q * (8 * q) ≡ 0 =
+            rw hm0 (zero-mul (8 * q)) in
+          absurd (omega only (hmT, hmd0, hTpos))
+      | inr hpos ↦ hpos
+    ] in
+  let hnge : (n / (8 * q)) * (8 * q) ≤ n = omega only hnd in
+  let hkmul1 : (n / (8 * q)) * (8 * q) * quantMagicF q ≤ n * quantMagicF q =
+    mul-le-mul_right (quantMagicF q) hnge in
+  let hkmul2 : (n / (8 * q)) * (quantMagicF q * (8 * q)) ≤ n * quantMagicF q =
+    grind only (hkmul1, mul_assoc (n / (8 * q)) (8 * q) (quantMagicF q),
+      mul_comm (8 * q) (quantMagicF q)) in
+  let hkle : (n / (8 * q)) * (2 ^ 32)
+      ≤ (n / (8 * q)) * (quantMagicF q * (8 * q)) =
+    mul-le-mul_left (n / (8 * q)) hmT in
+  let hprodge : (n / (8 * q)) * (2 ^ 32) ≤ n * quantMagicF q =
+    omega only (hkle, hkmul2) in
+  let hzge : n / (8 * q) ≤ (n * quantMagicF q) / (2 ^ 32) =
+    (le-div_iff_mul-le {k = 2 ^ 32} {x = n / (8 * q)}
+      {y = n * quantMagicF q} hTpos).1 hprodge in
+  let hklt : n / (8 * q) < 32768 =
+    (div-lt_iff_lt-mul {k = 8 * q} {x = n} {y = 32768} hdpos).1 hn in
+  let hk1 : n / (8 * q) + 1 ≤ 32768 = omega only hklt in
+  let hdble : (n / (8 * q) + 1) * (8 * q) ≤ 32768 * (8 * q) =
+    mul-le-mul_right (8 * q) hk1 in
+  let hdle : 8 * q ≤ 2040 = omega only hq255 in
+  let h328 : 32768 * (8 * q) ≤ 32768 * 2040 = mul-le-mul_left 32768 hdle in
+  let hconst : 32768 * 2040 < 2 ^ 32 = omega in
+  let hsmall : (n / (8 * q) + 1) * (8 * q) ≤ 2 ^ 32 =
+    omega only (hdble, h328, hconst) in
+  let hkd1 : (n / (8 * q) + 1) * (8 * q) ≡ (n / (8 * q)) * (8 * q) + 8 * q =
+    grind only (mul-add, mul_comm, add_comm) in
+  let hnltd : (n / (8 * q)) * (8 * q) + n % (8 * q)
+      < (n / (8 * q)) * (8 * q) + 8 * q = omega only (hrnlt) in
+  let hbody : (n / (8 * q)) * (8 * q) + n % (8 * q)
+      < (n / (8 * q) + 1) * (8 * q) =
+    subst (λ z. (n / (8 * q)) * (8 * q) + n % (8 * q) < z)
+      (sym hkd1) hnltd in
+  let hnlt : n < (n / (8 * q) + 1) * (8 * q) =
+    subst (λ z. z < (n / (8 * q) + 1) * (8 * q)) hnd hbody in
+  let hnm1 : n * quantMagicF q
+      < ((n / (8 * q) + 1) * (8 * q)) * quantMagicF q =
+    mul-lt-mul_of_pos_right hnlt hmpos in
+  let hnm2 : ((n / (8 * q) + 1) * (8 * q)) * quantMagicF q
+      ≡ (n / (8 * q) + 1) * (quantMagicF q * (8 * q)) =
+    grind only (mul_assoc (n / (8 * q) + 1) (8 * q) (quantMagicF q),
+      mul_comm (8 * q) (quantMagicF q)) in
+  let hnm3 : (n / (8 * q) + 1) * (quantMagicF q * (8 * q))
+      < (n / (8 * q) + 1) * (2 ^ 32 + 8 * q) =
+    mul-lt-mul_of_pos_left hmTlt (omega only hk1) in
+  let hldist : (n / (8 * q) + 1) * (2 ^ 32 + 8 * q)
+      ≡ (n / (8 * q) + 1) * (2 ^ 32) + (n / (8 * q) + 1) * (8 * q) =
+    grind only mul-add in
+  let hrdist : (n / (8 * q) + 2) * (2 ^ 32)
+      ≡ (n / (8 * q) + 1) * (2 ^ 32) + 2 ^ 32 =
+    grind only (mul-add, add_comm, mul-one) in
+  let hle2 : (n / (8 * q) + 1) * (2 ^ 32 + 8 * q)
+      ≤ (n / (8 * q) + 2) * (2 ^ 32) =
+    rw (hldist, hrdist) (omega only hsmall) in
+  let hnmle : n * quantMagicF q < (n / (8 * q) + 2) * (2 ^ 32) =
+    omega only (hnm1, hnm2, hnm3, hle2) in
+  let hzlt2 : (n * quantMagicF q) / (2 ^ 32) < n / (8 * q) + 2 =
+    (div-lt_iff_lt-mul {k = 2 ^ 32} {x = n * quantMagicF q}
+      {y = n / (8 * q) + 2} hTpos).1 hnmle in
+  let hzle1 : (n * quantMagicF q) / (2 ^ 32) ≤ n / (8 * q) + 1 =
+    omega only hzlt2 in
+  (elim (ltb n (((n * quantMagicF q) / (2 ^ 32)) * (8 * q))) as (λ b.
+      (ltb n (((n * quantMagicF q) / (2 ^ 32)) * (8 * q)) ≡ b)
+      → cond (ltb n (((n * quantMagicF q) / (2 ^ 32)) * (8 * q)))
+          (((n * quantMagicF q) / (2 ^ 32)) - 1)
+          ((n * quantMagicF q) / (2 ^ 32))
+        ≡ n / (8 * q)) [
+    | true ↦ λ hb.
+        let hlt : n < ((n * quantMagicF q) / (2 ^ 32)) * (8 * q) =
+          (ltb-eq-true_iff n
+            (((n * quantMagicF q) / (2 ^ 32)) * (8 * q))).0 hb in
+        let hkltz : n / (8 * q) < (n * quantMagicF q) / (2 ^ 32) =
+          elim (dec_le ((n * quantMagicF q) / (2 ^ 32)) (n / (8 * q))) [
+            | yes hle ↦
+                let hmul : ((n * quantMagicF q) / (2 ^ 32)) * (8 * q)
+                    ≤ (n / (8 * q)) * (8 * q) =
+                  mul-le-mul_right (8 * q) hle in
+                absurd (omega only (hlt, hmul, hnge))
+            | no hgt ↦ omega only hgt
+          ] in
+        let hzeq : (n * quantMagicF q) / (2 ^ 32) ≡ n / (8 * q) + 1 =
+          omega only (hzle1, hkltz) in
+        let hsub : ((n * quantMagicF q) / (2 ^ 32)) - 1 ≡ n / (8 * q) =
+          omega only hzeq in
+        rw (hb, hsub) refl
+    | false ↦ λ hb.
+        let hge : ((n * quantMagicF q) / (2 ^ 32)) * (8 * q) ≤ n =
+          omega only
+            ((ltb-eq-false_iff n
+              (((n * quantMagicF q) / (2 ^ 32)) * (8 * q))).0 hb) in
+        let hzeq : (n * quantMagicF q) / (2 ^ 32) ≡ n / (8 * q) =
+          elim (dec_le ((n * quantMagicF q) / (2 ^ 32)) (n / (8 * q))) [
+            | yes hle ↦ omega only (hzge, hle)
+            | no hgt ↦
+                let hgt' : n / (8 * q) < (n * quantMagicF q) / (2 ^ 32) =
+                  omega only hgt in
+                let hz1 : (n * quantMagicF q) / (2 ^ 32) ≡ n / (8 * q) + 1 =
+                  omega only (hzle1, hgt') in
+                let hcontra : (n / (8 * q) + 1) * (8 * q) ≤ n =
+                  subst (λ z. z * (8 * q) ≤ n) hz1 hge in
+                absurd (omega only (hcontra, hnlt))
+          ] in
+        rw (hb, hzeq) refl
+  ]) refl
+
+-- The reciprocal quotient stays below 32769 under the same bound (used to
+-- show the 32-bit `z0 * (8q)` product cannot wrap).
+pub quant_recip_z_lt : (n q : ℕ) → 1 ≤ q → q ≤ 255 → n < 32768 * (8 * q)
+  → (n * quantMagicF q) / (2 ^ 32) < 32769
+quant_recip_z_lt n q hq1 hq255 hn =
+  let hdpos : 0 < 8 * q = omega only hq1 in
+  let hTpos : 0 < 2 ^ 32 = two-pow-pos 32 in
+  let hmb : 2 ^ 32 ≤ quantMagicF q * (8 * q)
+      × quantMagicF q * (8 * q) < 2 ^ 32 + 8 * q =
+    magic_bounds q hq1 hq255 in
+  let hmTlt : quantMagicF q * (8 * q) < 2 ^ 32 + 8 * q = hmb.1 in
+  let hmpos : 0 < quantMagicF q =
+    elim (eq-zero-or-pos (quantMagicF q)) [
+      | inl hm0 ↦
+          let hmd0 : quantMagicF q * (8 * q) ≡ 0 =
+            rw hm0 (zero-mul (8 * q)) in
+          absurd (omega only (hmb.0, hmd0, hTpos))
+      | inr hpos ↦ hpos
+    ] in
+  let hnm1 : n * quantMagicF q < (32768 * (8 * q)) * quantMagicF q =
+    mul-lt-mul_of_pos_right hn hmpos in
+  let hnm2 : (32768 * (8 * q)) * quantMagicF q
+      ≡ 32768 * (quantMagicF q * (8 * q)) =
+    grind only (mul_assoc 32768 (8 * q) (quantMagicF q),
+      mul_comm (8 * q) (quantMagicF q)) in
+  let hnm3 : 32768 * (quantMagicF q * (8 * q))
+      < 32768 * (2 ^ 32 + 8 * q) =
+    mul-lt-mul_of_pos_left hmTlt (omega only) in
+  let hdle : 8 * q ≤ 2040 = omega only hq255 in
+  let h328 : 32768 * (8 * q) ≤ 32768 * 2040 = mul-le-mul_left 32768 hdle in
+  let hconst : 32768 * 2040 < 2 ^ 32 = omega in
+  let hdlt : 32768 * (8 * q) < 2 ^ 32 = omega only (h328, hconst) in
+  let hldist : 32768 * (2 ^ 32 + 8 * q)
+      ≡ 32768 * (2 ^ 32) + 32768 * (8 * q) = grind only mul-add in
+  let hrdist : 32769 * (2 ^ 32) ≡ 32768 * (2 ^ 32) + 2 ^ 32 =
+    grind only (mul-add) in
+  let hsmall : 32768 * (2 ^ 32 + 8 * q) < 32769 * (2 ^ 32) =
+    rw (hldist, hrdist) (omega only hdlt) in
+  let hnmle : n * quantMagicF q < 32769 * (2 ^ 32) =
+    omega only (hnm1, hnm2, hnm3, hsmall) in
+  (div-lt_iff_lt-mul {k = 2 ^ 32} {x = n * quantMagicF q}
+    {y = 32769} hTpos).1 hnmle
 
 -- ---- Chunked bit writer ---------------------------------------------------
 -- src/jpegcolorenc.rt::put_bits_fast and src/jpeggrayenc.rt::gray_put_bits:

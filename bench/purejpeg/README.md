@@ -327,3 +327,57 @@ accumulator pass, color 4:2:0 ~1.5 ns/px; `fdct_islow` remains ~73 ns/block
 other major color cost.  Output Vec is still pre-sized by the existing
 estimates (no reallocation on these fixtures); per-byte `Vec` pushes remain in
 the batched flush loops, the main residual bit-writer cost.
+
+## Encoder entropy/quantisation residual pass (encarr4)
+
+Scope: `src/jpeggrayenc.rt` quantiser and entropy paths, `src/jpegcolorenc.rt`
+AC/flush/edge paths, with proofs in `proofs/JpegFast.antt`,
+`proofs/JpegGrayEnc.antt`, and `specs/JpegGrayEnc.antt`.
+
+15 interleaved pinned-core (core 5) O3 rounds, baseline `bfce08a` binary vs
+final candidate binary, same `purejpeg_perf` fixture (ns/px min / median):
+
+| Kernel | before min / med | after min / med | median change |
+|---|---:|---:|---:|
+| enc_gray_pure | 3.007 / 3.027 | **3.002 / 3.012** | **-0.5%** |
+| enc_color_pure (4:4:4) | 12.468 / 12.539 | 12.546 / 12.602 | unchanged code (+layout/measurement) |
+| enc_color420_pure (4:2:0) | 7.803 / 7.841 | **7.774 / 7.821** | **-0.3%** |
+
+All 15 fixture hash/length lines in `verify/jpeggrayenc` and
+`verify/jpegcolorenc` are byte-identical to the baseline; `bazel run
+//:uhdr.dev` and `bazel build //:uhdr` (full verdict) are green.
+
+What changed:
+- Gray `quantize_islow_fast` now uses the exact reciprocal multiplier table
+  `k_quant_magic` (`quantMagicF q = ceil(2^32/(8q))`) with the one-step
+  `z0*8q > sum` correction instead of an integer `div`; the runtime clamp was
+  removed and the i16 cast range is proved from `quant_recipidexact` /
+  `quant_recip_z_lt` in `proofs/JpegGrayEnc.antt` (`cast-result` and
+  `returns` goals), with supporting lemmas in `proofs/JpegFast.antt`.
+
+What was measured and deliberately reverted (all regressed in this harness):
+- Color packed `CombHuff` entries (u32/u64 shift extraction) + unified DC
+  accumulator: +2-4% because the two-array `fast_len`/`shifted` loads issue in
+  parallel and the packed shifts lengthen the hot dependency chain.
+- Batched `extend_from_bytes` flushes and 8-byte register byte combiner:
+  +1-14%; per-byte inline `Vec::push` is cheaper than copying via a temporary
+  buffer, and the combiner branch costs more than the pushes saved.
+- Branchless AC emit using a no-op table index (executes symbol path for all
+  63 coefficients) or direct duplicated emit sites / cold ERL-EOB call sites:
+  +6-48%; single merged call site with `if emit` gives the best code layout.
+- Per-block zigzag-ordered quantised array (scatter writes in the quant vector
+  loop) and direct `k_zigzag_nat` access: slowed ~18% / neutral; the four-lane
+  contiguous quant loop is essential.
+- Color/gray edge-fill nesting/clamped helpers: grow or alter the inlined
+  `encode_mcu_color` / `sample_block` register allocation, regressing 2% and
+  15% respectively even when the edge branch is never taken; edge paths remain
+  baseline scalar.
+
+Remaining hotspots: color 4:4:4 AC symbol emission (temporary AC-skip
+attribution ~2.6 ns/px; per-nonzero-symbol loop ~40 instructions/block
+dominates), gray AC quant+entropy (~1.3-1.5 ns/px), `fdct_islow` ~73 ns/block,
+and per-byte Vec pushes in the baseline flush loops (measured only ~0.03
+ns/px directly, not the main bottleneck).  The gray reciprocal change only
+trims ~0.5%; further gains need algorithmic AC sparsity work or keeping more
+state in registers, which previous experiments show must not disturb the
+inlined hot-loop layout.
