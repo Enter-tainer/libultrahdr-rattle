@@ -1,0 +1,77 @@
+-- High-level decode+render driver (`src/decapi.rt`): compose the decoder
+-- probe plan (`probe_plan`, specs/DecPlan.antt), require a successful probe
+-- (`stage == 0`), extract the primary image slice, probe its JPEG header for
+-- the primary dimensions (`codecshim::jpeg_probe`), then pass the decoded
+-- base/gain-map buffers and metadata to the apply dispatcher (`apply_decoded`,
+-- specs/DecApply.antt).
+--
+-- The C JPEG header shim is a trusted FFI boundary whose exact parsed fields
+-- are not modelled in AnTT (specs/CodecShim.antt records only its status set
+-- and the pure dims predicate `jpegProbeDimsOk`).  Accordingly the success
+-- branch of `DecApiOut` existentially names the primary dimensions and header
+-- component count reported by the probe, requires that they satisfy
+-- `jpegProbeDimsOk`, and requires the apply dispatcher relation `DecApplyOut`
+-- at those dimensions.  The structural bad-input guard is exact: when the
+-- header stage selects no ranges (`decodeHeaderHas` false) the result must be
+-- `none`.  When a range exists, `none` is allowed for a failed primary JPEG
+-- probe or a failed apply guard; a `some out` necessarily satisfies the apply
+-- dispatcher at valid probed dimensions and hence has length `w * h * 4`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.uhdr.types use extract-ImageRanges as ImageRanges, GainMapMetaReal
+from Rattle.uhdr.specs.DecodeDrv use decodeHeaderSpec, decodeHeaderHas
+from Rattle.uhdr.specs.DecApply use DecApplyOut
+from Rattle.uhdr.specs.CodecShim use jpegProbeDimsOk
+
+-- Primary image slice bounds within `bs`: `[primary_begin, primary_begin +
+-- primary_size)` lies inside the byte list (length arithmetic guarded).
+abbrev pub primarySliceOk : (bs : List ℕ) → (r : ImageRanges) → Bool
+primarySliceOk bs r =
+    not (ltb (length bs) r.primary_begin)
+  && not (ltb (length bs - r.primary_begin) r.primary_size)
+
+-- Successful probe + primary-slice guard: the header stage yields primary and
+-- secondary ranges and the primary slice is in bounds.
+abbrev pub decodeApiPreOk : List ℕ → Bool
+decodeApiPreOk bs =
+    elim (decodeHeaderSpec bs) [
+      | none ↦ false
+      | some h ↦ primarySliceOk bs h.ranges
+    ]
+
+-- Successful composite output relation for a `some out` result: there is a
+-- probed header dimension pair `(w, h, nc)` accepted by the pure shim dims
+-- predicate and a metadata descriptor `m` for which the decoded-buffers apply
+-- dispatcher emits exactly `some out` at those dimensions.  `DecApplyOut`
+-- carries the apply preconditions and the output length `w * h * 4`.
+abbrev pub DecApiSomeOut :
+    (base gm : List ℕ) → (gmW gmH ch tf src dst : ℕ)
+    → (out : List ℕ) → Type 0
+DecApiSomeOut base gm gmW gmH ch tf src dst out =
+    (w : ℕ) × (h : ℕ) × (nc : ℕ) × (m : GainMapMetaReal) ×
+      (jpegProbeDimsOk w h nc ≡ true)
+    × DecApplyOut base gm w h gmW gmH ch tf src dst m (some out)
+
+-- Whole composite relation.  Structural bad input (`decodeHeaderHas` false)
+-- or a primary slice outside the container forces `none`; otherwise `none` is
+-- allowed (failed probe stage / primary JPEG probe / apply guard) and
+-- `some out` must satisfy `DecApiSomeOut`.
+abbrev pub DecApiOut :
+    (bs base gm : List ℕ) → (gmW gmH ch tf src dst : ℕ)
+    → (result : Option (List ℕ)) → Type 0
+DecApiOut bs base gm gmW gmH ch tf src dst result =
+    cond (decodeHeaderHas bs)
+      (cond (decodeApiPreOk bs)
+        (elim result [
+          | none ↦ ⊤
+          | some out ↦ DecApiSomeOut base gm gmW gmH ch tf src dst out
+        ])
+        (result ≡ none))
+      (result ≡ none)
