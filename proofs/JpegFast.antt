@@ -121,18 +121,38 @@
 --    the 16-bit-filled state split `fbTail` by `l` / `8`; the fallback's
 --    `dec_first9` / `dec_valptr8` fields equal `firstWalk`/`cumWalk` at 8 and
 --    length 9 starts at that canonical state.
+----  * brTail / br_read_bit_tail / br_read_bit_blocked / br_read_bit_preserves:
+--    narrow BitReader stream-tail model.  `brTail bs st` is the pending bits
+--    of the reader followed by unstuffed entropy bits at `st.pos`; a
+--    successful `readBit` returns the tail head bit and moves the state to
+--    the tail; an empty tail forces a marker/end status (`br_read_bit_blocked`),
+--    and successful reads preserve the reader cursor bounds.
+--  * huffDecodeBits / huff_decode_from_bits / cond_congr: bit-list canonical
+--    decode walk equal to `huffDecodeFrom` mapped through `brTail`; every
+--    fuel step, status guard, wrapping code/first/valptr arithmetic and
+--    symbol-index return is matched.
+--  * canon_at_interval / no_prefix_canon / decode_canon_one /
+--    decode_canon_walk / decode_canon_bits / huff_decode_from_canon: the
+--    canonical-walk induction.  A valid canonical code `canonicalAt counts k
+--    = some (c,l)` with `c < 2^l` and `1 <= l <= 16` is decoded from the
+--    leading bits `widthBits l c`, consuming exactly `l` bits and returning
+--    symbol `k`; prefix-free (generalised `canon_range_disjoint16`) rules out
+--    every shorter-level match.  `decode_from_len8` covers the length-9+
+--    fallback continuation starting at length 8 with `dec_first9` /
+--    `dec_valptr8` canonical state.
+--  * fbDecodeLoopM / fb_decode_loop_eq / fb_decode_loop_from_eq /
+--    fb_len8_fallback_canon: runtime wide-decode loop control model (fuel/len
+--    guards, empty-buffer stop, one-bit buffer consumption, wrapping
+--    code/first/valptr arithmetic, symbol-index return) equals the bit-list
+--    walk and hence `huffDecodeFrom`; the length-8 fallback loop returns the
+--    canonical symbol for any canonical code of length 9..16.
 --
 -- Remaining exact goals (honest partial):
---  * huff_decode_fb_fast runtime loop vs old recursive decode: the decode-LUT
---    contents, dec_first9/dec_valptr8 canonical state, the refill stream
---    tail/bounds model, read-bit tail extraction, LUT short-arm entry match
---    and short/long prefix consumption splits are proved.  Still open: a
---    BitReader tail model for `readBit`/`huffDecodeFrom` (extracting one bit
---    and its BitReader state from `brTail`), the canonical-walk induction
---    showing `huffDecodeFrom` returns the canonical symbol for a matched
---    short code (and for the length-9 fallback continuation), and the
---    runtime `huff_decode_fb_fast` loop control equality (fuel/len guards,
---    bit consumption, and symbol-index return) against that walk.
+--  * `huff_decode_fb_fast` top-level branch assembly: the loop model and
+--    LUT short fallback models are proved, but the outer `f8.nbits >= 8`
+--    short-LUT arm (`huffDecodeFbFastM` returning before the loop) is not yet
+--    assembled into a single top-level equality theorem; also the wide
+--    `huff_decode_fb_wide` fast path in jpegcolordec has no model yet.
 --  * fill_blocks_color_420 fast quadrant fill vs old per-component block spec
 --    (#94).  The structural part (quadrant origins and chroma-cell offsets,
 --    box average `(b00+b01+b10+b11+2)/4` and level shift) is model-level;
@@ -150,9 +170,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod JpegFast ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use
-    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, ◌≢◌
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, ◌≢◌, ◌⊎◌, ◌≥◌
 from Prim.Native.Nat use
-    zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and, min, log2
+    zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and, min, log2, ◌∣◌
 from RattleIntegers.Integer use
     pos, negsuc, magnitude, neg_ℤ, floor_div, modulo, ltb_ℤ, leb_ℤ, eqb_ℤ,
     ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
@@ -167,10 +187,10 @@ from native.List use
     drop-eq-get_or-cons, drop_of_length-le, length-drop, get_or-drop, ext_get_or,
     length-append, length-take, replicate-append-replicate,
     drop-append_of_le, take-append_of_le, take_of_length-le
-from native.Nat use le_trans, le-add_right, add-suc, suc-add, div-add-mod', mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
+from native.Nat use le_trans, le-add_right, add-suc, suc-add, div-add-mod', div-div-eq-div-mul, mod-mod_of_dvd, dvd-mul_right, mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
     mul-add, add-mul, mul_assoc, mul_comm, add_assoc, add_comm, one-mul, mod-one, add-zero, mul-one, mul-le-mul_right, mul-le-mul_left,
     mod-le, add-div_left, add-mod_right, zero-add, le_refl, sub-zero, add-sub_of_le, sub-add-eq
-from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-two-pow-sub-one, lt-log2_self
+from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-two-pow-sub-one, lt-log2_self, test_bit, test_bit-div-two-pow, test_bit-mod-two-pow, bit_and-one
 from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
     ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
 from native.Decide use dec_le, dec_lt
@@ -189,7 +209,11 @@ from std.Logic use inl, inr
 from Rattle.uhdr.specs.JpegBits use
     huffEncodeSymbol, optCode, optLen, optHas, lookupCodeList, lookupLenList,
     lookupHasList, buildCodeList, buildLensList, canonicalAt,
-    canonicalFrom, sumCounts, wadd, wmul
+    canonicalFrom, sumCounts, wadd, wmul, readBit, consumeBit, huffDecodeFrom
+from Rattle.uhdr.types use
+    jpegbits-BitReader as BitReader, jpegbits-ReadStep as ReadStep
+from Rattle.uhdr.specs.Meta use rd8
+from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.core.specs.Numbers.Int use wrapped, signed, unsigned, Fits, least, greatest
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
 from RattleIeee.Float use Float, Format, binary32, fin, inf, nan, up, down, is_nan, is_sign_negative
@@ -7714,3 +7738,1743 @@ mod _ where
     let hDrop : fbTail bs (fbReadState f16 8) ≡ drop 8 (fbTail bs p) =
       hcons.2 ∙ ap (λ t. drop 8 t) ht16 in
     (hcons.0, hTake, hDrop, ht16)
+
+-- ---- Narrow BitReader stream-tail model -----------------------------------
+-- The narrow `readBit` reader and the wider `FastBits` refill walk are two
+-- cursor representations over the same concatenated entropy bit stream.  A
+-- BitReader state's pending-buffer bits followed by the unstuffed entropy
+-- bits at its cursor form `brTail`; one successful `readBit` takes its head
+-- bit and leaves the tail, and an empty tail means `readBit` reports a
+-- marker/end status.
+
+abbrev brOfStep : ReadStep → BitReader
+brOfStep r = record { pos = r.pos; buf = r.buf; nbits = r.nbits }
+
+abbrev brToFB : BitReader → FBState
+brToFB st = ((st.pos, st.buf), st.nbits)
+
+abbrev brTail : (bs : List ℕ) (st : BitReader) → List ℕ
+brTail bs st = fbTail bs (brToFB st)
+
+mod _ where
+  unfolding brTail fbTail
+  pub br_tail_unfold : (bs : List ℕ) (st : BitReader)
+    → brTail bs st ≡ widthBits st.nbits st.buf
+        ++ entropyBits (drop st.pos bs)
+  br_tail_unfold bs st = refl
+
+mod _ where
+  unfolding fbReadBuf2 fbReadShift fbReadVal
+  fb_read_buf2_eq_sub1 : (f : FBState) (n : ℕ)
+    → fbReadBuf2 f n ≡ bit_and f.0.1 (2 ^ (f.1 - n) - 1)
+  fb_read_buf2_eq_sub1 f n =
+    bit_and_mask_eq_mod (f.1 - n) f.0.1
+      ∙ sym (bit_and-two-pow-sub-one (f.1 - n) f.0.1)
+
+  hbits1_lt : (x : ℕ) → x < 2 ^ 1 → bit_and x 1 ≡ x
+  hbits1_lt x hx =
+    bit_and-two-pow-sub-one 1 x ∙ mod-eq_of_lt hx
+
+mod _ where
+  unfolding consumeBit fbReadState fbReadShift fbReadVal
+  pub br_consume_fields : (bs : List ℕ) (st : BitReader)
+    → 0 < st.nbits → st.nbits ≤ 8 → st.buf < 2 ^ st.nbits
+    → (consumeBit st).status ≡ 0
+      × (consumeBit st).value ≡ fbReadVal (brToFB st) 1
+      × (consumeBit st).pos ≡ st.pos
+      × (consumeBit st).buf ≡ (fbReadState (brToFB st) 1).0.1
+      × (consumeBit st).nbits ≡ (fbReadState (brToFB st) 1).1
+  br_consume_fields bs st hpos hle hbuf =
+    let f : FBState = brToFB st in
+    let hcons = fb_state_consume_tail bs f 1 hpos hbuf in
+    let hvalLt : fbReadVal f 1 < 2 ^ 1 = hcons.0 in
+    let hbit : bit_and (fbReadVal f 1) 1 ≡ fbReadVal f 1 =
+      hbits1_lt (fbReadVal f 1) hvalLt in
+    let hbufEq : bit_and st.buf (2 ^ (st.nbits - 1) - 1)
+        ≡ fbReadBuf2 f 1 =
+      sym (fb_read_buf2_eq_sub1 f 1) in
+    (refl, hbit, refl, hbufEq, refl)
+
+mod _ where
+  unfolding widthBits
+  hbits_width1 : (x : ℕ) → x < 2 → widthBits 1 x ≡ [ x ]
+  hbits_width1 x hx =
+    let hx21 : x < 2 ^ 1 = subst (λ z. x < z) (omega) hx in
+    let hbit = hbits1_lt x hx21 in
+    let hdef : widthBits 1 x
+        ≡ bit_and (x / 2 ^ 0) 1 ∷ widthBits 0 (x % 2 ^ 0) = refl in
+    grind only (hdef, hbit, hx)
+
+  single_inj : (a b : ℕ) → a ∷ [] ≡ b ∷ [] → a ≡ b
+  single_inj a b h = grind_qf only h
+
+mod _ where
+  unfolding brTail fbTail fbReadState brOfStep brToFB
+  pub br_consume_tail : (bs : List ℕ) (st : BitReader)
+    → 0 < st.nbits → st.nbits ≤ 8 → st.buf < 2 ^ st.nbits
+    → (b : ℕ) (rest : List ℕ)
+    → brTail bs st ≡ b ∷ rest
+    → (consumeBit st).status ≡ 0
+      × (consumeBit st).value ≡ b
+      × brTail bs (brOfStep (consumeBit st)) ≡ rest
+  br_consume_tail bs st hpos hle hbuf b rest htail =
+    let f : FBState = brToFB st in
+    let hf = br_consume_fields bs st hpos hle hbuf in
+    let hcons = fb_state_consume_tail bs f 1 hpos hbuf in
+    let hvalLt : fbReadVal f 1 < 2 ^ 1 = hcons.0 in
+    let hvalLt2 : fbReadVal f 1 < 2 = subst (λ z. fbReadVal f 1 < z) (omega) hvalLt in
+    let hw1 = hbits_width1 (fbReadVal f 1) hvalLt2 in
+    let htake : widthBits 1 (fbReadVal f 1) ≡ take 1 (fbTail bs f) = hcons.1 in
+    let htakeEq : widthBits 1 (fbReadVal f 1) ≡ take 1 (b ∷ rest) =
+      htake ∙ ap (λ l. take 1 l) htail in
+    let htakeB : take 1 (b ∷ rest) ≡ [ b ] = refl in
+    let hsing : [ fbReadVal f 1 ] ≡ [ b ] = sym hw1 ∙ htakeEq ∙ htakeB in
+    let hvalEq : fbReadVal f 1 ≡ b = single_inj (fbReadVal f 1) b hsing in
+    let hvalue : (consumeBit st).value ≡ b = hf.1 ∙ hvalEq in
+    let hposE : (consumeBit st).pos ≡ st.pos = hf.2 in
+    let hbufE : (consumeBit st).buf ≡ fbReadBuf2 f 1 = hf.3 in
+    let hnbE : (consumeBit st).nbits ≡ f.1 - 1 = hf.4 in
+    let hnew : brTail bs (brOfStep (consumeBit st))
+        ≡ fbTail bs (fbReadState f 1) =
+      rw (hposE, hbufE, hnbE) refl in
+    let hdrop : fbTail bs (fbReadState f 1) ≡ drop 1 (fbTail bs f) = hcons.2 in
+    let hrst : drop 1 (b ∷ rest) ≡ rest = refl in
+    let hdropTail : drop 1 (fbTail bs f) ≡ rest =
+      ap (λ l. drop 1 l) htail ∙ hrst in
+    let htailNew : brTail bs (brOfStep (consumeBit st)) ≡ rest =
+      hnew ∙ hdrop ∙ hdropTail in
+    (hf.0, hvalue, htailNew)
+
+mod _ where
+  unfolding brTail fbTail
+  br_tail_zero : (bs : List ℕ) (st : BitReader) → st.nbits ≡ 0
+    → brTail bs st ≡ entropyBits (drop st.pos bs)
+  br_tail_zero bs st hz =
+    let hw0 : widthBits 0 st.buf ≡ [] = refl in
+    let h0 : widthBits st.nbits st.buf ≡ [] = rw hz hw0 in
+    rw h0 refl
+
+  rd8_at_get : (bs : List ℕ) (p : ℕ) → p < length bs
+    → rd8 bs p ≡ get_or bs p 0
+  rd8_at_get bs p hpos =
+    let hd = drop_eq_cons bs p 0 hpos in
+    let h1 : of_big_endian (take 1 (drop p bs))
+        ≡ of_big_endian (take 1 (get_or bs p 0 ∷ drop (p + 1) bs)) =
+      ap (λ l. of_big_endian (take 1 l)) hd in
+    let h2 : of_big_endian (take 1 (get_or bs p 0 ∷ drop (p + 1) bs))
+        ≡ get_or bs p 0 = omega in
+    h1 ∙ h2
+
+  br_refill_data_tail : (bs : List ℕ) (st : BitReader)
+    → st.nbits ≡ 0 → st.pos < length bs
+    → get_or bs st.pos 0 < 256 → get_or bs st.pos 0 ≢ 255
+    → brTail bs (record {
+        pos = st.pos + 1; buf = get_or bs st.pos 0; nbits = 8 })
+      ≡ brTail bs st
+  br_refill_data_tail bs st hz hpos hlt hne =
+    let b0 = get_or bs st.pos 0 in
+    let h28 : 2 ^ 8 ≡ 256 = omega in
+    let hb8 : b0 < 2 ^ 8 = subst (λ z. b0 < z) (sym h28) hlt in
+    let hdata : entropyBits (drop st.pos bs)
+        ≡ widthBits 8 b0 ++ entropyBits (drop (st.pos + 1) bs) =
+      entropyBits_drop_data bs st.pos b0 hpos refl hne in
+    let hnew : brTail bs (record {
+        pos = st.pos + 1; buf = b0; nbits = 8 })
+        ≡ widthBits 8 b0 ++ entropyBits (drop (st.pos + 1) bs) = refl in
+    let hold : brTail bs st ≡ entropyBits (drop st.pos bs) =
+      br_tail_zero bs st hz in
+    hnew ∙ sym hdata ∙ sym hold
+
+  br_refill_ff_tail : (bs : List ℕ) (st : BitReader)
+    → st.nbits ≡ 0 → st.pos + 1 < length bs
+    → get_or bs st.pos 0 ≡ 255 → get_or bs (st.pos + 1) 0 ≡ 0
+    → brTail bs (record {
+        pos = st.pos + 2; buf = 255; nbits = 8 })
+      ≡ brTail bs st
+  br_refill_ff_tail bs st hz hp1 hb hnext =
+    let hstuff : entropyBits (drop st.pos bs)
+        ≡ widthBits 8 255 ++ entropyBits (drop (st.pos + 2) bs) =
+      entropyBits_ff_stuff bs st.pos hp1 hb hnext in
+    let hnew : brTail bs (record {
+        pos = st.pos + 2; buf = 255; nbits = 8 })
+        ≡ widthBits 8 255 ++ entropyBits (drop (st.pos + 2) bs) = refl in
+    let hold : brTail bs st ≡ entropyBits (drop st.pos bs) =
+      br_tail_zero bs st hz in
+    hnew ∙ sym hstuff ∙ sym hold
+
+mod _ where
+  unfolding brTail fbTail
+  nil_cons_absurd : (b : ℕ) (rest : List ℕ) → [] ≡ b ∷ rest → ⊥
+  nil_cons_absurd b rest h = grind_qf only h
+
+  br_tail_cons_contra : (bs : List ℕ) (st : BitReader)
+    → (b : ℕ) (rest : List ℕ)
+    → st.nbits ≡ 0 → brTail bs st ≡ b ∷ rest
+    → entropyBits (drop st.pos bs) ≡ []
+    → ⊥
+  br_tail_cons_contra bs st b rest hz htail hE =
+    let htEnt : brTail bs st ≡ entropyBits (drop st.pos bs) =
+      br_tail_zero bs st hz in
+    let heq : [] ≡ b ∷ rest = sym hE ∙ sym htEnt ∙ htail in
+    nil_cons_absurd b rest heq
+
+mod _ where
+  unfolding readBit brTail fbTail brOfStep
+  pub br_read_bit_tail : (bs : List ℕ) (st : BitReader)
+    → st.pos ≤ length bs → st.nbits ≤ 8 → st.buf < 2 ^ st.nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → (b : ℕ) (rest : List ℕ)
+    → brTail bs st ≡ b ∷ rest
+    → (readBit bs st).status ≡ 0
+      × (readBit bs st).value ≡ b
+      × brTail bs (brOfStep (readBit bs st)) ≡ rest
+  br_read_bit_tail bs st hple hnb hbuf hbytes b rest htail =
+    let P = (readBit bs st).status ≡ 0
+      × (readBit bs st).value ≡ b
+      × brTail bs (brOfStep (readBit bs st)) ≡ rest in
+    elim (ltb zero st.nbits) as (λ k. (ltb zero st.nbits ≡ k) → P) [
+      | true ↦ λ htb.
+          let hpos : 0 < st.nbits = (ltb-eq-true_iff zero st.nbits).0 htb in
+          let hc = br_consume_tail bs st hpos hnb hbuf b rest htail in
+          let hr : readBit bs st ≡ consumeBit st = rw htb refl in
+          rw hr hc
+      | false ↦ λ hfb.
+          let hle0 : st.nbits ≤ 0 =
+            (ltb-eq-false_iff zero st.nbits).0 hfb in
+          let hz : st.nbits ≡ 0 = omega only hle0 in
+          elim (leb (length bs) st.pos) as (λ k. (leb (length bs) st.pos ≡ k) → P) [
+            | true ↦ λ hleb.
+                let hend : length bs ≤ st.pos =
+                  (leb-eq-true_iff (length bs) st.pos).0 hleb in
+                let hE = entropyBits_drop_stop bs st.pos st.nbits hend in
+                absurd (br_tail_cons_contra bs st b rest hz htail hE)
+            | false ↦ λ hleb.
+                let hp : st.pos < length bs =
+                  omega only ((leb-eq-false_iff (length bs) st.pos).0 hleb) in
+                let b0 = get_or bs st.pos 0 in
+                let hrd0 : rd8 bs st.pos ≡ b0 = rd8_at_get bs st.pos hp in
+                let hb0lt : b0 < 256 = hbytes st.pos hp in
+                let hb0p8 : b0 < 2 ^ 8 = subst (λ z. b0 < z) (omega) hb0lt in
+                elim (eqb b0 255) as (λ k. (eqb b0 255 ≡ k) → P) [
+                  | true ↦ λ hk255.
+                      let hb255 : b0 ≡ 255 = (eqb-eq-true_iff b0 255).0 hk255 in
+                      let hcond255 : eqb (rd8 bs st.pos) 255 ≡ true =
+                        (ap (λ z. eqb z 255) hrd0) ∙ hk255 in
+                      elim (leb (length bs) (st.pos + 1)) as (λ k.
+                          (leb (length bs) (st.pos + 1) ≡ k) → P) [
+                        | true ↦ λ hleb1.
+                            let hend1 : length bs ≤ st.pos + 1 =
+                              (leb-eq-true_iff (length bs) (st.pos + 1)).0 hleb1 in
+                            let hE = entropyBits_ff_end bs st.pos b0 hp refl
+                              hb255 hend1 in
+                            absurd (br_tail_cons_contra bs st b rest hz htail hE)
+                        | false ↦ λ hleb1.
+                            let hp1 : st.pos + 1 < length bs =
+                              omega only ((leb-eq-false_iff (length bs) (st.pos + 1)).0 hleb1) in
+                            let b1 = get_or bs (st.pos + 1) 0 in
+                            let hrd1 : rd8 bs (st.pos + 1) ≡ b1 =
+                              rd8_at_get bs (st.pos + 1) hp1 in
+                            elim (eqb b1 0) as (λ k. (eqb b1 0 ≡ k) → P) [
+                              | true ↦ λ hk0.
+                                  let hb1z : b1 ≡ 0 = (eqb-eq-true_iff b1 0).0 hk0 in
+                                  let hcond0 : eqb (rd8 bs (st.pos + 1)) 0 ≡ true =
+                                    (ap (λ z. eqb z 0) hrd1) ∙ hk0 in
+                                  let sF : BitReader = record {
+                                    pos = st.pos + 2; buf = 255; nbits = 8 } in
+                                  let hr : readBit bs st ≡ consumeBit sF =
+                                    rw (hfb, hleb, hcond255, hleb1, hcond0) refl in
+                                  let htf : brTail bs sF ≡ brTail bs st =
+                                    br_refill_ff_tail bs st hz hp1 hb255 hb1z in
+                                  let htailF : brTail bs sF ≡ b ∷ rest =
+                                    htf ∙ htail in
+                                  let hbufF : sF.buf < 2 ^ sF.nbits = omega in
+                                  let hpF : 0 < sF.nbits = omega in
+                                  let hnF : sF.nbits ≤ 8 = omega in
+                                  let hc = br_consume_tail bs sF hpF hnF
+                                    hbufF b rest htailF in
+                                  rw hr hc
+                              | false ↦ λ hk0.
+                                  let hb1ne : b1 ≢ 0 = (eqb-eq-false_iff b1 0).0 hk0 in
+                                  let hE = entropyBits_ff_marker bs st.pos hp1
+                                    hb255 hb1ne in
+                                  absurd (br_tail_cons_contra bs st b rest hz htail hE)
+                            ] refl
+                      ] refl
+                  | false ↦ λ hk255.
+                      let hb255ne : b0 ≢ 255 =
+                        (eqb-eq-false_iff b0 255).0 hk255 in
+                      let hcond255F : eqb (rd8 bs st.pos) 255 ≡ false =
+                        (ap (λ z. eqb z 255) hrd0) ∙ hk255 in
+                      let sD : BitReader = record {
+                        pos = st.pos + 1; buf = rd8 bs st.pos; nbits = 8 } in
+                      let sD0 : BitReader = record {
+                        pos = st.pos + 1; buf = b0; nbits = 8 } in
+                      let hr : readBit bs st ≡ consumeBit sD =
+                        rw (hfb, hleb, hcond255F) refl in
+                      let hstate : sD ≡ sD0 = rw hrd0 refl in
+                      let ht0 : brTail bs sD0 ≡ brTail bs st =
+                        br_refill_data_tail bs st hz hp hb0lt hb255ne in
+                      let htailD : brTail bs sD ≡ b ∷ rest =
+                        ap (λ s. brTail bs s) hstate ∙ ht0 ∙ htail in
+                      let hbufD : rd8 bs st.pos < 2 ^ 8 = rw hrd0 hb0p8 in
+                      let hpD : 0 < sD.nbits = omega in
+                      let hnD : sD.nbits ≤ 8 = omega in
+                      let hc = br_consume_tail bs sD hpD hnD
+                        hbufD b rest htailD in
+                      rw hr hc
+                ] refl
+          ] refl
+    ] refl
+
+mod _ where
+  unfolding brTail fbTail
+  br_tail_not_nil : (bs : List ℕ) (st : BitReader)
+    → 0 < st.nbits → brTail bs st ≡ [] → ⊥
+  br_tail_not_nil bs st hpos hnil =
+    let E = entropyBits (drop st.pos bs) in
+    let hL : length (brTail bs st) ≡ st.nbits + length E =
+      length-append (widthBits st.nbits st.buf) E
+        ∙ ap (λ z. z + length E) (widthBits_len st.nbits st.buf) in
+    let hLen0 : length (brTail bs st) ≡ 0 = ap length hnil in
+    let hposL : 1 ≤ st.nbits + length E = omega only hpos in
+    absurd (omega only (hL, hLen0, hposL))
+
+  eqb_nat_zero_false : (a : ℕ) → 0 < a → eqb a 0 ≡ false
+  eqb_nat_zero_false zero h = absurd (omega only h)
+  eqb_nat_zero_false (suc a) h = (eqb-eq-false_iff (suc a) 0).1 (λ e. omega only e)
+
+mod _ where
+  unfolding readBit brTail fbTail brOfStep
+  pub br_read_bit_blocked : (bs : List ℕ) (st : BitReader)
+    → st.pos ≤ length bs → st.nbits ≤ 8 → st.buf < 2 ^ st.nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → brTail bs st ≡ []
+    → eqb (readBit bs st).status 0 ≡ false
+  br_read_bit_blocked bs st hple hnb hbuf hbytes hEmpty =
+    let P = eqb (readBit bs st).status 0 ≡ false in
+    elim (ltb zero st.nbits) as (λ k. (ltb zero st.nbits ≡ k) → P) [
+      | true ↦ λ htb.
+          let hpos : 0 < st.nbits = (ltb-eq-true_iff zero st.nbits).0 htb in
+          absurd (br_tail_not_nil bs st hpos hEmpty)
+      | false ↦ λ hfb.
+          let hle0 : st.nbits ≤ 0 = (ltb-eq-false_iff zero st.nbits).0 hfb in
+          let hz : st.nbits ≡ 0 = omega only hle0 in
+          let hblt1 : st.buf < 2 ^ 0 = subst (λ z. st.buf < 2 ^ z) hz hbuf in
+          let hbufz : st.buf ≡ 0 = omega only hblt1 in
+          elim (leb (length bs) st.pos) as (λ k. (leb (length bs) st.pos ≡ k) → P) [
+            | true ↦ λ hleb.
+                let hr : readBit bs st ≡ record {
+                    status = 2; value = 0; marker = 0;
+                    pos = st.pos; buf = 0; nbits = 0 } =
+                  rw (hfb, hleb) refl in
+                let h20 : eqb 2 0 ≡ false = (eqb-eq-false_iff 2 0).1
+                  (λ e. omega only e) in
+                rw hr h20
+            | false ↦ λ hleb.
+                let hp : st.pos < length bs =
+                  omega only ((leb-eq-false_iff (length bs) st.pos).0 hleb) in
+                let b0 = get_or bs st.pos 0 in
+                let hrd0 : rd8 bs st.pos ≡ b0 = rd8_at_get bs st.pos hp in
+                let hb0lt : b0 < 256 = hbytes st.pos hp in
+                let hb0p8 : b0 < 2 ^ 8 = subst (λ z. b0 < z) (omega) hb0lt in
+                elim (eqb b0 255) as (λ k. (eqb b0 255 ≡ k) → P) [
+                  | true ↦ λ hk255.
+                      let hb255 : b0 ≡ 255 = (eqb-eq-true_iff b0 255).0 hk255 in
+                      let hcond255 : eqb (rd8 bs st.pos) 255 ≡ true =
+                        (ap (λ z. eqb z 255) hrd0) ∙ hk255 in
+                      elim (leb (length bs) (st.pos + 1)) as (λ k.
+                          (leb (length bs) (st.pos + 1) ≡ k) → P) [
+                        | true ↦ λ hleb1.
+                            let hr : readBit bs st ≡ record {
+                                status = 2; value = 0; marker = 255;
+                                pos = st.pos; buf = 0; nbits = 0 } =
+                              rw (hfb, hleb, hcond255, hleb1) refl in
+                            let h20 : eqb 2 0 ≡ false =
+                              (eqb-eq-false_iff 2 0).1 (λ e. omega only e) in
+                            rw hr h20
+                        | false ↦ λ hleb1.
+                            let hp1 : st.pos + 1 < length bs =
+                              omega only ((leb-eq-false_iff (length bs) (st.pos + 1)).0 hleb1) in
+                            let b1 = get_or bs (st.pos + 1) 0 in
+                            let hrd1 : rd8 bs (st.pos + 1) ≡ b1 =
+                              rd8_at_get bs (st.pos + 1) hp1 in
+                            elim (eqb b1 0) as (λ k. (eqb b1 0 ≡ k) → P) [
+                              | true ↦ λ hk0.
+                                  let hb1z : b1 ≡ 0 = (eqb-eq-true_iff b1 0).0 hk0 in
+                                  let hcond0 : eqb (rd8 bs (st.pos + 1)) 0 ≡ true =
+                                    (ap (λ z. eqb z 0) hrd1) ∙ hk0 in
+                                  let sF : BitReader = record {
+                                    pos = st.pos + 2; buf = 255; nbits = 8 } in
+                                  let hr : readBit bs st ≡ consumeBit sF =
+                                    rw (hfb, hleb, hcond255, hleb1, hcond0) refl in
+                                  let htf : brTail bs sF ≡ brTail bs st =
+                                    br_refill_ff_tail bs st hz hp1 hb255 hb1z in
+                                  let hE8 : brTail bs sF ≡ [] = htf ∙ hEmpty in
+                                  absurd (br_tail_not_nil bs sF (omega) hE8)
+                              | false ↦ λ hk0.
+                                  let hb1ne : b1 ≢ 0 = (eqb-eq-false_iff b1 0).0 hk0 in
+                                  let hcond0F : eqb (rd8 bs (st.pos + 1)) 0 ≡ false =
+                                    (ap (λ z. eqb z 0) hrd1) ∙ hk0 in
+                                  let hr : readBit bs st ≡ record {
+                                      status = 1; value = 0;
+                                      marker = rd8 bs (st.pos + 1);
+                                      pos = st.pos; buf = 0; nbits = 0 } =
+                                    rw (hfb, hleb, hcond255, hleb1, hcond0F,
+                                      hbufz, hz) refl in
+                                  let h10 : eqb 1 0 ≡ false =
+                                    (eqb-eq-false_iff 1 0).1 (λ e. omega only e) in
+                                  rw hr h10
+                            ] refl
+                      ] refl
+                  | false ↦ λ hk255.
+                      let hb255ne : b0 ≢ 255 =
+                        (eqb-eq-false_iff b0 255).0 hk255 in
+                      let hcond255F : eqb (rd8 bs st.pos) 255 ≡ false =
+                        (ap (λ z. eqb z 255) hrd0) ∙ hk255 in
+                      let sD0 : BitReader = record {
+                        pos = st.pos + 1; buf = b0; nbits = 8 } in
+                      let htf : brTail bs sD0 ≡ brTail bs st =
+                        br_refill_data_tail bs st hz hp hb0lt hb255ne in
+                      let hE8 : brTail bs sD0 ≡ [] = htf ∙ hEmpty in
+                      absurd (br_tail_not_nil bs sD0 (omega) hE8)
+                ] refl
+          ] refl
+    ] refl
+
+mod _ where
+  unfolding consumeBit brToFB fbReadState fbReadShift fbReadVal fbReadBuf2
+  pub consume_state_bounds : (st : BitReader)
+    → 0 < st.nbits → st.nbits ≤ 8 → st.buf < 2 ^ st.nbits
+    → (consumeBit st).nbits ≤ 8
+      × (consumeBit st).buf < 2 ^ (consumeBit st).nbits
+  consume_state_bounds st hpos hle hbuf =
+    let sh = st.nbits - 1 in
+    let hmask : bit_and st.buf (2 ^ sh - 1) ≡ st.buf % 2 ^ sh =
+      bit_and-two-pow-sub-one sh st.buf in
+    let hlt : bit_and st.buf (2 ^ sh - 1) < 2 ^ sh =
+      subst (λ z. z < 2 ^ sh) (sym hmask) (mod-lt st.buf (two-pow-pos sh)) in
+    (omega only hle, hlt)
+
+mod _ where
+  unfolding readBit brTail fbTail brOfStep
+  pub br_read_bit_preserves : (bs : List ℕ) (st : BitReader)
+    → st.pos ≤ length bs → st.nbits ≤ 8 → st.buf < 2 ^ st.nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → (readBit bs st).pos ≤ length bs
+      × (readBit bs st).nbits ≤ 8
+      × (readBit bs st).buf < 2 ^ (readBit bs st).nbits
+  br_read_bit_preserves bs st hple hnb hbuf hbytes =
+    let P = (readBit bs st).pos ≤ length bs
+      × (readBit bs st).nbits ≤ 8
+      × (readBit bs st).buf < 2 ^ (readBit bs st).nbits in
+    elim (ltb zero st.nbits) as (λ k. (ltb zero st.nbits ≡ k) → P) [
+      | true ↦ λ htb.
+          let hpos : 0 < st.nbits = (ltb-eq-true_iff zero st.nbits).0 htb in
+          let hb = consume_state_bounds st hpos hnb hbuf in
+          let hr : readBit bs st ≡ consumeBit st = rw htb refl in
+          rw hr (hple, hb.0, hb.1)
+      | false ↦ λ hfb.
+          let hle0 : st.nbits ≤ 0 = (ltb-eq-false_iff zero st.nbits).0 hfb in
+          let hz : st.nbits ≡ 0 = omega only hle0 in
+          let hblt1 : st.buf < 2 ^ 0 = subst (λ z. st.buf < 2 ^ z) hz hbuf in
+          let hbufz : st.buf ≡ 0 = omega only hblt1 in
+          elim (leb (length bs) st.pos) as (λ k. (leb (length bs) st.pos ≡ k) → P) [
+            | true ↦ λ hleb.
+                let hr : readBit bs st ≡ record {
+                    status = 2; value = 0; marker = 0;
+                    pos = st.pos; buf = 0; nbits = 0 } =
+                  rw (hfb, hleb) refl in
+                let hbnd : 0 < 2 ^ 0 = omega in
+                let hz8 : 0 ≤ 8 = omega in
+                rw hr (hple, hz8, hbnd)
+            | false ↦ λ hleb.
+                let hp : st.pos < length bs =
+                  omega only ((leb-eq-false_iff (length bs) st.pos).0 hleb) in
+                let b0 = get_or bs st.pos 0 in
+                let hrd0 : rd8 bs st.pos ≡ b0 = rd8_at_get bs st.pos hp in
+                let hb0lt : b0 < 256 = hbytes st.pos hp in
+                let hb0p8 : b0 < 2 ^ 8 = subst (λ z. b0 < z) (omega) hb0lt in
+                elim (eqb b0 255) as (λ k. (eqb b0 255 ≡ k) → P) [
+                  | true ↦ λ hk255.
+                      let hb255 : b0 ≡ 255 = (eqb-eq-true_iff b0 255).0 hk255 in
+                      let hcond255 : eqb (rd8 bs st.pos) 255 ≡ true =
+                        (ap (λ z. eqb z 255) hrd0) ∙ hk255 in
+                      elim (leb (length bs) (st.pos + 1)) as (λ k.
+                          (leb (length bs) (st.pos + 1) ≡ k) → P) [
+                        | true ↦ λ hleb1.
+                            let hr : readBit bs st ≡ record {
+                                status = 2; value = 0; marker = 255;
+                                pos = st.pos; buf = 0; nbits = 0 } =
+                              rw (hfb, hleb, hcond255, hleb1) refl in
+                            let hbnd : 0 < 2 ^ 0 = omega in
+                            let hz8 : 0 ≤ 8 = omega in
+                            rw hr (hple, hz8, hbnd)
+                        | false ↦ λ hleb1.
+                            let hp1 : st.pos + 1 < length bs =
+                              omega only ((leb-eq-false_iff (length bs) (st.pos + 1)).0 hleb1) in
+                            let b1 = get_or bs (st.pos + 1) 0 in
+                            let hrd1 : rd8 bs (st.pos + 1) ≡ b1 =
+                              rd8_at_get bs (st.pos + 1) hp1 in
+                            elim (eqb b1 0) as (λ k. (eqb b1 0 ≡ k) → P) [
+                              | true ↦ λ hk0.
+                                  let hb1z : b1 ≡ 0 = (eqb-eq-true_iff b1 0).0 hk0 in
+                                  let hcond0 : eqb (rd8 bs (st.pos + 1)) 0 ≡ true =
+                                    (ap (λ z. eqb z 0) hrd1) ∙ hk0 in
+                                  let sF : BitReader = record {
+                                    pos = st.pos + 2; buf = 255; nbits = 8 } in
+                                  let hr : readBit bs st ≡ consumeBit sF =
+                                    rw (hfb, hleb, hcond255, hleb1, hcond0) refl in
+                                  let hpF : 0 < sF.nbits = omega in
+                                  let hnF : sF.nbits ≤ 8 = omega in
+                                  let hbF : sF.buf < 2 ^ sF.nbits = omega in
+                                  let hbnd = consume_state_bounds sF hpF hnF hbF in
+                                  let hposF : sF.pos ≤ length bs = omega only hp1 in
+                                  rw hr (hposF, hbnd.0, hbnd.1)
+                              | false ↦ λ hk0.
+                                  let hcond0F : eqb (rd8 bs (st.pos + 1)) 0 ≡ false =
+                                    (ap (λ z. eqb z 0) hrd1) ∙ hk0 in
+                                  let hr : readBit bs st ≡ record {
+                                      status = 1; value = 0;
+                                      marker = rd8 bs (st.pos + 1);
+                                      pos = st.pos; buf = 0; nbits = 0 } =
+                                    rw (hfb, hleb, hcond255, hleb1, hcond0F,
+                                      hbufz, hz) refl in
+                                  let hz8 : 0 ≤ 8 = omega in
+                                  let hbnd0 : 0 < 2 ^ 0 = omega in
+                                  rw hr (hple, hz8, hbnd0)
+                            ] refl
+                      ] refl
+                  | false ↦ λ hk255.
+                      let hcond255F : eqb (rd8 bs st.pos) 255 ≡ false =
+                        (ap (λ z. eqb z 255) hrd0) ∙ hk255 in
+                      let sD : BitReader = record {
+                        pos = st.pos + 1; buf = rd8 bs st.pos; nbits = 8 } in
+                      let hr : readBit bs st ≡ consumeBit sD =
+                        rw (hfb, hleb, hcond255F) refl in
+                      let hbufD : sD.buf < 2 ^ sD.nbits = rw hrd0 hb0p8 in
+                      let hpD : 0 < sD.nbits = omega in
+                      let hnD : sD.nbits ≤ 8 = omega in
+                      let hbnd = consume_state_bounds sD hpD hnD hbufD in
+                      let hposD : sD.pos ≤ length bs = omega only hp in
+                      rw hr (hposD, hbnd.0, hbnd.1)
+                ] refl
+          ] refl
+    ] refl
+
+-- ---- Bit-list canonical decode walk ---------------------------------------
+-- The spec `huffDecodeFrom` walks the concatenated bit tail by repeatedly
+-- calling `readBit`.  `huffDecodeBits` is the same walk directly over a plain
+-- bit list: it pops the head bit and returns the symbol with the remaining
+-- bit suffix.  The two walks agree with the BitReader tail model below.
+
+abbrev brMapOpt : (bs : List ℕ) (o : Option (ℕ × BitReader))
+  → Option (ℕ × List ℕ)
+brMapOpt bs none = none
+brMapOpt bs (some p) = some (p.0, brTail bs p.1)
+
+abbrev huffDecodeBits :
+    (counts symbols bits : List ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ
+  → Option (ℕ × List ℕ)
+huffDecodeBits counts symbols bits zero len first valptr code = none
+huffDecodeBits counts symbols [] (suc fuel) len first valptr code = none
+huffDecodeBits counts symbols (bit ∷ rest) (suc fuel) len first valptr code =
+  let c = get_or counts len 0 in
+  let l1 = len + 1 in
+  let code1 = wadd (wmul code 2) bit in
+  let upper = wadd first c in
+  let idx = wadd valptr (code1 - first) in
+  cond (eqb c 0)
+    (huffDecodeBits counts symbols rest fuel l1
+       (wmul upper 2) (wadd valptr c) code1)
+    (cond (leb first code1 && ltb code1 upper)
+      (cond (ltb idx (length symbols))
+        (some (get_or symbols idx 0, rest))
+        none)
+      (huffDecodeBits counts symbols rest fuel l1
+         (wmul upper 2) (wadd valptr c) code1))
+
+mod _ where
+  unfolding brMapOpt brTail
+  brMapOpt_cond : (bs : List ℕ) (b : Bool)
+    → (x y : Option (ℕ × BitReader))
+    → brMapOpt bs (cond b x y)
+      ≡ cond b (brMapOpt bs x) (brMapOpt bs y)
+  brMapOpt_cond bs b x y =
+    elim b as (λ k. (b ≡ k)
+        → brMapOpt bs (cond b x y)
+          ≡ cond b (brMapOpt bs x) (brMapOpt bs y)) [
+      | true ↦ λ hb. rw hb refl
+      | false ↦ λ hb. rw hb refl
+    ] refl
+
+  brMapOpt_none : (bs : List ℕ) → brMapOpt bs none ≡ none
+  brMapOpt_none bs = refl
+
+  brMapOpt_some : (bs : List ℕ) (s : ℕ) (st : BitReader)
+    → brMapOpt bs (some (s, st)) ≡ some (s, brTail bs st)
+  brMapOpt_some bs s st = refl
+
+mod _ where
+  unfolding cond
+  cond_congr : {S : Type 0} (b : Bool) (x1 x2 y1 y2 : S)
+    → x1 ≡ x2 → y1 ≡ y2
+    → cond b x1 y1 ≡ cond b x2 y2
+  cond_congr b x1 x2 y1 y2 hx hy =
+    elim b as (λ k. (b ≡ k) → cond b x1 y1 ≡ cond b x2 y2) [
+      | true ↦ λ hb. rw hb hx
+      | false ↦ λ hb. rw hb hy
+    ] refl
+
+mod _ where
+  unfolding huffDecodeFrom huffDecodeBits brMapOpt brOfStep brTail fbTail
+  pub huff_decode_from_bits : (counts syms bs : List ℕ) (st : BitReader)
+    → st.pos ≤ length bs → st.nbits ≤ 8 → st.buf < 2 ^ st.nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → (fuel len first valptr code : ℕ)
+    → huffDecodeBits counts syms (brTail bs st) fuel len first valptr code
+      ≡ brMapOpt bs
+          (huffDecodeFrom counts syms bs st fuel len first valptr code)
+  huff_decode_from_bits counts syms bs st hple hnb hbuf hbytes zero len first valptr code =
+    refl
+  huff_decode_from_bits counts syms bs st hple hnb hbuf hbytes (suc f) len first valptr code =
+    elim (brTail bs st) as (λ L. (brTail bs st ≡ L)
+        → huffDecodeBits counts syms L (suc f) len first valptr code
+          ≡ brMapOpt bs
+              (huffDecodeFrom counts syms bs st (suc f) len first valptr code)) [
+      | [] ↦ λ hb.
+          let hblk = br_read_bit_blocked bs st hple hnb hbuf hbytes hb in
+          let hnone : huffDecodeFrom counts syms bs st (suc f)
+              len first valptr code ≡ none =
+            rw hblk refl in
+          rw hnone refl
+      | b ∷ rest ↦ λ hb.
+          let ht = br_read_bit_tail bs st hple hnb hbuf hbytes b rest hb in
+          let hst0 : (readBit bs st).status ≡ 0 = ht.0 in
+          let hval : (readBit bs st).value ≡ b = ht.1 in
+          let htN : brTail bs (brOfStep (readBit bs st)) ≡ rest = ht.2 in
+          let hpr = br_read_bit_preserves bs st hple hnb hbuf hbytes in
+          let hstEq : eqb (readBit bs st).status 0 ≡ true =
+            (eqb-eq-true_iff (readBit bs st).status 0).1 hst0 in
+          let hnotF : not (eqb (readBit bs st).status 0) ≡ false =
+            ap not hstEq in
+          let st1 = brOfStep (readBit bs st) in
+          let c = get_or counts len 0 in
+          let l1 = len + 1 in
+          let code1 = wadd (wmul code 2) b in
+          let upper = wadd first c in
+          let idx = wadd valptr (code1 - first) in
+          let nextFirst = wmul upper 2 in
+          let nextValptr = wadd valptr c in
+          let sval = get_or syms idx 0 in
+          let ctest = eqb c 0 in
+          let htest = leb first code1 && ltb code1 upper in
+          let ltest = ltb idx (length syms) in
+          let Sstate = some (sval, st1) in
+          let Sl = some (sval, rest) in
+          let innerS = cond ltest Sstate none in
+          let innerL = cond ltest Sl none in
+          let recS = huffDecodeFrom counts syms bs st1 f l1
+            nextFirst nextValptr code1 in
+          let recL = huffDecodeBits counts syms rest f l1
+            nextFirst nextValptr code1 in
+          let hitS = cond htest innerS recS in
+          let hitL = cond htest innerL recL in
+          let bodyS = cond ctest recS hitS in
+          let bodyL = cond ctest recL hitL in
+          let ih = huff_decode_from_bits counts syms bs
+            st1 hpr.0 hpr.1 hpr.2 hbytes
+            f l1 nextFirst nextValptr code1 in
+          let hRecMap : recL ≡ brMapOpt bs recS =
+            subst (λ l. huffDecodeBits counts syms l f l1
+                nextFirst nextValptr code1
+              ≡ brMapOpt bs (huffDecodeFrom counts syms bs
+                  st1 f l1 nextFirst nextValptr code1)) htN ih in
+          let hMapSome : brMapOpt bs Sstate ≡ Sl =
+            brMapOpt_some bs sval st1
+              ∙ ap (λ l. some (sval, l)) htN in
+          let hInnerMap : innerL ≡ brMapOpt bs innerS =
+            let hBI = cond_congr ltest Sl (brMapOpt bs Sstate)
+                none (brMapOpt bs none) (sym hMapSome)
+                (sym (brMapOpt_none bs)) in
+            hBI ∙ sym (brMapOpt_cond bs ltest Sstate none) in
+          let hHitMap : hitL ≡ brMapOpt bs hitS =
+            let hBI = cond_congr htest innerL (brMapOpt bs innerS)
+                recL (brMapOpt bs recS) hInnerMap hRecMap in
+            hBI ∙ sym (brMapOpt_cond bs htest innerS recS) in
+          let hBodyMap : bodyL ≡ brMapOpt bs bodyS =
+            let hBI = cond_congr ctest recL (brMapOpt bs recS)
+                hitL (brMapOpt bs hitS) hRecMap hHitMap in
+            hBI ∙ sym (brMapOpt_cond bs ctest recS hitS) in
+          let hdecodeEq : huffDecodeFrom counts syms bs st (suc f)
+              len first valptr code ≡ bodyS =
+            let hcf = cond_false_eq none innerS in
+            rw (hnotF, hval, hcf) refl in
+          let hbodyL : huffDecodeBits counts syms (b ∷ rest) (suc f)
+              len first valptr code ≡ bodyL = refl in
+          hbodyL ∙ hBodyMap
+            ∙ sym (ap (λ o. brMapOpt bs o) hdecodeEq)
+    ] refl
+
+-- Canonical length-ordered codes are prefix-free: for k1 < k2, the code of
+-- the later symbol starts at or after the end of the earlier symbol's
+-- prefix block.
+pub canon_range_disjoint16 : (cs : List ℕ) (k1 k2 c1 l1 c2 l2 : ℕ)
+  → length cs ≡ 16 → sumCounts cs ≤ 256
+  → k1 < k2 → k2 < sumCounts cs
+  → canonicalAt cs k1 ≡ some (c1, l1)
+  → canonicalAt cs k2 ≡ some (c2, l2)
+  → 1 ≤ l1 → l1 ≤ 16 → c1 < 2 ^ l1
+  → 1 ≤ l2 → l2 ≤ 16 → c2 < 2 ^ l2
+  → (c1 + 1) * 2 ^ (16 - l1) ≤ c2 * 2 ^ (16 - l2)
+canon_range_disjoint16 cs k1 k2 c1 l1 c2 l2 hlen hsum256 hk12 hk2 hcan1 hcan2
+    hl1min hl1max hc1lt hl2min hl2max hc2lt =
+  let w1 = canonicalAt_hit cs k1 hlen hsum256 (omega only (hk12, hk2)) in
+  let w2 = canonicalAt_hit cs k2 hlen hsum256 hk2 in
+  let hle : w1.0 ≤ w2.0 =
+    elim (dec_le w1.0 w2.0) [
+      | yes h ↦ h
+      | no hgt ↦
+          let hgt' : w2.0 < w1.0 = omega only hgt in
+          let hsle : suc (w2.0) ≤ w1.0 = omega only hgt' in
+          let hmono : cumWalk cs (suc (w2.0)) ≤ cumWalk cs w1.0 =
+            cumWalk_le_cum cs (suc (w2.0)) w1.0 hlen hsle
+              (omega only (hgt', w1.1)) in
+          absurd (omega only (w2.3, hmono, w1.2, hk12))
+    ] in
+  let v1 = firstWalk cs w1.0 + (k1 - cumWalk cs w1.0) in
+  let v2 = firstWalk cs w2.0 + (k2 - cumWalk cs w2.0) in
+  let hsome1 : some (c1, l1) ≡ some (v1, suc w1.0) =
+    sym hcan1 ∙ w1.4 in
+  let hpair1 : (c1, l1) ≡ (v1, suc w1.0) =
+    some-injective (c1, l1) (v1, suc w1.0) hsome1 in
+  let hc1 : c1 ≡ v1 = ap (λ p. p.0) hpair1 in
+  let hl1 : l1 ≡ suc w1.0 = ap (λ p. p.1) hpair1 in
+  let hsome2 : some (c2, l2) ≡ some (v2, suc w2.0) =
+    sym hcan2 ∙ w2.4 in
+  let hpair2 : (c2, l2) ≡ (v2, suc w2.0) =
+    some-injective (c2, l2) (v2, suc w2.0) hsome2 in
+  let hc2 : c2 ≡ v2 = ap (λ p. p.0) hpair2 in
+  let hl2 : l2 ≡ suc w2.0 = ap (λ p. p.1) hpair2 in
+  let hbody : (v1 + 1) * 2 ^ (16 - suc w1.0) ≤ v2 * 2 ^ (16 - suc w2.0) =
+    elim (dec_le (suc w1.0) w2.0) [
+      | yes hsuc ↦
+          let d = w2.0 - suc w1.0 in
+          let hsumJ : suc w1.0 + d ≡ w2.0 = add-sub_of_le hsuc in
+          let hw13 : k1 < cumWalk cs w1.0 + bin_get cs w1.0 =
+            subst (λ z. k1 < z) (cumWalk_suc cs w1.0) w1.3 in
+          let hKlt : k1 - cumWalk cs w1.0 < bin_get cs w1.0 =
+            omega only (hw13, w1.2) in
+          let hvle : v1 + 1 ≤ firstWalk cs w1.0 + bin_get cs w1.0 =
+            omega only (hKlt) in
+          let hm2 : 2 * (v1 + 1) ≤ (firstWalk cs w1.0 + bin_get cs w1.0) * 2 =
+            subst (λ z. 2 * (v1 + 1) ≤ z)
+              (sym (mul_comm (firstWalk cs w1.0 + bin_get cs w1.0) 2))
+              (mul-le-mul_left 2 hvle) in
+          let htwice : 2 * (v1 + 1) ≤ firstWalk cs (suc w1.0) =
+            rw (firstWalk_suc cs w1.0) hm2 in
+          let hmul1 : (v1 + 1) * 2 ^ (suc d)
+              ≡ (2 * (v1 + 1)) * 2 ^ d =
+            let hp : 2 ^ (suc d) ≡ 2 ^ d * 2 = pow-suc 2 d in
+            let h1 : (v1 + 1) * 2 ^ (suc d)
+                ≡ (v1 + 1) * (2 ^ d * 2) = ap (λ z. (v1 + 1) * z) hp in
+            let h2 : (v1 + 1) * (2 ^ d * 2)
+                ≡ ((v1 + 1) * 2 ^ d) * 2 =
+              sym (mul_assoc (v1 + 1) (2 ^ d) 2) in
+            let h3 : ((v1 + 1) * 2 ^ d) * 2
+                ≡ (2 * (v1 + 1)) * 2 ^ d =
+              grind only (mul_comm, mul_assoc) in
+            h1 ∙ h2 ∙ h3 in
+          let hstep1 : (v1 + 1) * 2 ^ (suc d)
+              ≤ firstWalk cs (suc w1.0) * 2 ^ d =
+            let hm = mul-le-mul_right (2 ^ d) htwice in
+            subst (λ z. z ≤ firstWalk cs (suc w1.0) * 2 ^ d) (sym hmul1) hm in
+          let hstep2 : firstWalk cs (suc w1.0) * 2 ^ d
+              ≤ firstWalk cs w2.0 =
+            let hg = firstWalk_grow_add cs (suc w1.0) d in
+            subst (λ z. firstWalk cs (suc w1.0) * 2 ^ d ≤ firstWalk cs z)
+              hsumJ hg in
+          let hstep3 : firstWalk cs w2.0 ≤ v2 =
+            omega only w2.2 in
+          let hcore : (v1 + 1) * 2 ^ (suc d) ≤ v2 =
+            le_trans hstep1 (le_trans hstep2 hstep3) in
+          let h8 : suc w2.0 ≤ 16 =
+            subst (λ z. z ≤ 16) hl2 hl2max in
+          let hmonoMul : (v1 + 1) * 2 ^ (suc d) * 2 ^ (16 - suc w2.0)
+              ≤ v2 * 2 ^ (16 - suc w2.0) =
+            mul-le-mul_right (2 ^ (16 - suc w2.0)) hcore in
+          let hw1l : suc w1.0 ≤ 16 =
+            subst (λ z. z ≤ 16) hl1 hl1max in
+          let hexp : suc d + (16 - suc w2.0) ≡ 16 - suc w1.0 =
+            omega only (hsumJ, h8, hw1l) in
+          let hpowAdd : 2 ^ (suc d + (16 - suc w2.0))
+              ≡ 2 ^ (suc d) * 2 ^ (16 - suc w2.0) =
+            pow-add 2 (suc d) (16 - suc w2.0) in
+          let hre : (v1 + 1) * 2 ^ (suc d) * 2 ^ (16 - suc w2.0)
+              ≡ (v1 + 1) * 2 ^ (16 - suc w1.0) =
+            let h1 : (v1 + 1) * 2 ^ (suc d) * 2 ^ (16 - suc w2.0)
+                ≡ (v1 + 1) * (2 ^ (suc d) * 2 ^ (16 - suc w2.0)) =
+              mul_assoc (v1 + 1) (2 ^ (suc d)) (2 ^ (16 - suc w2.0)) in
+            let h2 : (v1 + 1) * (2 ^ (suc d) * 2 ^ (16 - suc w2.0))
+                ≡ (v1 + 1) * 2 ^ (suc d + (16 - suc w2.0)) =
+              ap (λ z. (v1 + 1) * z) (sym hpowAdd) in
+            let h3 : (v1 + 1) * 2 ^ (suc d + (16 - suc w2.0))
+                ≡ (v1 + 1) * 2 ^ (16 - suc w1.0) =
+              ap (λ z. (v1 + 1) * 2 ^ z) hexp in
+            h1 ∙ h2 ∙ h3 in
+          subst (λ z. z ≤ v2 * 2 ^ (16 - suc w2.0)) hre hmonoMul
+      | no hno ↦
+          let hjeq : w2.0 ≡ w1.0 =
+            let hge : w2.0 ≤ w1.0 = omega only (hno, hle) in
+            omega only (hle, hge) in
+          let hfe : firstWalk cs w2.0 ≡ firstWalk cs w1.0 =
+            ap (λ z. firstWalk cs z) hjeq in
+          let hce : cumWalk cs w2.0 ≡ cumWalk cs w1.0 =
+            ap (λ z. cumWalk cs z) hjeq in
+          let hv2eq : v2 ≡ firstWalk cs w1.0 + (k2 - cumWalk cs w1.0) =
+            rw (hfe, hce) refl in
+          let hsubEq : k2 - cumWalk cs w1.0
+              ≡ (k1 - cumWalk cs w1.0) + (k2 - k1) =
+            omega only (w1.2, hk12) in
+          let hvge : v2 ≡ v1 + (k2 - k1) =
+            hv2eq ∙ ap (λ z. firstWalk cs w1.0 + z) hsubEq
+              ∙ sym (add_assoc (firstWalk cs w1.0)
+                  (k1 - cumWalk cs w1.0) (k2 - k1)) in
+          let hinc : v1 + 1 ≤ v2 = omega only (hvge, hk12) in
+          let hmR : (v1 + 1) * 2 ^ (16 - suc w2.0)
+              ≤ v2 * 2 ^ (16 - suc w2.0) =
+            mul-le-mul_right (2 ^ (16 - suc w2.0)) hinc in
+          let heqL : 2 ^ (16 - suc w1.0) ≡ 2 ^ (16 - suc w2.0) =
+            ap (λ z. 2 ^ (16 - suc z)) (sym hjeq) in
+          rw heqL hmR
+    ] in
+  rw (hc1, hl1, hc2, hl2) hbody
+
+
+-- ---- Canonical bit-walk arithmetic helpers --------------------------------
+
+mod _ where
+  unfolding wmul wadd
+  wmul2_small : (x : ℕ) → x < 2 ^ 31 → wmul x 2 ≡ x * 2
+  wmul2_small x h = mod-eq_of_lt (omega only h)
+
+  wadd_small : (a b : ℕ) → a + b < 2 ^ 32 → wadd a b ≡ a + b
+  wadd_small a b h = mod-eq_of_lt h
+
+mod _ where
+  unfolding widthBits
+  widthBits_suc_eq : (m x : ℕ)
+    → widthBits (suc m) x
+      ≡ bit_and (x / 2 ^ m) 1 ∷ widthBits m (x % 2 ^ m)
+  widthBits_suc_eq m x = refl
+
+  widthBits_suc_drop : (m x : ℕ)
+    → drop 1 (widthBits (suc m) x)
+      ≡ widthBits m (x % 2 ^ m)
+  widthBits_suc_drop m x = refl
+
+  widthBits_suc_head : (m x : ℕ)
+    → get_or (widthBits (suc m) x) 0 0
+      ≡ bit_and (x / 2 ^ m) 1
+  widthBits_suc_head m x = refl
+
+mod _ where
+  unfolding wmul wadd
+  code_step_eq : (c r : ℕ)
+    → c / 2 ^ r < 2 ^ 31
+    → c / 2 ^ suc r < 2 ^ 31
+    → wadd (wmul (c / 2 ^ suc r) 2) (bit_and (c / 2 ^ r) 1)
+      ≡ c / 2 ^ r
+  code_step_eq c r hq31 ho31 =
+    let M = 2 ^ r in
+    let q = c / M in
+    let qo = c / 2 ^ suc r in
+    let hqhalf : q / 2 ≡ qo =
+      let h1 : q / 2 ≡ c / (M * 2) = div-div-eq-div-mul c M 2 in
+      let h2 : M * 2 ≡ 2 ^ suc r = sym (pow-suc 2 r) in
+      h1 ∙ ap (λ d. c / d) h2 in
+    let hqsum : qo * 2 + q % 2 ≡ q =
+      subst (λ z. z * 2 + q % 2 ≡ q) hqhalf (div-add-mod' q 2) in
+    let hbit : bit_and q 1 ≡ q % 2 = bit_and-two-pow-sub-one 1 q in
+    let hwm : wmul qo 2 ≡ qo * 2 = wmul2_small qo ho31 in
+    let hqlt : q < 2 ^ 31 = hq31 in
+    let hsumLt : qo * 2 + q % 2 < 2 ^ 32 = omega only (hqsum, hqlt) in
+    let hadd : wadd (qo * 2) (q % 2) ≡ qo * 2 + q % 2 =
+      wadd_small (qo * 2) (q % 2) hsumLt in
+    rw (hbit, hwm, hadd) hqsum
+
+  div_lt_succ_mul : (c d q : ℕ) → c / 2 ^ d ≡ q → c < (q + 1) * 2 ^ d
+  div_lt_succ_mul c d q hq =
+    let M = 2 ^ d in
+    let rem = c % M in
+    let hbase0 : (c / M) * M + rem ≡ c = div-add-mod' c M in
+    let hbase : q * M + rem ≡ c =
+      subst (λ z. z * M + rem ≡ c) hq hbase0 in
+    let hrem : rem < M = mod-lt c (two-pow-pos d) in
+    let hsumLt : q * M + rem < q * M + M = omega only hrem in
+    let hqm : (q + 1) * M ≡ q * M + M =
+      add-mul q 1 M ∙ ap (λ z. q * M + z) (one-mul M) in
+    let hlt2 : q * M + rem < (q + 1) * M =
+      subst (λ z. q * M + rem < z) (sym hqm) hsumLt in
+    subst (λ z. z < (q + 1) * M) hbase hlt2
+
+mod _ where
+  mod_div_bit : (c r : ℕ)
+    → bit_and ((c % 2 ^ suc r) / 2 ^ r) 1
+      ≡ bit_and (c / 2 ^ r) 1
+  mod_div_bit c r =
+    let N = 2 ^ suc r in
+    let M = 2 ^ r in
+    let x = (c % N) / M in
+    let y = c / M in
+    let hmod0 : test_bit (c % N) r
+        ≡ (ltb r (suc r) && test_bit c r) =
+      test_bit-mod-two-pow (suc r) c r in
+    let hltb : ltb r (suc r) ≡ true =
+      (ltb-eq-true_iff r (suc r)).1 (omega only) in
+    let hand : (ltb r (suc r) && test_bit c r) ≡ test_bit c r =
+      rw hltb refl in
+    let hmod : test_bit (c % N) r ≡ test_bit c r = hmod0 ∙ hand in
+    let hx0 : test_bit x 0 ≡ test_bit c r =
+      test_bit-div-two-pow r (c % N) 0
+        ∙ ap (λ i. test_bit (c % N) i) (add-zero r)
+        ∙ hmod in
+    let hy0 : test_bit y 0 ≡ test_bit c r =
+      test_bit-div-two-pow r c 0
+        ∙ ap (λ i. test_bit c i) (add-zero r) in
+    let hbit : test_bit x 0 ≡ test_bit y 0 = hx0 ∙ sym hy0 in
+    let oneN : ℕ = 1 in
+    let zeroN : ℕ = 0 in
+    let hcond : cond (test_bit x 0) oneN zeroN
+        ≡ cond (test_bit y 0) oneN zeroN =
+      subst (λ b. cond (test_bit x 0) oneN zeroN
+        ≡ cond b oneN zeroN) hbit refl in
+    rw (bit_and-one x, bit_and-one y) hcond
+
+  widthBits_mod_head : (r c : ℕ)
+    → get_or (widthBits (suc r) (c % 2 ^ suc r)) 0 0
+      ≡ bit_and (c / 2 ^ r) 1
+  widthBits_mod_head r c =
+    widthBits_suc_head r (c % 2 ^ suc r) ∙ mod_div_bit c r
+
+  mod_pow_drop2 : (c r : ℕ)
+    → c % 2 ^ suc r % 2 ^ r ≡ c % 2 ^ r
+  mod_pow_drop2 c r =
+    let hdvd : 2 ^ r ∣ 2 ^ suc r =
+      subst (λ z. 2 ^ r ∣ z) (sym (pow-suc 2 r)) (dvd-mul_right (2 ^ r) 2) in
+    mod-mod_of_dvd (2 ^ r) {b = 2 ^ suc r} c hdvd
+
+  widthBits_mod_tail : (r c : ℕ)
+    → drop 1 (widthBits (suc r) (c % 2 ^ suc r))
+      ≡ widthBits r (c % 2 ^ r)
+  widthBits_mod_tail r c =
+    widthBits_suc_drop r (c % 2 ^ suc r)
+      ∙ ap (λ z. widthBits r z) (mod_pow_drop2 c r)
+
+mod _ where
+  nat_eq_of_not_lt_not_gt : (a b : ℕ) → (a < b → ⊥) → (b < a → ⊥) → a ≡ b
+  nat_eq_of_not_lt_not_gt a b h1 h2 =
+    elim (dec_lt a b) [
+      | yes hlt ↦ absurd (h1 hlt)
+      | no hnlt ↦
+          elim (dec_lt b a) [
+            | yes hgt ↦ absurd (h2 hgt)
+            | no hngt ↦ omega only (hnlt, hngt)
+          ]
+    ]
+
+mod _ where
+  unfolding wadd wmul
+  canon_at_interval : (cs : List ℕ) (K i c : ℕ)
+    → length cs ≡ 16 → sumCounts cs ≤ 256 → i < 16
+    → cumWalk cs i ≤ K → K < cumWalk cs (suc i)
+    → c ≡ firstWalk cs i + (K - cumWalk cs i)
+    → canonicalAt cs K ≡ some (c, suc i)
+  canon_at_interval cs K i c hlen hsum hi hle hlt hc =
+    let hcumLe : cumWalk cs (suc i) ≤ sumCounts cs =
+      cumWalk_le_sum cs (suc i) hlen (omega only hi) in
+    let hKs : K < sumCounts cs = omega only (hlt, hcumLe) in
+    let w = canonicalAt_hit cs K hlen hsum hKs in
+    let hnot1 : w.0 < i → ⊥ = λ hltJ.
+      let hsucc : suc w.0 ≤ i = omega only hltJ in
+      let hmono : cumWalk cs (suc w.0) ≤ cumWalk cs i =
+        cumWalk_le_cum cs (suc w.0) i hlen hsucc (omega only hi) in
+      omega only (w.3, hmono, hle) in
+    let hnot2 : i < w.0 → ⊥ = λ hgt.
+      let hsucc : suc i ≤ w.0 = omega only hgt in
+      let hmono : cumWalk cs (suc i) ≤ cumWalk cs w.0 =
+        cumWalk_le_cum cs (suc i) w.0 hlen hsucc (omega only (w.1)) in
+      omega only (hlt, hmono, w.2) in
+    let hj : w.0 ≡ i = nat_eq_of_not_lt_not_gt w.0 i hnot1 hnot2 in
+    let hcode : firstWalk cs w.0 + (K - cumWalk cs w.0) ≡ c =
+      let h1 : firstWalk cs w.0 ≡ firstWalk cs i =
+        ap (λ z. firstWalk cs z) hj in
+      let h2 : cumWalk cs w.0 ≡ cumWalk cs i =
+        ap (λ z. cumWalk cs z) hj in
+      let h3 : firstWalk cs w.0 + (K - cumWalk cs w.0)
+          ≡ firstWalk cs i + (K - cumWalk cs i) =
+        rw (h1, h2) refl in
+      h3 ∙ sym hc in
+    let hpair : (firstWalk cs w.0 + (K - cumWalk cs w.0), suc w.0)
+        ≡ (c, suc i) = rw (hcode, ap suc hj) refl in
+    let hres : canonicalAt cs K ≡ some (c, suc i) =
+      w.4 ∙ ap some hpair in
+    hres
+
+  div_lt_pow : (c d l : ℕ) → c < 2 ^ l → d ≤ l → c / 2 ^ d < 2 ^ (l - d)
+  div_lt_pow c d l hc hdl =
+    let hpos : 0 < 2 ^ d = two-pow-pos d in
+    let hsum : l - d + d ≡ l = add_comm (l - d) d ∙ add-sub_of_le hdl in
+    let hpow : 2 ^ (l - d) * 2 ^ d ≡ 2 ^ l =
+      sym (pow-add 2 (l - d) d) ∙ ap (λ z. 2 ^ z) hsum in
+    let hlt : c < 2 ^ (l - d) * 2 ^ d =
+      subst (λ z. c < z) (sym hpow) hc in
+    (div-lt_iff_lt-mul hpos).1 hlt
+
+  no_prefix_canon : (cs : List ℕ) (k k' i c l code : ℕ)
+    → length cs ≡ 16 → sumCounts cs ≤ 256
+    → k' < k → k < sumCounts cs
+    → canonicalAt cs k ≡ some (c, l)
+    → canonicalAt cs k' ≡ some (code, suc i)
+    → i < l - 1
+    → l ≤ 16
+    → code ≡ c / 2 ^ (l - suc i)
+    → c < 2 ^ l
+    → ⊥
+  no_prefix_canon cs k k' i c l code hlen hsum hk'k hksum hcan hcan'
+      hil hlmax hcode hclt =
+    let hsi18 : suc i ≤ 16 = omega only (hil, hlmax) in
+    let hsi1min : 1 ≤ suc i = omega in
+    let hd : l - suc i < l = omega only (hil, hlmax) in
+    let hcodelt : code < 2 ^ suc i =
+      let h0 = div_lt_pow c (l - suc i) l hclt (omega only hil) in
+      let h1 : code < 2 ^ (l - (l - suc i)) =
+        subst (λ z. z < 2 ^ (l - (l - suc i))) (sym hcode) h0 in
+      let he : l - (l - suc i) ≡ suc i = omega only hil in
+      subst (λ z. code < 2 ^ z) he h1 in
+    let hdisj = canon_range_disjoint16 cs k' k code (suc i)
+        c l hlen hsum hk'k hksum hcan' hcan hsi1min hsi18 hcodelt
+        (omega) hlmax hclt in
+    let hdiv : c / 2 ^ (l - suc i) ≡ code = sym hcode in
+    let hcltBound : c < (code + 1) * 2 ^ (l - suc i) =
+      div_lt_succ_mul c (l - suc i) code hdiv in
+    let hpowPos : 0 < 2 ^ (16 - l) = two-pow-pos (16 - l) in
+    let hmul : c * 2 ^ (16 - l) < ((code + 1) * 2 ^ (l - suc i)) * 2 ^ (16 - l) =
+      mul-lt-mul_of_pos_right hcltBound hpowPos in
+    let hrearr : ((code + 1) * 2 ^ (l - suc i)) * 2 ^ (16 - l)
+        ≡ (code + 1) * 2 ^ (16 - suc i) =
+      let h1 = mul_assoc (code + 1) (2 ^ (l - suc i)) (2 ^ (16 - l)) in
+      let hexp : l - suc i + (16 - l) ≡ 16 - suc i = omega only (hil, hlmax) in
+      let h2 : (code + 1) * (2 ^ (l - suc i) * 2 ^ (16 - l))
+          ≡ (code + 1) * 2 ^ (16 - suc i) =
+        ap (λ z. (code + 1) * z) (sym (pow-add 2 (l - suc i) (16 - l)) ∙ ap (λ z. 2 ^ z) hexp) in
+      h1 ∙ h2 in
+    let hstrict : c * 2 ^ (16 - l) < (code + 1) * 2 ^ (16 - suc i) =
+      subst (λ z. c * 2 ^ (16 - l) < z) hrearr hmul in
+    absurd (omega only (hstrict, hdisj))
+
+mod _ where
+  unfolding huffDecodeBits wmul wadd
+  code_step_zero : (c : ℕ) → c < 2 ^ 31 → c / 2 < 2 ^ 31
+    → wadd (wmul (c / 2 ^ 1) 2) (bit_and c 1) ≡ c
+  code_step_zero c h1 h2 =
+    let hdiv : c / 2 ^ 0 ≡ c = omega in
+    let h1' : c / 2 ^ 0 < 2 ^ 31 =
+      subst (λ z. z < 2 ^ 31) (sym hdiv) h1 in
+    let hraw = code_step_eq c 0 h1' h2 in
+    let hraw2 : wadd (wmul (c / 2 ^ 1) 2) (bit_and (c / 2 ^ 0) 1)
+        ≡ c / 2 ^ 0 = hraw in
+    let hbitdiv : bit_and (c / 2 ^ 0) 1 ≡ bit_and c 1 =
+      ap (λ z. bit_and z 1) hdiv in
+    subst (λ z. wadd (wmul (c / 2 ^ 1) 2) z ≡ c) hbitdiv (hraw2 ∙ hdiv)
+
+mod _ where
+  unfolding huffDecodeBits
+  pub decode_canon_one : (cs syms : List ℕ) (c l k : ℕ) (rest : List ℕ)
+    → length cs ≡ 16 → sumCounts cs ≡ length syms
+    → length syms ≤ 256 → k < length syms
+    → canonicalAt cs k ≡ some (c, l) → c < 2 ^ l
+    → 1 ≤ l → l ≤ 16
+    → (i fuel : ℕ)
+    → i + 1 ≡ l → i + fuel ≡ 16
+    → huffDecodeBits cs syms (widthBits 1 (c % 2 ^ 1) ++ rest)
+        fuel i (firstWalk cs i) (cumWalk cs i) (c / 2 ^ 1)
+      ≡ some (get_or syms k 0, rest)
+  decode_canon_one cs syms c l k rest hlen hsum hlenS hk hcan hclt hlmin
+      hlmax i fuel hrem hfuel =
+    let hsum256 : sumCounts cs ≤ 256 =
+      subst (λ z. z ≤ 256) (sym hsum) hlenS in
+    let hkSum : k < sumCounts cs =
+      subst (λ z. k < z) (sym hsum) hk in
+    let hi16 : i < 16 = omega only (hrem, hlmax) in
+    let hfuelPos : 0 < fuel = omega only (hfuel, hi16) in
+    let hfuelS : fuel ≡ suc (fuel - 1) = omega only hfuelPos in
+    let w = canonicalAt_hit cs k hlen hsum256 hkSum in
+    let hsomeEq : some (c, l)
+        ≡ some (firstWalk cs w.0 + (k - cumWalk cs w.0), suc w.0) =
+      sym hcan ∙ w.4 in
+    let hpair = some-injective (c, l)
+      (firstWalk cs w.0 + (k - cumWalk cs w.0), suc w.0) hsomeEq in
+    let hcEq : c ≡ firstWalk cs w.0 + (k - cumWalk cs w.0) = ap (λ p. p.0) hpair in
+    let hlEq : l ≡ suc w.0 = ap (λ p. p.1) hpair in
+    let hwi : w.0 ≡ i = omega only (hrem, hlEq) in
+    let hci : cumWalk cs i ≤ k =
+      subst (λ z. cumWalk cs z ≤ k) hwi w.2 in
+    let hcl : k < cumWalk cs (suc i) =
+      subst (λ z. k < cumWalk cs z) (ap suc hwi) w.3 in
+    let hcode : c ≡ firstWalk cs i + (k - cumWalk cs i) =
+      let hv : firstWalk cs w.0 + (k - cumWalk cs w.0)
+          ≡ firstWalk cs i + (k - cumWalk cs i) =
+        let h1 : firstWalk cs w.0 ≡ firstWalk cs i =
+          ap (λ z. firstWalk cs z) hwi in
+        let h2 : cumWalk cs w.0 ≡ cumWalk cs i =
+          ap (λ z. cumWalk cs z) hwi in
+        rw (h1, h2) refl in
+      hcEq ∙ hv in
+    let ci = get_or cs i 0 in
+    let ciEq : ci ≡ bin_get cs i = refl in
+    let hcumSuc : cumWalk cs (suc i) ≡ cumWalk cs i + bin_get cs i =
+      cumWalk_suc cs i in
+    let hciPos : 0 < ci =
+      subst (λ z. 0 < z) ciEq (omega only (hcl, hcumSuc, hci)) in
+    let hciNe : ci ≢ 0 = λ e. omega only (hciPos, e) in
+    let hc0 : eqb (get_or cs i 0) 0 ≡ false =
+      (eqb-eq-false_iff ci 0).1 hciNe in
+    let hleFC : firstWalk cs i ≤ c = omega only (hcode, hci) in
+    let hfirstLt : firstWalk cs i < 2 ^ 25 =
+      firstWalk_lt25 cs i (sumCounts cs) hlen refl hsum256 (omega only hi16) in
+    let hciLe : ci ≤ sumCounts cs =
+      let hiLen : i < length cs =
+        subst (λ z. i < z) (sym hlen) (omega only (hrem, hlmax)) in
+      get_or_le_sum cs i hiLen in
+    let hsumFirst : firstWalk cs i + ci < 2 ^ 32 =
+      omega only (hfirstLt, hciLe, hsum256) in
+    let hUpperEq : wadd (firstWalk cs i) ci
+        ≡ firstWalk cs i + ci =
+      wadd_small (firstWalk cs i) ci hsumFirst in
+    let hltNat : c < firstWalk cs i + ci =
+      omega only (hcode, hcl, hcumSuc, hci) in
+    let hltUpper : c < wadd (firstWalk cs i) ci =
+      subst (λ z. c < z) (sym hUpperEq) hltNat in
+    let hleb : leb (firstWalk cs i) c ≡ true =
+      (leb-eq-true_iff (firstWalk cs i) c).1 hleFC in
+    let hltb : ltb c (wadd (firstWalk cs i) ci) ≡ true =
+      (ltb-eq-true_iff c (wadd (firstWalk cs i) ci)).1 hltUpper in
+    let hHit : (leb (firstWalk cs i) c
+        && ltb c (wadd (firstWalk cs i) ci)) ≡ true =
+      rw (hleb, hltb) refl in
+    let hLt : ltb k (length syms) ≡ true =
+      (ltb-eq-true_iff k (length syms)).1 hk in
+    let hdiff : c - firstWalk cs i ≡ k - cumWalk cs i =
+      omega only (hcode, hleFC) in
+    let hsumK : cumWalk cs i + (k - cumWalk cs i) ≡ k =
+      omega only hci in
+    let hwaddK : wadd (cumWalk cs i) (k - cumWalk cs i) ≡ k =
+      let hsumLt : cumWalk cs i + (k - cumWalk cs i) < 2 ^ 32 =
+        omega only (hsumK, hkSum, hsum256) in
+      wadd_small (cumWalk cs i) (k - cumWalk cs i) hsumLt ∙ hsumK in
+    let hIdx : wadd (cumWalk cs i) (c - firstWalk cs i) ≡ k =
+      rw hdiff hwaddK in
+    let hclt16 : c < 2 ^ 16 =
+      omega only (hclt, two-pow-le-two-pow l 16 hlmax) in
+    let hc31 : c < 2 ^ 31 =
+      let hhl : 2 ^ 16 < 2 ^ 31 = two-pow-lt-two-pow 16 31 (omega only) in
+      omega only (hclt16, hhl) in
+    let hc2pow : c / 2 ^ 1 < 2 ^ 31 =
+      let h1 : c / 2 ^ 1 < 2 ^ (16 - 1) =
+        div_lt_pow c 1 16 hclt16 (omega only) in
+      let h2 : 2 ^ (16 - 1) < 2 ^ 31 =
+        two-pow-lt-two-pow 15 31 (omega only) in
+      omega only (h1, h2) in
+    let hCode : wadd (wmul (c / 2 ^ 1) 2) (bit_and (c / 2 ^ 0) 1) ≡ c =
+      let h0 : c / 2 ^ 0 ≡ c = omega in
+      let hc31' : c / 2 ^ 0 < 2 ^ 31 =
+        subst (λ z. z < 2 ^ 31) (sym h0) hc31 in
+      code_step_eq c 0 hc31' hc2pow ∙ h0 in
+    let bit : ℕ = bit_and (c / 2 ^ 0) 1 in
+    let hbitHead : bit_and ((c % 2 ^ suc 0) / 2 ^ 0) 1 ≡ bit =
+      mod_div_bit c 0 in
+    let hlist : widthBits 1 (c % 2 ^ 1) ≡ [ bit ] =
+      widthBits_suc_eq 0 (c % 2 ^ 1) ∙ ap (λ z. z ∷ []) hbitHead in
+    let hBsplit : widthBits 1 (c % 2 ^ 1) ++ rest ≡ bit ∷ rest =
+      ap (λ l. l ++ rest) hlist in
+    let hCore :
+        huffDecodeBits cs syms (bit ∷ rest) (suc (fuel - 1))
+            i (firstWalk cs i) (cumWalk cs i) (c / 2 ^ 1)
+          ≡ some (get_or syms k 0, rest) =
+      rw (hCode, hIdx, hc0, hHit, hLt) refl in
+    rw (hBsplit, hfuelS) hCore
+
+mod _ where
+  unfolding wadd wmul
+  div_pow_lt31 : (c d l : ℕ)
+    → c < 2 ^ l → d ≤ l → l ≤ 16
+    → c / 2 ^ d < 2 ^ 31
+  div_pow_lt31 c d l hc hdl hl =
+    let h1 : c / 2 ^ d < 2 ^ (l - d) = div_lt_pow c d l hc hdl in
+    let h2 : 2 ^ (l - d) ≤ 2 ^ 16 =
+      two-pow-le-two-pow (l - d) 16 (omega only hl) in
+    let h3 : 2 ^ 16 < 2 ^ 31 = two-pow-lt-two-pow 16 31 (omega only) in
+    omega only (h1, h2, h3)
+
+mod _ where
+  unfolding huffDecodeBits
+  pub decode_canon_walk : (cs syms : List ℕ) (c l k : ℕ) (rest : List ℕ)
+    → length cs ≡ 16 → sumCounts cs ≡ length syms
+    → length syms ≤ 256 → k < length syms
+    → canonicalAt cs k ≡ some (c, l) → c < 2 ^ l
+    → 1 ≤ l → l ≤ 16
+    → (i rem fuel : ℕ)
+    → i + rem ≡ l → 1 ≤ rem → i + fuel ≡ 16
+    → huffDecodeBits cs syms (widthBits rem (c % 2 ^ rem) ++ rest)
+        fuel i (firstWalk cs i) (cumWalk cs i) (c / 2 ^ rem)
+      ≡ some (get_or syms k 0, rest)
+  decode_canon_walk cs syms c l k rest hlen hsum hlenS hk hcan hclt hlmin
+      hlmax i zero fuel hrem hpos hfuel =
+    absurd (omega only hpos)
+  decode_canon_walk cs syms c l k rest hlen hsum hlenS hk hcan hclt hlmin
+      hlmax i (suc zero) fuel hrem hpos hfuel =
+    decode_canon_one cs syms c l k rest hlen hsum hlenS hk hcan hclt
+      hlmin hlmax i fuel hrem hfuel
+  decode_canon_walk cs syms c l k rest hlen hsum hlenS hk hcan hclt hlmin
+      hlmax i (suc (suc r)) fuel hrem hpos hfuel =
+    let d = suc r in
+    let hsum256 : sumCounts cs ≤ 256 =
+      subst (λ z. z ≤ 256) (sym hsum) hlenS in
+    let hkSum : k < sumCounts cs =
+      subst (λ z. k < z) (sym hsum) hk in
+    let hi16 : i < 16 = omega only (hrem, hlmax) in
+    let hfuelPos : 0 < fuel = omega only (hfuel, hi16) in
+    let hfuelS : fuel ≡ suc (fuel - 1) = omega only hfuelPos in
+    let first = firstWalk cs i in
+    let valptr = cumWalk cs i in
+    let ci = get_or cs i 0 in
+    let ciEq : ci ≡ bin_get cs i = refl in
+    let hcumSuc : cumWalk cs (suc i) ≡ cumWalk cs i + bin_get cs i =
+      cumWalk_suc cs i in
+    let hfirstLt : first < 2 ^ 25 =
+      firstWalk_lt25 cs i (sumCounts cs) hlen refl hsum256 (omega only hi16) in
+    let hiLen : i < length cs =
+      subst (λ z. i < z) (sym hlen) hi16 in
+    let hciLe : ci ≤ sumCounts cs = get_or_le_sum cs i hiLen in
+    let hsumFirst : first + ci < 2 ^ 32 =
+      omega only (hfirstLt, hciLe, hsum256) in
+    let hUpperEq : wadd first ci ≡ first + ci =
+      wadd_small first ci hsumFirst in
+    let hsiEq : suc i ≡ i + 1 = omega in
+    let hfirstNext : wmul (wadd first ci) 2 ≡ firstWalk cs (i + 1) =
+      let hsumLt31 : first + ci < 2 ^ 31 =
+        omega only (hfirstLt, hciLe, hsum256) in
+      rw hUpperEq (wmul2_small (first + ci) hsumLt31
+        ∙ sym (firstWalk_suc cs i) ∙ ap (λ z. firstWalk cs z) hsiEq) in
+    let hcumLt : cumWalk cs i + ci < 2 ^ 32 =
+      let hcumLe : cumWalk cs i ≤ sumCounts cs =
+        cumWalk_le_sum cs i hlen (omega only hi16) in
+      omega only (hcumLe, hciLe, hsum256) in
+    let hvalptrNext : wadd (cumWalk cs i) ci ≡ cumWalk cs (i + 1) =
+      let hw = wadd_small (cumWalk cs i) ci hcumLt in
+      let hrew : cumWalk cs i + ci ≡ cumWalk cs i + bin_get cs i =
+        ap (λ z. cumWalk cs i + z) ciEq in
+      hw ∙ hrew ∙ sym hcumSuc ∙ ap (λ z. cumWalk cs z) hsiEq in
+    let hremLe : suc (suc r) ≤ l = omega only hrem in
+    let hdLe : d ≤ l = omega only hrem in
+    let hc31d : c / 2 ^ d < 2 ^ 31 =
+      div_pow_lt31 c d l hclt hdLe hlmax in
+    let hc31rem : c / 2 ^ suc (suc r) < 2 ^ 31 =
+      let hremLeL : suc (suc r) ≤ l = hremLe in
+      div_pow_lt31 c (suc (suc r)) l hclt hremLeL hlmax in
+    let hCode1 : wadd (wmul (c / 2 ^ suc (suc r)) 2)
+          (bit_and (c / 2 ^ d) 1) ≡ c / 2 ^ d =
+      let hraw = code_step_eq c d hc31d hc31rem in
+      hraw in
+    let bit : ℕ = bit_and (c / 2 ^ d) 1 in
+    let hheadEq : bit_and ((c % 2 ^ suc d) / 2 ^ d) 1 ≡ bit =
+      mod_div_bit c d in
+    let htailEq : widthBits d ((c % 2 ^ suc d) % 2 ^ d)
+        ≡ widthBits d (c % 2 ^ d) =
+      ap (λ z. widthBits d z) (mod_pow_drop2 c d) in
+    let hconsEq : bit_and ((c % 2 ^ suc d) / 2 ^ d) 1
+          ∷ widthBits d ((c % 2 ^ suc d) % 2 ^ d)
+        ≡ bit ∷ widthBits d (c % 2 ^ d) =
+      rw (hheadEq, htailEq) refl in
+    let hlist : widthBits (suc d) (c % 2 ^ suc d)
+        ≡ bit ∷ widthBits d (c % 2 ^ d) =
+      widthBits_suc_eq d (c % 2 ^ suc d) ∙ hconsEq in
+    let hBsplit : widthBits (suc (suc r)) (c % 2 ^ suc (suc r)) ++ rest
+        ≡ bit ∷ (widthBits d (c % 2 ^ d) ++ rest) =
+      ap (λ l2. l2 ++ rest) hlist in
+    let hrem' : (i + 1) + d ≡ l = omega only hrem in
+    let hpos' : 1 ≤ d = omega in
+    let hfuel' : (i + 1) + (fuel - 1) ≡ 16 = omega only (hfuel, hfuelPos) in
+    let hrec = decode_canon_walk cs syms c l k rest hlen hsum hlenS hk hcan
+      hclt hlmin hlmax (i + 1) (suc r) (fuel - 1) hrem' hpos' hfuel' in
+    let hResult = elim (eqb ci 0) as (λ kk. (eqb ci 0 ≡ kk)
+        → huffDecodeBits cs syms (bit ∷ (widthBits d (c % 2 ^ d) ++ rest))
+            (suc (fuel - 1)) i first valptr (c / 2 ^ suc (suc r))
+          ≡ some (get_or syms k 0, rest)) [
+      | true ↦ λ hci0.
+          let hBody :
+              huffDecodeBits cs syms (bit ∷ (widthBits d (c % 2 ^ d) ++ rest))
+                (suc (fuel - 1)) i first valptr (c / 2 ^ suc (suc r))
+              ≡ huffDecodeBits cs syms (widthBits d (c % 2 ^ d) ++ rest)
+                (fuel - 1) (i + 1) (firstWalk cs (i + 1))
+                (cumWalk cs (i + 1)) (c / 2 ^ d) =
+            rw (hCode1, hfirstNext, hvalptrNext, hci0) refl in
+          hBody ∙ hrec
+      | false ↦ λ hci0F.
+          let hciNe : ci ≢ 0 = (eqb-eq-false_iff ci 0).0 hci0F in
+          let hciPos : 0 < ci = omega only hciNe in
+          let hciNe' : ci ≢ 0 = λ e. omega only (hciPos, e) in
+          let hciPos2 : 0 < ci = hciPos in
+          let w = canonicalAt_hit cs k hlen hsum256 hkSum in
+          let hsomeEq : some (c, l)
+              ≡ some (firstWalk cs w.0 + (k - cumWalk cs w.0), suc w.0) =
+            sym hcan ∙ w.4 in
+          let hpair = some-injective (c, l)
+            (firstWalk cs w.0 + (k - cumWalk cs w.0), suc w.0) hsomeEq in
+          let hlEq : l ≡ suc w.0 = ap (λ p. p.1) hpair in
+          let hw0 : w.0 ≡ l - 1 = omega only hlEq in
+          let hsiW0 : suc i ≤ w.0 = omega only (hrem, hw0) in
+          let hHitFalse : (leb first (c / 2 ^ d)
+              && ltb (c / 2 ^ d) (wadd first ci)) ≡ false =
+            bool_false_of_not_true _ (λ htrue.
+              let hb = and_true_parts (leb first (c / 2 ^ d))
+                (ltb (c / 2 ^ d) (wadd first ci)) htrue in
+              let hleFC : first ≤ c / 2 ^ d =
+                (leb-eq-true_iff first (c / 2 ^ d)).0 hb.0 in
+              let hltU : c / 2 ^ d < wadd first ci =
+                (ltb-eq-true_iff _ _).0 hb.1 in
+              let hltNat : c / 2 ^ d < first + ci =
+                subst (λ z. c / 2 ^ d < z) hUpperEq hltU in
+              let k' = cumWalk cs i + (c / 2 ^ d - first) in
+              let hk'Int : cumWalk cs i ≤ k' =
+                omega only hleFC in
+              let hk'Lt : k' < cumWalk cs (suc i) =
+                omega only (hk'Int, hltNat, hcumSuc, hciPos2) in
+              let hcodeK : c / 2 ^ d ≡ first + (k' - cumWalk cs i) =
+                omega only (hk'Int, hleFC) in
+              let hcan' : canonicalAt cs k' ≡ some (c / 2 ^ d, suc i) =
+                canon_at_interval cs k' i (c / 2 ^ d) hlen hsum256 hi16
+                  hk'Int hk'Lt hcodeK in
+              let hmono : cumWalk cs (suc i) ≤ cumWalk cs w.0 =
+                cumWalk_le_cum cs (suc i) w.0 hlen hsiW0
+                  (omega only (w.1)) in
+              let hk'k : k' < k = omega only (hk'Lt, hmono, w.2) in
+              let hdEq : d ≡ l - suc i = omega only hrem in
+              let hcodePrefix : c / 2 ^ d ≡ c / 2 ^ (l - suc i) =
+                ap (λ z. c / 2 ^ z) hdEq in
+              let hil : i < l - 1 = omega only hrem in
+              no_prefix_canon cs k k' i c l (c / 2 ^ d) hlen hsum256
+                hk'k hkSum hcan hcan' hil hlmax hcodePrefix hclt) in
+          let hBody :
+              huffDecodeBits cs syms (bit ∷ (widthBits d (c % 2 ^ d) ++ rest))
+                (suc (fuel - 1)) i first valptr (c / 2 ^ suc (suc r))
+              ≡ huffDecodeBits cs syms (widthBits d (c % 2 ^ d) ++ rest)
+                (fuel - 1) (i + 1) (firstWalk cs (i + 1))
+                (cumWalk cs (i + 1)) (c / 2 ^ d) =
+            rw (hCode1, hfirstNext, hvalptrNext, hci0F, hHitFalse) refl in
+          hBody ∙ hrec
+    ] refl in
+    rw (hBsplit, hfuelS) hResult
+
+mod _ where
+  unfolding brMapOpt brTail
+  brMapOpt_some_inv : (bs : List ℕ) (sym : ℕ) (rest : List ℕ)
+    → (o : Option (ℕ × BitReader))
+    → brMapOpt bs o ≡ some (sym, rest)
+    → elim o [
+        | none ↦ ⊥
+        | some p ↦ (p.0 ≡ sym) × (brTail bs p.1 ≡ rest)
+      ]
+  brMapOpt_some_inv bs sym rest none h =
+    absurd (grind_qf only h)
+  brMapOpt_some_inv bs sym rest (some p) h =
+    let hpair = some-injective (p.0, brTail bs p.1) (sym, rest) h in
+    (ap (λ q. q.0) hpair, ap (λ q. q.1) hpair)
+
+mod _ where
+  unfolding firstWalk cumWalk
+  pub decode_canon_bits : (counts syms : List ℕ) (c l k : ℕ) (rest : List ℕ)
+    → length counts ≡ 16 → sumCounts counts ≡ length syms
+    → length syms ≤ 256 → k < length syms
+    → canonicalAt counts k ≡ some (c, l) → c < 2 ^ l
+    → 1 ≤ l → l ≤ 16
+    → huffDecodeBits counts syms (widthBits l c ++ rest) 16 0 0 0 0
+      ≡ some (get_or syms k 0, rest)
+  decode_canon_bits counts syms c l k rest hlen hsum hlenS hk hcan hclt
+      hlmin hlmax =
+    let hwalk = decode_canon_walk counts syms c l k rest hlen hsum hlenS hk
+      hcan hclt hlmin hlmax 0 l 16 (omega only) hlmin (omega only) in
+    let hmod : c % 2 ^ l ≡ c = mod-eq_of_lt hclt in
+    let hw : widthBits l (c % 2 ^ l) ≡ widthBits l c =
+      ap (λ z. widthBits l z) hmod in
+    let hcode : c / 2 ^ l ≡ 0 = div-eq_of_lt hclt in
+    let h1 = subst (λ w. huffDecodeBits counts syms (w ++ rest) 16 0 0 0
+        (c / 2 ^ l) ≡ some (get_or syms k 0, rest)) hw hwalk in
+    subst (λ z. huffDecodeBits counts syms (widthBits l c ++ rest) 16 0 0 0 z
+        ≡ some (get_or syms k 0, rest)) hcode h1
+
+mod _ where
+  pub huff_decode_from_canon : (counts syms bs : List ℕ) (st : BitReader)
+    (c l k : ℕ) (rest : List ℕ)
+    → length counts ≡ 16 → sumCounts counts ≡ length syms
+    → length syms ≤ 256 → k < length syms
+    → canonicalAt counts k ≡ some (c, l) → c < 2 ^ l
+    → 1 ≤ l → l ≤ 16
+    → st.pos ≤ length bs → st.nbits ≤ 8 → st.buf < 2 ^ st.nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → brTail bs st ≡ widthBits l c ++ rest
+    → elim (huffDecodeFrom counts syms bs st 16 0 0 0 0) [
+        | none ↦ ⊥
+        | some p ↦ (p.0 ≡ get_or syms k 0) × (brTail bs p.1 ≡ rest)
+      ]
+  huff_decode_from_canon counts syms bs st c l k rest hlen hsum hlenS hk
+      hcan hclt hlmin hlmax hple hnb hbuf hbytes htail =
+    let hcbits = decode_canon_bits counts syms c l k rest hlen hsum hlenS hk
+      hcan hclt hlmin hlmax in
+    let hbits : huffDecodeBits counts syms (brTail bs st) 16 0 0 0 0
+        ≡ some (get_or syms k 0, rest) =
+      subst (λ L. huffDecodeBits counts syms L 16 0 0 0 0
+          ≡ some (get_or syms k 0, rest)) (sym htail) hcbits in
+    let hmap = huff_decode_from_bits counts syms bs st hple hnb hbuf hbytes
+      16 0 0 0 0 in
+    let hEqOpt : brMapOpt bs (huffDecodeFrom counts syms bs st 16 0 0 0 0)
+        ≡ some (get_or syms k 0, rest) = sym hmap ∙ hbits in
+    brMapOpt_some_inv bs (get_or syms k 0) rest
+      (huffDecodeFrom counts syms bs st 16 0 0 0 0) hEqOpt
+
+mod _ where
+  pub decode_from_len8 : (counts syms bs : List ℕ) (st : BitReader)
+    (c l k : ℕ) (rest : List ℕ)
+    → length counts ≡ 16 → sumCounts counts ≡ length syms
+    → length syms ≤ 256 → k < length syms
+    → canonicalAt counts k ≡ some (c, l) → c < 2 ^ l
+    → 9 ≤ l → l ≤ 16
+    → st.pos ≤ length bs → st.nbits ≤ 8 → st.buf < 2 ^ st.nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → brTail bs st ≡ widthBits (l - 8) (c % 2 ^ (l - 8)) ++ rest
+    → elim (huffDecodeFrom counts syms bs st 8 8
+        (firstWalk counts 8) (cumWalk counts 8) (c / 2 ^ (l - 8))) [
+        | none ↦ ⊥
+        | some p ↦ (p.0 ≡ get_or syms k 0) × (brTail bs p.1 ≡ rest)
+      ]
+  decode_from_len8 counts syms bs st c l k rest hlen hsum hlenS hk hcan
+      hclt hl9 hlmax hple hnb hbuf hbytes htail =
+    let hrem : 8 + (l - 8) ≡ l = omega only hl9 in
+    let hpos : 1 ≤ l - 8 = omega only hl9 in
+    let hcanBits = decode_canon_walk counts syms c l k rest hlen hsum hlenS
+      hk hcan hclt (omega) hlmax 8 (l - 8) 8 hrem hpos (omega only) in
+    let hbits : huffDecodeBits counts syms (brTail bs st) 8 8
+        (firstWalk counts 8) (cumWalk counts 8) (c / 2 ^ (l - 8))
+        ≡ some (get_or syms k 0, rest) =
+      subst (λ L. huffDecodeBits counts syms L 8 8
+          (firstWalk counts 8) (cumWalk counts 8) (c / 2 ^ (l - 8))
+          ≡ some (get_or syms k 0, rest)) (sym htail) hcanBits in
+    let hmap = huff_decode_from_bits counts syms bs st hple hnb hbuf hbytes
+      8 8 (firstWalk counts 8) (cumWalk counts 8) (c / 2 ^ (l - 8)) in
+    let hEqOpt : brMapOpt bs (huffDecodeFrom counts syms bs st 8 8
+          (firstWalk counts 8) (cumWalk counts 8) (c / 2 ^ (l - 8)))
+        ≡ some (get_or syms k 0, rest) = sym hmap ∙ hbits in
+    brMapOpt_some_inv bs (get_or syms k 0) rest
+      (huffDecodeFrom counts syms bs st 8 8
+        (firstWalk counts 8) (cumWalk counts 8) (c / 2 ^ (l - 8))) hEqOpt
+
+-- ---- Runtime wide decode loop model ---------------------------------------
+-- Mirrors the `while` loop of `huff_decode_fb_fast` / the fallback loop in
+-- `jpegcolordec` bit-for-bit over an `FBState`: the model consumes one pending
+-- bit from the buffer each iteration with the same wrapping code/first/valptr
+-- arithmetic and the same `len >= 16` / empty-buffer / symbol-index guards.
+
+abbrev fbMapOpt : (bs : List ℕ) (o : Option (ℕ × FBState))
+  → Option (ℕ × List ℕ)
+fbMapOpt bs none = none
+fbMapOpt bs (some p) = some (p.0, fbTail bs p.1)
+
+mod _ where
+  unfolding fbMapOpt fbTail
+  fbMapOpt_cond : (bs : List ℕ) (b : Bool)
+    → (x y : Option (ℕ × FBState))
+    → fbMapOpt bs (cond b x y)
+      ≡ cond b (fbMapOpt bs x) (fbMapOpt bs y)
+  fbMapOpt_cond bs b x y =
+    elim b as (λ k. (b ≡ k)
+        → fbMapOpt bs (cond b x y)
+          ≡ cond b (fbMapOpt bs x) (fbMapOpt bs y)) [
+      | true ↦ λ hb. rw hb refl
+      | false ↦ λ hb. rw hb refl
+    ] refl
+
+  fbMapOpt_none : (bs : List ℕ) → fbMapOpt bs none ≡ none
+  fbMapOpt_none bs = refl
+
+  fbMapOpt_some : (bs : List ℕ) (s : ℕ) (st : FBState)
+    → fbMapOpt bs (some (s, st)) ≡ some (s, fbTail bs st)
+  fbMapOpt_some bs s st = refl
+
+abbrev fbDecodeLoopM :
+    (counts syms bs : List ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → FBState
+  → Option (ℕ × FBState)
+fbDecodeLoopM counts syms bs zero len first valptr code f = none
+fbDecodeLoopM counts syms bs (suc fuel) len first valptr code f =
+  cond (leb 16 len) none
+    (cond (eqb f.1 0) none
+      (let bit = bit_and (f.0.1 / 2 ^ (f.1 - 1)) 1 in
+       let fb2 = fbReadState f 1 in
+       let c = get_or counts len 0 in
+       let l1 = len + 1 in
+       let code1 = wadd (wmul code 2) bit in
+       let upper = wadd first c in
+       let idx = wadd valptr (code1 - first) in
+       cond (eqb c 0)
+         (fbDecodeLoopM counts syms bs fuel l1
+            (wmul upper 2) (wadd valptr c) code1 fb2)
+         (cond (leb first code1 && ltb code1 upper)
+           (cond (ltb idx (length syms))
+             (some (get_or syms idx 0, fb2))
+             none)
+           (fbDecodeLoopM counts syms bs fuel l1
+             (wmul upper 2) (wadd valptr c) code1 fb2))))
+
+mod _ where
+  unfolding fbTail fbReadState fbReadShift fbReadVal fbReadBuf2
+  fb_consume_bounds : (f : FBState)
+    → 0 < f.1 → f.1 ≤ 32 → f.0.1 < 2 ^ f.1
+    → (fbReadState f 1).1 ≤ 32
+      × (fbReadState f 1).0.1 < 2 ^ (fbReadState f 1).1
+  fb_consume_bounds f hpos hnb hbuf =
+    let sh = f.1 - 1 in
+    let hmask : bit_and f.0.1 (2 ^ sh - 1) ≡ f.0.1 % 2 ^ sh =
+      bit_and-two-pow-sub-one sh f.0.1 in
+    let hlt : bit_and f.0.1 (2 ^ sh - 1) < 2 ^ sh =
+      subst (λ z. z < 2 ^ sh) (sym hmask) (mod-lt f.0.1 (two-pow-pos sh)) in
+    let hltBuf : fbReadBuf2 f 1 < 2 ^ (f.1 - 1) =
+      let hs : bit_and f.0.1 (2 ^ sh - 1) < 2 ^ (f.1 - 1) = hlt in
+      subst (λ z. z < 2 ^ (f.1 - 1)) (sym (fb_read_buf2_eq_sub1 f 1)) hs in
+    (omega only hnb, hltBuf)
+
+mod _ where
+  unfolding fbTail fbReadState fbReadBuf2
+  fb_tail_cons : (bs : List ℕ) (f : FBState)
+    → 0 < f.1
+    → fbTail bs f
+      ≡ bit_and (f.0.1 / 2 ^ (f.1 - 1)) 1
+        ∷ fbTail bs (fbReadState f 1)
+  fb_tail_cons bs f hpos =
+    let m = f.1 - 1 in
+    let hf : f.1 ≡ suc m = omega only hpos in
+    let hfs : f.1 ≡ 1 + m = omega only hpos in
+    let E = entropyBits (drop f.0.0 bs) in
+    let head = bit_and (f.0.1 / 2 ^ m) 1 in
+    let hmask : fbReadBuf2 f 1 ≡ f.0.1 % 2 ^ m =
+      fb_read_buf2_eq_sub1 f 1 ∙ bit_and-two-pow-sub-one (f.1 - 1) f.0.1 in
+    let hsub : f.1 - 1 ≡ m = omega only hpos in
+    let h1 : widthBits f.1 f.0.1 ≡ widthBits (suc m) f.0.1 =
+      ap (λ z. widthBits z f.0.1) hf in
+    let h2 : widthBits (suc m) f.0.1
+        ≡ bit_and (f.0.1 / 2 ^ m) 1 ∷ widthBits m (f.0.1 % 2 ^ m) =
+      widthBits_suc_eq m f.0.1 in
+    let hhead : bit_and (f.0.1 / 2 ^ m) 1
+        ≡ bit_and (f.0.1 / 2 ^ (f.1 - 1)) 1 =
+      ap (λ z. bit_and (f.0.1 / 2 ^ z) 1) (sym hsub) in
+    let h2' : widthBits (suc m) f.0.1
+        ≡ bit_and (f.0.1 / 2 ^ (f.1 - 1)) 1
+          ∷ widthBits m (f.0.1 % 2 ^ m) =
+      subst (λ z. widthBits (suc m) f.0.1
+          ≡ z ∷ widthBits m (f.0.1 % 2 ^ m)) hhead h2 in
+    let hlist : widthBits f.1 f.0.1
+        ≡ bit_and (f.0.1 / 2 ^ (f.1 - 1)) 1
+          ∷ widthBits m (f.0.1 % 2 ^ m) = h1 ∙ h2' in
+    let htail : fbTail bs (fbReadState f 1)
+        ≡ widthBits m (f.0.1 % 2 ^ m) ++ E =
+      rw (hsub, hmask) refl in
+    let hL1 : fbTail bs f
+        ≡ bit_and (f.0.1 / 2 ^ (f.1 - 1)) 1
+          ∷ (widthBits m (f.0.1 % 2 ^ m) ++ E) =
+      ap (λ l2. l2 ++ E) hlist in
+    let hL2 : bit_and (f.0.1 / 2 ^ (f.1 - 1)) 1
+          ∷ (widthBits m (f.0.1 % 2 ^ m) ++ E)
+        ≡ bit_and (f.0.1 / 2 ^ (f.1 - 1)) 1
+          ∷ fbTail bs (fbReadState f 1) =
+      ap (λ l2. bit_and (f.0.1 / 2 ^ (f.1 - 1)) 1 ∷ l2) (sym htail) in
+    hL1 ∙ hL2
+
+mod _ where
+  list_nil_of_length_zero : (l : List ℕ) → length l ≡ 0 → l ≡ []
+  list_nil_of_length_zero [] h = refl
+  list_nil_of_length_zero (x ∷ xs) h = absurd (grind_qf only h)
+
+mod _ where
+  unfolding fbReadState fbTail
+  fb_loop_inv_step : (bs : List ℕ) (f : FBState) (fuel : ℕ)
+    → 0 < f.1
+    → (length (fbTail bs f) ≡ f.1) ⊎ (f.1 ≥ suc fuel)
+    → (length (fbTail bs (fbReadState f 1)) ≡ (fbReadState f 1).1)
+      ⊎ ((fbReadState f 1).1 ≥ fuel)
+  fb_loop_inv_step bs f fuel hpos hinv =
+    let tc = fb_tail_cons bs f hpos in
+    let hl : length (fbTail bs f) ≡ suc (length (fbTail bs (fbReadState f 1))) =
+      ap length tc in
+    elim hinv [
+      | inl hA ↦
+          let heq : length (fbTail bs (fbReadState f 1)) ≡ f.1 - 1 =
+            omega only (hl, hA) in
+          inl (subst (λ z. length (fbTail bs (fbReadState f 1)) ≡ z) (omega only hpos) heq)
+      | inr hB ↦
+          let hge : (fbReadState f 1).1 ≥ fuel =
+            omega only (hB, hpos) in
+          inr hge
+    ]
+
+mod _ where
+  unfolding fbDecodeLoopM huffDecodeBits fbMapOpt fbTail fbReadState
+    fbReadShift fbReadVal fbReadBuf2
+  pub fb_decode_loop_eq : (counts syms bs : List ℕ)
+    → (fuel len first valptr code : ℕ) → (f : FBState)
+    → f.0.0 ≤ length bs → f.1 ≤ 32 → f.0.1 < 2 ^ f.1
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → len + fuel ≡ 16
+    → (length (fbTail bs f) ≡ f.1) ⊎ (f.1 ≥ fuel)
+    → fbMapOpt bs (fbDecodeLoopM counts syms bs fuel len first valptr code f)
+      ≡ huffDecodeBits counts syms (fbTail bs f) fuel len first valptr code
+  fb_decode_loop_eq counts syms bs zero len first valptr code f
+      hple hnb hbuf hbytes hlenf hv =
+    refl
+  fb_decode_loop_eq counts syms bs (suc fl) len first valptr code f
+      hple hnb hbuf hbytes hlenf hv =
+    let hlenLt16 : len < 16 = omega only hlenf in
+    let hlebF : leb 16 len ≡ false =
+      (leb-eq-false_iff 16 len).1 hlenLt16 in
+    elim (eqb f.1 0) as (λ kk. (eqb f.1 0 ≡ kk)
+        → fbMapOpt bs (fbDecodeLoopM counts syms bs (suc fl)
+            len first valptr code f)
+          ≡ huffDecodeBits counts syms (fbTail bs f) (suc fl)
+            len first valptr code) [
+      | true ↦ λ hzTrue.
+          let hz : f.1 ≡ 0 = (eqb-eq-true_iff f.1 0).0 hzTrue in
+          let htailNil : fbTail bs f ≡ [] =
+            elim hv [
+              | inl hA ↦
+                  list_nil_of_length_zero (fbTail bs f) (hA ∙ hz)
+              | inr hB ↦ absurd (omega only (hB, hz))
+            ] in
+          let hloop : fbDecodeLoopM counts syms bs (suc fl)
+              len first valptr code f ≡ none =
+            rw (hlebF, hzTrue) refl in
+          let huffNil : huffDecodeBits counts syms (fbTail bs f) (suc fl)
+              len first valptr code ≡ none = rw htailNil refl in
+          ap (λ o. fbMapOpt bs o) hloop ∙ fbMapOpt_none bs ∙ sym huffNil
+      | false ↦ λ hzFalse.
+          let hne : f.1 ≢ 0 = (eqb-eq-false_iff f.1 0).0 hzFalse in
+          let hpos : 0 < f.1 = omega only hne in
+          let fb2 = fbReadState f 1 in
+          let hb2 = fb_consume_bounds f hpos hnb hbuf in
+          let hdisj2 : (length (fbTail bs fb2) ≡ fb2.1) ⊎ (fb2.1 ≥ fl) =
+            fb_loop_inv_step bs f fl hpos hv in
+          let hlenf2 : (len + 1) + fl ≡ 16 = omega only hlenf in
+          let bitR = bit_and (f.0.1 / 2 ^ (f.1 - 1)) 1 in
+          let rest = fbTail bs fb2 in
+          let htailEq : fbTail bs f ≡ bitR ∷ rest =
+            fb_tail_cons bs f hpos in
+          let c = get_or counts len 0 in
+          let l1 = len + 1 in
+          let code1 = wadd (wmul code 2) bitR in
+          let upper = wadd first c in
+          let idx = wadd valptr (code1 - first) in
+          let nf = wmul upper 2 in
+          let nv = wadd valptr c in
+          let sval = get_or syms idx 0 in
+          let C = eqb c 0 in
+          let H = leb first code1 && ltb code1 upper in
+          let L = ltb idx (length syms) in
+          let recM = fbDecodeLoopM counts syms bs fl l1 nf nv code1 fb2 in
+          let recB = huffDecodeBits counts syms rest fl l1 nf nv code1 in
+          let Sstate = some (sval, fb2) in
+          let Sl = some (sval, rest) in
+          let innerM = cond L Sstate none in
+          let innerB = cond L Sl none in
+          let hitM = cond H innerM recM in
+          let hitB = cond H innerB recB in
+          let bodyM = cond C recM hitM in
+          let bodyB = cond C recB hitB in
+          let ih = fb_decode_loop_eq counts syms bs fl l1 nf nv code1 fb2
+            hple hb2.0 hb2.1 hbytes hlenf2 hdisj2 in
+          let hInnerMap : fbMapOpt bs innerM ≡ innerB =
+            fbMapOpt_cond bs L Sstate none
+              ∙ cond_congr L (fbMapOpt bs Sstate) Sl
+                  (fbMapOpt bs none) none
+                  (fbMapOpt_some bs sval fb2) (fbMapOpt_none bs) in
+          let hHitMap : fbMapOpt bs hitM ≡ hitB =
+            fbMapOpt_cond bs H innerM recM
+              ∙ cond_congr H (fbMapOpt bs innerM) innerB
+                  (fbMapOpt bs recM) recB hInnerMap ih in
+          let hBodyMap : fbMapOpt bs bodyM ≡ bodyB =
+            fbMapOpt_cond bs C recM hitM
+              ∙ cond_congr C (fbMapOpt bs recM) recB
+                  (fbMapOpt bs hitM) hitB ih hHitMap in
+          let hModelBody : fbDecodeLoopM counts syms bs (suc fl)
+              len first valptr code f ≡ bodyM =
+            rw (hlebF, hzFalse) refl in
+          let hBitsBody : huffDecodeBits counts syms (bitR ∷ rest) (suc fl)
+              len first valptr code ≡ bodyB = refl in
+          let hHtail : huffDecodeBits counts syms (fbTail bs f) (suc fl)
+              len first valptr code ≡ bodyB =
+            subst (λ L2. huffDecodeBits counts syms L2 (suc fl)
+                len first valptr code ≡ bodyB) (sym htailEq) hBitsBody in
+          ap (λ o. fbMapOpt bs o) hModelBody ∙ hBodyMap ∙ sym hHtail
+    ] refl
+
+mod _ where
+  pub fb_decode_loop_from_eq : (counts syms bs : List ℕ) (st : BitReader)
+    (fuel len first valptr code : ℕ) (f : FBState)
+    → st.pos ≤ length bs → st.nbits ≤ 8 → st.buf < 2 ^ st.nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → f.0.0 ≤ length bs → f.1 ≤ 32 → f.0.1 < 2 ^ f.1
+    → len + fuel ≡ 16
+    → (length (fbTail bs f) ≡ f.1) ⊎ (f.1 ≥ fuel)
+    → fbTail bs f ≡ brTail bs st
+    → fbMapOpt bs (fbDecodeLoopM counts syms bs fuel len first valptr code f)
+      ≡ brMapOpt bs
+          (huffDecodeFrom counts syms bs st fuel len first valptr code)
+  fb_decode_loop_from_eq counts syms bs st fuel len first valptr code f
+      hpleS hnbS hbufS hbytes hpleF hnbF hbufF hlenf hv htail =
+    let hloop = fb_decode_loop_eq counts syms bs fuel len first valptr code f
+      hpleF hnbF hbufF hbytes hlenf hv in
+    let hbitsFrom = huff_decode_from_bits counts syms bs st
+      hpleS hnbS hbufS hbytes fuel len first valptr code in
+    let hloopBits : fbMapOpt bs (fbDecodeLoopM counts syms bs fuel len
+          first valptr code f)
+        ≡ huffDecodeBits counts syms (brTail bs st) fuel len
+          first valptr code =
+      subst (λ L. fbMapOpt bs (fbDecodeLoopM counts syms bs fuel len
+            first valptr code f)
+          ≡ huffDecodeBits counts syms L fuel len first valptr code) htail hloop in
+    hloopBits ∙ hbitsFrom
+
+mod _ where
+  pub fb_len8_fallback_canon : (counts syms bs : List ℕ) (c l k : ℕ)
+    (rest : List ℕ) (f : FBState)
+    → length counts ≡ 16 → sumCounts counts ≡ length syms
+    → length syms ≤ 256 → k < length syms
+    → canonicalAt counts k ≡ some (c, l) → c < 2 ^ l
+    → 9 ≤ l → l ≤ 16
+    → f.0.0 ≤ length bs → f.1 ≤ 32 → f.0.1 < 2 ^ f.1
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → (length (fbTail bs f) ≡ f.1) ⊎ (f.1 ≥ 8)
+    → fbTail bs f ≡ widthBits (l - 8) (c % 2 ^ (l - 8)) ++ rest
+    → fbMapOpt bs (fbDecodeLoopM counts syms bs 8 8
+          (firstWalk counts 8) (cumWalk counts 8) (c / 2 ^ (l - 8)) f)
+      ≡ some (get_or syms k 0, rest)
+  fb_len8_fallback_canon counts syms bs c l k rest f hlen hsum hlenS hk hcan
+      hclt hl9 hlmax hple hnb hbuf hbytes hv htail =
+    let hloop = fb_decode_loop_eq counts syms bs 8 8
+      (firstWalk counts 8) (cumWalk counts 8) (c / 2 ^ (l - 8)) f
+      hple hnb hbuf hbytes (omega only) hv in
+    let hwalk = decode_canon_walk counts syms c l k rest hlen hsum hlenS hk
+      hcan hclt (omega) hlmax 8 (l - 8) 8 (omega only hl9)
+      (omega only hl9) (omega only) in
+    let hbits : huffDecodeBits counts syms (fbTail bs f) 8 8
+        (firstWalk counts 8) (cumWalk counts 8) (c / 2 ^ (l - 8))
+        ≡ some (get_or syms k 0, rest) =
+      subst (λ L. huffDecodeBits counts syms L 8 8
+          (firstWalk counts 8) (cumWalk counts 8) (c / 2 ^ (l - 8))
+          ≡ some (get_or syms k 0, rest)) (sym htail) hwalk in
+    hloop ∙ hbits

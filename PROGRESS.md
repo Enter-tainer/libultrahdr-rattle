@@ -37,10 +37,15 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   `none` on short tails, bit model equals one-bit read), decode-LUT short-entry canonical match
   (`fb_short_lut_entry`), short-arm/long-fallback prefix consumption tail splits
   (`fb_fast_short_consume`, `fb_fast_long_consume`), and length-9 fallback state
-  (`fb_fallback_len9_state`).  Open gaps: BitReader `brTail` model + `huffDecodeFrom`
-  canonical-walk induction and the runtime `huff_decode_fb_fast` loop control equality against
-  it, Q20 `ycbcr8_row_simd` per-lane proof / `fill_blocks_color_420` block equality, runtime Vec
-  contract lifts for byte-list render models.
+  (`fb_fallback_len9_state`).  New in fastproof9: narrow BitReader `brTail` model
+  (`br_read_bit_tail` / `br_read_bit_blocked` / `br_read_bit_preserves`),
+  `huffDecodeBits` bit-list walk equal to `huffDecodeFrom`, canonical-walk induction
+  (`decode_canon_walk` / `decode_canon_bits` / `huff_decode_from_canon` / `decode_from_len8`),
+  and the runtime wide-decode loop-control model `fbDecodeLoopM` proven equal to that walk
+  (`fb_decode_loop_eq` / `fb_decode_loop_from_eq` / `fb_len8_fallback_canon`).  Open gaps:
+  top-level `huff_decode_fb_fast` short-LUT branch assembly (loop and LUT short models are
+  proved separately) and wide `huff_decode_fb_wide`, Q20 `ycbcr8_row_simd` per-lane proof /
+  `fill_blocks_color_420` block equality, runtime Vec contract lifts for byte-list render models.
 - **Known blockers / deferred**: `fmt_g6` formal ensures blocked by core `rounded_word` None arm
   (`notes/fmtg6-core-blocker.md`); `fraction_to_float` ExpFinite only conditional on
   `MetaRangeBound126`; codec shim is the 6-axiom FFI trust boundary; HEIF/AVIF deferred
