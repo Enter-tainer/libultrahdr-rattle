@@ -989,3 +989,62 @@ Same definitions as section 10 (`enc_prepare` includes metadata + imggen;
   Sanity: `verify/purerun:purerun_verify` exited 0 with
   `pure_vs_shim exact` and `guards_ok=true`; `bazel build //:uhdr
   //bench/purepipeline:purepipeline_perf --jobs=1` completed green.
+
+## 13. `apply_gainmap_rgba8888` linear-path optimization (branch `optapply`)
+
+Status date: 2026-12-20, worktree HEAD `a5bc6c4` plus apply-path changes in
+`src/imapply.rt` (no codec-source changes).  Scope: the RGBA8888 LINEAR apply
+kernel `imapply::apply_gainmap_rgba8888`, which section 12 measured as 58.7%
+of pure decode (`dec_apply` ~10.83 ms/image).  Method: same 512x512 s=8 q90
+`//bench/purepipeline:purepipeline_perf` fixture, 15 interleaved pinned-core
+(`taskset -c 5`) rounds alternating the pre-change baseline binary
+(`pp_base_optapply`) and the post-change O3 binary (`pp_final`); both
+reported `bad=0`, `chk=2640` for `dec_apply` / `dec_pure` (bit-identical
+checksum) and `chk=2650` for `dec_color_pure`.
+
+### 13.1 What changed in the linear apply path
+
+- Hoisted per-column bilinear geometry (`x0`, `x1`, `fx`) into three parallel
+  precomputed slices (`xt0`, `xt1`, `xtf`, via `make_x_geom` / `fill_x_table`)
+  and carried row byte bases `y0*gm_w` / `y1*gm_w` in `GainRowGeom`; the row
+  sampler now reads gain-map bytes directly with proved bounds (`XGeomOut`,
+  `XTableOut`, `GainRowPreOut`) instead of recomputing coordinate/floor/index/
+  frac per pixel.
+- Removed redundant per-operation canonical-NaN wrappers where proved
+  equivalent: `bilinear_coord_fast`, `gain_factor_pre`'s log-boost/scaled
+  arithmetic, `quant_u8_pre`; kept/restored canonicalization at the public
+  `bilinear_channel_fast`, `apply_factor_pre` and `bilinear_frac_fast`
+  boundaries where the specs require exact canonical Float values.
+- Added the same-gamut identity branch in `apply_pixel_pre` using
+  `output_linear_pre_ident` (canonicalize + linear clamp, skip the generic
+  gamut-conversion dispatch) and kept direct slice writes / preallocated
+  output capacity.  No weakened contracts or axioms; `//:uhdr` theorem,
+  `//bench/purepipeline:purepipeline_perf`, `verify/purerun:purerun_verify`
+  and `verify/decrun:decrun_verify` are green; `purerun_verify` reports
+  `pure_vs_shim exact=1024/1024` and `exact=884/884` (`guards_ok=true`).
+
+### 13.2 Measured before/after (min / median of 15, pinned core 5)
+
+| Metric | Baseline min | Baseline med | Optimized min | Optimized med | Change |
+|---|---:|---:|---:|---:|---|
+| `E2E dec_pure` ns/px | 69.390 | 69.525 | 49.433 | 49.481 | 1.405x faster (-20.04 ns/px) |
+| `E2E dec_pure` ms/image | — | 18.225 | — | 12.971 | -5.254 ms |
+| `COMP dec_apply` ns/px | 39.557 | 39.718 | 19.438 | 19.488 | **2.038x faster** (-20.23 ns/px) |
+| `COMP dec_apply` ms/image | — | 10.412 | — | 5.109 | -5.303 ms |
+| `COMP dec_color_pure` ns/px | 29.653 | 29.726 | 29.642 | 29.728 | unchanged |
+| `COMP dec_gray_pure` ns/px | 0.165 | 0.173 | 0.165 | 0.171 | unchanged |
+
+- `dec_apply` median per image fell `10.412 -> 5.109 ms` (**2.04x**); endpoints
+  `dec_pure` median `69.525 -> 49.481 ns/px` (**1.41x**), with pure color
+  decode unchanged at `7.79 ms/image`.  In the optimized breakdown
+  `dec_color_pure` is ~60.1% and `dec_apply` ~39.4% of pure decode, so the
+  apply path is no longer an absolute majority; pure color decode is now the
+  dominant kernel.
+- Earlier single-change probes on the same harness (not committed):
+  dropping `exp2_f32` in gain boost (~3.9 ns/px, changes `chk` to 2595) and
+  replacing `bilinear_channel_fast` with its `s00` tap (~2.6 ns/px) show the
+  remaining apply costs are dominated by `exp2` gain boost, bilinear channel
+  blend, and the safe identity-path canonicalize+linear-clamp
+  (`output_linear_pre_ident` cost ~2.6 ns/px vs raw direct write).
+- `purerun_verify` cases 16x16 and 17x13 both exit 0 with identical pure vs
+  shim buffers; benchmark fixture checksum `chk=2640` matches baseline.
