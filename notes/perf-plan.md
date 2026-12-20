@@ -1048,3 +1048,120 @@ checksum) and `chk=2650` for `dec_color_pure`.
   (`output_linear_pre_ident` cost ~2.6 ns/px vs raw direct write).
 - `purerun_verify` cases 16x16 and 17x13 both exit 0 with identical pure vs
   shim buffers; benchmark fixture checksum `chk=2640` matches baseline.
+
+## 14. End-to-end pure JPEGR pipeline after the newest optimization wave (branch `benchpure3`)
+
+Status date: 2026-12-20, worktree HEAD `60967ca` (branch `benchpure3`).  No
+`src/`, `specs/` or `proofs/` changes in this change; only the measured
+numbers/report (`bench/purepipeline/last_run_summary.txt`,
+`bench/purepipeline/README.md`, this section).  Fresh O3 whole-program build
+of `//bench/purepipeline:purepipeline_perf` (Bazel under
+`systemd-run --user --scope --collect --unit=b-benchpure3 -p MemoryMin=10G`,
+`--jobs=1`) and fresh g++ `-O3` C++ baseline (`libuhdr.a` v2.0.2) timed on
+the same 512x512 s=8 q90 fixture (realtime one-pass, XMP off, luminance on,
+base-cg on), 15 interleaved rounds pinned to core 5 with
+`SKIP_BUILD=1 ./bench/purepipeline/run.sh
+/home/mgt/.hermes/cache/scratch/purepipeline_raw_60967ca.txt`.  Since the
+section 12 measurement (`7b3964e`) the tree includes the 4:2:0 fast sampling,
+counted IDCT and gray/bit-writer waves plus 8-lane SIMD apply (#104), 8-lane
+integer RGB->YCbCr / combined Huffman (#101), counted color render (#103) and
+the related proof commits.
+
+### 14.1 Measured end-to-end numbers (min/median of 15, pinned core 5)
+
+| Pipeline | Build | min ns/px | median ns/px | median ms/img | time ratio vs shim (med) | time ratio vs C++ (med) |
+|---|---|---:|---:|---:|---:|---:|
+| `enc_pure` | Rattle O3 | 33.822 | 34.144 | 8.951 | 4.12x slower | **0.965x (1.04x faster)** |
+| `enc_shim` | Rattle O3 | 7.943 | 8.295 | 2.174 | 1.00x | 0.234x (4.27x faster) |
+| `enc_cpp` | C++ libultrahdr | 34.412 | 35.375 | 9.273 | 4.27x slower | 1.00x |
+| `dec_pure` | Rattle O3 | 39.176 | 39.736 | 10.417 | 2.06x slower | **0.572x (1.75x faster)** |
+| `dec_shim` | Rattle O3 | 19.224 | 19.299 | 5.059 | 1.00x | 0.278x (3.60x faster) |
+| `dec_cpp` | C++ libultrahdr | 67.767 | 69.516 | 18.223 | 3.60x slower | 1.00x |
+
+- **Does `enc_pure` beat C++/shim now?**  It **beats C++** on both median
+  (34.144 vs 35.375 ns/px, 1.04x faster; 8.951 vs 9.273 ms/img) and min
+  (33.822 vs 34.412, 1.02x faster), but is still **4.12x slower than the
+  shim driver** (median; 4.26x on min).  This is the first end-to-end
+  measurement here where pure encode is ahead of the C++ v2.0.2 baseline.
+- **`dec_pure` margin:** 39.736 ns/px (10.417 ms/img) is **1.75x faster than
+  C++** (69.516 ns/px, 18.223 ms/img; min 67.767 vs 39.176, 1.73x faster)
+  and **2.06x slower than the shim driver** (19.299 ns/px, 5.059 ms/img; min
+  2.04x slower).
+
+Versus section 12 (`7b3964e`, same fixture/session methodology):
+
+| Pipeline | section 12 med ns/px | section 14 med ns/px | Change |
+|---|---:|---:|---:|
+| `enc_pure` | 52.361 | 34.144 | **1.53x faster** (-18.217 ns/px) |
+| `enc_shim` | 9.941 | 8.295 | 1.20x faster (host-load drift) |
+| `enc_cpp` | 40.180 | 35.375 | 1.14x faster (host-load drift) |
+| `dec_pure` | 70.315 | 39.736 | **1.77x faster** (-30.579 ns/px) |
+| `dec_shim` | 49.728 | 19.299 | **2.58x faster** (shared SIMD apply) |
+| `dec_cpp` | 75.144 | 69.516 | 1.08x faster (host-load drift) |
+
+The unchanged shim-encode/C++ endpoints moved 8-20% between sessions, so
+cross-session absolute deltas include host-load drift; the pure-vs-comparator
+ratios within this session are the robust comparison.  `dec_shim` also drops
+from the shared `dec_apply` acceleration (it calls the same pure apply).
+
+### 14.2 Component breakdown (Rattle O3; min/median ns per call, n=15)
+
+One call per 512x512 pipeline image unless noted; median ms = median ns / 1e6;
+ns/px = median ns / 262144.
+
+| Component | min ns/call | median ns/call | median ms/image | ns/px | share of driver |
+|---|---:|---:|---:|---:|---:|
+| `enc_prepare` | 634345.80 | 643168.40 | 0.643 | 2.453 | 7.18% of pure enc |
+| `enc_imggen` | 632486.20 | 637792.80 | 0.638 | 2.433 | 99.2% of prepare |
+| `enc_color_pure` | 8077158.20 | 8125482.00 | 8.125 | 30.996 | 90.78% of pure enc |
+| `enc_gray_pure` | 48929.80 | 54299.60 | 0.054 | 0.207 | 0.61% of pure enc |
+| `enc_finalize` | 25109.20 | 29769.40 | 0.030 | 0.114 | 0.33% of pure enc |
+| `enc_color_shim` | 1189656.80 | 1199006.00 | 1.199 | 4.574 | shim enc colour stage |
+| `enc_gray_shim` | 14806.60 | 15013.40 | 0.015 | 0.057 | shim enc gray stage |
+| `dec_probe` | 173.12 | 175.00 | 0.0002 | ~0 | negligible |
+| `dec_color_pure` | 7108102.60 | 7155434.20 | 7.155 | 27.296 | 68.69% of pure dec |
+| `dec_gray_pure` | 45984.40 | 50499.20 | 0.050 | 0.193 | 0.48% of pure dec |
+| `dec_apply` | 3130180.40 | 3144411.80 | 3.144 | 11.995 | 30.19% of pure dec / 62.1% of shim dec |
+| `dec_color_shim` | 1827077.20 | 1838518.20 | 1.839 | 7.013 | shim dec colour stage |
+| `dec_gray_shim` | 20255.80 | 20544.60 | 0.021 | 0.078 | shim dec gray stage |
+
+- `enc_color_pure`: median `12.609 ms -> 8.125 ms` (**1.55x** faster vs
+  section 12), now `30.996 ns/px` vs shim colour `4.574 ns/px` (6.78x slower
+  per pixel, down from 9.76x; pure is 4:4:4/12288 blocks vs shim 4:2:0/6144).
+  It is still 90.8% of pure encode; the remaining encode gap is the colour
+  encoder.  `enc_finalize` also fell `0.075 -> 0.030 ms` (2.51x).
+- `dec_color_pure`: median `7.463 ms -> 7.155 ms` (1.04x faster vs section
+  12; `28.47 -> 27.296 ns/px`), still 3.89x slower per pixel than shim colour
+  (`7.013 ns/px`; same 4:4:4 stream, shim is libjpeg-turbo).  Pure color
+  decode is 68.7% of pure decode and remains the dominant pure decode kernel.
+- `dec_apply`: median `10.826 ms -> 3.144 ms` (**3.44x** faster vs section
+  12; `41.3 -> 11.995 ns/px`, matching the #104 apply work from the section
+  13 baseline `19.488 ns/px`).  At 30.2% of pure decode it is no longer the
+  majority; the shared apply is also why shim end-to-end dropped to 5.059 ms.
+- Gray kernels are tiny at s=8 (64x64 gain map): pure gray enc 0.054 ms /
+  0.207 ns/px vs shim 0.015 ms / 0.057 ns/px; pure gray dec 0.050 ms /
+  0.193 ns/px vs shim 0.021 ms / 0.078 ns/px; each is <0.7% of end-to-end.
+- Sum checks: pure encode components (`prepare` + `color` + `gray` +
+  `finalize`, excluding separately-timed `imggen`) sum 8.853 ms vs E2E
+  8.951 ms (+0.098 ms guard/returns); pure decode components sum 10.351 ms
+  vs E2E 10.417 ms (+0.066 ms output `Vec`s); shim enc `prepare` + colour +
+  gray + finalize 1.887 ms vs shim E2E 2.174 ms (+0.287 ms allocations/copies);
+  shim dec `apply` + colour + gray + probe 5.004 ms vs shim E2E 5.059 ms
+  (+0.055 ms allocations/copies).
+- **Caveats:** host load at run start was ~4.3/5.6/8.1 (1/5/15-min) with a
+  sibling worktree Bazel build active (much lighter than section 12's ~29-32,
+  hence the 8-20% drift on untouched shim-encode/C++ endpoints).  Pure
+  rounds had a few scheduler outliers: `enc_pure` 36.61 and 69.28 ns/px
+  (other 13 rounds 33.82-34.32), `dec_pure` 43.39, 61.64 and 88.42 ns/px
+  (other 12 rounds 39.18-40.05); min and median are both reported, typical
+  spread is <2%.  C++ baseline is directional exactly as in sections 10/12:
+  HDR intent packed as 32bppRGBA1010102/HLG (the C++ API rejects RGBA8888 HDR
+  intent), decoder defaults 64bppRGBAHalfFloat/LINEAR/FLT_MAX boost vs Rattle
+  RGBA8888/LINEAR/weight 1.0; stream sizes C++ 399974 B, pure 401157 B (both
+  4:4:4 main JPEGs), shim 212694 B (4:2:0).  Fixture checks: all benchmark
+  lines report `bad=0`; `chk=2360` for encode and C++ decode, `chk=2640` for
+  pure decode, `chk=2635` for shim decode, and lengths (`pure_bytes=401157`,
+  `shim_bytes=212694`, `cpp_bytes=399974`) match section 12.
+  `verify/purerun:purerun_verify` exited 0 with `PURERUN 16x16 ... exact=1024`,
+  `PURERUN 17x13 ... exact=884`, `guards_ok=true`; `bazel build //:uhdr
+  //bench/purepipeline:purepipeline_perf --jobs=1` completed green.
