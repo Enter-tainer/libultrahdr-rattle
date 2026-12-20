@@ -776,3 +776,168 @@ The cleaner host lowers absolute times (512 -54%, reference -51%; 30MP ours
 the earlier session was load-distorted; all three cases remain faster than
 reference.  Details and remaining gaps are in `notes/perf-plan.md` §18.4/§18.5.
 
+
+## 13. Bake CLI pipeline profile + SIMD/LUT optimization pass (branch `bakeopt2`, base `c1af97f`, 2026-12-20)
+
+Owned file changed: `bake/src/main.rt` only (no `//:uhdr` sources/specs/proofs
+touched; `//bake:bake_cli` remains an unproved binary).  All CLI flags, error
+messages and outputs on the existing fixtures remain **byte-identical**.
+
+### 13.1 Stage profile before the pass
+
+Single-run instrumented timings (ns), first profiling run before any bakeopt2
+edit.  Host load was fluctuating with sibling proof builds, so absolute values
+are indicative; same-run stage shares are consistent with the clean §11.6
+benchmarks.
+
+| stage (ms) | 512 | 30MP | gallery |
+|---|---:|---:|---:|
+| read + probe | ~15 | 15.8 | 8.8 |
+| sRGB/PQ table builds | 3.3 | 2.4 | 2.2 |
+| HDR decode + Shepard apply + PQ | 17.1 (cold) – 35.0 | 1351.1 (primary YCbCr decode 218.1, secondary 7.8, render loop 1125.2) | 1768.0 (primary decode 283.0, secondary 31.1, render loop 1514.2) |
+| SDR decode | 3.8–4.0 | 185.4 | 253.0 |
+| prepare two-pass (pass1 / affine pass2) | 14.3 / 2.4 | 1408.9 / 213.0 | 1388.0 / 243.1 |
+| primary base build/copy | 0.1 | 5.2 | 3.2 |
+| RGB gain-map JPEG encode | 7.3 | 497.7 | 555.0 |
+| finalize_encode | 0.1–0.25 | 19.9 | 23.4 |
+
+Largest bake-local walls were HDR render loop (`render_hdr_pq_gamma_f32`),
+prepare pass1 (`prepare_two_pass_multi_f`), and RGB gain-map encode;
+SDR/HDR YCbCr JPEG decodes are shared core code.
+
+### 13.2 What was optimized (all in `bake/src/main.rt`)
+
+1. **No runtime div/mod branches in hot YCbCr/map geometry.**  `ycc_srgb_lin_fast`
+   / `ycc_yuv_at` use exact shifts for `rh/rv ∈ {1,2}` (all supported sampling),
+   and the scaled HDR map loop uses map-column block geometry so no `/` or `%`
+   remains per pixel.
+2. **Unchecked indexed reads in validated hot loops.**  `rd_u8/rd_u16/rd_f32/
+   rd_u32/wr_f32/wr_u16` use `get_unchecked(_mut)` only after the existing
+   dimension/stride/table size guards; removes per-lookup bounds branches.
+3. **Row-normalized scalar HDR render + f32x8 tail.**  Map-row neighbour values
+   are normalized once per map row, saved as two row arrays; per-pixel Shepard
+   IDW weights/neighbours are gathered into arrays and combined with a single
+   f32x8 `e1*w0 + e2*w1 + e3*w2 + e4*w3` (same left-assoc binary32 order).  The
+   gain-apply / `(a*203)/10000` vector division / clamp / PQ tail runs in 8-lane
+   SIMD (`render_hdr_pq_gamma_f32` fast path for `int_scale`, single-channel,
+   gamma 1, no gamut conversion; scalar general paths kept unchanged).
+4. **Exact 1024×1024 render output table (images ≥ 4M pixels).**  For the scalar
+   channel path `srgb ∈ grid[0..1023]` and the gain LUT index is `0..1023`, so
+   the entire apply/PQ/final-10-bit chain is a table `output[grid_idx*1024 +
+   lut_idx] -> u16`, built vectorized from the same binary32 expression order.
+   This replaces the per-pixel apply/divide/clamp/grid_idx/PQ lookups on
+   30MP/gallery; small 512 images skip it (avoid fixed build cost) and use the
+   f32x8 tail.  Gated only on validated fast-path preconditions.
+5. **Prepare pass1 f32x8 SIMD (`s==1`).**  Per 8 pixels: P3 tables → linear,
+   BT.709→P3 `hdr_conv_709_p3_8` (same left-assoc order and negative clip),
+   nits scaling, `(hdr+1e-7)/(sdr+1e-7)` vector division, exact bitwise
+   `log2_fast8` (scalar table gathers only; identical thresholds/fallback),
+   dark-clamp mask, vector extrema, interleaved gain store.  Tail pixels use the
+   scalar path.  `s>1` (e.g. `--scale 4`) keeps the original loop.
+6. **Vectorized identity-gamut gain LUT.**  When HDR and SDR gamuts match (e.g.
+   gallery P3/P3), both inputs are 1024-value grids, so the exact
+   `compute_gain_fast` result is a 1024×1024 table built vectorized via
+   `compute_gain8`; pass1 becomes three table lookups per pixel.  Sensible only
+   with the identity gamut; non-identity (512/30MP BT.709→P3) uses item 5.
+7. **Vectorized `affine_byte` pass2 (`affine_bytes8`).**  8-lane mapping with
+   identical branch-selected clamps, preallocated output and slice copies;
+   `mx<=mn` all-zero case unchanged.
+8. **Vectorized g-channel grid lookup (`g_idx8`/`g_lin8`).**  Vector
+   subtract/clamp/scale + scalar final cast replaces per-pixel clamp branches;
+   `P3Tables` also stores exact R/B grid indices (`r_idx/b_idx`) needed by the
+   identity/output tables.
+9. **Preallocated gain/output/rgba buffers and unchecked stores** replace
+   90M-element `push` growth/capacity checks in pass1, affine pass2, HDR output,
+   and RGB888→RGBA8888 gain-map expansion.
+
+All scalar general paths (`is_same`, fractional scale, 3-channel input maps,
+need SDR/HDR gamut conversion in render, `--multichannel=false` scalar pipeline,
+`--scale != 1` prepare) remain in place and produce the same bytes as before.
+
+### 13.3 Byte-identity / validity verification
+
+Compare with original `bake_cli` (saved base binary) on every fixture/flag:
+
+| case | bytes | sha256 | optimized vs base |
+|---|---:|---|---|
+| 512 synthetic default multi | 823,365 | `702c6fad852a3d894761ac0064c0824070bd27f641a6326cd038c28ebb6957e8` | identical |
+| 30MP derived default multi | 46,803,066 | `ba9ba154be74baaedfc3b27d68d3ce585b16fef890b79378c138317e54bcf4a1` | identical |
+| real gallery default multi | 60,606,443 | `f714cde76d33e0b3e22f0053b8a46eede12f1e93bc46ed624c4eda2b7bbb93f3` | identical |
+| 512 flags `--scale 4 --base-q 90 --gm-q 90 --target-peak 1600` multi | 293,111 | `47c165cb25015b9db36d4044a2642f5ae4bc4466e1c311a73d5c34af18e72a52` | identical |
+| 30MP flags same | 13,264,897 | `cmp` identical | identical |
+| gallery flags same | 10,663,658 | `cmp` identical | identical |
+| 512 scalar `--multichannel=false` | 417,277 | `006997c6c6ad8c54d64628b5029dede780b7b532d82e902e89ee7d2167cbd6e3` | identical |
+| 512 scalar flags `--scale 4 --base-q 90 --gm-q 90 --target-peak 1600` | 203,802 | `c3801090d9895997c5eb24a9621a5fa709075e8810551d8d273d4a5143322f7d` | identical |
+
+`bake_cli check` on final 512/30MP/gallery: `probe_stage=0`, `decode_ok=true`,
+checksums 117,868,215 / 11,325,748,577 / 8,678,294,406 (unchanged).  Reference
+`ultrahdr-bake` rebake of all three exits 0 with 920,295 /
+60,880,760 / 70,667,199 bytes (unchanged).  Positional auto-detect 512 output
+equals explicit output (`cmp`); `--target-peak 202` still exits 2 without
+writing a file.
+
+### 13.4 Stage profile after the pass
+
+Single-run instrumented profiles during the work (final profiling
+instrumentation removed from the committed source; last two vectorized table
+builds are included in the 30MP HDR number and reduce gallery HDR similarly):
+
+| stage (ms) | 512 | 30MP | gallery |
+|---|---:|---:|---:|
+| read + probe | 0.3 | 14.7 | 8.5 |
+| sRGB/PQ table builds | 3.3 | 2.4 | 2.9 |
+| HDR decode + render (primary decode / render loop) | 14.2 (6.7 / 7.4) | 635.5 (202.2 / 426.1) | ~761–811 (280.2 / ~450–500 after table-build vectorization) |
+| SDR decode | 3.7 | 179.7 | 252.3 |
+| prepare two-pass total (pass1 / affine pass2) | 6.3 (4.9 / 1.5) | 702.8 (~526 / 165.9) | 459.1 (285.3 / 164.8) |
+| primary base build/copy | 0.09 | 4.1 | 3.1 |
+| RGB gain-map encode (rgba expand / core encode / COM) | 6.0 | 457.1 (52.3 / 446.7 / 6.1) | 515.4 |
+| finalize_encode | 0.09 | 20.2 | 22.8 |
+
+So pass1 dropped ~2.3× on 30MP (1196 → ~526ms) and ~4.4× on gallery (1245 →
+~285ms); HDR render loop ~1125 → 426ms on 30MP (2.6×) and 1514 → ~450–500ms on
+gallery (~3×); affine pass2 ~213→166ms (30MP), 243→165ms (gallery).  The
+remaining large blocks are now shared core JPEG decodes (primary/SDR YCbCr,
+~180–280ms each), core RGB 4:4:4 gain-map JPEG encode (~447–520ms, dominated by
+`encode_color_jpeg`), and the remaining bake-local gather loops (~0.4–0.7s).
+
+### 13.5 Benchmarks (pinned core 5, 3-way interleaved base/optimized/reference)
+
+`taskset -c 5 python3 bench3.py <hdr> <sdr> <rounds> <outdir>` alternating run
+order per round, wall ms (warmup included).  Host had concurrent proof-build
+load (load average ~25–40); same-session base and reference numbers are close
+to but slightly above the clean §11.6 session (base 512 49.82 vs 45.47; ref
+63.38 vs 56.50; 30MP base 3892.5 vs 3657.7, ref 5892.1 vs 5483.9; gallery base
+4335.5 vs 4230.3, ref 5911.1 vs 5471.2), so ratios are the meaningful result.
+
+| case | before base min / med | after optimized min / med | reference min / med | ours speedup vs base (med) | ref/ours med (min) |
+|---|---:|---:|---:|---:|---:|
+| 512 synthetic, 15 rounds | 48.26 / 49.82 | **34.15 / 35.43** | 61.28 / 63.38 | **1.406×** | **1.789×** (1.794×) |
+| 30MP derived, 5 rounds | 3739.12 / 3892.53 | **2303.32 / 2440.66** | 5706.39 / 5892.07 | **1.595×** | **2.414×** (2.477×) |
+| real gallery, 3 rounds | 4310.85 / 4335.46 | **2338.08 / 2381.26** | 5880.45 / 5911.14 | **1.821×** | **2.482×** (2.515×) |
+
+For comparison against clean §11.6: before ratios were 1.243× / 1.499× / 1.293×;
+optimized outputs are 1.79× / 2.41× / 2.48× faster than reference in this
+interleaved session.  CPU-time ratios (via `wait4` rusage) agree: 512 1.400×,
+30MP 1.626×, gallery 1.853× faster than base.
+
+### 13.6 Remaining hotspots / honest notes
+
+- **Core decoders/encoder dominate the rest.**  Primary HDR and SDR JPEG YCbCr
+  decode are ~180–280ms each at 30MP/gallery; RGB 4:4:4 gain-map JPEG encoding
+  (shared `encode_color_jpeg` + our 120MB RGBA expansion) is ~450–520ms.
+  Those live in `src/` owned by sibling tasks; this pass stayed bake-local.
+- Prepare pass1 non-identity (512/30MP BT.709→P3) still computes 8-lane
+  `compute_gain8`/`log2_fast8` (~526ms at 30MP): 8 scalar table gathers per
+  vector for the log2 table plus scalar ycc table gathers; the ~285ms gallery
+  identity path is the 1024×1024 lookup-table speedup.  Gather+store without
+  gain compute measured ~238ms pass1 at 30MP, leaving ~288ms in ratio/log2.
+- The 1024×1024 tables are unproved bake-local CLI helpers (2MB output table,
+  4MB identity gain table); exactness is empirical hash equality on all
+  fixtures/flags and on the scalar formulas they mirror.  `log2_fast8` uses the
+  same scalar fallback for invalid/subnormal lanes as `log2_fast`.
+- Vector extrema reductions split values across 8 lane accumulators then fold
+  lanes; this preserves numeric min/max (NaN ignored, exact on fixtures),
+  though a ±0 tie could in principle pick a different zero sign than a strict
+  left-to-right fold; no fixture or flag output changes.
+- No core specs/proofs/source changed; `//bake:bake_cli` build green; all
+  pre-existing scalar hashes preserved.
