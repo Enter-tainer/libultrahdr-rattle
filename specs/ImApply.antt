@@ -27,7 +27,7 @@ from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
 from std.Bool use Bool, cond
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use some
-from native.List use get_elem?, get_or
+from native.List use get_elem?, get_or, length
 from Rattle.core.specs.Numbers.Simd use floats
 from std.Path use ◌≡◌
 from Rattle.uhdr.types use color-Color as Color32, GainMapMetaReal
@@ -37,7 +37,7 @@ from Rattle.uhdr.specs.PixelF use rgba8888f, normY8f
 from Rattle.uhdr.specs.GainSample use
     kZeroF, kHalfF, kOneF,
     bilinearCoordF, bilinearIndexF, bilinearNextIndexF, bilinearFracF,
-    bilinearChannelF
+    bilinearChannelF, bilinearTopF
 from RattleIeee.Bits use of_bits, to_bits
 from RattleIeee.Arithmetic use add, sub, mul, div
 from Rattle.core.specs.Numbers.Elementary use Near32, log2 as elemLog2, powf as elemPowf
@@ -305,6 +305,17 @@ BlockBilinearOut s00 s10 s01 s11 fxs fy result =
         bilinearChannelF (get_or s00 i kZeroF) (get_or s10 i kZeroF)
           (get_or s01 i kZeroF) (get_or s11 i kZeroF) (get_or fxs i kZeroF) fy
 
+abbrev pub bilinearVertF : (top bottom fy : Float) → Float
+bilinearVertF top bottom fy =
+    add binary32 (mul binary32 top (sub binary32 kOneF fy)) (mul binary32 bottom fy)
+
+abbrev pub BlockBilinearVertOut :
+    (tops bots : List Float) → (fy : Float) → (result : List Float) → Type 0
+BlockBilinearVertOut tops bots fy result =
+    (i : ℕ) → i < 8 →
+      get_or result i kZeroF ≡
+        bilinearVertF (get_or tops i kZeroF) (get_or bots i kZeroF) fy
+
 abbrev pub BlockGainPowfOut :
     (gs : List Float) → (gammaInv : Float) → (res : List Float) → Type 0
 BlockGainPowfOut gs gammaInv res =
@@ -345,6 +356,52 @@ RowTapsOut gm x0 x1 base0 base1 s00 s10 s01 s11 =
   × (s10 ≡ normY8f (rd8 gm (x1 + base0)))
   × (s01 ≡ normY8f (rd8 gm (x0 + base1)))
   × (s11 ≡ normY8f (rd8 gm (x1 + base1)))
+
+-- ---- Horizontal gain-map table (one bilinear-top value per row/column) ------
+
+abbrev pub HRowValF : (gm : List ℕ) → (gm_w r x0 x1 : ℕ) → (fx : Float) → Float
+HRowValF gm gm_w r x0 x1 fx =
+    bilinearTopF
+      (normY8f (rd8 gm (x0 + r * gm_w)))
+      (normY8f (rd8 gm (x1 + r * gm_w)))
+      fx
+
+abbrev pub HRowSegOut :
+    (gm : List ℕ) → (gm_w r : ℕ) → (xt0 xt1 : List ℕ) → (xtf : List Float)
+    → (x : ℕ) → (rem : ℕ) → (seg : List Float) → Type 0
+HRowSegOut gm gm_w r xt0 xt1 xtf x zero seg = seg ≡ []
+HRowSegOut gm gm_w r xt0 xt1 xtf x (suc n) seg =
+    (v : Float) × (rest : List Float) ×
+    (v ≡ HRowValF gm gm_w r (get_or xt0 x 0) (get_or xt1 x 0) (get_or xtf x kZeroF))
+  × (seg ≡ v ∷ rest)
+  × HRowSegOut gm gm_w r xt0 xt1 xtf (x + 1) n rest
+
+abbrev pub HRowAppendOut :
+    (gm : List ℕ) → (gm_w r : ℕ) → (xt0 xt1 : List ℕ) → (xtf : List Float)
+    → (x rem : ℕ) → (old new : List Float) → Type 0
+HRowAppendOut gm gm_w r xt0 xt1 xtf x rem old new =
+    (seg : List Float)
+  × (new ≡ old ++ seg)
+  × HRowSegOut gm gm_w r xt0 xt1 xtf x rem seg
+
+abbrev pub HTableAppendOut :
+    (gm : List ℕ) → (gm_w gm_h width : ℕ) → (xt0 xt1 : List ℕ) → (xtf : List Float)
+    → (r rem : ℕ) → (old new : List Float) → Type 0
+HTableAppendOut gm gm_w gm_h width xt0 xt1 xtf r rem old new =
+    (rows : List Float) × (new ≡ old ++ rows)
+  × (length rows ≡ rem * width)
+  × ((rr : ℕ) → rr < rem → (x : ℕ) → x < width →
+      get_or rows (rr * width + x) kZeroF ≡
+        HRowValF gm gm_w (r + rr) (get_or xt0 x 0) (get_or xt1 x 0) (get_or xtf x kZeroF))
+
+abbrev pub HTableOut :
+    (gm : List ℕ) → (gm_w gm_h width : ℕ) → (xt0 xt1 : List ℕ) → (xtf : List Float)
+    → (vals : List Float) → Type 0
+HTableOut gm gm_w gm_h width xt0 xt1 xtf vals =
+    (length vals ≡ gm_h * width)
+  × ((r : ℕ) → r < gm_h → (x : ℕ) → x < width →
+      get_or vals (r * width + x) kZeroF ≡
+        HRowValF gm gm_w r (get_or xt0 x 0) (get_or xt1 x 0) (get_or xtf x kZeroF))
 
 abbrev pub BlockXGeomOut :
     (x gm_w : ℕ) → (sx maxXf : Float)

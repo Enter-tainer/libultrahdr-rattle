@@ -46,7 +46,7 @@ use core::num::casts::FloatCast;
 use core::simd::prelude::*;
 use core::simd::{Elementary, StdFloat};
 
-ghost { from Rattle.uhdr.specs.GainSample use bilinearCoordF, bilinearFracF, bilinearChannelF };
+ghost { from Rattle.uhdr.specs.GainSample use kZeroF, bilinearCoordF, bilinearFracF, bilinearChannelF, bilinearTopF };
 ghost {
     from Rattle.uhdr.specs.ImApply use
         baseColorAtF, sampleGainF, le32BytesF,
@@ -59,10 +59,13 @@ ghost {
         BlockCanonOut, BlockBilinearOut, BlockGainPowfOut, BlockGainFactorOut,
         BlockApplyFactorOut, BlockClampLinearOut, BlockQuantScaleOut,
         BlockRowOut, BlockGamutOut, BlockApplyQuantOut, BlockClampQuantOut, BlockWordsOut,
-        RowTapsOut, BlockXGeomOut, BlockPixelWordOut
+        RowTapsOut, BlockXGeomOut, BlockPixelWordOut,
+        BlockBilinearVertOut, bilinearVertF,
+        HRowValF, HRowSegOut, HRowAppendOut, HTableAppendOut, HTableOut
 };
 ghost { from Rattle.uhdr.specs.GainF use GainFactorOut, applyGainWithFactorF };
 ghost { from Rattle.uhdr.specs.GainFlow use ApplyGainPixelOut };
+ghost { from native.List use get_or };
 ghost { from Rattle.uhdr.specs.TransferF use SrgbInvOetfOut };
 ghost { from Rattle.uhdr.specs.PixelF use normY8f };
 ghost { from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F };
@@ -257,6 +260,18 @@ fn bilinear_channel_fast(
     canon_f32(out)
 }
 
+/// Horizontal bilinear blend `s00*(1-fx)+s10*fx` on finite inputs with raw
+/// arithmetic and one canonicalisation.
+#[total]
+#[inline(always)]
+fn bilinear_top_fast(s00: f32, s10: f32, fx: f32) -> f32
+    ensures { result ≡ bilinearTopF s00 s10 fx }
+{
+    let one_minus_fx = sub_raw(1.0, fx);
+    let out = add_raw(mul_raw(s00, one_minus_fx), mul_raw(s10, fx));
+    canon_f32(out)
+}
+
 /// `putRgba8888Pixel` packing on arbitrary channels; equals `outputRgba8888F`.
 #[total]
 fn write_rgba8888_total(r: f32, g: f32, b: f32) -> u32
@@ -302,6 +317,23 @@ fn bilinear8(
     let out_l = top * one_minus_fy;
     let out_r = bottom * fyv;
     out_l + out_r
+}
+
+/// Eight vertical bilinear blends `top*(1-fy)+bottom*fy` at once (same
+/// operation order as `bilinearVertF`).
+#[total]
+#[inline(always)]
+fn bilinear_vert8(top: f32x8, bottom: f32x8, fy: f32) -> f32x8
+    ensures {
+        BlockBilinearVertOut (floats top) (floats bottom) fy (floats result)
+    }
+{
+    let one = f32x8::splat(1.0);
+    let fyv = f32x8::splat(fy);
+    let one_minus_fy = one - fyv;
+    let left = top * one_minus_fy;
+    let right = bottom * fyv;
+    left + right
 }
 
 /// Eight lane power results `g^gamma_inv` in one vector call (kept out of
@@ -604,6 +636,60 @@ fn push_le32(out: &mut Vec<u8>, w: u32)
     let b3 = ((w >> 24) & 0xFF) as u8;
     let bytes: [u8; 4] = [b0, b1, b2, b3];
     out.extend_from_bytes(&bytes[0..4]);
+}
+
+/// Append eight RGBA8888 words as one 32-byte little-endian run.
+#[total]
+#[inline(always)]
+fn push_words8(
+    out: &mut Vec<u8>,
+    w0: u32, w1: u32, w2: u32, w3: u32, w4: u32, w5: u32, w6: u32, w7: u32,
+) -> ()
+    ensures {
+        out.new ≡ out.old
+          ++ le32BytesF w0 ++ le32BytesF w1 ++ le32BytesF w2 ++ le32BytesF w3
+          ++ le32BytesF w4 ++ le32BytesF w5 ++ le32BytesF w6 ++ le32BytesF w7
+    }
+{
+    let b00 = (w0 & 0xFF) as u8;
+    let b01 = ((w0 >> 8) & 0xFF) as u8;
+    let b02 = ((w0 >> 16) & 0xFF) as u8;
+    let b03 = ((w0 >> 24) & 0xFF) as u8;
+    let b10 = (w1 & 0xFF) as u8;
+    let b11 = ((w1 >> 8) & 0xFF) as u8;
+    let b12 = ((w1 >> 16) & 0xFF) as u8;
+    let b13 = ((w1 >> 24) & 0xFF) as u8;
+    let b20 = (w2 & 0xFF) as u8;
+    let b21 = ((w2 >> 8) & 0xFF) as u8;
+    let b22 = ((w2 >> 16) & 0xFF) as u8;
+    let b23 = ((w2 >> 24) & 0xFF) as u8;
+    let b30 = (w3 & 0xFF) as u8;
+    let b31 = ((w3 >> 8) & 0xFF) as u8;
+    let b32 = ((w3 >> 16) & 0xFF) as u8;
+    let b33 = ((w3 >> 24) & 0xFF) as u8;
+    let b40 = (w4 & 0xFF) as u8;
+    let b41 = ((w4 >> 8) & 0xFF) as u8;
+    let b42 = ((w4 >> 16) & 0xFF) as u8;
+    let b43 = ((w4 >> 24) & 0xFF) as u8;
+    let b50 = (w5 & 0xFF) as u8;
+    let b51 = ((w5 >> 8) & 0xFF) as u8;
+    let b52 = ((w5 >> 16) & 0xFF) as u8;
+    let b53 = ((w5 >> 24) & 0xFF) as u8;
+    let b60 = (w6 & 0xFF) as u8;
+    let b61 = ((w6 >> 8) & 0xFF) as u8;
+    let b62 = ((w6 >> 16) & 0xFF) as u8;
+    let b63 = ((w6 >> 24) & 0xFF) as u8;
+    let b70 = (w7 & 0xFF) as u8;
+    let b71 = ((w7 >> 8) & 0xFF) as u8;
+    let b72 = ((w7 >> 16) & 0xFF) as u8;
+    let b73 = ((w7 >> 24) & 0xFF) as u8;
+    let bytes: [u8; 32] = [
+        b00, b01, b02, b03, b10, b11, b12, b13,
+        b20, b21, b22, b23, b30, b31, b32, b33,
+        b40, b41, b42, b43, b50, b51, b52, b53,
+        b60, b61, b62, b63, b70, b71, b72, b73,
+    ];
+    out.extend_from_bytes(&bytes);
 }
 
 // ---- Linear output on the identity gamut path -------------------------------
@@ -952,6 +1038,138 @@ fn fill_x_table(
     out1.push(g.x1);
     outf.push(g.fx);
     fill_x_table(idx + 1, rem - 1, width, gm_w, geom, out0, out1, outf);
+}
+
+/// One horizontal bilinear gain-map value at row `r` and a precomputed column
+/// geometry.
+#[total]
+#[inline(always)]
+fn hval_row(
+    gm: &[u8], gm_w: usize, gm_h: usize, r: usize,
+    x0: usize, x1: usize, fx: f32, nlut: &[f32],
+) -> f32
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { r < gm_h }
+    requires { x0 < gm_w }
+    requires { x1 < gm_w }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires gm_cover { gm_w * gm_h ≤ length gm.now }
+    requires { 256 ≤ length nlut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    ensures { result ≡ HRowValF gm.now gm_w r x0 x1 fx }
+{
+    let s00 = norm_lut_at(nlut, byte_at(gm, x0 + r * gm_w) as usize);
+    let s10 = norm_lut_at(nlut, byte_at(gm, x1 + r * gm_w) as usize);
+    bilinear_top_fast(s00, s10, fx)
+}
+
+/// Append `rem` horizontal gain-map values of gain-map row `r` starting at
+/// output column `x` to the table.
+#[total]
+fn fill_hrow(
+    r: usize, x: usize, rem: usize, width: usize, height: usize,
+    gm: &[u8], gm_w: usize, gm_h: usize,
+    geom: &GainGeom,
+    xt0: &[usize], xt1: &[usize], xtf: &[f32],
+    nlut: &[f32], out: &mut Vec<f32>,
+) -> ()
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { x + rem ≡ width }
+    requires { r < gm_h }
+    requires { length xt0.now ≡ width }
+    requires { length xt1.now ≡ width }
+    requires { length xtf.now ≡ width }
+    requires xtable_ok {
+        XTableOut gm_w geom.now.sx geom.now.max_xf 0 width
+            xt0.now xt1.now xtf.now
+    }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires gm_cover { gm_w * gm_h ≤ length gm.now }
+    requires { 256 ≤ length nlut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    requires geom_ok {
+        GainGeomOut width height gm_w gm_h
+            geom.now.sx geom.now.sy geom.now.max_xf geom.now.max_yf
+    }
+    ensures {
+        HRowAppendOut gm.now gm_w r xt0.now xt1.now xtf.now x rem out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let x0 = xt0[x];
+    let x1 = xt1[x];
+    let fx = xtf[x];
+    let v = hval_row(gm, gm_w, gm_h, r, x0, x1, fx, nlut);
+    out.push(v);
+    fill_hrow(
+        r, x + 1, rem - 1, width, height, gm, gm_w, gm_h, geom,
+        xt0, xt1, xtf, nlut, out,
+    );
+}
+
+/// Append the horizontal gain-map table for rows `r .. r + rem - 1`.
+#[total]
+fn fill_htable(
+    r: usize, rem: usize, width: usize, height: usize,
+    gm: &[u8], gm_w: usize, gm_h: usize,
+    geom: &GainGeom,
+    xt0: &[usize], xt1: &[usize], xtf: &[f32],
+    nlut: &[f32], out: &mut Vec<f32>,
+) -> ()
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { r + rem ≡ gm_h }
+    requires { length xt0.now ≡ width }
+    requires { length xt1.now ≡ width }
+    requires { length xtf.now ≡ width }
+    requires xtable_ok {
+        XTableOut gm_w geom.now.sx geom.now.max_xf 0 width
+            xt0.now xt1.now xtf.now
+    }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires gm_cover { gm_w * gm_h ≤ length gm.now }
+    requires { 256 ≤ length nlut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    requires geom_ok {
+        GainGeomOut width height gm_w gm_h
+            geom.now.sx geom.now.sy geom.now.max_xf geom.now.max_yf
+    }
+    ensures {
+        HTableAppendOut gm.now gm_w gm_h width xt0.now xt1.now xtf.now
+            r rem out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem * width }
+{
+    if rem == 0 {
+        return;
+    }
+    fill_hrow(
+        r, 0, width, width, height, gm, gm_w, gm_h, geom,
+        xt0, xt1, xtf, nlut, out,
+    );
+    fill_htable(
+        r + 1, rem - 1, width, height, gm, gm_w, gm_h, geom,
+        xt0, xt1, xtf, nlut, out,
+    );
 }
 
 /// Bilinear single-channel sample with per-row and per-column geometry
@@ -1334,6 +1552,143 @@ fn apply_block8(
     push_le32(out, out_words[7]);
 }
 
+/// Load eight `f32` lanes starting at offset `off` in a slice.
+#[total]
+#[inline(always)]
+fn load8_f32_at(s: &[f32], off: usize) -> f32x8
+    requires fits { off + 8 ≤ length s.now }
+    ensures {
+        (i : ℕ) → i < 8 →
+          get_or (floats result) i kZeroF ≡
+            forget_nan_bits (get_or s.now (off + i) kZeroF)
+    }
+{
+    let sub = &s[off..off + 8];
+    f32x8::from_slice(sub)
+}
+
+/// Eight output pixels at x..x+7 on row y using the precomputed horizontal
+/// gain-map table (only the vertical bilinear blend remains per block).
+#[total]
+fn apply_block8_ht(
+    x: usize, y: usize,
+    base: &[u8], gm: &[u8],
+    width: usize, height: usize, gm_w: usize, gm_h: usize,
+    meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
+    pre: &GainPre, geom: &GainGeom, row: &GainRowGeom,
+    xt0: &[usize], xt1: &[usize], xtf: &[f32],
+    ht: &[f32],
+    lut: &[f32],
+    out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires block_fit { x + 8 ≤ width }
+    requires { length xt0.now ≡ width }
+    requires { length xt1.now ≡ width }
+    requires { length xtf.now ≡ width }
+    requires xtable_ok {
+        XTableOut gm_w geom.now.sx geom.now.max_xf 0 width
+            xt0.now xt1.now xtf.now
+    }
+    requires htable_ok {
+        HTableOut gm.now gm_w gm_h width
+            xt0.now xt1.now xtf.now ht.now
+    }
+    requires { y < height }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires gm_cover { gm_w * gm_h ≤ length gm.now }
+    requires { (y * width + x) * 4 + 32 ≤ length base.now }
+    requires { src_cg < 3 }
+    requires { dst_cg < 3 }
+    requires { 256 ≤ length lut.now }
+    requires gain_pre {
+        GainPreMetaOut meta.now weight
+            pre.now.gamma pre.now.min_b pre.now.max_b
+            pre.now.off_sdr pre.now.off_hdr pre.now.weight
+            pre.now.log_min pre.now.log_max pre.now.gamma_inv
+    }
+    requires geom_ok {
+        GainGeomOut width height gm_w gm_h
+            geom.now.sx geom.now.sy geom.now.max_xf geom.now.max_yf
+    }
+    requires row_ok {
+        GainRowPreOut y gm_w gm_h geom.now.sy geom.now.max_yf
+            row.now.y0 row.now.y1 row.now.fy row.now.base0 row.now.base1
+    }
+    requires srgb_lut { SrgbLutOut 0 256 lut.now }
+    ensures {
+        ApplyRowAppendOut base.now gm.now width height gm_w gm_h y x 8
+            meta.now src_cg dst_cg weight out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + 32 }
+{
+    let ht_top = row.y0 * width + x;
+    let ht_bot = row.y1 * width + x;
+    let v_top = load8_f32_at(ht, ht_top);
+    let v_bot = load8_f32_at(ht, ht_bot);
+    let gv = bilinear_vert8(v_top, v_bot, row.fy);
+    let gvc = canon8(gv);
+    let fv = gain_factor8(
+        gvc, pre.gamma, pre.min_b, pre.max_b,
+        pre.log_min, pre.log_max, pre.gamma_inv, pre.weight,
+    );
+    let xi0 = x + 0;
+    let xi1 = x + 1;
+    let xi2 = x + 2;
+    let xi3 = x + 3;
+    let xi4 = x + 4;
+    let xi5 = x + 5;
+    let xi6 = x + 6;
+    let xi7 = x + 7;
+    let wb0 = rd32_le(base, (y * width + xi0) * 4);
+    let lin0 = linear_from_word(wb0, lut);
+    let wb1 = rd32_le(base, (y * width + xi1) * 4);
+    let lin1 = linear_from_word(wb1, lut);
+    let wb2 = rd32_le(base, (y * width + xi2) * 4);
+    let lin2 = linear_from_word(wb2, lut);
+    let wb3 = rd32_le(base, (y * width + xi3) * 4);
+    let lin3 = linear_from_word(wb3, lut);
+    let wb4 = rd32_le(base, (y * width + xi4) * 4);
+    let lin4 = linear_from_word(wb4, lut);
+    let wb5 = rd32_le(base, (y * width + xi5) * 4);
+    let lin5 = linear_from_word(wb5, lut);
+    let wb6 = rd32_le(base, (y * width + xi6) * 4);
+    let lin6 = linear_from_word(wb6, lut);
+    let wb7 = rd32_le(base, (y * width + xi7) * 4);
+    let lin7 = linear_from_word(wb7, lut);
+    let a_lr = [lin0.r, lin1.r, lin2.r, lin3.r, lin4.r, lin5.r, lin6.r, lin7.r];
+    let a_lg = [lin0.g, lin1.g, lin2.g, lin3.g, lin4.g, lin5.g, lin6.g, lin7.g];
+    let a_lb = [lin0.b, lin1.b, lin2.b, lin3.b, lin4.b, lin5.b, lin6.b, lin7.b];
+    let v_lr = f32x8::from_array(a_lr);
+    let v_lg = f32x8::from_array(a_lg);
+    let v_lb = f32x8::from_array(a_lb);
+    let out_words: [u32; 8] = if src_cg == dst_cg {
+        cast_words8(
+            apply_quant8(v_lr, fv, pre.off_sdr, pre.off_hdr),
+            apply_quant8(v_lg, fv, pre.off_sdr, pre.off_hdr),
+            apply_quant8(v_lb, fv, pre.off_sdr, pre.off_hdr),
+        )
+    } else {
+        let rv = apply_factor8_raw(v_lr, fv, pre.off_sdr, pre.off_hdr);
+        let gcv = apply_factor8_raw(v_lg, fv, pre.off_sdr, pre.off_hdr);
+        let bv = apply_factor8_raw(v_lb, fv, pre.off_sdr, pre.off_hdr);
+        let (gr, gg, gb) = gamut_convert8(rv, gcv, bv, src_cg, dst_cg);
+        cast_words8(clamp_quant8(gr), clamp_quant8(gg), clamp_quant8(gb))
+    };
+    push_words8(
+        out,
+        out_words[0], out_words[1], out_words[2], out_words[3],
+        out_words[4], out_words[5], out_words[6], out_words[7],
+    );
+}
+
 // ---- Precomputed row builder: x = x0 .. x0 + rem - 1 -----------------------
 
 /// Append the `rem` (1..7) tail pixels of a row with `width >= 8` using one
@@ -1420,6 +1775,7 @@ fn apply_row_pre(
     meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
     pre: &GainPre, geom: &GainGeom, row: &GainRowGeom,
     xt0: &[usize], xt1: &[usize], xtf: &[f32],
+    ht: &[f32],
     lut: &[f32], nlut: &[f32],
     out: &mut Vec<u8>,
 ) -> ()
@@ -1438,6 +1794,10 @@ fn apply_row_pre(
     requires xtable_ok {
         XTableOut gm_w geom.now.sx geom.now.max_xf 0 width
             xt0.now xt1.now xtf.now
+    }
+    requires htable_ok {
+        HTableOut gm.now gm_w gm_h width
+            xt0.now xt1.now xtf.now ht.now
     }
     requires { y < height }
     requires { gm_w * gm_h < 18446744073709551616 }
@@ -1472,14 +1832,14 @@ fn apply_row_pre(
     if rem == 0 {
         ()
     } else if rem >= 8 {
-        apply_block8(
+        apply_block8_ht(
             x, y, base, gm, width, height, gm_w, gm_h,
             meta, src_cg, dst_cg, weight, pre, geom, row,
-            xt0, xt1, xtf, lut, nlut, out,
+            xt0, xt1, xtf, ht, lut, out,
         );
         apply_row_pre(
             rem - 8, x + 8, y, base, gm, width, height, gm_w, gm_h,
-            meta, src_cg, dst_cg, weight, pre, geom, row, xt0, xt1, xtf, lut, nlut, out,
+            meta, src_cg, dst_cg, weight, pre, geom, row, xt0, xt1, xtf, ht, lut, nlut, out,
         );
     } else if width >= 8 {
         apply_row_tail(
@@ -1495,7 +1855,7 @@ fn apply_row_pre(
         push_le32(out, word);
         apply_row_pre(
             rem - 1, x + 1, y, base, gm, width, height, gm_w, gm_h,
-            meta, src_cg, dst_cg, weight, pre, geom, row, xt0, xt1, xtf, lut, nlut, out,
+            meta, src_cg, dst_cg, weight, pre, geom, row, xt0, xt1, xtf, ht, lut, nlut, out,
         );
     }
 }
@@ -1510,6 +1870,7 @@ fn apply_rows_pre(
     width: usize, height: usize, gm_w: usize, gm_h: usize,
     meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
     pre: &GainPre, geom: &GainGeom, xt0: &[usize], xt1: &[usize], xtf: &[f32],
+    ht: &[f32],
     lut: &[f32], nlut: &[f32],
     out: &mut Vec<u8>,
 ) -> ()
@@ -1528,6 +1889,10 @@ fn apply_rows_pre(
     requires xtable_ok {
         XTableOut gm_w geom.now.sx geom.now.max_xf 0 width
             xt0.now xt1.now xtf.now
+    }
+    requires htable_ok {
+        HTableOut gm.now gm_w gm_h width
+            xt0.now xt1.now xtf.now ht.now
     }
     requires { gm_w * gm_h < 18446744073709551616 }
     requires { gm_w * gm_h ≤ length gm.now }
@@ -1560,11 +1925,11 @@ fn apply_rows_pre(
         let row = make_row_geom(y, width, height, gm_w, gm_h, geom);
         apply_row_pre(
             width, 0, y, base, gm, width, height, gm_w, gm_h,
-            meta, src_cg, dst_cg, weight, pre, geom, &row, xt0, xt1, xtf, lut, nlut, out,
+            meta, src_cg, dst_cg, weight, pre, geom, &row, xt0, xt1, xtf, ht, lut, nlut, out,
         );
         apply_rows_pre(
             rem - 1, y + 1, base, gm, width, height, gm_w, gm_h,
-            meta, src_cg, dst_cg, weight, pre, geom, xt0, xt1, xtf, lut, nlut, out,
+            meta, src_cg, dst_cg, weight, pre, geom, xt0, xt1, xtf, ht, lut, nlut, out,
         );
     }
 }
@@ -1703,9 +2068,14 @@ pub fn apply_gainmap_rgba8888(
     let mut xt1: Vec<usize> = Vec::with_capacity(width);
     let mut xtf: Vec<f32> = Vec::with_capacity(width);
     fill_x_table(0, width, width, gm_w, &geom, &mut xt0, &mut xt1, &mut xtf);
+    let mut ht: Vec<f32> = Vec::with_capacity(gm_h * width);
+    fill_htable(
+        0, gm_h, width, height, gainmap, gm_w, gm_h, &geom,
+        &xt0, &xt1, &xtf, &nlut, &mut ht,
+    );
     apply_rows_pre(
         height, 0, base, gainmap, width, height, gm_w, gm_h,
-        meta, src_cg, dst_cg, weight, &pre, &geom, &xt0, &xt1, &xtf,
+        meta, src_cg, dst_cg, weight, &pre, &geom, &xt0, &xt1, &xtf, &ht,
         &lut, &nlut, &mut out,
     );
     out
