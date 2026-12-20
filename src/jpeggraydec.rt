@@ -11,7 +11,7 @@
 //! headers) return None.  All reads are bounds-guarded and every helper is
 //! total; malformed/truncated input returns None.
 
-use crate::jpegislow::idct_islow;
+use crate::jpegislow::{idct_islow, idct_islow_into};
 use crate::jpegseg::{
     parse_dht_at, parse_dqt_at, parse_sof0_at, parse_sos_at, zigzag_to_natural,
 };
@@ -857,7 +857,8 @@ fn decode_block_fast(
     quant: &[u8],
     dc: &HuffTable,
     ac: &HuffTable,
-) -> Option<(i16, [u8; 64], FastBits)>
+    blk: &mut [u8; 64],
+) -> Option<(i16, FastBits)>
     requires {
         fb.pos ≤ length bytes.now
         × fb.nbits ≤ 32
@@ -873,9 +874,9 @@ fn decode_block_fast(
     ensures {
         elim result [
             | Some p ↦
-                (p.2.pos ≤ length bytes.now)
-              × (p.2.nbits ≤ 32)
-              × (p.2.buf < 2 ^ p.2.nbits)
+                (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 32)
+              × (p.1.buf < 2 ^ p.1.nbits)
             | None ↦ ⊤
         ]
     }
@@ -911,8 +912,8 @@ fn decode_block_fast(
     let Some(fb3) = fill_ac_fast(1, bytes, fb2, ac, &mut coeff) else {
         return None;
     };
-    let spatial = idct_islow(&coeff, quant);
-    Some((dc_val, spatial, fb3))
+    idct_islow_into(&coeff, quant, blk);
+    Some((dc_val, fb3))
 }
 
 /// Decode all MCU blocks over the wider bit state, writing through `write_block`.
@@ -957,8 +958,9 @@ fn decode_blocks_fast(
     }
     let mut bx_l: usize = bi % num_mcu_x;
     let mut by_l: usize = bi / num_mcu_x;
+    let mut blk: [u8; 64] = [0u8; 64];
     while rem_l > 0 {
-        let Some((d, blk, fb1)) = decode_block_fast(bytes, fb_l, dc_l, quant, dc, ac) else {
+        let Some((d, fb1)) = decode_block_fast(bytes, fb_l, dc_l, quant, dc, ac, &mut blk) else {
             return None;
         };
         write_block(0, &blk, out, width, height, bx_l, by_l);
