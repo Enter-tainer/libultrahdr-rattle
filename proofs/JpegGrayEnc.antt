@@ -26,7 +26,8 @@ from native.Nat use le_refl
 from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff
 from std.Path use refl, sym, ap, subst, ◌∙◌
 from native.Bits use
-    lt-log2_self, two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow
+    lt-log2_self, two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow,
+    mul-two-pow-lt-two-pow
 from native.Nat use mod-eq_of_lt, pow-suc
 from RattleIeee.Float use Float, binary32
 from RattleIeee.Bits use of_bits
@@ -44,11 +45,16 @@ from Rattle.uhdr.types use
     jpegseg-SofComp as SofComp, jpegseg-SosComp as SosComp
 from Rattle.uhdr.crate.needs use
     jpeggrayenc-gray_get_or-returns-goal,
+    jpeggrayenc-qtab_at-returns-goal,
     jpeggrayenc-block_get_or_block-returns-goal,
+    jpeggrayenc-block_at-returns-goal,
     jpeggrayenc-qtab_get_or-returns-goal,
     jpeggrayenc-value_bits-overflow_sub-mask-goal,
     jpeggrayenc-value_bits-overflow_sub-result-goal,
     jpeggrayenc-value_bits-returns-goal,
+    jpeggrayenc-gray_put_bits-overflow_sub-low-goal,
+    jpeggrayenc-gray_put_bits-overflow_mul-acc-goal,
+    jpeggrayenc-gray_put_bits-overflow_add-acc-goal,
     jpeggrayenc-build_qtable-returns-goal,
     jpeggrayenc-encode_jpeg_gray_pure-scan_rows-st1-requires-goal,
     jpeggrayenc-encode_jpeg_gray_pure-returns-goal
@@ -121,6 +127,21 @@ jpeggrayenc-block_get_or_block-returns known =
         let def : get_or xs i (pos 0) ≡ pos 0 = get_or-eq_default xs (pos 0) hle in
         way.value-is ∙ sym def
   ]
+
+pub jpeggrayenc-qtab_at-returns {𝓁} :
+    jpeggrayenc-qtab_at-returns-goal {𝓁}
+jpeggrayenc-qtab_at-returns known =
+  let h : known.args.i < length known.args.qtab.now = known.requires in
+  grind only (known.element-qtab.is,
+    get_elem?-eq-get_or known.args.qtab.now 0 h)
+
+pub jpeggrayenc-block_at-returns {𝓁} :
+    jpeggrayenc-block_at-returns-goal {𝓁}
+jpeggrayenc-block_at-returns known =
+  let h : known.args.i < length known.args.c.now =
+    omega only (known.ranges.c-length, known.requires) in
+  grind only (known.element-c.is,
+    get_elem?-eq-get_or known.args.c.now (pos 0) h)
 
 -- ---- Category and amplitude bit lemmas -------------------------------------
 
@@ -217,6 +238,61 @@ jpeggrayenc-value_bits-returns known =
         ]
   ]
 
+
+-- ---- Chunked bit-writer arithmetic obligations -----------------------------
+
+pub jpeggrayenc-gray_put_bits-overflow_sub-low {𝓁} :
+    jpeggrayenc-gray_put_bits-overflow_sub-low-goal {𝓁}
+jpeggrayenc-gray_put_bits-overflow_sub-low known =
+  let n = known.args.n in
+  let hn : n < 32 = known.if-n-lt32.is in
+  let hlt : 2 ^ n < 2 ^ 32 = two-pow-lt-two-pow n 32 (omega only hn) in
+  let hpos : 0 < 2 ^ n = two-pow-pos n in
+  let heq : ((1 * 2 ^ n) % 2 ^ 32) ≡ 2 ^ n =
+    mod-eq_of_lt (omega only (hlt, hpos)) ∙ omega in
+  subst (λ x. 1 ≤ x) (sym heq) hpos
+
+pub jpeggrayenc-gray_put_bits-overflow_mul-acc {𝓁} :
+    jpeggrayenc-gray_put_bits-overflow_mul-acc-goal {𝓁}
+jpeggrayenc-gray_put_bits-overflow_mul-acc known =
+  let buf = known.args.state.1 in
+  let n = known.args.n in
+  let hn : n ≤ 32 = known.requires.0 in
+  let hnb : known.args.state.2 ≤ 7 = known.requires.1 in
+  let hbuf0 : buf < 2 ^ known.args.state.2 = known.requires.2 in
+  let hbuf : buf < 2 ^ 7 =
+    omega only (hbuf0, two-pow-le-two-pow known.args.state.2 7 hnb) in
+  let hpowlt : 2 ^ n < 2 ^ 64 = two-pow-lt-two-pow n 64 (omega only hn) in
+  let hpos : 0 < 2 ^ n = two-pow-pos n in
+  let hmod : ((1 * 2 ^ n) % 2 ^ 64) ≡ 2 ^ n =
+    mod-eq_of_lt (omega only (hpowlt, hpos)) ∙ omega in
+  let hsum : 7 + n ≤ 64 = omega only hn in
+  let hprod : buf * 2 ^ n < 2 ^ 64 =
+    mul-two-pow-lt-two-pow 7 n 64 buf hbuf hsum in
+  subst (λ x. buf * x < 2 ^ 64) (sym hmod) hprod
+
+pub jpeggrayenc-gray_put_bits-overflow_add-acc {𝓁} :
+    jpeggrayenc-gray_put_bits-overflow_add-acc-goal {𝓁}
+jpeggrayenc-gray_put_bits-overflow_add-acc known =
+  let buf = known.args.state.1 in
+  let n = known.args.n in
+  let low = known.if-n-lt32.low in
+  let hn : n ≤ 32 = known.requires.0 in
+  let hnb : known.args.state.2 ≤ 7 = known.requires.1 in
+  let hbuf0 : buf < 2 ^ known.args.state.2 = known.requires.2 in
+  let hbuf : buf < 2 ^ 7 =
+    omega only (hbuf0, two-pow-le-two-pow known.args.state.2 7 hnb) in
+  let hpowlt : 2 ^ n < 2 ^ 64 = two-pow-lt-two-pow n 64 (omega only hn) in
+  let hpos : 0 < 2 ^ n = two-pow-pos n in
+  let hmod : ((1 * 2 ^ n) % 2 ^ 64) ≡ 2 ^ n =
+    mod-eq_of_lt (omega only (hpowlt, hpos)) ∙ omega in
+  let hsum7 : 7 + n ≤ 39 = omega only hn in
+  let hprod : buf * 2 ^ n < 2 ^ 39 =
+    mul-two-pow-lt-two-pow 7 n 39 buf hbuf hsum7 in
+  let hlow : low < 2 ^ 32 = known.ranges-if-n-lt32.low in
+  let htot : buf * 2 ^ n + low < 2 ^ 64 =
+    omega only (hprod, hlow) in
+  subst (λ x. buf * x + low < 2 ^ 64) (sym hmod) htot
 
 pub jpeggrayenc-build_qtable-returns {𝓁} :
     jpeggrayenc-build_qtable-returns-goal {𝓁}
@@ -396,9 +472,9 @@ jpeggrayenc-encode_jpeg_gray_pure-returns known =
   let qtabVec = known.borrow-build_qtable.new in
   let qtabEq : qtabNow ≡ qtabVec = known.deref-2.ensures.value in
   let outH = known.borrow-write_headers.new in
-  let hEq : outH ≡ known.new-out.result ++ grayHeaderF w h qtabNow =
+  let hEq : outH ≡ known.with_capacity-out.result ++ grayHeaderF w h qtabNow =
     known.write_headers.ensures.value in
-  let hEmpty : known.new-out.result ≡ [] = known.new-out.ensures.value in
+  let hEmpty : known.with_capacity-out.result ≡ [] = known.with_capacity-out.ensures.value in
   let hHead : outH ≡ grayHeaderF w h qtabNow =
     hEq ∙ ap (λ l. l ++ grayHeaderF w h qtabNow) hEmpty in
   let soiH : soiPrefixOk outH ≡ true =
