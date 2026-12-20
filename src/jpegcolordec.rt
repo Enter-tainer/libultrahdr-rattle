@@ -1,0 +1,1409 @@
+//! Pure-Rattle baseline colour (YCbCr 3-component) JPEG decoder (whole file).
+//!
+//! Supports baseline sequential SOF0 precision 8, three YCbCr components
+//! (component 0 = Y, component 1 = Cb, component 2 = Cr in SOF0 order), with
+//! sampling factors h,v in {1,2}, component 0 full-resolution (h0 = max h,
+//! v0 = max v) and chroma ratios (rh,rv) = (max_h/h, max_v/v) in {1,2}, which
+//! covers 4:4:4 (1x1/1x1/1x1), 4:2:2 (2x1/1x1/1x1), 4:2:0 (2x2/1x1/1x1) and
+//! 4:4:0 (1x2/1x1/1x1).  Multi DQT/DHT tables are selected by id from the
+//! baseline parser `src/jpegmulti.rt`; scan components must appear in SOF0
+//! component order.  8-bit DQT tables only, baseline Ss=0 Se=63 Ah=Al=0, no
+//! DRI/restart intervals (dri = 0), EOI required.  Anything else returns None.
+//!
+//! Entropy decode: per interleaved MCU, each scan component contributes
+//! h_i*v_i 8x8 blocks (row-major within the MCU); each component keeps its own
+//! DC predictor; dequantisation + JDCT_ISLOW integer IDCT (`src/jpegislow.rt`)
+//! write each block into that component's MCU-padded plane.  Chroma planes
+//! are upsampled exactly like libjpeg's fancy triangle filter with the
+//! libjpeg-turbo 2.1.5 `jdsample.c` integer weights and ordered-dither biases
+//! (h2v1: edges exact, even +1, odd +2, >>2; h2v2: vertical 3:1 colsum then
+//! horizontal 3:1 with even +8/odd +7, >>4; fallback to box replication when
+//! downsampled_width <= 2, matching `jinit_upsampler`).  YCbCr->RGB follows
+//! libjpeg `jdcolor.c`'s integer table formulas (`FIX` constants scaled by
+//! 2^16: R = Y+(91881*Crx+32768)>>16, G = Y+((-22554)*Cbx+32768+(-46802)
+//! *Crx)>>16, B = Y+(116130*Cbx+32768)>>16, clamp 0..255), alpha 255, output
+//! packed RGBA8888 cropped to width x height.  All reads are bounds-guarded and
+//! every helper is total; malformed/truncated/unsupported input returns None.
+
+use crate::jpegmulti::{DhtTable, DqtTable, parse_basic_jpeg};
+use crate::jpegseg::{SofComp, zigzag_to_natural};
+use crate::jpegislow::idct_islow;
+use crate::jpegbits::{
+    BitReader, HuffTable, build_huff_table, get_bits, huff_decode_symbol,
+};
+
+ghost {
+    from Rattle.uhdr.specs.JpegGrayDec use extendF, sumFromIdx
+};
+ghost {
+    from Rattle.uhdr.specs.JpegBits use sumCounts
+};
+ghost {
+    from Rattle.uhdr.specs.JpegIslow use add64, sub64, mul64, shr64
+};
+ghost {
+    from Rattle.uhdr.specs.JpegColorDec use
+        colorImageOk, yccRInt, yccGInt, yccBInt, clampZNat
+};
+
+// ---- Result record ---------------------------------------------------------
+
+/// Decoded colour image: width x height, packed RGBA8888 (4 bytes/pixel,
+/// alpha 255), row-major.
+#[derive(Drop)]
+pub struct ColorImage {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+/// Geometry of one component's padded plane and its chroma sampling ratios.
+#[derive(Clone, Copy)]
+struct CompGeom {
+    pub h: usize,
+    pub v: usize,
+    pub pw: usize,
+    pub ph: usize,
+    pub rh: usize,
+    pub rv: usize,
+    pub dw: usize,
+    pub dh: usize,
+}
+
+// ---- Safe arithmetic helpers ----------------------------------------------
+
+/// Ceiling division total on all inputs (`0` when `b == 0` or overflow).
+#[total]
+fn ceil_div(a: usize, b: usize) -> usize {
+    if b == 0 {
+        return 0;
+    }
+    let Some(a1) = a.checked_add(b) else {
+        return 0;
+    };
+    let Some(a2) = a1.checked_sub(1) else {
+        return 0;
+    };
+    a2 / b
+}
+
+/// Branch-guarded i64 -> u8 clamp to [0,255].
+#[total]
+fn clamp_i64_u8(v: i64) -> u8
+    ensures { result ≡ clampZNat v }
+{
+    if v < 0 {
+        0u8
+    } else if v > 255 {
+        255u8
+    } else {
+        v as u8
+    }
+}
+
+/// Clamp a non-negative u32 to u8 (used by the integer upsampling filters).
+#[total]
+fn narrow_u32(v: u32) -> u8 {
+    if v > 255 {
+        255u8
+    } else {
+        v as u8
+    }
+}
+
+/// Bounds-safe plane sample access at `(x, y)` with row stride `pw`; returns 0
+/// when any coordinate or product is out of range.
+#[total]
+fn plane_sample(plane: &[u8], pw: usize, x: usize, y: usize) -> u8 {
+    if pw == 0 {
+        return 0;
+    }
+    if x >= pw {
+        return 0;
+    }
+    let Some(row) = y.checked_mul(pw) else {
+        return 0;
+    };
+    let Some(idx) = row.checked_add(x) else {
+        return 0;
+    };
+    if idx < plane.len() {
+        plane[idx]
+    } else {
+        0
+    }
+}
+
+// ---- Quantisation table selection -----------------------------------------
+
+/// Copy `rem` zigzag-ordered quantisation values from `vals[i..]` into the
+/// natural-order table `out[nat]`; false on short symbol list, a value above
+/// 255, or an out-of-range zigzag index.
+#[total]
+fn copy_q_values(vals: &[u16], i: usize, rem: usize, out: &mut [u8; 64]) -> bool
+    requires { i + rem ≡ 64 }
+{
+    if rem == 0 {
+        return true;
+    }
+    if i >= 64 {
+        return false;
+    }
+    if i >= vals.len() {
+        return false;
+    }
+    let v = vals[i];
+    if v > 255u16 {
+        return false;
+    }
+    let nat0 = zigzag_to_natural(i as u8);
+    let nat: usize = nat0 as usize;
+    if nat >= 64 {
+        return false;
+    }
+    out[nat] = v as u8;
+    copy_q_values(vals, i + 1, rem - 1, out)
+}
+
+/// Select the 8-bit DQT table with id `id` from parsed tables (first match).
+/// Rejects 16-bit precision and non-64-entry tables.
+#[total]
+fn select_dqt(
+    tables: &[DqtTable],
+    id: u8,
+    i: usize,
+    rem: usize,
+) -> Option<[u8; 64]>
+    requires { i + rem ≡ length tables.now }
+{
+    if rem == 0 {
+        return None;
+    }
+    let t = &tables[i];
+    if t.id == id {
+        if t.precision != 0 {
+            return None;
+        }
+        if t.values.len() != 64 {
+            return None;
+        }
+        let mut q: [u8; 64] = [0u8; 64];
+        if copy_q_values(&t.values, 0, 64, &mut q) {
+            return Some(q);
+        }
+        return None;
+    }
+    select_dqt(tables, id, i + 1, rem - 1)
+}
+
+// ---- Huffman table construction and selection -----------------------------
+
+/// Copy a 16-entry count slice into a fixed array; None unless length 16.
+#[total]
+fn counts16_from_slice(v: &[u8]) -> Option<[u8; 16]> {
+    if v.len() != 16 {
+        return None;
+    }
+    Some([
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+        v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15],
+    ])
+}
+
+/// Sum `rem` entries of `counts` starting at `i`; spec is `sumFromIdx`.
+#[total]
+fn sum_from_idx(counts: &[u8; 16], i: usize, rem: usize) -> usize
+    requires { i + rem ≡ 16 }
+    ensures { result ≡ sumFromIdx counts.now i rem }
+    ensures bound { result ≤ rem * 255 }
+{
+    if rem == 0 {
+        return 0;
+    }
+    let c: usize = counts[i] as usize;
+    let rest = sum_from_idx(counts, i + 1, rem - 1);
+    c + rest
+}
+
+/// Sum all 16 DHT counts (spec `sumCounts counts.now`).
+#[total]
+fn sum_counts(counts: &[u8; 16]) -> usize
+    ensures { result ≡ sumCounts counts.now }
+{
+    sum_from_idx(counts, 0, 16)
+}
+
+/// Build a canonical HuffTable from parsed DHT counts/symbols; validates
+/// counts length 16, symbol count ≤ 256, and counts sum = symbol count.
+#[total]
+fn make_huff_table(counts_v: &[u8], syms: &[u8]) -> Option<HuffTable>
+    ensures {
+        elim result [
+            | Some t ↦
+                (length t.counts ≡ 16)
+              × (length t.symbols ≤ 256)
+              × (sumCounts t.counts ≡ length t.symbols)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if counts_v.len() != 16 {
+        return None;
+    }
+    if syms.len() > 256 {
+        return None;
+    }
+    let Some(arr) = counts16_from_slice(counts_v) else {
+        return None;
+    };
+    let total = sum_counts(&arr);
+    if total != syms.len() {
+        return None;
+    }
+    Some(build_huff_table(arr, syms))
+}
+
+/// Select the DHT table `(class, id)` from parsed tables (first match) and
+/// build its canonical HuffTable.
+#[total]
+fn select_dht(
+    tables: &[DhtTable],
+    cls: u8,
+    id: u8,
+    i: usize,
+    rem: usize,
+) -> Option<HuffTable>
+    requires { i + rem ≡ length tables.now }
+    ensures {
+        elim result [
+            | Some t ↦
+                (length t.counts ≡ 16)
+              × (length t.symbols ≤ 256)
+              × (sumCounts t.counts ≡ length t.symbols)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if rem == 0 {
+        return None;
+    }
+    let t = &tables[i];
+    if t.class == cls && t.id == id {
+        return make_huff_table(&t.counts, &t.symbols);
+    }
+    select_dht(tables, cls, id, i + 1, rem - 1)
+}
+
+// ---- Bit reader validation and checked Huffman decode ---------------------
+
+/// Test the BitReader cursor invariants: pos in slice, nbits ≤ 8, buf < 2^nbits.
+#[total]
+fn reader_ok(bytes: &[u8], st: BitReader) -> bool
+    ensures { result ≡ true → st.nbits ≤ 8 }
+    ensures { result ≡ true → st.pos ≤ length bytes.now }
+    ensures { result ≡ true → st.buf < 2 ^ st.nbits }
+{
+    if st.pos > bytes.len() {
+        return false;
+    }
+    if st.nbits > 8 {
+        return false;
+    }
+    let lim: u32 = 1u32 << st.nbits;
+    st.buf < lim
+}
+
+/// One decoded Huffman symbol plus the advanced reader state.
+#[derive(Clone, Copy)]
+struct HuffStep {
+    pub sym: u32,
+    pub rest: BitReader,
+}
+
+/// Decode one Huffman symbol and validate the returned BitReader cursor
+/// invariants.
+#[total]
+fn huff_decode_checked(
+    table: &HuffTable,
+    bytes: &[u8],
+    st: BitReader,
+) -> Option<HuffStep>
+    requires {
+        st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × length table.now.counts ≡ 16
+        × length table.now.symbols ≤ 256
+        × sumCounts table.now.counts ≡ length table.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.rest.pos ≤ length bytes.now)
+              × (p.rest.nbits ≤ 8)
+              × (p.rest.buf < 2 ^ p.rest.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let Some((sym, rest)) = huff_decode_symbol(table, bytes, st) else {
+        return None;
+    };
+    if !reader_ok(bytes, rest) {
+        return None;
+    }
+    Some(HuffStep { sym, rest })
+}
+
+// ---- Sign extension -------------------------------------------------------
+
+/// Sign-extend a `size`-bit magnitude `value` (0..=15 bits) to i16 per T.81
+/// F.2.2.1.
+#[total]
+fn extend_signed(value: u32, size: u32) -> i16
+    requires size_lim { size ≤ 15 }
+    requires value_lim { value ≤ 32767 }
+    requires value_bits { value ≤ (2 ^ size) - 1 }
+    ensures { result ≡ extendF value size }
+{
+    if size == 0 {
+        let z: i16 = 0;
+        return z;
+    }
+    let half: u32 = 1u32 << (size - 1);
+    if value < half {
+        let mag_u: u32 = (1u32 << size) - 1u32 - value;
+        let mag: i16 = mag_u as i16;
+        -mag
+    } else {
+        let v: i16 = value as i16;
+        v
+    }
+}
+
+/// Read a magnitude of `size` bits from the entropy stream and sign-extend it.
+#[derive(Clone, Copy)]
+struct ExtStep {
+    pub diff: i16,
+    pub rest: BitReader,
+}
+
+#[total]
+fn read_ext(bytes: &[u8], st: BitReader, size: u32) -> Option<ExtStep>
+    requires {
+        st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × size ≤ 15
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.rest.pos ≤ length bytes.now)
+              × (p.rest.nbits ≤ 8)
+              × (p.rest.buf < 2 ^ p.rest.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let r = get_bits(bytes, st, size);
+    if r.status != 0 {
+        return None;
+    }
+    let val: u32 = if size == 0 {
+        0
+    } else {
+        if r.value >= (1u32 << size) {
+            return None;
+        }
+        r.value
+    };
+    if val > 32767 {
+        return None;
+    }
+    let diff = extend_signed(val, size);
+    let rest = BitReader {
+        pos: r.pos,
+        buf: r.buf,
+        nbits: r.nbits,
+    };
+    Some(ExtStep { diff, rest })
+}
+
+// ---- AC coefficient fill (zigzag indices 1..63) ---------------------------
+
+/// Decode AC coefficients starting at zigzag index `k` into `coeff` (natural
+/// order); returns the reader state at EOB or k=64.
+#[total]
+fn fill_ac(
+    k: usize,
+    bytes: &[u8],
+    st: BitReader,
+    ac: &HuffTable,
+    coeff: &mut [i16; 64],
+) -> Option<BitReader>
+    requires {
+        0 ≤ k × k ≤ 64
+        × st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≤ 8)
+              × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if k >= 64 {
+        return Some(st);
+    }
+    let Some(step) = huff_decode_checked(ac, bytes, st) else {
+        return None;
+    };
+    if step.sym > 255 {
+        return None;
+    }
+    let run: usize = (step.sym >> 4) as usize;
+    let size: u32 = (step.sym & 15) as u32;
+    if size == 0 {
+        if run == 15 {
+            if k + 16 > 64 {
+                return None;
+            }
+            return fill_ac(k + 16, bytes, step.rest, ac, coeff);
+        }
+        return Some(step.rest);
+    }
+    if k + run >= 64 {
+        return None;
+    }
+    let k2 = k + run;
+    let Some(ext) = read_ext(bytes, step.rest, size) else {
+        return None;
+    };
+    let nat0 = zigzag_to_natural(k2 as u8);
+    let nat: usize = nat0 as usize;
+    if nat >= 64 {
+        return None;
+    }
+    coeff[nat] = ext.diff;
+    fill_ac(k2 + 1, bytes, ext.rest, ac, coeff)
+}
+
+// ---- One 8x8 block: DC+AC -> dequant -> IDCT ------------------------------
+
+/// Output of one decoded block: updated DC predictor, reader state, and the
+/// spatial 8x8 sample block (frequency dequantised then IDCT).
+#[derive(Clone, Copy)]
+struct BlockOut {
+    pub dc: i16,
+    pub rest: BitReader,
+    pub block: [u8; 64],
+}
+
+/// Decode one baseline 8x8 block: Huffman DC difference + category bits, AC
+/// coefficient scan, dequantisation with the natural-order 8-bit quantization
+/// table, and 8x8 IDCT.
+#[total]
+fn decode_block(
+    bytes: &[u8],
+    st: BitReader,
+    prev_dc: i16,
+    quant: &[u8],
+    dc: &HuffTable,
+    ac: &HuffTable,
+) -> Option<BlockOut>
+    requires {
+        st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × length quant.now ≡ 64
+        × length dc.now.counts ≡ 16
+        × length dc.now.symbols ≤ 256
+        × sumCounts dc.now.counts ≡ length dc.now.symbols
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.rest.pos ≤ length bytes.now)
+              × (p.rest.nbits ≤ 8)
+              × (p.rest.buf < 2 ^ p.rest.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let Some(hdc) = huff_decode_checked(dc, bytes, st) else {
+        return None;
+    };
+    if hdc.sym > 15 {
+        return None;
+    }
+    let cat: u32 = hdc.sym;
+    let Some(dcstep) = read_ext(bytes, hdc.rest, cat) else {
+        return None;
+    };
+    let p32: i32 = i32::from(prev_dc);
+    let d32: i32 = i32::from(dcstep.diff);
+    let sum32: i32 = p32 + d32;
+    let dc_val: i16 = match i16::try_from(sum32) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let mut coeff: [i16; 64] = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    coeff[0] = dc_val;
+    let Some(st_ac) = fill_ac(1, bytes, dcstep.rest, ac, &mut coeff) else {
+        return None;
+    };
+    let spatial = idct_islow(&coeff, quant);
+    Some(BlockOut {
+        dc: dc_val,
+        rest: st_ac,
+        block: spatial,
+    })
+}
+
+// ---- Padding-plane block placement ----------------------------------------
+
+/// Copy all 64 samples of one 8x8 block into the padded component plane at
+/// block origin (x0, y0), with bounds guards making the helper total.
+#[total]
+fn write_plane_block(
+    k: usize,
+    samples: &[u8; 64],
+    plane: &mut Vec<u8>,
+    pw: usize,
+    ph: usize,
+    x0: usize,
+    y0: usize,
+) -> ()
+    requires { k ≤ 64 }
+{
+    if k == 64 {
+        return;
+    }
+    let x: usize = k % 8;
+    let y: usize = k / 8;
+    let Some(px) = x0.checked_add(x) else {
+        return;
+    };
+    let Some(py) = y0.checked_add(y) else {
+        return;
+    };
+    if px < pw && py < ph {
+        let Some(row) = py.checked_mul(pw) else {
+            return;
+        };
+        let Some(idx) = row.checked_add(px) else {
+            return;
+        };
+        if idx < plane.len() {
+            plane[idx] = samples[k];
+        }
+    }
+    write_plane_block(k + 1, samples, plane, pw, ph, x0, y0)
+}
+
+// ---- Per-component blocks within one MCU ----------------------------------
+
+/// Decode `rem` blocks (block index `bi` in MCU row-major order) of one
+/// component within one MCU, writing each block into `plane`.
+#[total]
+fn decode_comp_blocks(
+    rem: usize,
+    bi: usize,
+    mcu_x: usize,
+    mcu_y: usize,
+    bytes: &[u8],
+    st: BitReader,
+    prev_dc: i16,
+    quant: &[u8],
+    dc: &HuffTable,
+    ac: &HuffTable,
+    geom: CompGeom,
+    plane: &mut Vec<u8>,
+) -> Option<(BitReader, i16)>
+    requires {
+        st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × length quant.now ≡ 64
+        × length dc.now.counts ≡ 16
+        × length dc.now.symbols ≤ 256
+        × sumCounts dc.now.counts ≡ length dc.now.symbols
+        × length ac.now.counts ≡ 16
+        × length ac.now.symbols ≤ 256
+        × sumCounts ac.now.counts ≡ length ac.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.0.pos ≤ length bytes.now)
+              × (p.0.nbits ≤ 8)
+              × (p.0.buf < 2 ^ p.0.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if rem == 0 {
+        return Some((st, prev_dc));
+    }
+    if geom.h == 0 || geom.v == 0 {
+        return None;
+    }
+    let Some(blk) = decode_block(bytes, st, prev_dc, quant, dc, ac) else {
+        return None;
+    };
+    let bx: usize = bi % geom.h;
+    let by: usize = bi / geom.h;
+    let Some(mx_h) = mcu_x.checked_mul(geom.h) else {
+        return None;
+    };
+    let Some(block_col) = mx_h.checked_add(bx) else {
+        return None;
+    };
+    let Some(x0) = block_col.checked_mul(8) else {
+        return None;
+    };
+    let Some(my_v) = mcu_y.checked_mul(geom.v) else {
+        return None;
+    };
+    let Some(block_row) = my_v.checked_add(by) else {
+        return None;
+    };
+    let Some(y0) = block_row.checked_mul(8) else {
+        return None;
+    };
+    write_plane_block(0, &blk.block, plane, geom.pw, geom.ph, x0, y0);
+    let Some(nbi) = bi.checked_add(1) else {
+        return None;
+    };
+    decode_comp_blocks(
+        rem - 1,
+        nbi,
+        mcu_x,
+        mcu_y,
+        bytes,
+        blk.rest,
+        blk.dc,
+        quant,
+        dc,
+        ac,
+        geom,
+        plane,
+    )
+}
+
+// ---- Interleaved MCU loop -------------------------------------------------
+
+/// Decode all `rem` MCUs starting at MCU linear index `mcu_idx`: per MCU,
+/// component 0 (Y), component 1 (Cb), component 2 (Cr), each contributing
+/// h*v blocks with its own DC predictor and tables.
+#[total]
+fn decode_mcus(
+    rem: usize,
+    mcu_idx: usize,
+    bytes: &[u8],
+    st: BitReader,
+    dc0p: i16,
+    dc1p: i16,
+    dc2p: i16,
+    q0: &[u8],
+    q1: &[u8],
+    q2: &[u8],
+    dc0: &HuffTable,
+    ac0: &HuffTable,
+    dc1: &HuffTable,
+    ac1: &HuffTable,
+    dc2: &HuffTable,
+    ac2: &HuffTable,
+    g0: CompGeom,
+    g1: CompGeom,
+    g2: CompGeom,
+    nx: usize,
+    nmy: usize,
+    plane0: &mut Vec<u8>,
+    plane1: &mut Vec<u8>,
+    plane2: &mut Vec<u8>,
+) -> Option<BitReader>
+    requires {
+        st.pos ≤ length bytes.now
+        × st.nbits ≤ 8
+        × st.buf < 2 ^ st.nbits
+        × length q0.now ≡ 64
+        × length q1.now ≡ 64
+        × length q2.now ≡ 64
+        × length dc0.now.counts ≡ 16
+        × length dc0.now.symbols ≤ 256
+        × sumCounts dc0.now.counts ≡ length dc0.now.symbols
+        × length ac0.now.counts ≡ 16
+        × length ac0.now.symbols ≤ 256
+        × sumCounts ac0.now.counts ≡ length ac0.now.symbols
+        × length dc1.now.counts ≡ 16
+        × length dc1.now.symbols ≤ 256
+        × sumCounts dc1.now.counts ≡ length dc1.now.symbols
+        × length ac1.now.counts ≡ 16
+        × length ac1.now.symbols ≤ 256
+        × sumCounts ac1.now.counts ≡ length ac1.now.symbols
+        × length dc2.now.counts ≡ 16
+        × length dc2.now.symbols ≤ 256
+        × sumCounts dc2.now.counts ≡ length dc2.now.symbols
+        × length ac2.now.counts ≡ 16
+        × length ac2.now.symbols ≤ 256
+        × sumCounts ac2.now.counts ≡ length ac2.now.symbols
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≤ 8)
+              × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if rem == 0 {
+        return Some(st);
+    }
+    if nx == 0 {
+        return None;
+    }
+    let mx: usize = mcu_idx % nx;
+    let my: usize = mcu_idx / nx;
+    let Some(c0n) = g0.h.checked_mul(g0.v) else {
+        return None;
+    };
+    let Some((st1, d0)) = decode_comp_blocks(
+        0 + c0n, 0, mx, my, bytes, st, dc0p, q0, dc0, ac0, g0, plane0,
+    ) else {
+        return None;
+    };
+    let Some(c1n) = g1.h.checked_mul(g1.v) else {
+        return None;
+    };
+    let Some((st2, d1)) = decode_comp_blocks(
+        0 + c1n, 0, mx, my, bytes, st1, dc1p, q1, dc1, ac1, g1, plane1,
+    ) else {
+        return None;
+    };
+    let Some(c2n) = g2.h.checked_mul(g2.v) else {
+        return None;
+    };
+    let Some((st3, d2)) = decode_comp_blocks(
+        0 + c2n, 0, mx, my, bytes, st2, dc2p, q2, dc2, ac2, g2, plane2,
+    ) else {
+        return None;
+    };
+    let Some(nidx) = mcu_idx.checked_add(1) else {
+        return None;
+    };
+    decode_mcus(
+        rem - 1,
+        nidx,
+        bytes,
+        st3,
+        d0,
+        d1,
+        d2,
+        q0,
+        q1,
+        q2,
+        dc0,
+        ac0,
+        dc1,
+        ac1,
+        dc2,
+        ac2,
+        g0,
+        g1,
+        g2,
+        nx,
+        nmy,
+        plane0,
+        plane1,
+        plane2,
+    )
+}
+
+// ---- Chroma upsampling (libjpeg fancy triangle filter) --------------------
+
+/// Clamped previous row/column index (`0` stays `0`).
+#[total]
+fn prev_clamped(r: usize) -> usize {
+    if r == 0 {
+        0
+    } else {
+        r - 1
+    }
+}
+
+/// Clamped next row/column index (`rp >= h` clamps to `h-1`, or `0` if h=0).
+#[total]
+fn next_clamped(rp: usize, h: usize) -> usize {
+    if rp < h {
+        rp
+    } else if h == 0 {
+        0
+    } else {
+        h - 1
+    }
+}
+
+/// Vertical 3:1 column sum for h2v2 fancy upsampling: `3*row0[c]+row1[c]`.
+#[total]
+fn colsum_v(plane: &[u8], pw: usize, ra: usize, rb: usize, c: usize) -> u32 {
+    let a = plane_sample(plane, pw, c, ra) as u32;
+    let b = plane_sample(plane, pw, c, rb) as u32;
+    a.wrapping_mul(3).wrapping_add(b)
+}
+
+/// Sample component plane `plane` at full-resolution pixel `(x,y)` after
+/// libjpeg fancy upsampling (or box replication when `dw <= 2` for the 2h
+/// cases, mirroring `jinit_upsampler`).
+#[total]
+fn upsample_at(plane: &[u8], g: CompGeom, x: usize, y: usize) -> u8 {
+    if g.rh == 1 && g.rv == 1 {
+        return plane_sample(plane, g.pw, x, y);
+    }
+    if g.rh == 2 && g.rv == 1 {
+        if g.dw <= 2 {
+            return plane_sample(plane, g.pw, x / 2, y);
+        }
+        let w = g.dw;
+        let Some(w2) = w.checked_mul(2) else {
+            return 0;
+        };
+        let Some(last) = w2.checked_sub(1) else {
+            return 0;
+        };
+        if x == last {
+            let Some(wm1) = w.checked_sub(1) else {
+                return 0;
+            };
+            return plane_sample(plane, g.pw, wm1, y);
+        }
+        if x == 0 {
+            return plane_sample(plane, g.pw, 0, y);
+        }
+        let c = x / 2;
+        let cur = plane_sample(plane, g.pw, c, y);
+        if x % 2 == 0 {
+            let Some(cm1) = c.checked_sub(1) else {
+                return cur;
+            };
+            let prev = plane_sample(plane, g.pw, cm1, y);
+            let s = (cur as u32)
+                .wrapping_mul(3)
+                .wrapping_add(prev as u32)
+                .wrapping_add(1);
+            return narrow_u32(s.wrapping_shr(2));
+        }
+        let Some(cp1) = c.checked_add(1) else {
+            return cur;
+        };
+        let next = plane_sample(plane, g.pw, cp1, y);
+        let s = (cur as u32)
+            .wrapping_mul(3)
+            .wrapping_add(next as u32)
+            .wrapping_add(2);
+        return narrow_u32(s.wrapping_shr(2));
+    }
+    if g.rh == 2 && g.rv == 2 {
+        if g.dw <= 2 {
+            return plane_sample(plane, g.pw, x / 2, y / 2);
+        }
+        let w = g.dw;
+        let h = g.dh;
+        let Some(w2) = w.checked_mul(2) else {
+            return 0;
+        };
+        let Some(last) = w2.checked_sub(1) else {
+            return 0;
+        };
+        let r = y / 2;
+        let other_row: usize = if y % 2 == 0 {
+            prev_clamped(r)
+        } else {
+            let Some(rp1) = r.checked_add(1) else {
+                return 0;
+            };
+            next_clamped(rp1, h)
+        };
+        if x == 0 {
+            let s = colsum_v(plane, g.pw, r, other_row, 0);
+            let q = s.wrapping_mul(4).wrapping_add(8).wrapping_shr(4);
+            return narrow_u32(q);
+        }
+        if x == last {
+            let Some(wm1) = w.checked_sub(1) else {
+                return 0;
+            };
+            let s = colsum_v(plane, g.pw, r, other_row, wm1);
+            let q = s.wrapping_mul(4).wrapping_add(7).wrapping_shr(4);
+            return narrow_u32(q);
+        }
+        let c = x / 2;
+        if x % 2 == 0 {
+            let Some(cm1) = c.checked_sub(1) else {
+                let s = colsum_v(plane, g.pw, r, other_row, c);
+                let q = s.wrapping_mul(4).wrapping_add(8).wrapping_shr(4);
+                return narrow_u32(q);
+            };
+            let cur = colsum_v(plane, g.pw, r, other_row, c);
+            let prev = colsum_v(plane, g.pw, r, other_row, cm1);
+            let s = cur
+                .wrapping_mul(3)
+                .wrapping_add(prev)
+                .wrapping_add(8);
+            return narrow_u32(s.wrapping_shr(4));
+        }
+        let Some(cp1) = c.checked_add(1) else {
+            let s = colsum_v(plane, g.pw, r, other_row, c);
+            return narrow_u32(s.wrapping_mul(4).wrapping_add(7).wrapping_shr(4));
+        };
+        let cur = colsum_v(plane, g.pw, r, other_row, c);
+        let next = colsum_v(plane, g.pw, r, other_row, cp1);
+        let s = cur.wrapping_mul(3).wrapping_add(next).wrapping_add(7);
+        return narrow_u32(s.wrapping_shr(4));
+    }
+    if g.rh == 1 && g.rv == 2 {
+        let r = y / 2;
+        let h = g.dh;
+        let cur = plane_sample(plane, g.pw, x, r);
+        let other_row: usize = if y % 2 == 0 {
+            prev_clamped(r)
+        } else {
+            let Some(rp1) = r.checked_add(1) else {
+                return 0;
+            };
+            next_clamped(rp1, h)
+        };
+        let other = plane_sample(plane, g.pw, x, other_row) as u32;
+        let s = (cur as u32).wrapping_mul(3).wrapping_add(other);
+        if y % 2 == 0 {
+            return narrow_u32(s.wrapping_add(1).wrapping_shr(2));
+        }
+        return narrow_u32(s.wrapping_add(2).wrapping_shr(2));
+    }
+    0
+}
+
+// ---- YCbCr -> RGB (libjpeg jdcolor.c integer tables) ----------------------
+
+#[total]
+fn add_i64(x: i64, y: i64) -> i64
+    ensures { result ≡ add64 x y }
+{
+    x.wrapping_add(y)
+}
+
+#[total]
+fn sub_i64(x: i64, y: i64) -> i64
+    ensures { result ≡ sub64 x y }
+{
+    x.wrapping_sub(y)
+}
+
+#[total]
+fn mul_i64(x: i64, y: i64) -> i64
+    ensures { result ≡ mul64 x y }
+{
+    x.wrapping_mul(y)
+}
+
+#[total]
+fn shr_i64(x: i64, n: u32) -> i64
+    ensures { result ≡ shr64 x n }
+{
+    x.wrapping_shr(n)
+}
+
+/// libjpeg `jdcolor.c` integer YCbCr->RGB conversion (8-bit samples):
+/// `R = Y + (91881*Crx + 32768)>>16`,
+/// `G = Y + (-22554*Cbx + 32768 + -46802*Crx)>>16`,
+/// `B = Y + (116130*Cbx + 32768)>>16`, with Cbx/Crx = Cb/Cr - 128 and
+/// clamping to 0..255.
+#[total]
+fn rgb_from_ycbcr(y: u8, cb: u8, cr: u8) -> (u8, u8, u8)
+    ensures {
+        (result.0 ≡ yccRInt y cb cr)
+      × (result.1 ≡ yccGInt y cb cr)
+      × (result.2 ≡ yccBInt y cb cr)
+    }
+{
+    let yv: i64 = i64::from(y);
+    let cbx: i64 = sub_i64(i64::from(cb), 128);
+    let crx: i64 = sub_i64(i64::from(cr), 128);
+    let rt = add_i64(mul_i64(91881, crx), 32768);
+    let rv = add_i64(yv, shr_i64(rt, 16));
+    let gt1 = mul_i64(-22554, cbx);
+    let gt2 = add_i64(gt1, 32768);
+    let gt3 = mul_i64(-46802, crx);
+    let gt = add_i64(gt2, gt3);
+    let gv = add_i64(yv, shr_i64(gt, 16));
+    let bt = add_i64(mul_i64(116130, cbx), 32768);
+    let bv = add_i64(yv, shr_i64(bt, 16));
+    (clamp_i64_u8(rv), clamp_i64_u8(gv), clamp_i64_u8(bv))
+}
+
+// ---- Pixel rendering ------------------------------------------------------
+
+/// Render one output row: pixels x = 0..width-1 at row y, pushing RGBA bytes.
+#[total]
+fn render_row(
+    rem_x: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    plane0: &[u8],
+    g0: CompGeom,
+    plane1: &[u8],
+    g1: CompGeom,
+    plane2: &[u8],
+    g2: CompGeom,
+    out: &mut Vec<u8>,
+) -> ()
+{
+    if rem_x == 0 {
+        return;
+    }
+    if x < width && y < height {
+        let yy = upsample_at(plane0, g0, x, y);
+        let cb = upsample_at(plane1, g1, x, y);
+        let cr = upsample_at(plane2, g2, x, y);
+        let (r, g, b) = rgb_from_ycbcr(yy, cb, cr);
+        out.push(r);
+        out.push(g);
+        out.push(b);
+        out.push(255u8);
+    }
+    let Some(nx) = x.checked_add(1) else {
+        return;
+    };
+    render_row(
+        rem_x - 1, nx, y, width, height, plane0, g0, plane1, g1, plane2, g2, out,
+    )
+}
+
+/// Render all output rows y = 0..height-1, each through `render_row`.
+#[total]
+fn render_rows(
+    rem_y: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    plane0: &[u8],
+    g0: CompGeom,
+    plane1: &[u8],
+    g1: CompGeom,
+    plane2: &[u8],
+    g2: CompGeom,
+    out: &mut Vec<u8>,
+) -> ()
+{
+    if rem_y == 0 {
+        return;
+    }
+    if y < height {
+        render_row(width, 0, y, width, height, plane0, g0, plane1, g1, plane2, g2, out);
+    }
+    let Some(ny) = y.checked_add(1) else {
+        return;
+    };
+    render_rows(
+        rem_y - 1, ny, width, height, plane0, g0, plane1, g1, plane2, g2, out,
+    )
+}
+
+// ---- Geometry construction ------------------------------------------------
+
+/// Build one component's padded geometry, sampling ratios and downsampled
+/// dimensions; None on invalid sampling factors or arithmetic overflow.
+#[total]
+fn make_geom(
+    width: usize,
+    height: usize,
+    max_h: usize,
+    max_v: usize,
+    nmx: usize,
+    nmy: usize,
+    c: SofComp,
+) -> Option<CompGeom> {
+    let h: usize = c.h as usize;
+    let v: usize = c.v as usize;
+    if h == 0 || v == 0 || h > max_h || v > max_v {
+        return None;
+    }
+    let rh = max_h / h;
+    let rv = max_v / v;
+    if rh < 1 || rh > 2 || rv < 1 || rv > 2 {
+        return None;
+    }
+    let Some(mx_h) = nmx.checked_mul(h) else {
+        return None;
+    };
+    let Some(pw) = mx_h.checked_mul(8) else {
+        return None;
+    };
+    let Some(my_v) = nmy.checked_mul(v) else {
+        return None;
+    };
+    let Some(ph) = my_v.checked_mul(8) else {
+        return None;
+    };
+    if pw == 0 || ph == 0 {
+        return None;
+    }
+    let dw = ceil_div(width, rh);
+    let dh = ceil_div(height, rv);
+    if dw == 0 || dh == 0 {
+        return None;
+    }
+    Some(CompGeom {
+        h,
+        v,
+        pw,
+        ph,
+        rh,
+        rv,
+        dw,
+        dh,
+    })
+}
+
+// ---- Whole-file baseline colour JPEG decoder ------------------------------
+
+/// Decode a baseline sequential 3-component YCbCr JPEG (whole file) with pure
+/// Rattle into packed RGBA8888.  Returns None on malformed, truncated or
+/// unsupported input (non-baseline SOF markers, 1 or 4 components, precision
+/// other than 8, reordered scan components, DRI/restart streams, sampling
+/// factors outside the supported ratios, missing tables, bad entropy data).
+#[total]
+pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
+    ensures {
+        elim result [
+            | Some img ↦
+                colorImageOk img.width img.height img.pixels ≡ true
+            | None ↦ ⊤
+        ]
+    }
+{
+    let Some(basic) = parse_basic_jpeg(bytes) else {
+        return None;
+    };
+    if !basic.has_eoi {
+        return None;
+    }
+    if basic.dri != 0 {
+        return None;
+    }
+    let Some(fr) = basic.frame.as_ref() else {
+        return None;
+    };
+    let Some(sc) = basic.scan.as_ref() else {
+        return None;
+    };
+    if fr.precision != 8 {
+        return None;
+    }
+    let width: usize = fr.width as usize;
+    let height: usize = fr.height as usize;
+    if width < 1 || width > 8192 || height < 1 || height > 8192 {
+        return None;
+    }
+    if fr.num_comps != 3 || fr.comps.len() != 3 {
+        return None;
+    }
+    if sc.num_comps != 3 || sc.comps.len() != 3 {
+        return None;
+    }
+    let c0 = fr.comps[0];
+    let c1 = fr.comps[1];
+    let c2 = fr.comps[2];
+    let s0 = sc.comps[0];
+    let s1 = sc.comps[1];
+    let s2 = sc.comps[2];
+    if c0.h < 1 || c0.h > 2 || c0.v < 1 || c0.v > 2 {
+        return None;
+    }
+    if c1.h < 1 || c1.h > 2 || c1.v < 1 || c1.v > 2 {
+        return None;
+    }
+    if c2.h < 1 || c2.h > 2 || c2.v < 1 || c2.v > 2 {
+        return None;
+    }
+    if c0.id == c1.id || c0.id == c2.id || c1.id == c2.id {
+        return None;
+    }
+    if s0.cs != c0.id || s1.cs != c1.id || s2.cs != c2.id {
+        return None;
+    }
+    let h0: usize = c0.h as usize;
+    let v0: usize = c0.v as usize;
+    let h1: usize = c1.h as usize;
+    let v1: usize = c1.v as usize;
+    let h2: usize = c2.h as usize;
+    let v2: usize = c2.v as usize;
+    let max_h: usize = if h0 >= h1 {
+        if h0 >= h2 { h0 } else { h2 }
+    } else {
+        if h1 >= h2 { h1 } else { h2 }
+    };
+    let max_v: usize = if v0 >= v1 {
+        if v0 >= v2 { v0 } else { v2 }
+    } else {
+        if v1 >= v2 { v1 } else { v2 }
+    };
+    if max_h == 0 || max_v == 0 || max_h > 2 || max_v > 2 {
+        return None;
+    }
+    if h0 != max_h || v0 != max_v {
+        return None;
+    }
+    if basic.entropy_start > bytes.len() {
+        return None;
+    }
+    let ndqt = basic.dqt.len();
+    let Some(q0) = select_dqt(&basic.dqt, c0.tq, 0, ndqt) else {
+        return None;
+    };
+    let Some(q1) = select_dqt(&basic.dqt, c1.tq, 0, ndqt) else {
+        return None;
+    };
+    let Some(q2) = select_dqt(&basic.dqt, c2.tq, 0, ndqt) else {
+        return None;
+    };
+    let ndht = basic.dht.len();
+    let Some(dc0) = select_dht(&basic.dht, 0, s0.td, 0, ndht) else {
+        return None;
+    };
+    let Some(ac0) = select_dht(&basic.dht, 1, s0.ta, 0, ndht) else {
+        return None;
+    };
+    let Some(dc1) = select_dht(&basic.dht, 0, s1.td, 0, ndht) else {
+        return None;
+    };
+    let Some(ac1) = select_dht(&basic.dht, 1, s1.ta, 0, ndht) else {
+        return None;
+    };
+    let Some(dc2) = select_dht(&basic.dht, 0, s2.td, 0, ndht) else {
+        return None;
+    };
+    let Some(ac2) = select_dht(&basic.dht, 1, s2.ta, 0, ndht) else {
+        return None;
+    };
+    let Some(mcu_w) = max_h.checked_mul(8) else {
+        return None;
+    };
+    let Some(mcu_h) = max_v.checked_mul(8) else {
+        return None;
+    };
+    if mcu_w == 0 || mcu_h == 0 {
+        return None;
+    }
+    let nmx = ceil_div(width, mcu_w);
+    let nmy = ceil_div(height, mcu_h);
+    if nmx == 0 || nmy == 0 {
+        return None;
+    }
+    let Some(total_mcus) = nmx.checked_mul(nmy) else {
+        return None;
+    };
+    let Some(g0) = make_geom(width, height, max_h, max_v, nmx, nmy, c0) else {
+        return None;
+    };
+    let Some(g1) = make_geom(width, height, max_h, max_v, nmx, nmy, c1) else {
+        return None;
+    };
+    let Some(g2) = make_geom(width, height, max_h, max_v, nmx, nmy, c2) else {
+        return None;
+    };
+    if g0.rh != 1 || g0.rv != 1 {
+        return None;
+    }
+    let Some(len0) = g0.pw.checked_mul(g0.ph) else {
+        return None;
+    };
+    let Some(len1) = g1.pw.checked_mul(g1.ph) else {
+        return None;
+    };
+    let Some(len2) = g2.pw.checked_mul(g2.ph) else {
+        return None;
+    };
+    let mut plane0: Vec<u8> = vec![0u8; len0];
+    let mut plane1: Vec<u8> = vec![0u8; len1];
+    let mut plane2: Vec<u8> = vec![0u8; len2];
+    let start = BitReader {
+        pos: basic.entropy_start,
+        buf: 0,
+        nbits: 0,
+    };
+    let Some(_end) = decode_mcus(
+        total_mcus,
+        0,
+        bytes,
+        start,
+        0,
+        0,
+        0,
+        &q0,
+        &q1,
+        &q2,
+        &dc0,
+        &ac0,
+        &dc1,
+        &ac1,
+        &dc2,
+        &ac2,
+        g0,
+        g1,
+        g2,
+        nmx,
+        nmy,
+        &mut plane0,
+        &mut plane1,
+        &mut plane2,
+    ) else {
+        return None;
+    };
+    let mut pixels: Vec<u8> = Vec::new();
+    render_rows(
+        height,
+        0,
+        width,
+        height,
+        &plane0,
+        g0,
+        &plane1,
+        g1,
+        &plane2,
+        g2,
+        &mut pixels,
+    );
+    let Some(pix_bytes) = (4 * width).checked_mul(height) else {
+        return None;
+    };
+    if pixels.len() != pix_bytes {
+        return None;
+    }
+    Some(ColorImage { width, height, pixels })
+}
