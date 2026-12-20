@@ -755,3 +755,24 @@ Single-run unpinned 30MP ~4.1s under load.
 - Scalar `--multichannel=false` keeps the old 8-bit integer path (hash parity),
   as required.
 
+### 11.6 Clean-host speed refresh on master `b5fbaea` (branch `bench4`, 2026-12-20)
+
+No bake/CLI source changes; outputs are byte-identical to §11.1-11.3 (512
+sha256 `702c6fad...` 823,365 B; 30MP `ba9ba154...` 46,803,066 B; gallery
+`f714cde7...` 60,606,443 B; reference 822,840 / 45,931,682 / 59,442,582 B;
+`bake_cli check` all `probe_stage=0 decode_ok=true`, checksums 117,868,215 /
+11,325,748,577 / 8,678,294,406).  Clean-ish host load ~2-3, pinned core 5
+interleaved `bake/bench.py` explicit (`bake_bench4_{512,30mp,gallery}_clean.txt`);
+supersedes the loaded §11.4 timings for speed ratios:
+
+| Case | §11.4 ours / ref med ms | §18.6 ours min / med ms | §18.6 ref min / med ms | ref/ours med (min) |
+|---|---:|---:|---:|---:|
+| 512 synthetic, 15 rounds | 98.93 / 116.28 (1.175x) | 45.19 / 45.47 | 56.06 / 56.50 | **1.243x** (1.240x) |
+| 30MP derived, 5 rounds | 4460.86 / 8269.20 (1.854x) | 3639.01 / 3657.71 | 5445.85 / 5483.86 | **1.499x** (1.497x) |
+| real gallery, 3 rounds | 4286.92 / 5856.76 (1.366x) | 4223.61 / 4230.34 | 5470.84 / 5471.17 | **1.293x** (1.295x) |
+
+The cleaner host lowers absolute times (512 -54%, reference -51%; 30MP ours
+-18%, ref -34%; gallery ours flat, ref -6.6%) and changes the ratios because
+the earlier session was load-distorted; all three cases remain faster than
+reference.  Details and remaining gaps are in `notes/perf-plan.md` §18.4/§18.5.
+

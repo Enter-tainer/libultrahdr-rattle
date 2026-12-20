@@ -57,22 +57,24 @@ encode/encode-components but trace-trapped (SIGTRAP) in 512x512 pure colour
 decode (likely unoptimised recursion stack/table exhaustion), so dev numbers
 are not reported.
 
-Latest measurement on master `bfce08a` (2026-12-20, 15 interleaved pinned-core
-rounds, includes #108 fused 8-lane apply and #109 batched 64-bit bit-writer):
-`enc_pure` median 31.064 ns/px (8.143 ms/img; 1.10x faster vs section 14's
-34.144 ns/px, **1.13x faster than C++** (35.187 ns/px), still 3.76x shim);
-`dec_pure` median 38.077 ns/px (9.982 ms/img; 1.04x faster vs section 14's
-39.736 ns/px, **1.84x faster than C++** (70.172 ns/px), still 2.14x shim).
-See `notes/perf-plan.md` section 10 for the pre-optimization run, section 12
-for the earlier after-wave run, section 13 for the linear apply path, section
-14 for the preceding measurement, and section 15 for the current numbers,
-component breakdown (pure colour encode 89.9% of pure encode, pure colour
-decode 71.9% / apply 27.3% of pure decode) and caveats.
-
-Latest measurement on `pure420` (master `fca1a79` + 420 default/see section
-16; 15 interleaved pinned-core rounds, 512x512 s=8 q90): `enc_pure` (420
-default) median 18.884 ns/px (4.950 ms/img; **1.77x faster than C++**,
-2.37x shim); `dec_pure` (420 default) median 24.301 ns/px (6.370 ms/img;
-**2.77x faster than C++**, 1.43x shim); `enc_pure_444` 30.760 (8.064 ms),
-`dec_pure_444` 36.982 (9.695 ms); pure stream 213046 B vs shim 212694 B,
-C++ 399974 B; pure-420 encode->decode byte-exact vs shim on verify fixtures.
+Latest measurement on master `b5fbaea` (2026-12-20, 15 interleaved pinned-core
+rounds on a clean-ish host load ~2-3; includes #136/#138 encfast3/4, #135
+decfast3, #141 decfast4, #130 applyrem, #132/#139 bake parity, #134 genopt2):
+`enc_pure` (420 default) median 13.487 ns/px (min 13.416, 3.536 ms/img;
+**1.400x faster** vs section 16's 18.884 ns/px, **2.51x faster than C++**
+33.827 ns/px / 8.868 ms, still 1.70x slower than shim 7.917 ns/px / 2.075 ms);
+`dec_pure` (420 default) median 20.167 ns/px (min 20.115, 5.287 ms/img;
+**1.205x faster** vs section 16's 24.301 ns/px, **3.36x faster than C++**
+67.826 ns/px / 17.780 ms, still 1.49x slower than shim 13.535 ns/px /
+3.548 ms).  4:4:4 pure variants: `enc_pure_444` 22.573 (5.917 ms),
+`dec_pure_444` 34.237 (8.975 ms).  Pure 420 stream 213046 B vs shim 212694 B,
+pure 444 401157 B, C++ 399974 B.  All fixture checks (`bad=0`, `chk`,
+lengths) match section 16 / `purepipeline_raw420.txt` exactly; component
+breakdown medians: 420 encode colour 2.768 ms = 78.3% of pure encode,
+prepare 0.627 ms, gray 0.046 ms, finalize 0.027 ms (444 colour 5.162 ms);
+decode colour 3.621 ms = 68.5%, apply 1.646 ms = 31.1%, gray 0.046 ms (444
+colour 7.308 ms).  Raw `purepipeline_raw_bench4_clean.txt`;
+`verify/purerun` passes (420 2942/2983, 444 3123/3117, exact 1024/884,
+guards_ok=true).  See `notes/perf-plan.md` section 18 for methodology,
+before->after table, ratios, standalone kernel and bake numbers, and caveats;
+sections 10/12/13/14/15/16 and earlier README values are historical baselines.

@@ -381,3 +381,32 @@ ns/px directly, not the main bottleneck).  The gray reciprocal change only
 trims ~0.5%; further gains need algorithmic AC sparsity work or keeping more
 state in registers, which previous experiments show must not disturb the
 inlined hot-loop layout.
+
+## Master `b5fbaea` kernel refresh after encfast3/4 + decfast3/4 + applyrem (2026-12-20)
+
+15 interleaved pinned-core (core 5) rounds of O3/dev/C-shim/direct-libjpeg on
+the same fixed 512x512 q90 fill fixture, clean-ish host load ~2-3
+(`purejpeg_raw_bench4_clean.txt`; see `notes/perf-plan.md` §18 for the full
+report).  O3 whole-program `ns/px` min / med (med ms/image):
+
+| Kernel | Prior master | §18 min / med | med ms | Change (med) | vs libjpeg med |
+|---|---:|---:|---:|---:|---:|
+| `dec_gray_pure` | 3.400 | 3.313 / **3.394** | 0.890 | flat (-0.2%) | 2.64x slower (1.285) |
+| `dec_color_pure` | 4.095 (5.771 pre-decfast) | 2.681 / **2.717** | 0.712 | -33.7% (2.12x vs pre-wave) | **1.17x slower** (2.317) |
+| `enc_gray_pure` | 3.633 | 3.481 / **3.536** | 0.927 | -2.7% (flat) | 2.14x slower (1.649) |
+| `enc_color_pure` (444) | 9.329 | 5.152 / **5.246** | 1.375 | **-43.8% (1.78x)** | 2.37x slower (2.212) |
+| `enc_color420_pure` | 5.373 | 3.064 / **3.128** | 0.820 | **-41.8% (1.72x)** | 1.41x slower (2.212) |
+
+Prior master values are the latest documented on master before this refresh
+(encoders: `notes/colenc-opt2-report.md` after; decoders: `notes/dec420-pass4-report.md`
+baseline 4.095, wave start 5.771 in `notes/dec420-pass2-report.md`).
+C-shim med: dec_gray 1.294, dec_color 2.358, enc_gray 1.584, enc_color 2.148
+(includes 4:2:0 for enc_color; pure `enc_color420_pure` 1.45x slower than shim
+colour).  Dev med: 6.801 / 6.598 / 8.328 / 10.330 / 6.258 (O3 is 1.97-2.43x
+faster).  All kernel checks are unchanged from earlier raw: `dec_gray`
+chk=1260, `dec_color` chk=2615, `enc_gray`/`enc_color`/`enc_color420` chk=2360,
+warm_len/len_sum identical (pure enc_gray 80586/402930, enc_color
+206127/1030635, enc_color420 105748/528740; dec_gray 262144/1310720,
+dec_color 1048576/5242880), all shim/C lines `bad=0`, fixtures
+`gray_bytes=66762 color_bytes=86478`.  The older tables above are historical
+baselines; `last_run_summary.txt` now holds the clean §18 summary.
