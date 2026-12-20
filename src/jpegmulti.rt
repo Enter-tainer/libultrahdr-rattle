@@ -1,0 +1,563 @@
+//! Complete baseline JPEG multi-table / multi-component segment parser.
+//!
+//! Extends `src/jpegseg.rt` (which parses one 8-bit DQT table per segment,
+//! one DHT table per segment, and already parses multi-component SOF0/SOS
+//! records) to the full baseline header walk used by libjpeg/libultrahdr:
+//! any number of 8-bit or 16-bit DQT tables per segment and across segments,
+//! multiple DHT tables per segment and across segments, multi-component SOF0
+//! with sampling factors and quantization table selectors, multi-component
+//! SOS scan headers with Ss/Se/Ah/Al, DRI restart interval, and entropy
+//! scanning to EOI with 0xFF00 byte stuffing and RST0..RST7 restart markers.
+//!
+//! Structural policy (documented choices, ITU-T T.81):
+//!   * SOI (FF D8) is mandatory at offset 0.
+//!   * Repeated 0xFF fill bytes before a marker code are skipped.
+//!   * DQT payload: one or more tables, each `Pq/Tq` byte (Pq 0 = 8-bit
+//!     values, Pq 1 = 16-bit big-endian values; Tq id 0..3), then 64 values
+//!     in zigzag order.  Every table must fit exactly inside the DQT length;
+//!     an empty DQT payload is rejected.
+//!   * DHT payload: one or more tables, each class byte (class 0 = DC,
+//!     class 1 = AC; id 0..3), 16 code-length counts, then `sum(counts)`
+//!     symbols.  `sum(counts)` must be 1..256 and fit exactly inside the
+//!     DHT length; an empty DHT payload is rejected.
+//!   * SOF0: only marker C0 (baseline); other SOF markers (C1..C3, C5..C7,
+//!     C9..CB, CD..CF) and DAC (CC) are rejected.  Existing jpegseg SOF0
+//!     parsing enforces precision 8, nonzero width/height, exact length
+//!     `8 + 3*nf` and nonzero nf; this parser additionally caps nf at 4
+//!     baseline components and rejects duplicate SOF0 frames.
+//!   * SOS: existing jpegseg SOS parsing enforces exact length `6 + 2*ns`
+//!     and ns >= 1; this parser requires a frame already present, ns equal
+//!     to the frame's component count, and baseline scan parameters
+//!     Ss=0, Se=63, Ah=0, Al=0.  Component values (cs/td/ta) are reported
+//!     as encoded; missing-table cross-checks are left to the decoder.
+//!   * DRI: exact length 4 (payload two bytes); later DRI segments overwrite
+//!     the interval.
+//!   * APPn/COM and other unknown length-delimited markers are skipped by
+//!     their big-endian length.  TEM (01) is skipped as a standalone marker;
+//!     RST/SOI/EOI before SOS and marker 0x00 are rejected.
+//!   * After SOS the entropy scan starts at the end of the SOS segment.
+//!     FF 00 is a stuffed data byte, FF D0..D7 a restart marker; both are
+//!     skipped.  FF FF is treated as fill before a marker.  FF D9 (EOI)
+//!     stops with `has_eoi = true`; any other marker stops with
+//!     `has_eoi = false` at the marker's FF byte; end of input stops with
+//!     `entropy_end = len` and `has_eoi = false`.  The parse result is
+//!     `Some` once SOI, SOF0 and SOS are structurally valid; `has_eoi`
+//!     reports whether the entropy scan reached EOI.
+
+use crate::jpegseg::{parse_sof0_at, parse_sos_at, take_vec, SofComp, SosComp};
+use crate::misc::{byte_at, rd16_be};
+
+ghost {
+    from Rattle.uhdr.specs.JpegMulti use
+        jpegSkipFill, dqtValues8From, dqtValues16From, dhtCountSumAt,
+        parseDqtInto, parseDhtInto, skipEntropyFrom,
+        stepSos, stepSof, stepDqt, stepDht, stepDri,
+        scanMarkers, parseBasicJpeg
+};
+
+// ---- Documented output records --------------------------------------------
+
+/// One quantization table from a DQT segment: `precision` is Pq (0 = 8-bit,
+/// 1 = 16-bit big-endian), `id` is Tq (0..3), `values` holds the 64 entries
+/// in the segment's zigzag order.
+#[derive(Drop)]
+pub struct DqtTable {
+    pub precision: u8,
+    pub id: u8,
+    pub values: Vec<u16>,
+}
+
+/// One Huffman table descriptor from a DHT segment: `class` 0 = DC, 1 = AC,
+/// `id` 0..3, `counts` the 16 code-length counts, `symbols` the sum symbols.
+#[derive(Drop)]
+pub struct DhtTable {
+    pub class: u8,
+    pub id: u8,
+    pub counts: Vec<u8>,
+    pub symbols: Vec<u8>,
+}
+
+/// Baseline SOF0 frame header, reusing jpegseg `SofComp` records.
+#[derive(Drop)]
+pub struct JpegFrame {
+    pub precision: u8,
+    pub width: u16,
+    pub height: u16,
+    pub num_comps: usize,
+    pub comps: Vec<SofComp>,
+}
+
+/// Baseline SOS scan header, reusing jpegseg `SosComp` records.
+#[derive(Drop)]
+pub struct JpegScan {
+    pub num_comps: usize,
+    pub comps: Vec<SosComp>,
+    pub ss: u8,
+    pub se: u8,
+    pub ah: u8,
+    pub al: u8,
+}
+
+/// Complete baseline JPEG parse result.  `dqt` and `dht` preserve encounter
+/// order across segments; `frame`/`scan` are present because success requires
+/// both SOF0 and SOS.  Entropy offsets are absolute byte offsets:
+/// `entropy_start` is the first byte after the SOS segment, `entropy_end` the
+/// FF byte of the terminating marker (or the input length on truncation).
+#[derive(Drop)]
+pub struct JpegBasic {
+    pub dqt: Vec<DqtTable>,
+    pub frame: Option<JpegFrame>,
+    pub dht: Vec<DhtTable>,
+    pub dri: u16,
+    pub scan: Option<JpegScan>,
+    pub entropy_start: usize,
+    pub entropy_end: usize,
+    pub has_eoi: bool,
+}
+
+// ---- Bounds-safe header helpers -------------------------------------------
+
+/// Skip a run of 0xFF fill bytes starting at `pos`.
+#[total]
+fn jpeg_skip_fill(fuel: usize, bytes: &[u8], pos: usize) -> usize
+    requires { pos ≤ length bytes.now }
+    ensures { result ≡ jpegSkipFill fuel bytes.now pos }
+{
+    if fuel == 0 {
+        return pos;
+    }
+    if pos >= bytes.len() {
+        return pos;
+    }
+    if byte_at(bytes, pos) == 0xFF {
+        return jpeg_skip_fill(fuel - 1, bytes, pos + 1);
+    }
+    pos
+}
+
+/// Append 64 8-bit DQT entries as u16 values, in stored order.
+#[total]
+fn read_dqt_values8(bytes: &[u8], off: usize, idx: usize, rem: usize, out: &mut Vec<u16>)
+    requires { off + (idx + rem) ≤ length bytes.now }
+    requires { idx + rem ≡ 64 }
+    ensures { out.new ≡ out.old ++ dqtValues8From bytes.now off idx rem }
+    ensures { length out.new ≡ length out.old + rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let b = byte_at(bytes, off + idx);
+    let v: u16 = b as u16;
+    out.push(v);
+    read_dqt_values8(bytes, off, idx + 1, rem - 1, out);
+}
+
+/// Append 64 16-bit big-endian DQT entries as u16 values, in stored order.
+#[total]
+fn read_dqt_values16(bytes: &[u8], off: usize, idx: usize, rem: usize, out: &mut Vec<u16>)
+    requires { off + 2 * (idx + rem) ≤ length bytes.now }
+    requires { idx + rem ≡ 64 }
+    ensures { out.new ≡ out.old ++ dqtValues16From bytes.now off idx rem }
+    ensures { length out.new ≡ length out.old + rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let v = rd16_be(bytes, off + 2 * idx);
+    out.push(v);
+    read_dqt_values16(bytes, off, idx + 1, rem - 1, out);
+}
+
+/// Sum the 16 DHT count bytes at absolute offsets `off+i .. off+i+rem`.
+#[total]
+fn dht_count_sum(bytes: &[u8], off: usize, i: usize, rem: usize) -> usize
+    requires { off + (i + rem) ≤ length bytes.now }
+    requires { i + rem ≡ 16 }
+    ensures { result ≡ dhtCountSumAt bytes.now off i rem }
+    ensures bound { result ≤ rem * 255 }
+{
+    if rem == 0 {
+        return 0;
+    }
+    let c = byte_at(bytes, off + i) as usize;
+    let rest = dht_count_sum(bytes, off, i + 1, rem - 1);
+    c + rest
+}
+
+/// Parse all DQT tables from payload `cursor..end`, appending to `out`.
+/// `fuel` bounds the table loop (one unit per table).
+#[total]
+fn parse_dqt_into(
+    fuel: usize,
+    bytes: &[u8],
+    cursor: usize,
+    end: usize,
+    out: &mut Vec<DqtTable>,
+) -> bool
+    requires { cursor ≤ end }
+    requires { end ≤ length bytes.now }
+    ensures {
+        elim (parseDqtInto fuel bytes.now cursor end) [
+          | Some tabs ↦ (result ≡ true) × (out.new ≡ out.old ++ tabs)
+          | None ↦ result ≡ false
+        ]
+    }
+{
+    if fuel == 0 {
+        return false;
+    }
+    if cursor == end {
+        return true;
+    }
+    let info = byte_at(bytes, cursor);
+    let pq = info / 16;
+    let tq = info % 16;
+    if pq > 1 || tq > 3 {
+        return false;
+    }
+    let need: usize = if pq == 0 { 65 } else { 129 };
+    if end - cursor < need {
+        return false;
+    }
+    let mut vals = Vec::new();
+    if pq == 0 {
+        read_dqt_values8(bytes, cursor + 1, 0, 64, &mut vals);
+    } else {
+        read_dqt_values16(bytes, cursor + 1, 0, 64, &mut vals);
+    }
+    out.push(DqtTable { precision: pq, id: tq, values: vals });
+    parse_dqt_into(fuel - 1, bytes, cursor + need, end, out)
+}
+
+/// Parse all DHT tables from payload `cursor..end`, appending to `out`.
+/// `fuel` bounds the table loop (one unit per table).
+#[total]
+fn parse_dht_into(
+    fuel: usize,
+    bytes: &[u8],
+    cursor: usize,
+    end: usize,
+    out: &mut Vec<DhtTable>,
+) -> bool
+    requires { cursor ≤ end }
+    requires { end ≤ length bytes.now }
+    ensures {
+        elim (parseDhtInto fuel bytes.now cursor end) [
+          | Some tabs ↦ (result ≡ true) × (out.new ≡ out.old ++ tabs)
+          | None ↦ result ≡ false
+        ]
+    }
+{
+    if fuel == 0 {
+        return false;
+    }
+    if cursor == end {
+        return true;
+    }
+    if end - cursor < 17 {
+        return false;
+    }
+    let info = byte_at(bytes, cursor);
+    let cls = info / 16;
+    let id = info % 16;
+    if cls > 1 || id > 3 {
+        return false;
+    }
+    let total = dht_count_sum(bytes, cursor + 1, 0, 16);
+    if total == 0 || total > 256 {
+        return false;
+    }
+    if end - cursor < 17 + total {
+        return false;
+    }
+    let counts = take_vec(bytes, cursor + 1, 16);
+    let symbols = take_vec(bytes, cursor + 17, total);
+    out.push(DhtTable { class: cls, id, counts, symbols });
+    parse_dht_into(fuel - 1, bytes, cursor + 17 + total, end, out)
+}
+
+// ---- Entropy scan to EOI / next marker ------------------------------------
+
+/// Entropy scan from `i` with `fuel` steps.  FF00 and RSTn are skipped;
+/// FF D9 stops with `(i, true)`; any other FF marker stops at `(i, false)`;
+/// trailing FF or slice end returns `(len, false)` (or `(i, false)` when fuel
+/// is exhausted at the input length).
+#[total]
+fn skip_entropy_from(fuel: usize, bytes: &[u8], i: usize) -> (usize, bool)
+    requires { i ≤ length bytes.now }
+    ensures { result ≡ skipEntropyFrom fuel bytes.now i }
+{
+    if fuel == 0 {
+        return (i, false);
+    }
+    if i >= bytes.len() {
+        return (i, false);
+    }
+    if byte_at(bytes, i) != 0xFF {
+        return skip_entropy_from(fuel - 1, bytes, i + 1);
+    }
+    if i + 1 >= bytes.len() {
+        return (bytes.len(), false);
+    }
+    let c = byte_at(bytes, i + 1);
+    if c == 0x00 {
+        return skip_entropy_from(fuel - 1, bytes, i + 2);
+    }
+    if c >= 0xD0 && c <= 0xD7 {
+        return skip_entropy_from(fuel - 1, bytes, i + 2);
+    }
+    if c == 0xFF {
+        return skip_entropy_from(fuel - 1, bytes, i + 1);
+    }
+    if c == 0xD9 {
+        return (i, true);
+    }
+    (i, false)
+}
+
+/// Scan entropy-coded bytes from `start` to EOI or the next marker, returning
+/// `(entropy_end, has_eoi)`.  `start` is the first byte after the SOS segment.
+#[total]
+pub fn skip_entropy_to_eoi(bytes: &[u8], start: usize) -> (usize, bool)
+    requires { start ≤ length bytes.now }
+    ensures { result ≡ skipEntropyFrom (length bytes.now) bytes.now start }
+{
+    skip_entropy_from(bytes.len(), bytes, start)
+}
+
+// ---- Marker step helpers (each mirrors a spec step) -----------------------
+
+/// Finish at SOS: parse scan header, validate baseline restrictions and
+/// frame match, scan entropy, and build the complete result.
+#[total]
+fn handle_sos(
+    bytes: &[u8],
+    mstart: usize,
+    dqt: Vec<DqtTable>,
+    frame: Option<JpegFrame>,
+    dht: Vec<DhtTable>,
+    dri: u16,
+) -> Option<JpegBasic>
+    ensures { result ≡ stepSos bytes.now mstart dqt frame dht dri }
+{
+    let Some((comps, ss, se, ah, al, next)) = parse_sos_at(bytes, mstart) else {
+        return None;
+    };
+    if next > bytes.len() {
+        return None;
+    }
+    let Some(fr) = frame else {
+        return None;
+    };
+    let ncomp = comps.len();
+    if ncomp != fr.num_comps {
+        return None;
+    }
+    if ss != 0 || se != 63 || ah != 0 || al != 0 {
+        return None;
+    }
+    let scan = JpegScan { num_comps: ncomp, comps, ss, se, ah, al };
+    let (ent_end, has_eoi) = skip_entropy_to_eoi(bytes, next);
+    Some(JpegBasic {
+        dqt,
+        frame: Some(fr),
+        dht,
+        dri,
+        scan: Some(scan),
+        entropy_start: next,
+        entropy_end: ent_end,
+        has_eoi,
+    })
+}
+
+/// Parse and validate a SOF0 frame header when no frame exists yet.
+#[total]
+fn handle_sof(bytes: &[u8], mstart: usize, has_frame: bool) -> Option<(usize, JpegFrame)>
+    ensures { result ≡ stepSof bytes.now mstart has_frame }
+{
+    let Some((precision, height, width, comps, next)) = parse_sof0_at(bytes, mstart) else {
+        return None;
+    };
+    if next > bytes.len() {
+        return None;
+    }
+    if has_frame {
+        return None;
+    }
+    let ncomp = comps.len();
+    if ncomp == 0 || ncomp > 4 {
+        return None;
+    }
+    let fr = JpegFrame { precision, width, height, num_comps: ncomp, comps };
+    Some((next, fr))
+}
+
+/// Append all DQT tables in one segment payload to the table list.
+#[total]
+fn handle_dqt(
+    bytes: &[u8],
+    seg: usize,
+    pay: usize,
+    next: usize,
+    dqt: Vec<DqtTable>,
+) -> Option<(usize, Vec<DqtTable>)>
+    requires { pay ≤ next }
+    requires { next ≤ length bytes.now }
+    ensures { result ≡ stepDqt bytes.now seg pay next dqt }
+{
+    if pay >= next {
+        return None;
+    }
+    let mut dqt2 = dqt;
+    if !parse_dqt_into(seg, bytes, pay, next, &mut dqt2) {
+        return None;
+    }
+    Some((next, dqt2))
+}
+
+/// Append all DHT tables in one segment payload to the table list.
+#[total]
+fn handle_dht(
+    bytes: &[u8],
+    seg: usize,
+    pay: usize,
+    next: usize,
+    dht: Vec<DhtTable>,
+) -> Option<(usize, Vec<DhtTable>)>
+    requires { pay ≤ next }
+    requires { next ≤ length bytes.now }
+    ensures { result ≡ stepDht bytes.now seg pay next dht }
+{
+    if pay >= next {
+        return None;
+    }
+    let mut dht2 = dht;
+    if !parse_dht_into(seg, bytes, pay, next, &mut dht2) {
+        return None;
+    }
+    Some((next, dht2))
+}
+
+/// Read one DRI restart interval (exact length 4).
+#[total]
+fn handle_dri(bytes: &[u8], seg: usize, pay: usize, next: usize) -> Option<(usize, u16)>
+    requires { pay ≤ length bytes.now }
+    ensures { result ≡ stepDri bytes.now seg pay next }
+{
+    if seg != 4 {
+        return None;
+    }
+    if pay + 2 > bytes.len() {
+        return None;
+    }
+    Some((next, rd16_be(bytes, pay)))
+}
+
+// ---- Markers before and through SOS ---------------------------------------
+
+/// Walk baseline header markers from `pos` until SOS.  `fuel` bounds the
+/// marker walk (one unit per marker).  Accumulators pass forward: DQT/DHT
+/// tables append in encounter order; SOF0 sets `frame`; DRI sets `dri`.
+#[total]
+fn scan_markers(
+    fuel: usize,
+    bytes: &[u8],
+    pos: usize,
+    dqt: Vec<DqtTable>,
+    frame: Option<JpegFrame>,
+    dht: Vec<DhtTable>,
+    dri: u16,
+) -> Option<JpegBasic>
+    requires { pos ≤ length bytes.now }
+    ensures { result ≡ scanMarkers fuel bytes.now pos dqt frame dht dri }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if bytes.len() - pos < 2 {
+        return None;
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return None;
+    }
+    let p1 = jpeg_skip_fill(bytes.len(), bytes, pos);
+    if p1 >= bytes.len() {
+        return None;
+    }
+    if p1 == 0 {
+        return None;
+    }
+    let marker = byte_at(bytes, p1);
+    let p2 = p1 + 1;
+    let mstart = p1 - 1;
+    if marker == 0x01 {
+        return scan_markers(fuel - 1, bytes, p2, dqt, frame, dht, dri);
+    }
+    if marker == 0x00 {
+        return None;
+    }
+    if marker >= 0xD0 && marker <= 0xD9 {
+        return None;
+    }
+    if marker == 0xDA {
+        return handle_sos(bytes, mstart, dqt, frame, dht, dri);
+    }
+    if marker == 0xC0 {
+        let Some((next, fr)) = handle_sof(bytes, mstart, frame.is_some()) else {
+            return None;
+        };
+        return scan_markers(fuel - 1, bytes, next, dqt, Some(fr), dht, dri);
+    }
+    if marker > 0xC0 && marker <= 0xCF && marker != 0xC4 {
+        return None;
+    }
+    if bytes.len() - p2 < 2 {
+        return None;
+    }
+    let seg = rd16_be(bytes, p2) as usize;
+    if seg < 2 {
+        return None;
+    }
+    if seg > bytes.len() - p2 {
+        return None;
+    }
+    let pay = p2 + 2;
+    let next = p2 + seg;
+    if marker == 0xDB {
+        let Some((n2, dqt2)) = handle_dqt(bytes, seg, pay, next, dqt) else {
+            return None;
+        };
+        return scan_markers(fuel - 1, bytes, n2, dqt2, frame, dht, dri);
+    }
+    if marker == 0xC4 {
+        let Some((n2, dht2)) = handle_dht(bytes, seg, pay, next, dht) else {
+            return None;
+        };
+        return scan_markers(fuel - 1, bytes, n2, dqt, frame, dht2, dri);
+    }
+    if marker == 0xDD {
+        let Some((n2, interval)) = handle_dri(bytes, seg, pay, next) else {
+            return None;
+        };
+        return scan_markers(fuel - 1, bytes, n2, dqt, frame, dht, interval);
+    }
+    scan_markers(fuel - 1, bytes, next, dqt, frame, dht, dri)
+}
+
+/// Parse a complete baseline JPEG byte stream: SOI, header marker walk
+/// (multiple DQT/DHT tables, multi-component SOF0/SOS, DRI), then entropy
+/// scan to EOI or next marker.  Total and bounds-safe on arbitrary bytes.
+#[total]
+pub fn parse_basic_jpeg(bytes: &[u8]) -> Option<JpegBasic>
+    ensures { result ≡ parseBasicJpeg bytes.now }
+{
+    if bytes.len() < 2 {
+        return None;
+    }
+    if byte_at(bytes, 0) != 0xFF || byte_at(bytes, 1) != 0xD8 {
+        return None;
+    }
+    let dqt: Vec<DqtTable> = Vec::new();
+    let dht: Vec<DhtTable> = Vec::new();
+    scan_markers(bytes.len(), bytes, 2, dqt, None, dht, 0)
+}
