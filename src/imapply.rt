@@ -589,15 +589,62 @@ fn clamp_quant8(x: f32x8) -> f32x8
 fn cast_words8(qr: f32x8, qg: f32x8, qb: f32x8) -> [u32; 8]
     ensures { BlockWordsOut (floats qr) (floats qg) (floats qb) result }
 {
-    // Vector saturating f32->u8 conversion: same binary32 clamp/truncation as
-    // scalar FloatCast::cast on each lane (states cast to u8 then widened back
-    // to u32, shifts and ORs are lane-wise wrapping bit operations).
-    let r8: u8x8 = qr.cast::<u8>();
-    let g8: u8x8 = qg.cast::<u8>();
-    let b8: u8x8 = qb.cast::<u8>();
-    let rw: u32x8 = r8.cast::<u32>();
-    let gw: u32x8 = g8.cast::<u32>();
-    let bw: u32x8 = b8.cast::<u32>();
+    // Vector f32 -> u8 saturating conversion (same binary32 clamp then
+    // truncation as scalar `FloatCast::cast` per lane): clamp into [0, 255]
+    // through `simd_max`/`simd_min` (NaN -> 0, matching `float_as_unsigned`),
+    // round toward zero with `trunc`, then add 2^23 (`0x4B000000`) so the
+    // integer lands in the low mantissa bits exactly for 0..255, and subtract
+    // the base exponent pattern to recover the lane integer. Shifts and ORs
+    // are lane-wise wrapping bit operations.
+    let zero = f32x8::splat(f32::from_bits(0));
+    let hi = f32x8::splat(f32::from_bits(1132396544));
+    let mag = f32x8::splat(f32::from_bits(1258291200));
+    let bias = u32x8::splat(1258291200);
+    let rmax = qr.simd_max(zero);
+    let gmax = qg.simd_max(zero);
+    let bmax = qb.simd_max(zero);
+    let rclip = rmax.simd_min(hi);
+    let gclip = gmax.simd_min(hi);
+    let bclip = bmax.simd_min(hi);
+    let rtc = rclip.trunc();
+    let gtc = gclip.trunc();
+    let btc = bclip.trunc();
+    let rtr = rtc + mag;
+    let gtr = gtc + mag;
+    let btr = btc + mag;
+    let ra: [f32; 8] = rtr.to_array();
+    let ga: [f32; 8] = gtr.to_array();
+    let ba: [f32; 8] = btr.to_array();
+    let rr0 = ra[0].to_bits();
+    let rr1 = ra[1].to_bits();
+    let rr2 = ra[2].to_bits();
+    let rr3 = ra[3].to_bits();
+    let rr4 = ra[4].to_bits();
+    let rr5 = ra[5].to_bits();
+    let rr6 = ra[6].to_bits();
+    let rr7 = ra[7].to_bits();
+    let gg0 = ga[0].to_bits();
+    let gg1 = ga[1].to_bits();
+    let gg2 = ga[2].to_bits();
+    let gg3 = ga[3].to_bits();
+    let gg4 = ga[4].to_bits();
+    let gg5 = ga[5].to_bits();
+    let gg6 = ga[6].to_bits();
+    let gg7 = ga[7].to_bits();
+    let bb0 = ba[0].to_bits();
+    let bb1 = ba[1].to_bits();
+    let bb2 = ba[2].to_bits();
+    let bb3 = ba[3].to_bits();
+    let bb4 = ba[4].to_bits();
+    let bb5 = ba[5].to_bits();
+    let bb6 = ba[6].to_bits();
+    let bb7 = ba[7].to_bits();
+    let rbits = u32x8::from_array([rr0, rr1, rr2, rr3, rr4, rr5, rr6, rr7]);
+    let gbits = u32x8::from_array([gg0, gg1, gg2, gg3, gg4, gg5, gg6, gg7]);
+    let bbits = u32x8::from_array([bb0, bb1, bb2, bb3, bb4, bb5, bb6, bb7]);
+    let rw = rbits - bias;
+    let gw = gbits - bias;
+    let bw = bbits - bias;
     let s8 = u32x8::splat(8);
     let s16 = u32x8::splat(16);
     let sa = u32x8::splat(0xFF000000);
