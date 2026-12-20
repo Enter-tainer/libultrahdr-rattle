@@ -204,6 +204,86 @@ pub fn fb_fill_up_to(bytes: &[u8], fb: FastBits, want: u32) -> FastBits
     FastBits { pos, buf, nbits }
 }
 
+/// Discard pending padding bits and consume the expected restart marker
+/// RST`want` (T.81 DRI: 0xFF followed by 0xD0 + want) at `fb.pos`, returning
+/// the reader state just after the two marker bytes with an empty bit buffer.
+/// Fails when the input is truncated or the expected marker is missing.
+#[total]
+#[inline(always)]
+pub fn fb_restart(bytes: &[u8], fb: FastBits, want: u32) -> Option<FastBits>
+    requires { fb.pos ≤ length bytes.now }
+    requires { fb.nbits ≤ 32 }
+    requires { fb.buf < 2 ^ fb.nbits }
+    requires { want ≤ 7 }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≡ 0)
+              × (r.buf ≡ 0)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if fb.pos >= bytes.len() {
+        return None;
+    }
+    if fb.pos + 1 >= bytes.len() {
+        return None;
+    }
+    if byte_at(bytes, fb.pos) != 0xFF {
+        return None;
+    }
+    let m = byte_at(bytes, fb.pos + 1) as u32;
+    if m != 0xD0u32 + want {
+        return None;
+    }
+    Some(FastBits {
+        pos: fb.pos + 2,
+        buf: 0,
+        nbits: 0,
+    })
+}
+
+/// Discard pending padding bits and consume the expected restart marker
+/// RST`want` at `st.pos` for the narrow BitReader state.
+#[total]
+#[inline(always)]
+pub fn st_restart(bytes: &[u8], st: BitReader, want: u32) -> Option<BitReader>
+    requires { st.pos ≤ length bytes.now }
+    requires { st.nbits ≤ 8 }
+    requires { st.buf < 2 ^ st.nbits }
+    requires { want ≤ 7 }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≡ 0)
+              × (r.buf ≡ 0)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if st.pos >= bytes.len() {
+        return None;
+    }
+    if st.pos + 1 >= bytes.len() {
+        return None;
+    }
+    if byte_at(bytes, st.pos) != 0xFF {
+        return None;
+    }
+    let m = byte_at(bytes, st.pos + 1) as u32;
+    if m != 0xD0u32 + want {
+        return None;
+    }
+    Some(BitReader {
+        pos: st.pos + 2,
+        buf: 0,
+        nbits: 0,
+    })
+}
+
 /// Read `n` bits MSB-first (n ≤ 16) from the wider bit state; None on
 /// marker/end-of-data before enough bits are available.
 #[total]
