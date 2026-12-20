@@ -54,24 +54,41 @@
 --    the 4:4:0 h1v2 vertical-blend fast row/image byte list equals the old
 --    plane-sample reference list (under dh <= ph and height <= 2*dh in-bounds
 --    geometry preconditions); direct flat reads equal guarded plane samples.
+--  * render_rows_422_eq / rows422_fast_eq / row422_fast_eq / pair422_fast_eq /
+--    pairLoop422_fast_eq / tail422_fast_eq: the 4:2:2 h2v1 paired-pixel fast
+--    row/image byte list equals the old plane-sample reference list (under
+--    2*dw - 1 <= width <= 2*dw, 0 < dw, dw > 2 in-bounds geometry); fast flat
+--    reads and h2v1 blends match the old sample/blend model, including the
+--    zero, interior odd/even paired positions and the even-width tail.
+--  * render_rows_420_eq / rows420_fast_eq / row420_fast_eq / pair420_fast_eq /
+--    pairLoop420_fast_eq: the 4:2:0 h2v2 cached-column-sum fast row/image byte
+--    list equals the old plane-sample reference list (under dh <= ph,
+--    height <= 2*dh and the same 4:2:0 dw geometry); vertical colsums,
+--    horizontal blends, zero and even-width tail positions all match.
+--  * rgb_fast_chain_eq_bytes: unconditional RGB->YCbCr fast chain equality on
+--    u8 inputs r,g,b < 256.  `of_int_exact_small` (made pub in FloatCast)
+--    holds each byte exactly; every product (exact coefficient fractions times
+--    a byte <= 255) and every row sum stays in [-768,768], far inside binary32
+--    range, so the three IsFinite preconditions are discharged from the input
+--    types alone.
 --
 -- Remaining exact goals (honest partial):
---  * rgb_to_ycbcr_fast unconditional equality on arbitrary r,g,b: the cast
---    lemma is proved for all finite values, but discharging IsFinite of the
---    three rowF/add results for byte inputs (or proving the byte domain
---    preserves finite binary32 range) is not yet closed.
 --  * huff_decode_fb_fast 8-bit LUT vs old recursive decode: need
 --    build_huff_table invariants (lut_dec/dec_first9/dec_valptr8 are canonical
 --    exact length/value pointer), then LUT lookup equals huffDecodeStepF and
 --    bulk refill equals bit loop.
---  * render_rows_422/420 fast loops vs old vertical/horizontal fancy upsample
---    render specs: the 4:4:4 image model and 4:4:0 row/image model are proved
---    above; 4:2:2 paired-pixel and 4:2:0 cached-column-sum models remain.
 --  * fill_blocks_color_420 fast quadrant fill vs old per-component block spec
---    (#94).
---  * the render/store/cast lemmas above are byte-list/arithmetic models;
---    lifting them through the runtime Vec mutation/checked-index contracts of
---    render_rows_444/440 and store_rgba is left as the contract-lift step.
+--    (#94).  The structural part (quadrant origins and chroma-cell offsets,
+--    box average `(b00+b01+b10+b11+2)/4` and level shift) is model-level;
+--    the remaining blocker is that the current code converts each row with
+--    the integer Q20 SIMD kernel `ycbcr8_row_simd` whose byte equality with
+--    `rgbToYcbcrF` is only empirically verified over all 2^24 RGB triples
+--    (per-lane proof of the fixed-point rounding/guard not yet done), plus
+--    lifting the quadrant loops to the runtime Vec mutation contracts.
+--  * contract-lift: the render/store/cast lemmas above are byte-list/
+--    arithmetic models; lifting them (and the new 422/420 models) through the
+--    runtime Vec mutation/checked-index contracts of render_rows_444/440/422/
+--    420 and store_rgba is left as the contract-lift step.
 
 from RattleGenerated.Prelude use ThisTarget
 mod JpegFast ⦃this_target : ThisTarget⦄ where
@@ -84,6 +101,8 @@ from RattleIntegers.Integer use
     pos, negsuc, magnitude, neg_ℤ, floor_div, modulo, ltb_ℤ, leb_ℤ, eqb_ℤ,
     ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff
+from Rattle.uhdr.crate.proofs.JpegGrayEnc use mag_lt_two_pow_cat
+from Rattle.uhdr.crate.proofs.FloatCast use of_int_exact_small
 from std.Path use refl, sym, ap, subst, ◌∙◌
 from native.List use length, get_or, get_or-eq_default
 from native.Nat use div-add-mod', mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
@@ -93,7 +112,7 @@ from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_an
 from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
     ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
 from native.Decide use dec_le, dec_lt
-from native.Nat use le-div_iff_mul-le, div-eq_of_lt-le, div-eq_of_lt, div-le_of_le-mul, div-lt_iff_lt-mul, mul-lt-mul_of_pos_left, mul-lt-mul_of_pos_right, eq-zero-or-pos, zero-mul
+from native.Nat use lt_of_not-le, le-div_iff_mul-le, div-eq_of_lt-le, div-eq_of_lt, div-le_of_le-mul, div-lt_iff_lt-mul, mul-lt-mul_of_pos_left, mul-lt-mul_of_pos_right, eq-zero-or-pos, zero-mul
 from std.List use append-nil, append_assoc
 from Rattle.uhdr.specs.JpegBits use bwPutBits, bwPushBit
 from Rattle.uhdr.specs.JpegIslow use
@@ -102,7 +121,7 @@ from Rattle.uhdr.specs.JpegIfdct use quantISLOWF, quantSafeISLOWF, clampI16F
 from Rattle.uhdr.specs.JpegGrayEnc use sampleAtF, clampX, blockZF, blockZFrom, levelShiftZ, dcCategoryF, valueBitsF, quantMagicF, kQuantMagic
 from Rattle.uhdr.specs.JpegColorDec use
     yccRZ, yccGZ, yccBZ, yccRInt, yccGInt, yccBInt, rAdjZ, bAdjZ, gCbZ, gCrZ, ZLutOut,
-    h1v2EvenF, h1v2OddF
+    h1v2EvenF, h1v2OddF, h2v1EvenF, h2v1OddF, h2v2EvenF, h2v2OddF
 from std.Option use Option, some, none
 from std.Logic use inl, inr
 from Rattle.uhdr.specs.JpegBits use
@@ -112,7 +131,7 @@ from Rattle.core.specs.Numbers.Int use wrapped, signed, unsigned, Fits, least, g
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
 from RattleIeee.Float use Float, Format, binary32, fin, inf, nan, up, down, is_nan, is_sign_negative
 from RattleIeee.Compare use lt, le
-from RattleIeee.Arithmetic use add
+from RattleIeee.Arithmetic use add, mul
 from RattleIeee.Convert use of_int, to_signed
 from RattleIeee.Round use round
 from RattleSep.Proofs.Ieee.Signs use with_sign-round
@@ -121,12 +140,12 @@ from RattleIntegers.Integer use positive_part, negative
 from RattleSep.Proofs.Ieee.Fits use down_pos
 from native.Nat use min-eq_left, min-eq_right
 from RattleFloats.Value use val, IsFinite, HasVal, largest, signed as valSigned, fl
-from RattleFloats.Proofs.FloatOps use Made, add_made, InRange, Gives, round_gives
+from RattleFloats.Proofs.FloatOps use Made, add_made, mul_val, add_val, InRange, Gives, round_gives
 from RattleFloats.Proofs.RoundRat use
     round_rat-//, round_rat-neg-//, round_rat_mono,
     val-round_rat, fl-nat, HasVal-round_rat
-from RattleFloats.Proofs.Rounding use fl_mono, fl_of_nonneg, fl_nonneg
-from RattleFloats.Proofs.Fractions use //_le_iff, //_pos, //_same, //_mono, ratio_is, add-//
+from RattleFloats.Proofs.Rounding use fl_mono, fl_of_nonneg, fl_nonneg, fl-neg
+from RattleFloats.Proofs.Fractions use //_le_iff, //_pos, //_same, //_mono, ratio_is, add-//, zero-//
 from RattleFloats.Proofs.Compare use lt_iff, le_iff
 from RattleFloats.Proofs.Bounds use val_mono, val_strict, true_of_T, T_of_true
 from Rattle.core.specs.Numbers.F64.Plain use least as fLeast, greatest as fGreatest
@@ -136,9 +155,12 @@ from RattleFloats.Support.Numbers use T
 from reals.Rational.Rat use
     nat, neg as qneg, ℚ, 𝟘, 𝟙,
     ◌*◌ as mulQ, ◌+◌ as addQ, ◌-◌ as subQ, ◌//◌, ◌<◌ as ltQ, ◌≤◌ as leQ
-from reals.Rational.RatLaws use //_nonneg, ≤_trans, ℚ_algebra, ≤_dec, add_mono
+from reals.Rational.RatLaws use //_nonneg, ≤_trans, ℚ_algebra, ≤_dec, add_mono, nat-add
 from reals.Solver.Order use neg_anti, ≤_refl
 from RattleFloats.Proofs.Signed use signed-zero
+from native.Rat use sound, mk, lift₂-mk, ℚ_set
+from native.Rat.Frac use Frac, Same, frac, mul as fMul, neg as fNeg
+from reals.Rational.RatLaws use nat_mono
 from Rattle.uhdr.specs.JpegColor use
     rgbToYcbcrF, rgbToYF, rgbToCbF, rgbToCrF, clampRoundU8F, rowF, clipF,
     kZeroF, kHalfF, k128F, k255F, kYRF, kYGF, kYBF,
@@ -2776,3 +2798,1753 @@ mod _ where
     let hCr = fastRoundU8F_eq
         (add binary32 (rowF kCrRF kCrGF kCrBF rf gf bf) k128F) hCrfin in
     (hY, hCb, hCr)
+
+-- ---- Byte-domain finiteness for the fast RGB->YCbCr chain ------------------
+-- For u8 inputs the of_int casts are exact small integers; every intermediate
+-- product and sum stays far inside binary32's range, so the three `IsFinite`
+-- preconditions of `rgb_fast_chain_eq_fin` hold unconditionally on bytes.
+
+-- Exact rational values of the nine JFIF forward coefficients.
+mod _ where
+  unfolding val
+  val_kYRF_e : val kYRF ≡ 10032775 // 33554432
+  val_kYRF_e = refl
+
+  val_kYGF_e : val kYGF ≡ 4924113 // 8388608
+  val_kYGF_e = refl
+
+  val_kYBF_e : val kYBF ≡ 15300821 // 134217728
+  val_kYBF_e = refl
+
+  val_kCbRF_e : val kCbRF ≡ qneg (11323681 // 67108864)
+  val_kCbRF_e = refl
+
+  val_kCbGF_e : val kCbGF ≡ qneg (11115375 // 33554432)
+  val_kCbGF_e = refl
+
+  val_kCbBF_e : val kCbBF ≡ 1 // 2
+  val_kCbBF_e = refl
+
+  val_kCrRF_e : val kCrRF ≡ 1 // 2
+  val_kCrRF_e = refl
+
+  val_kCrGF_e : val kCrGF ≡ qneg (7024419 // 16777216)
+  val_kCrGF_e = refl
+
+  val_kCrBF_e : val kCrBF ≡ qneg (1364189 // 16777216)
+  val_kCrBF_e = refl
+
+  val_k128F_e : val k128F ≡ nat 128
+  val_k128F_e = refl
+
+-- Multiplying a fraction by a natural, for both positive and negated forms.
+mod _ where
+  unfolding ◌//◌ mulQ
+  frac_mul_nat : (a b x : ℕ) → 0 < b
+    → mulQ (a // b) (nat x) ≡ (a * x) // b
+  frac_mul_nat a zero x hb = absurd (omega only hb)
+  frac_mul_nat a (suc b) x hb =
+    let hSame : Same (fMul (frac a 0 b) (frac x 0 0)) (frac (a * x) 0 b) =
+        grind (mul-one (suc b)) in
+    sound {a = fMul (frac a 0 b) (frac x 0 0)}
+      {b = frac (a * x) 0 b} hSame
+
+mod _ where
+  unfolding ◌//◌ mulQ qneg
+  qneg_mul_nat : (a b x : ℕ) → 0 < b
+    → mulQ (qneg (a // b)) (nat x) ≡ qneg ((a * x) // b)
+  qneg_mul_nat a zero x hb = absurd (omega only hb)
+  qneg_mul_nat a (suc b) x hb =
+    let hSame : Same (fMul (fNeg (frac a 0 b)) (frac x 0 0))
+        (fNeg (frac (a * x) 0 b)) =
+        grind (mul-one (suc b)) in
+    sound {a = fMul (fNeg (frac a 0 b)) (frac x 0 0)}
+      {b = fNeg (frac (a * x) 0 b)} hSame
+
+-- Negation reverses rational order.
+mod _ where
+  neg_le_neg : (a b : ℚ) → leQ a b → leQ (qneg b) (qneg a)
+  neg_le_neg a b h = lin h (reify atom) unfold follows in tt
+
+-- Bounds keeping an exact rational and its binary32 rounding in [-B, B].
+abbrev BoundQ : (B : ℕ) → ℚ → Type 0
+BoundQ B q = leQ (qneg (nat B)) q × leQ q (nat B)
+
+abbrev HasB : (f : Float) (B : ℕ) (q : ℚ) → Type 0
+HasB f B q = HasVal f q × BoundQ B q
+
+-- Binary32 range facts for values bounded by 256.
+mod _ where
+  unfolding ◌//◌
+  largest_pos : leQ 𝟘 (largest binary32)
+  largest_pos = //_nonneg (2 ^ 128 - 2 ^ 104) 1
+
+  h256le : leQ (nat 256) (largest binary32)
+  h256le = nat_mono 256 (2 ^ 128 - 2 ^ 104) (omega only)
+
+  range256_pos : (x : ℚ) → leQ 𝟘 x → leQ x (nat 256) → InRange binary32 x
+  range256_pos x hx0 hxhi =
+    let hneg0 : leQ (qneg (largest binary32)) 𝟘 =
+        subst (λ z. leQ (qneg (largest binary32)) z) (signed-zero true)
+          (neg_anti ℚ_algebra 𝟘 (largest binary32) largest_pos) in
+    let low = ≤_trans (qneg (largest binary32)) 𝟘 x hneg0 hx0 in
+    let high = ≤_trans x (nat 256) (largest binary32) hxhi h256le in
+    (low, high)
+
+  hneg256le : leQ (qneg (largest binary32)) (qneg (nat 256))
+  hneg256le = neg_le_neg (nat 256) (largest binary32) h256le
+
+  range256_neg : (x : ℚ) → leQ x 𝟘 → leQ (qneg (nat 256)) x → InRange binary32 x
+  range256_neg x hx0 hxlo =
+    let low = ≤_trans (qneg (largest binary32)) (qneg (nat 256)) x hneg256le hxlo in
+    let high = ≤_trans x 𝟘 (largest binary32) hx0 largest_pos in
+    (low, high)
+
+-- Rounding of integers and of a negative integer.
+mod _ where
+  unfolding ◌//◌
+  fl_natB : (B : ℕ) → B ≤ 2 ^ 24 → fl binary32 (nat B) ≡ nat B
+  fl_natB B hB = fl-nat binary32 B hB
+
+  fl_zero : fl binary32 𝟘 ≡ 𝟘
+  fl_zero =
+    let h : fl binary32 (nat 0) ≡ nat 0 = fl-nat binary32 0 (omega only) in
+    let hn : nat 0 ≡ 𝟘 = zero-// 1 in
+    subst (λ z. fl binary32 z ≡ 𝟘) (sym hn)
+      (subst (λ z. fl binary32 (nat 0) ≡ z) hn h)
+
+  fl_negB : (B : ℕ) → B ≤ 2 ^ 24
+    → fl binary32 (qneg (nat B)) ≡ qneg (nat B)
+  fl_negB B hB =
+    let h1 : fl binary32 (qneg (nat B)) ≡ qneg (fl binary32 (nat B)) =
+        fl-neg binary32 (nat B) in
+    h1 ∙ ap qneg (fl-nat binary32 B hB)
+
+-- Rounding keeps a value within the same symmetric bound.
+  fl_bounds : (q : ℚ) (B : ℕ) → B ≤ 2 ^ 24
+    → leQ (qneg (nat B)) q → leQ q (nat B)
+    → leQ (qneg (nat B)) (fl binary32 q) × leQ (fl binary32 q) (nat B)
+  fl_bounds q B hB hlo hhi =
+    elim (≤_dec q 𝟘) [
+      | inl hq0 ↦
+          let hn0 : leQ 𝟘 (nat B) = //_nonneg B 1 in
+          let hup0 : leQ (fl binary32 q) 𝟘 =
+              subst (λ z. leQ (fl binary32 q) z) fl_zero
+                (fl_mono binary32 q 𝟘 hq0) in
+          let hupper : leQ (fl binary32 q) (nat B) =
+              ≤_trans (fl binary32 q) 𝟘 (nat B) hup0 hn0 in
+          let hlower : leQ (qneg (nat B)) (fl binary32 q) =
+              subst (λ z. leQ z (fl binary32 q)) (fl_negB B hB)
+                (fl_mono binary32 (qneg (nat B)) q hlo) in
+          (hlower, hupper)
+      | inr hqpos ↦
+          let hq0 : leQ 𝟘 q = lin hqpos (reify atom) unfold follows in tt in
+          let hn0 : leQ 𝟘 (nat B) = //_nonneg B 1 in
+          let hnegB0 : leQ (qneg (nat B)) 𝟘 =
+              subst (λ z. leQ (qneg (nat B)) z) (signed-zero true)
+                (neg_anti ℚ_algebra 𝟘 (nat B) hn0) in
+          let hlower : leQ (qneg (nat B)) (fl binary32 q) =
+              let h0 = fl_nonneg binary32 q hq0 in
+              ≤_trans (qneg (nat B)) 𝟘 (fl binary32 q) hnegB0 h0 in
+          let hupper : leQ (fl binary32 q) (nat B) =
+              subst (λ z. leQ (fl binary32 q) z) (fl_natB B hB)
+                (fl_mono binary32 q (nat B) hhi) in
+          (hlower, hupper)
+    ]
+
+-- Exact upper bounds for every coefficient fraction times an input byte.
+mod _ where
+  unfolding ◌//◌
+  frac_up_yR : (x : ℕ) → x < 256
+    → leQ ((10032775 * x) // 33554432) (nat 256)
+  frac_up_yR x hx =
+    (//_le_iff (10032775 * x) 33554432 256 1 (omega only) (omega only)).1
+      (omega only hx)
+
+  frac_up_yG : (x : ℕ) → x < 256
+    → leQ ((4924113 * x) // 8388608) (nat 256)
+  frac_up_yG x hx =
+    (//_le_iff (4924113 * x) 8388608 256 1 (omega only) (omega only)).1
+      (omega only hx)
+
+  frac_up_yB : (x : ℕ) → x < 256
+    → leQ ((15300821 * x) // 134217728) (nat 256)
+  frac_up_yB x hx =
+    (//_le_iff (15300821 * x) 134217728 256 1 (omega only) (omega only)).1
+      (omega only hx)
+
+  frac_up_cbR : (x : ℕ) → x < 256
+    → leQ ((11323681 * x) // 67108864) (nat 256)
+  frac_up_cbR x hx =
+    (//_le_iff (11323681 * x) 67108864 256 1 (omega only) (omega only)).1
+      (omega only hx)
+
+  frac_up_cbG : (x : ℕ) → x < 256
+    → leQ ((11115375 * x) // 33554432) (nat 256)
+  frac_up_cbG x hx =
+    (//_le_iff (11115375 * x) 33554432 256 1 (omega only) (omega only)).1
+      (omega only hx)
+
+  frac_up_half : (x : ℕ) → x < 256
+    → leQ ((1 * x) // 2) (nat 256)
+  frac_up_half x hx =
+    (//_le_iff (1 * x) 2 256 1 (omega only) (omega only)).1
+      (omega only hx)
+
+  frac_up_crG : (x : ℕ) → x < 256
+    → leQ ((7024419 * x) // 16777216) (nat 256)
+  frac_up_crG x hx =
+    (//_le_iff (7024419 * x) 16777216 256 1 (omega only) (omega only)).1
+      (omega only hx)
+
+  frac_up_crB : (x : ℕ) → x < 256
+    → leQ ((1364189 * x) // 16777216) (nat 256)
+  frac_up_crB x hx =
+    (//_le_iff (1364189 * x) 16777216 256 1 (omega only) (omega only)).1
+      (omega only hx)
+
+-- A positive coefficient times a byte is in range and its fl value in [-256,256].
+mod _ where
+  unfolding ◌//◌
+  mul_pos_bounded : (c : Float) (x a b : ℕ)
+    → IsFinite c → val c ≡ a // b → 0 < b → x < 256
+    → leQ ((a * x) // b) (nat 256)
+    → HasB (mul binary32 c (of_int binary32 (pos x))) 256
+        (fl binary32 (mulQ (val c) (nat x)))
+  mul_pos_bounded c x a b hc hvc hb hx hup =
+    let Hx : HasVal (of_int binary32 (pos x)) (nat x) =
+        of_int_exact_small x (omega only hx) in
+    let q_eq : mulQ (val c) (nat x) ≡ (a * x) // b =
+        rw hvc (frac_mul_nat a b x hb) in
+    let p_nonneg : leQ 𝟘 ((a * x) // b) = //_nonneg (a * x) b in
+    let r0 : InRange binary32 ((a * x) // b) =
+        range256_pos ((a * x) // b) p_nonneg hup in
+    let rng : InRange binary32 (mulQ (val c) (nat x)) =
+        subst (λ z. InRange binary32 z) (sym q_eq) r0 in
+    let eqv : mulQ (val c) (val (of_int binary32 (pos x))) ≡ mulQ (val c) (nat x) =
+        ap (λ v. mulQ (val c) v) Hx.1 in
+    let rng_v : InRange binary32 (mulQ (val c) (val (of_int binary32 (pos x)))) =
+        subst (λ z. InRange binary32 z) (sym eqv) rng in
+    let H0 : HasVal (mul binary32 c (of_int binary32 (pos x)))
+        (fl binary32 (mulQ (val c) (val (of_int binary32 (pos x))))) =
+        mul_val binary32 c (of_int binary32 (pos x)) hc Hx.0 rng_v in
+    let H : HasVal (mul binary32 c (of_int binary32 (pos x)))
+        (fl binary32 (mulQ (val c) (nat x))) =
+        subst (λ z. HasVal (mul binary32 c (of_int binary32 (pos x)))
+            (fl binary32 z)) eqv H0 in
+    let p0 : leQ 𝟘 (mulQ (val c) (nat x)) =
+        subst (λ z. leQ 𝟘 z) (sym q_eq) p_nonneg in
+    let h256pos : leQ 𝟘 (nat 256) = //_nonneg 256 1 in
+    let hneg2560 : leQ (qneg (nat 256)) 𝟘 =
+        subst (λ z. leQ (qneg (nat 256)) z) (signed-zero true)
+          (neg_anti ℚ_algebra 𝟘 (nat 256) h256pos) in
+    let ex_lo : leQ (qneg (nat 256)) (mulQ (val c) (nat x)) =
+        ≤_trans (qneg (nat 256)) 𝟘 (mulQ (val c) (nat x)) hneg2560 p0 in
+    let ex_hi : leQ (mulQ (val c) (nat x)) (nat 256) =
+        subst (λ z. leQ z (nat 256)) (sym q_eq) hup in
+    (H, fl_bounds (mulQ (val c) (nat x)) 256 (omega only) ex_lo ex_hi)
+
+-- A negated coefficient times a byte is in range and its fl value in [-256,256].
+  mul_neg_bounded : (c : Float) (x a b : ℕ)
+    → IsFinite c → val c ≡ qneg (a // b) → 0 < b → x < 256
+    → leQ ((a * x) // b) (nat 256)
+    → HasB (mul binary32 c (of_int binary32 (pos x))) 256
+        (fl binary32 (mulQ (val c) (nat x)))
+  mul_neg_bounded c x a b hc hvc hb hx hup =
+    let Hx : HasVal (of_int binary32 (pos x)) (nat x) =
+        of_int_exact_small x (omega only hx) in
+    let q_eq : mulQ (val c) (nat x) ≡ qneg ((a * x) // b) =
+        rw hvc (qneg_mul_nat a b x hb) in
+    let p_nonneg : leQ 𝟘 ((a * x) // b) = //_nonneg (a * x) b in
+    let p_neg : leQ (qneg ((a * x) // b)) 𝟘 =
+        neg_rat_nonpos ((a * x) // b) p_nonneg in
+    let p_low : leQ (qneg (nat 256)) (qneg ((a * x) // b)) =
+        neg_le_neg ((a * x) // b) (nat 256) hup in
+    let r0 : InRange binary32 (qneg ((a * x) // b)) =
+        range256_neg (qneg ((a * x) // b)) p_neg p_low in
+    let rng : InRange binary32 (mulQ (val c) (nat x)) =
+        subst (λ z. InRange binary32 z) (sym q_eq) r0 in
+    let eqv : mulQ (val c) (val (of_int binary32 (pos x))) ≡ mulQ (val c) (nat x) =
+        ap (λ v. mulQ (val c) v) Hx.1 in
+    let rng_v : InRange binary32 (mulQ (val c) (val (of_int binary32 (pos x)))) =
+        subst (λ z. InRange binary32 z) (sym eqv) rng in
+    let H0 : HasVal (mul binary32 c (of_int binary32 (pos x)))
+        (fl binary32 (mulQ (val c) (val (of_int binary32 (pos x))))) =
+        mul_val binary32 c (of_int binary32 (pos x)) hc Hx.0 rng_v in
+    let H : HasVal (mul binary32 c (of_int binary32 (pos x)))
+        (fl binary32 (mulQ (val c) (nat x))) =
+        subst (λ z. HasVal (mul binary32 c (of_int binary32 (pos x)))
+            (fl binary32 z)) eqv H0 in
+    let ex_lo : leQ (qneg (nat 256)) (mulQ (val c) (nat x)) =
+        subst (λ z. leQ (qneg (nat 256)) z) (sym q_eq) p_low in
+    let ex_neg : leQ (mulQ (val c) (nat x)) 𝟘 =
+        subst (λ z. leQ z 𝟘) (sym q_eq) p_neg in
+    let ex_hi : leQ (mulQ (val c) (nat x)) (nat 256) =
+        let hn0 : leQ 𝟘 (nat 256) = //_nonneg 256 1 in
+        ≤_trans (mulQ (val c) (nat x)) 𝟘 (nat 256) ex_neg hn0 in
+    (H, fl_bounds (mulQ (val c) (nat x)) 256 (omega only) ex_lo ex_hi)
+
+-- Two values bounded by A and B: their binary32 sum is in range and its fl
+-- value stays within [-(A+B), A+B].
+mod _ where
+  unfolding ◌//◌
+  add_bounded : (x y : Float) (p q : ℚ) (A B : ℕ)
+    → HasVal x p → HasVal y q
+    → leQ (qneg (nat A)) p → leQ p (nat A)
+    → leQ (qneg (nat B)) q → leQ q (nat B)
+    → A + B ≤ 2 ^ 24
+    → HasB (add binary32 x y) (A + B) (fl binary32 (addQ p q))
+  add_bounded x y p q A B hp hq hplo hphi hqlo hqhi hsum_small =
+    let hABhi : leQ (nat (A + B)) (largest binary32) =
+        nat_mono (A + B) (2 ^ 128 - 2 ^ 104) (omega only hsum_small) in
+    let hABeq : addQ (nat A) (nat B) ≡ nat (A + B) = sym (nat-add A B) in
+    let hABsum : leQ (addQ (nat A) (nat B)) (nat (A + B)) =
+        subst (λ z. leQ (addQ (nat A) (nat B)) z) hABeq
+          (≤_refl ℚ_algebra (addQ (nat A) (nat B))) in
+    let p_hi : leQ (addQ p q) (nat (A + B)) =
+        lin (hphi & hqhi & hABsum) (reify atom) unfold follows in tt in
+    let p_lo : leQ (qneg (nat (A + B))) (addQ p q) =
+        lin (hplo & hqlo & hABsum) (reify atom) unfold follows in tt in
+    let p_lo_big : leQ (qneg (largest binary32)) (addQ p q) =
+        ≤_trans (qneg (largest binary32)) (qneg (nat (A + B))) (addQ p q)
+          (neg_le_neg (nat (A + B)) (largest binary32) hABhi) p_lo in
+    let p_hi_big : leQ (addQ p q) (largest binary32) =
+        ≤_trans (addQ p q) (nat (A + B)) (largest binary32) p_hi hABhi in
+    let rng : InRange binary32 (addQ p q) = (p_lo_big, p_hi_big) in
+    let eqp : addQ (val x) (val y) ≡ addQ p q =
+        ap (λ u. addQ u (val y)) hp.1 ∙ ap (λ v. addQ p v) hq.1 in
+    let rng_v : InRange binary32 (addQ (val x) (val y)) =
+        subst (λ z. InRange binary32 z) (sym eqp) rng in
+    let H0 : HasVal (add binary32 x y) (fl binary32 (addQ (val x) (val y))) =
+        add_val binary32 x y hp.0 hq.0 rng_v in
+    let H : HasVal (add binary32 x y) (fl binary32 (addQ p q)) =
+        subst (λ z. HasVal (add binary32 x y) (fl binary32 z)) eqp H0 in
+    (H, fl_bounds (addQ p q) (A + B) hsum_small p_lo p_hi)
+
+-- Three bounded products: the rowF two-add chain is in range, within [-768,768].
+mod _ where
+  unfolding ◌//◌
+  sum3_bounded : (f1 f2 f3 : Float) (q1 q2 q3 : ℚ)
+    → HasB f1 256 q1 → HasB f2 256 q2 → HasB f3 256 q3
+    → HasB (add binary32 (add binary32 f1 f2) f3) 768
+        (fl binary32 (addQ (fl binary32 (addQ q1 q2)) q3))
+  sum3_bounded f1 f2 f3 q1 q2 q3 h1 h2 h3 =
+    let h12 : HasB (add binary32 f1 f2) 512 (fl binary32 (addQ q1 q2)) =
+        add_bounded f1 f2 q1 q2 256 256 h1.0 h2.0
+          h1.1.0 h1.1.1 h2.1.0 h2.1.1 (omega only) in
+    let h123 : HasB (add binary32 (add binary32 f1 f2) f3) 768
+        (fl binary32 (addQ (fl binary32 (addQ q1 q2)) q3)) =
+        add_bounded (add binary32 f1 f2) f3 (fl binary32 (addQ q1 q2)) q3
+          512 256 h12.0 h3.0 h12.1.0 h12.1.1 h3.1.0 h3.1.1 (omega only) in
+    h123
+
+-- Luma row chain: 0.299R + 0.587G + 0.114B is finite for every byte triple.
+mod _ where
+  unfolding ◌//◌
+  row_y_fin : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → IsFinite (rowF kYRF kYGF kYBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+  row_y_fin r g b hr hg hb =
+    let p1 = mul_pos_bounded kYRF r 10032775 33554432 tt val_kYRF_e
+        (omega only) hr (frac_up_yR r hr) in
+    let p2 = mul_pos_bounded kYGF g 4924113 8388608 tt val_kYGF_e
+        (omega only) hg (frac_up_yG g hg) in
+    let p3 = mul_pos_bounded kYBF b 15300821 134217728 tt val_kYBF_e
+        (omega only) hb (frac_up_yB b hb) in
+    let h = sum3_bounded
+        (mul binary32 kYRF (of_int binary32 (pos r)))
+        (mul binary32 kYGF (of_int binary32 (pos g)))
+        (mul binary32 kYBF (of_int binary32 (pos b)))
+        _ _ _ p1 p2 p3 in
+    h.0.0
+
+-- 128.0 as a bounded value: val 128, inside [-128,128].
+mod _ where
+  k128_bounded : HasB k128F 128 (nat 128)
+  k128_bounded =
+    let H : HasVal k128F (nat 128) = (tt, val_k128F_e) in
+    let hlo : leQ (qneg (nat 128)) (nat 128) =
+        lin (//_nonneg 128 1) (reify atom) unfold follows in tt in
+    let hhi : leQ (nat 128) (nat 128) = ≤_refl ℚ_algebra (nat 128) in
+    (H, (hlo, hhi))
+
+-- Cb row plus 128 is finite for every byte triple.
+mod _ where
+  unfolding ◌//◌
+  row_cb_plus128_fin : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → IsFinite (add binary32 (rowF kCbRF kCbGF kCbBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b))) k128F)
+  row_cb_plus128_fin r g b hr hg hb =
+    let p1 = mul_neg_bounded kCbRF r 11323681 67108864 tt val_kCbRF_e
+        (omega only) hr (frac_up_cbR r hr) in
+    let p2 = mul_neg_bounded kCbGF g 11115375 33554432 tt val_kCbGF_e
+        (omega only) hg (frac_up_cbG g hg) in
+    let p3 = mul_pos_bounded kCbBF b 1 2 tt val_kCbBF_e
+        (omega only) hb (frac_up_half b hb) in
+    let hrow = sum3_bounded
+        (mul binary32 kCbRF (of_int binary32 (pos r)))
+        (mul binary32 kCbGF (of_int binary32 (pos g)))
+        (mul binary32 kCbBF (of_int binary32 (pos b)))
+        _ _ _ p1 p2 p3 in
+    let hk = k128_bounded in
+    let hadd = add_bounded
+        (add binary32
+          (add binary32 (mul binary32 kCbRF (of_int binary32 (pos r)))
+            (mul binary32 kCbGF (of_int binary32 (pos g))))
+          (mul binary32 kCbBF (of_int binary32 (pos b))))
+        k128F _ _ 768 128 hrow.0 hk.0
+        hrow.1.0 hrow.1.1 hk.1.0 hk.1.1 (omega only) in
+    hadd.0.0
+
+-- Cr row plus 128 is finite for every byte triple.
+mod _ where
+  unfolding ◌//◌
+  row_cr_plus128_fin : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → IsFinite (add binary32 (rowF kCrRF kCrGF kCrBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b))) k128F)
+  row_cr_plus128_fin r g b hr hg hb =
+    let p1 = mul_pos_bounded kCrRF r 1 2 tt val_kCrRF_e
+        (omega only) hr (frac_up_half r hr) in
+    let p2 = mul_neg_bounded kCrGF g 7024419 16777216 tt val_kCrGF_e
+        (omega only) hg (frac_up_crG g hg) in
+    let p3 = mul_neg_bounded kCrBF b 1364189 16777216 tt val_kCrBF_e
+        (omega only) hb (frac_up_crB b hb) in
+    let hrow = sum3_bounded
+        (mul binary32 kCrRF (of_int binary32 (pos r)))
+        (mul binary32 kCrGF (of_int binary32 (pos g)))
+        (mul binary32 kCrBF (of_int binary32 (pos b)))
+        _ _ _ p1 p2 p3 in
+    let hk = k128_bounded in
+    let hadd = add_bounded
+        (add binary32
+          (add binary32 (mul binary32 kCrRF (of_int binary32 (pos r)))
+            (mul binary32 kCrGF (of_int binary32 (pos g))))
+          (mul binary32 kCrBF (of_int binary32 (pos b))))
+        k128F _ _ 768 128 hrow.0 hk.0
+        hrow.1.0 hrow.1.1 hk.1.0 hk.1.1 (omega only) in
+    hadd.0.0
+
+-- Unconditional byte-domain RGB -> YCbCr fast chain equality.
+mod _ where
+  pub rgb_fast_chain_eq_bytes : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → ((fastRgbChainF r g b).0 ≡ (rgbToYcbcrF r g b).0)
+      × ((fastRgbChainF r g b).1 ≡ (rgbToYcbcrF r g b).1)
+      × ((fastRgbChainF r g b).2 ≡ (rgbToYcbcrF r g b).2)
+  rgb_fast_chain_eq_bytes r g b hr hg hb =
+    rgb_fast_chain_eq_fin r g b
+      (row_y_fin r g b hr hg hb)
+      (row_cb_plus128_fin r g b hr hg hb)
+      (row_cr_plus128_fin r g b hr hg hb)
+-- ---- 4:2:2 (h2v1) fancy-upsample render model -------------------------------
+-- Fast paired-output loop over flat plane reads vs the old plane-sample
+-- reference with the libjpeg h2v1 horizontal triangle filter.
+
+abbrev f422Y : (plane0 : List ℕ) (pw0 y x : ℕ) → ℕ
+f422Y plane0 pw0 y x = get_or plane0 (y * pw0 + x) 0
+
+abbrev old422Y : (plane0 : List ℕ) (pw0 y x : ℕ) → ℕ
+old422Y plane0 pw0 y x = planeSampleOld plane0 pw0 x y
+
+abbrev f422ChromaOdd : (plane : List ℕ) (pw y i : ℕ) → ℕ
+f422ChromaOdd plane pw y i =
+  h2v1OddF (get_or plane (y * pw + i) 0)
+    (get_or plane (y * pw + (i + 1)) 0)
+
+abbrev f422ChromaEven : (plane : List ℕ) (pw y i : ℕ) → ℕ
+f422ChromaEven plane pw y i =
+  h2v1EvenF (get_or plane (y * pw + (i + 1)) 0)
+    (get_or plane (y * pw + i) 0)
+
+-- Old h2v1 sampling model mirroring `upsample_at` (dw > 2 branches).
+abbrev up422Old : (plane : List ℕ) (pw dw y x : ℕ) → ℕ
+up422Old plane pw dw y x =
+  cond (eqb x 0) (planeSampleOld plane pw 0 y)
+    (cond (eqb x (2 * dw - 1)) (planeSampleOld plane pw (dw - 1) y)
+      (let c = x / 2 in
+       cond (eqb (x % 2) 0)
+         (h2v1EvenF (planeSampleOld plane pw c y)
+                    (planeSampleOld plane pw (c - 1) y))
+         (h2v1OddF (planeSampleOld plane pw c y)
+                   (planeSampleOld plane pw (c + 1) y))))
+
+abbrev pair422Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ) (y i : ℕ) → List ℕ
+pair422Fast plane0 pw0 plane1 pw1 plane2 pw2 y i =
+  rgbaPixel (f422Y plane0 pw0 y (2 * i + 1))
+            (f422ChromaOdd plane1 pw1 y i)
+            (f422ChromaOdd plane2 pw2 y i)
+  ++ rgbaPixel (f422Y plane0 pw0 y (2 * i + 2))
+               (f422ChromaEven plane1 pw1 y i)
+               (f422ChromaEven plane2 pw2 y i)
+
+abbrev pair422Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dw : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ) (y i : ℕ) → List ℕ
+pair422Old plane0 pw0 plane1 pw1 dw plane2 pw2 y i =
+  rgbaPixel (old422Y plane0 pw0 y (2 * i + 1))
+            (up422Old plane1 pw1 dw y (2 * i + 1))
+            (up422Old plane2 pw2 dw y (2 * i + 1))
+  ++ rgbaPixel (old422Y plane0 pw0 y (2 * i + 2))
+               (up422Old plane1 pw1 dw y (2 * i + 2))
+               (up422Old plane2 pw2 dw y (2 * i + 2))
+
+abbrev pairLoop422Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (y i : ℕ) → ℕ → List ℕ
+pairLoop422Fast plane0 pw0 plane1 pw1 plane2 pw2 y i zero = []
+pairLoop422Fast plane0 pw0 plane1 pw1 plane2 pw2 y i (suc r) =
+  pair422Fast plane0 pw0 plane1 pw1 plane2 pw2 y i
+  ++ pairLoop422Fast plane0 pw0 plane1 pw1 plane2 pw2 y (i + 1) r
+
+abbrev pairLoop422Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dw : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (y i : ℕ) → ℕ → List ℕ
+pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2 y i zero = []
+pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2 y i (suc r) =
+  pair422Old plane0 pw0 plane1 pw1 dw plane2 pw2 y i
+  ++ pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2 y (i + 1) r
+
+abbrev row422Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (width y : ℕ) → List ℕ
+row422Fast plane0 pw0 plane1 pw1 plane2 pw2 width y =
+  rgbaPixel (get_or plane0 (y * pw0) 0)
+            (get_or plane1 (y * pw1) 0)
+            (get_or plane2 (y * pw2) 0)
+  ++ pairLoop422Fast plane0 pw0 plane1 pw1 plane2 pw2 y 0 ((width - 1) / 2)
+  ++ cond (eqb (width % 2) 0)
+       (rgbaPixel (f422Y plane0 pw0 y (width - 1))
+                  (get_or plane1 (y * pw1 + ((width - 1) / 2)) 0)
+                  (get_or plane2 (y * pw2 + ((width - 1) / 2)) 0))
+       []
+
+abbrev row422Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dw : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (width y : ℕ) → List ℕ
+row422Old plane0 pw0 plane1 pw1 dw plane2 pw2 width y =
+  rgbaPixel (old422Y plane0 pw0 y 0)
+            (planeSampleOld plane1 pw1 0 y)
+            (planeSampleOld plane2 pw2 0 y)
+  ++ pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2 y 0 ((width - 1) / 2)
+  ++ cond (eqb (width % 2) 0)
+       (rgbaPixel (old422Y plane0 pw0 y (width - 1))
+                  (up422Old plane1 pw1 dw y (width - 1))
+                  (up422Old plane2 pw2 dw y (width - 1)))
+       []
+
+abbrev rows422Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (width height y : ℕ) → ℕ → List ℕ
+rows422Fast plane0 pw0 plane1 pw1 plane2 pw2 width height y zero = []
+rows422Fast plane0 pw0 plane1 pw1 plane2 pw2 width height y (suc n) =
+  row422Fast plane0 pw0 plane1 pw1 plane2 pw2 width y
+  ++ rows422Fast plane0 pw0 plane1 pw1 plane2 pw2 width height (y + 1) n
+
+abbrev rows422Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dw : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (width height y : ℕ) → ℕ → List ℕ
+rows422Old plane0 pw0 plane1 pw1 dw plane2 pw2 width height y zero = []
+rows422Old plane0 pw0 plane1 pw1 dw plane2 pw2 width height y (suc n) =
+  row422Old plane0 pw0 plane1 pw1 dw plane2 pw2 width y
+  ++ rows422Old plane0 pw0 plane1 pw1 dw plane2 pw2 width height (y + 1) n
+
+-- Division and parity of doubled indices.
+mod _ where
+  div_odd2 : (i : ℕ) → (2 * i + 1) / 2 ≡ i
+  div_odd2 i = div-eq_of_lt-le {k = i} 2 (omega only) (omega only)
+
+  div_even2 : (i : ℕ) → (2 * i + 2) / 2 ≡ i + 1
+  div_even2 i = div-eq_of_lt-le {k = i + 1} 2 (omega only) (omega only)
+
+  mod_odd2 : (i : ℕ) → (2 * i + 1) % 2 ≡ 1
+  mod_odd2 i =
+    let h : 2 * i + 1 ≡ 1 + 2 * i = omega in
+    let hm : (1 + 2 * i) % 2 ≡ 1 =
+        add-mul-mod_self_left 1 2 i ∙ mod-eq_of_lt {n = 1} {m = 2} (omega only) in
+    subst (λ z. z % 2 ≡ 1) (sym h) hm
+
+  mod_even2 : (i : ℕ) → (2 * i + 2) % 2 ≡ 0
+  mod_even2 i =
+    let h : 2 * i + 2 ≡ 0 + 2 * (i + 1) = omega in
+    let hm : (0 + 2 * (i + 1)) % 2 ≡ 0 =
+        add-mul-mod_self_left 0 2 (i + 1) ∙ mod-eq_of_lt {n = 0} {m = 2} (omega only) in
+    subst (λ z. z % 2 ≡ 0) (sym h) hm
+
+  mod_two_dw_minus_one : (d : ℕ) → 0 < d → (2 * d - 1) % 2 ≡ 1
+  mod_two_dw_minus_one d hd =
+    let h : 2 * d - 1 ≡ 1 + 2 * (d - 1) = omega only hd in
+    let hm : (1 + 2 * (d - 1)) % 2 ≡ 1 =
+        add-mul-mod_self_left 1 2 (d - 1) ∙ mod-eq_of_lt {n = 1} {m = 2} (omega only) in
+    subst (λ z. z % 2 ≡ 1) (sym h) hm
+
+-- Old h2v1 sampling on the special and interior positions.
+mod _ where
+  unfolding up422Old
+  up422_zero : (plane : List ℕ) (pw dw y : ℕ)
+    → up422Old plane pw dw y 0 ≡ planeSampleOld plane pw 0 y
+  up422_zero plane pw dw y = refl
+
+  up422_last : (plane : List ℕ) (pw dw y : ℕ) → 0 < dw
+    → up422Old plane pw dw y (2 * dw - 1)
+      ≡ planeSampleOld plane pw (dw - 1) y
+  up422_last plane pw dw y hd =
+    let h0 : eqb (2 * dw - 1) 0 ≡ false =
+        (eqb-eq-false_iff (2 * dw - 1) 0).1 (λ e. omega only (hd, e)) in
+    let hl : eqb (2 * dw - 1) (2 * dw - 1) ≡ true =
+        (eqb-eq-true_iff _ _).1 refl in
+    rw (h0, hl) refl
+
+  up422_odd : (plane : List ℕ) (pw dw y x : ℕ)
+    → eqb x 0 ≡ false → eqb x (2 * dw - 1) ≡ false
+    → eqb (x % 2) 0 ≡ false
+    → up422Old plane pw dw y x
+      ≡ h2v1OddF (planeSampleOld plane pw (x / 2) y)
+                 (planeSampleOld plane pw (x / 2 + 1) y)
+  up422_odd plane pw dw y x h0 hlast hm =
+    rw (h0, hlast, hm) refl
+
+  up422_even : (plane : List ℕ) (pw dw y x : ℕ)
+    → eqb x 0 ≡ false → eqb x (2 * dw - 1) ≡ false
+    → eqb (x % 2) 0 ≡ true
+    → up422Old plane pw dw y x
+      ≡ h2v1EvenF (planeSampleOld plane pw (x / 2) y)
+                  (planeSampleOld plane pw (x / 2 - 1) y)
+  up422_even plane pw dw y x h0 hlast hm =
+    rw (h0, hlast, hm) refl
+
+  up422_odd_at : (plane : List ℕ) (pw dw y i : ℕ) → i < dw - 1
+    → up422Old plane pw dw y (2 * i + 1)
+      ≡ h2v1OddF (planeSampleOld plane pw i y)
+                 (planeSampleOld plane pw (i + 1) y)
+  up422_odd_at plane pw dw y i hi =
+    let h0 : eqb (2 * i + 1) 0 ≡ false =
+        (eqb-eq-false_iff (2 * i + 1) 0).1 (λ e. omega only e) in
+    let hlast : eqb (2 * i + 1) (2 * dw - 1) ≡ false =
+        (eqb-eq-false_iff _ _).1 (λ e. omega only (hi, e)) in
+    let hm : eqb ((2 * i + 1) % 2) 0 ≡ false =
+        (eqb-eq-false_iff ((2 * i + 1) % 2) 0).1
+          (λ e. omega only (subst (λ z. z ≡ 0) (mod_odd2 i) e)) in
+    let h = up422_odd plane pw dw y (2 * i + 1) h0 hlast hm in
+    -- rewrite x/2 and x%2 division in the result
+    subst (λ z. up422Old plane pw dw y (2 * i + 1)
+      ≡ h2v1OddF (planeSampleOld plane pw z y)
+                 (planeSampleOld plane pw (z + 1) y)) (div_odd2 i) h
+
+  up422_even_at : (plane : List ℕ) (pw dw y i : ℕ) → i < dw - 1
+    → up422Old plane pw dw y (2 * i + 2)
+      ≡ h2v1EvenF (planeSampleOld plane pw (i + 1) y)
+                  (planeSampleOld plane pw i y)
+  up422_even_at plane pw dw y i hi =
+    let h0 : eqb (2 * i + 2) 0 ≡ false =
+        (eqb-eq-false_iff (2 * i + 2) 0).1 (λ e. omega only e) in
+    let hlast : eqb (2 * i + 2) (2 * dw - 1) ≡ false =
+        (eqb-eq-false_iff _ _).1 (λ e. omega only (hi, e)) in
+    let hm : eqb ((2 * i + 2) % 2) 0 ≡ true =
+        (eqb-eq-true_iff _ _).1 (mod_even2 i) in
+    let h = up422_even plane pw dw y (2 * i + 2) h0 hlast hm in
+    let hd : (2 * i + 2) / 2 ≡ i + 1 = div_even2 i in
+    let h = subst (λ z. up422Old plane pw dw y (2 * i + 2)
+      ≡ h2v1EvenF (planeSampleOld plane pw z y)
+                  (planeSampleOld plane pw (z - 1) y)) hd h in
+    let heq : i + 1 - 1 ≡ i = omega only in
+    subst (λ z. up422Old plane pw dw y (2 * i + 2)
+      ≡ h2v1EvenF (planeSampleOld plane pw (i + 1) y)
+                  (planeSampleOld plane pw z y)) heq h
+-- Flat fast reads agree with the old plane samples, and h2v1 blends match.
+mod _ where
+  unfolding f422Y old422Y f422ChromaOdd f422ChromaEven
+  fastY_422_eq : (plane : List ℕ) (pw ph x y : ℕ)
+    → 0 < pw → x < pw → y < ph → length plane ≡ pw * ph
+    → f422Y plane pw y x ≡ old422Y plane pw y x
+  fastY_422_eq plane pw ph x y hpw hx hy hlen =
+    let hidx : y * pw + x < length plane = idx_lt_len plane pw ph y x hy hx hlen in
+    sym (plane_sample_eq_get plane pw x y hpw hx hidx)
+
+  chroma_odd_422_eq : (plane : List ℕ) (pw ph dw y i : ℕ)
+    → 0 < pw → i < dw - 1 → i + 1 < pw → y < ph
+    → length plane ≡ pw * ph
+    → f422ChromaOdd plane pw y i ≡ up422Old plane pw dw y (2 * i + 1)
+  chroma_odd_422_eq plane pw ph dw y i hpw hi hip1 hy hlen =
+    let hip : i < pw = omega only hip1 in
+    let hidx0 : y * pw + i < length plane = idx_lt_len plane pw ph y i hy hip hlen in
+    let hidx1 : y * pw + (i + 1) < length plane =
+        idx_lt_len plane pw ph y (i + 1) hy hip1 hlen in
+    let h0 : get_or plane (y * pw + i) 0 ≡ planeSampleOld plane pw i y =
+        sym (plane_sample_eq_get plane pw i y hpw hip hidx0) in
+    let h1 : get_or plane (y * pw + (i + 1)) 0
+        ≡ planeSampleOld plane pw (i + 1) y =
+        sym (plane_sample_eq_get plane pw (i + 1) y hpw hip1 hidx1) in
+    let hblend : h2v1OddF (get_or plane (y * pw + i) 0)
+                     (get_or plane (y * pw + (i + 1)) 0)
+        ≡ h2v1OddF (planeSampleOld plane pw i y)
+                   (planeSampleOld plane pw (i + 1) y) =
+        ap (λ v. h2v1OddF (get_or plane (y * pw + i) 0) v) h1
+        ∙ ap (λ u. h2v1OddF u (planeSampleOld plane pw (i + 1) y)) h0 in
+    let hold = up422_odd_at plane pw dw y i hi in
+    hblend ∙ sym hold
+
+  chroma_even_422_eq : (plane : List ℕ) (pw ph dw y i : ℕ)
+    → 0 < pw → i < dw - 1 → i + 1 < pw → y < ph
+    → length plane ≡ pw * ph
+    → f422ChromaEven plane pw y i ≡ up422Old plane pw dw y (2 * i + 2)
+  chroma_even_422_eq plane pw ph dw y i hpw hi hip1 hy hlen =
+    let hip : i < pw = omega only hip1 in
+    let hidx0 : y * pw + i < length plane = idx_lt_len plane pw ph y i hy hip hlen in
+    let hidx1 : y * pw + (i + 1) < length plane =
+        idx_lt_len plane pw ph y (i + 1) hy hip1 hlen in
+    let h0 : get_or plane (y * pw + i) 0 ≡ planeSampleOld plane pw i y =
+        sym (plane_sample_eq_get plane pw i y hpw hip hidx0) in
+    let h1 : get_or plane (y * pw + (i + 1)) 0
+        ≡ planeSampleOld plane pw (i + 1) y =
+        sym (plane_sample_eq_get plane pw (i + 1) y hpw hip1 hidx1) in
+    let hblend : h2v1EvenF (get_or plane (y * pw + (i + 1)) 0)
+                     (get_or plane (y * pw + i) 0)
+        ≡ h2v1EvenF (planeSampleOld plane pw (i + 1) y)
+                    (planeSampleOld plane pw i y) =
+        ap (λ v. h2v1EvenF (get_or plane (y * pw + (i + 1)) 0) v) h0
+        ∙ ap (λ u. h2v1EvenF u (planeSampleOld plane pw i y)) h1 in
+    let hold = up422_even_at plane pw dw y i hi in
+    hblend ∙ sym hold
+
+mod _ where
+  unfolding pair422Fast pair422Old rgbaPixel
+  pair422_fast_eq :
+      (plane0 : List ℕ) (pw0 ph0 : ℕ)
+    → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+    → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+    → (width height dw y i : ℕ)
+    → 0 < pw0 → 0 < pw1 → 0 < pw2
+    → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+    → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+    → length plane0 ≡ pw0 * ph0
+    → length plane1 ≡ pw1 * ph1
+    → length plane2 ≡ pw2 * ph2
+    → y < height
+    → 0 < dw → 3 ≤ dw
+    → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+    → i < dw - 1
+    → pair422Fast plane0 pw0 plane1 pw1 plane2 pw2 y i
+      ≡ pair422Old plane0 pw0 plane1 pw1 dw plane2 pw2 y i
+  pair422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw y i hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hi =
+    -- bounds for the paired pixels
+    let hx2lt : 2 * i + 2 < width = omega only (hi, hwlo) in
+    let hx1lt : 2 * i + 1 < width = omega only hx2lt in
+    let hx1pw0 : 2 * i + 1 < pw0 = omega only (hx1lt, hw0) in
+    let hx2pw0 : 2 * i + 2 < pw0 = omega only (hx2lt, hw0) in
+    let hx1pw1 : 2 * i + 1 < pw1 = omega only (hx1lt, hw1) in
+    let hx2pw1 : 2 * i + 2 < pw1 = omega only (hx2lt, hw1) in
+    let hipw1 : i + 1 < pw1 = omega only hx1pw1 in
+    let hx1pw2 : 2 * i + 1 < pw2 = omega only (hx1lt, hw2) in
+    let hx2pw2 : 2 * i + 2 < pw2 = omega only (hx2lt, hw2) in
+    let hipw2 : i + 1 < pw2 = omega only hx1pw2 in
+    let hy0 : y < ph0 = omega only (hy, hh0) in
+    let hy1 : y < ph1 = omega only (hy, hh1) in
+    let hy2 : y < ph2 = omega only (hy, hh2) in
+    -- pixel 1 (odd x = 2i+1)
+    let y1 : f422Y plane0 pw0 y (2 * i + 1) ≡ old422Y plane0 pw0 y (2 * i + 1) =
+        fastY_422_eq plane0 pw0 ph0 (2 * i + 1) y hpw0 hx1pw0 hy0 hl0 in
+    let cb1 : f422ChromaOdd plane1 pw1 y i
+        ≡ up422Old plane1 pw1 dw y (2 * i + 1) =
+        chroma_odd_422_eq plane1 pw1 ph1 dw y i hpw1 hi hipw1 hy1 hl1 in
+    let cr1 : f422ChromaOdd plane2 pw2 y i
+        ≡ up422Old plane2 pw2 dw y (2 * i + 1) =
+        chroma_odd_422_eq plane2 pw2 ph2 dw y i hpw2 hi hipw2 hy2 hl2 in
+    let hpx1 : rgbaPixel (f422Y plane0 pw0 y (2 * i + 1))
+                         (f422ChromaOdd plane1 pw1 y i)
+                         (f422ChromaOdd plane2 pw2 y i)
+        ≡ rgbaPixel (old422Y plane0 pw0 y (2 * i + 1))
+                    (up422Old plane1 pw1 dw y (2 * i + 1))
+                    (up422Old plane2 pw2 dw y (2 * i + 1)) =
+        rgba_pixel_eq _ _ _ _ _ _ y1 cb1 cr1 in
+    -- pixel 2 (even x = 2i+2)
+    let y2 : f422Y plane0 pw0 y (2 * i + 2) ≡ old422Y plane0 pw0 y (2 * i + 2) =
+        fastY_422_eq plane0 pw0 ph0 (2 * i + 2) y hpw0 hx2pw0 hy0 hl0 in
+    let cb2 : f422ChromaEven plane1 pw1 y i
+        ≡ up422Old plane1 pw1 dw y (2 * i + 2) =
+        chroma_even_422_eq plane1 pw1 ph1 dw y i hpw1 hi hipw1 hy1 hl1 in
+    let cr2 : f422ChromaEven plane2 pw2 y i
+        ≡ up422Old plane2 pw2 dw y (2 * i + 2) =
+        chroma_even_422_eq plane2 pw2 ph2 dw y i hpw2 hi hipw2 hy2 hl2 in
+    let hpx2 : rgbaPixel (f422Y plane0 pw0 y (2 * i + 2))
+                         (f422ChromaEven plane1 pw1 y i)
+                         (f422ChromaEven plane2 pw2 y i)
+        ≡ rgbaPixel (old422Y plane0 pw0 y (2 * i + 2))
+                    (up422Old plane1 pw1 dw y (2 * i + 2))
+                    (up422Old plane2 pw2 dw y (2 * i + 2)) =
+        rgba_pixel_eq _ _ _ _ _ _ y2 cb2 cr2 in
+    ap (λ p. rgbaPixel (f422Y plane0 pw0 y (2 * i + 1))
+                        (f422ChromaOdd plane1 pw1 y i)
+                        (f422ChromaOdd plane2 pw2 y i) ++ p) hpx2
+    ∙ ap (λ p. p ++ rgbaPixel (old422Y plane0 pw0 y (2 * i + 2))
+                             (up422Old plane1 pw1 dw y (2 * i + 2))
+                             (up422Old plane2 pw2 dw y (2 * i + 2))) hpx1
+mod _ where
+  half_eq_dw : (width dw : ℕ) → 0 < dw
+    → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+    → (width - 1) / 2 ≡ dw - 1
+  half_eq_dw width dw hd hlo hhi =
+    div-eq_of_lt-le {k = dw - 1} 2
+      (omega only (hd, hlo)) (omega only hhi)
+
+  half_2dw : (dw : ℕ) → 0 < dw → (2 * dw - 1) / 2 ≡ dw - 1
+  half_2dw dw hd =
+    half_eq_dw (2 * dw) dw hd (omega only) (omega only)
+
+  even_width_2dw : (width dw : ℕ) → 0 < dw
+    → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+    → width % 2 ≡ 0 → width ≡ 2 * dw
+  even_width_2dw width dw hd hlo hhi hmod =
+    elim (dec_le width (2 * dw - 1)) [
+      | yes hle ↦
+          let hw : width ≡ 2 * dw - 1 = omega only (hlo, hle) in
+          let hm1 : width % 2 ≡ 1 =
+              subst (λ z. z % 2 ≡ 1) (sym hw) (mod_two_dw_minus_one dw hd) in
+          absurd (omega only (hm1, hmod))
+      | no hgt ↦
+          let hgt' : 2 * dw - 1 < width = lt_of_not-le hgt in
+          omega only (hhi, hgt')
+    ]
+
+mod _ where
+  unfolding pairLoop422Fast pairLoop422Old
+  pairLoop422_fast_eq :
+      (plane0 : List ℕ) (pw0 ph0 : ℕ)
+    → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+    → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+    → (width height dw y i rem : ℕ)
+    → 0 < pw0 → 0 < pw1 → 0 < pw2
+    → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+    → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+    → length plane0 ≡ pw0 * ph0
+    → length plane1 ≡ pw1 * ph1
+    → length plane2 ≡ pw2 * ph2
+    → y < height
+    → 0 < dw → 3 ≤ dw
+    → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+    → i + rem ≡ dw - 1
+    → pairLoop422Fast plane0 pw0 plane1 pw1 plane2 pw2 y i rem
+      ≡ pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2 y i rem
+  pairLoop422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw y i zero hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hrem = refl
+  pairLoop422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw y i (suc r) hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hrem =
+    let hi : i < dw - 1 = omega only hrem in
+    let htail : (i + 1) + r ≡ dw - 1 = omega only hrem in
+    let hpix = pair422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+        width height dw y i hpw0 hpw1 hpw2 hw0 hw1 hw2
+        hh0 hh1 hh2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hi in
+    let ih = pairLoop422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+        width height dw y (i + 1) r hpw0 hpw1 hpw2 hw0 hw1 hw2
+        hh0 hh1 hh2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi htail in
+    ap (λ p. pair422Fast plane0 pw0 plane1 pw1 plane2 pw2 y i ++ p) ih
+    ∙ ap (λ p. p ++ pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2
+                    y (i + 1) r) hpix
+
+mod _ where
+  unfolding row422Fast row422Old rgbaPixel f422Y old422Y
+  tail422_fast_eq :
+      (plane0 : List ℕ) (pw0 ph0 : ℕ)
+    → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+    → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+    → (width height dw y : ℕ)
+    → 0 < pw0 → 0 < pw1 → 0 < pw2
+    → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+    → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+    → length plane0 ≡ pw0 * ph0
+    → length plane1 ≡ pw1 * ph1
+    → length plane2 ≡ pw2 * ph2
+    → y < height
+    → 0 < dw → width ≡ 2 * dw
+    → rgbaPixel (get_or plane0 (y * pw0 + (width - 1)) 0)
+                (get_or plane1 (y * pw1 + ((width - 1) / 2)) 0)
+                (get_or plane2 (y * pw2 + ((width - 1) / 2)) 0)
+      ≡ rgbaPixel (planeSampleOld plane0 pw0 (width - 1) y)
+                  (up422Old plane1 pw1 dw y (width - 1))
+                  (up422Old plane2 pw2 dw y (width - 1))
+  tail422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw y hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hl0 hl1 hl2 hy hd hweq =
+    let hy0 : y < ph0 = omega only (hy, hh0) in
+    let hy1 : y < ph1 = omega only (hy, hh1) in
+    let hy2 : y < ph2 = omega only (hy, hh2) in
+    let hx0 : width - 1 < pw0 = omega only (hweq, hw0, hd) in
+    let hidx0 : y * pw0 + (width - 1) < length plane0 =
+        idx_lt_len plane0 pw0 ph0 y (width - 1) hy0 hx0 hl0 in
+    let hyb : get_or plane0 (y * pw0 + (width - 1)) 0
+        ≡ planeSampleOld plane0 pw0 (width - 1) y =
+        sym (plane_sample_eq_get plane0 pw0 (width - 1) y hpw0 hx0 hidx0) in
+    let hh : (width - 1) / 2 ≡ dw - 1 =
+        subst (λ z. (z - 1) / 2 ≡ dw - 1) (sym hweq) (half_2dw dw hd) in
+    let hcwpw1 : dw - 1 < pw1 = omega only (hd, hweq, hw1) in
+    let idx10 : y * pw1 + (dw - 1) < length plane1 =
+        idx_lt_len plane1 pw1 ph1 y (dw - 1) hy1 hcwpw1 hl1 in
+    let hS1 : get_or plane1 (y * pw1 + (dw - 1)) 0
+        ≡ planeSampleOld plane1 pw1 (dw - 1) y =
+        sym (plane_sample_eq_get plane1 pw1 (dw - 1) y hpw1 hcwpw1 idx10) in
+    let hcw1 : get_or plane1 (y * pw1 + ((width - 1) / 2)) 0
+        ≡ get_or plane1 (y * pw1 + (dw - 1)) 0 =
+        ap (λ z. get_or plane1 (y * pw1 + z) 0) hh in
+    let hxlast : width - 1 ≡ 2 * dw - 1 = omega only (hweq, hd) in
+    let uplast1 : up422Old plane1 pw1 dw y (2 * dw - 1)
+        ≡ planeSampleOld plane1 pw1 (dw - 1) y =
+        up422_last plane1 pw1 dw y hd in
+    let hup1 : up422Old plane1 pw1 dw y (width - 1)
+        ≡ planeSampleOld plane1 pw1 (dw - 1) y =
+        subst (λ z. up422Old plane1 pw1 dw y z
+          ≡ planeSampleOld plane1 pw1 (dw - 1) y) (sym hxlast) uplast1 in
+    let hcb : get_or plane1 (y * pw1 + ((width - 1) / 2)) 0
+        ≡ up422Old plane1 pw1 dw y (width - 1) =
+        hcw1 ∙ hS1 ∙ sym hup1 in
+    let hcwpw2 : dw - 1 < pw2 = omega only (hd, hweq, hw2) in
+    let idx20 : y * pw2 + (dw - 1) < length plane2 =
+        idx_lt_len plane2 pw2 ph2 y (dw - 1) hy2 hcwpw2 hl2 in
+    let hS2 : get_or plane2 (y * pw2 + (dw - 1)) 0
+        ≡ planeSampleOld plane2 pw2 (dw - 1) y =
+        sym (plane_sample_eq_get plane2 pw2 (dw - 1) y hpw2 hcwpw2 idx20) in
+    let hcw2 : get_or plane2 (y * pw2 + ((width - 1) / 2)) 0
+        ≡ get_or plane2 (y * pw2 + (dw - 1)) 0 =
+        ap (λ z. get_or plane2 (y * pw2 + z) 0) hh in
+    let uplast2 : up422Old plane2 pw2 dw y (2 * dw - 1)
+        ≡ planeSampleOld plane2 pw2 (dw - 1) y =
+        up422_last plane2 pw2 dw y hd in
+    let hup2 : up422Old plane2 pw2 dw y (width - 1)
+        ≡ planeSampleOld plane2 pw2 (dw - 1) y =
+        subst (λ z. up422Old plane2 pw2 dw y z
+          ≡ planeSampleOld plane2 pw2 (dw - 1) y) (sym hxlast) uplast2 in
+    let hcr : get_or plane2 (y * pw2 + ((width - 1) / 2)) 0
+        ≡ up422Old plane2 pw2 dw y (width - 1) =
+        hcw2 ∙ hS2 ∙ sym hup2 in
+    rgba_pixel_eq _ _ _ _ _ _ hyb hcb hcr
+
+  row422_fast_eq :
+      (plane0 : List ℕ) (pw0 ph0 : ℕ)
+    → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+    → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+    → (width height dw y : ℕ)
+    → 0 < pw0 → 0 < pw1 → 0 < pw2
+    → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+    → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+    → length plane0 ≡ pw0 * ph0
+    → length plane1 ≡ pw1 * ph1
+    → length plane2 ≡ pw2 * ph2
+    → y < height
+    → 0 < dw → 3 ≤ dw
+    → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+    → row422Fast plane0 pw0 plane1 pw1 plane2 pw2 width y
+      ≡ row422Old plane0 pw0 plane1 pw1 dw plane2 pw2 width y
+  row422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw y hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi =
+    let hy0 : y < ph0 = omega only (hy, hh0) in
+    let hy1 : y < ph1 = omega only (hy, hh1) in
+    let hy2 : y < ph2 = omega only (hy, hh2) in
+    let hh : (width - 1) / 2 ≡ dw - 1 =
+        half_eq_dw width dw hd hwlo hwhi in
+    -- first pixel (x = 0)
+    let hidx00 : y * pw0 + 0 < length plane0 =
+        idx_lt_len plane0 pw0 ph0 y 0 hy0 (omega only hpw0) hl0 in
+    let hS00 : get_or plane0 (y * pw0 + 0) 0
+        ≡ planeSampleOld plane0 pw0 0 y =
+        sym (plane_sample_eq_get plane0 pw0 0 y hpw0 (omega only hpw0) hidx00) in
+    let hy0pix : get_or plane0 (y * pw0) 0
+        ≡ planeSampleOld plane0 pw0 0 y =
+        subst (λ z. get_or plane0 z 0
+          ≡ planeSampleOld plane0 pw0 0 y) (add-zero (y * pw0)) hS00 in
+    let hidx10 : y * pw1 + 0 < length plane1 =
+        idx_lt_len plane1 pw1 ph1 y 0 hy1 (omega only hpw1) hl1 in
+    let hS10 : get_or plane1 (y * pw1 + 0) 0
+        ≡ planeSampleOld plane1 pw1 0 y =
+        sym (plane_sample_eq_get plane1 pw1 0 y hpw1 (omega only hpw1) hidx10) in
+    let hcb0 : get_or plane1 (y * pw1) 0
+        ≡ planeSampleOld plane1 pw1 0 y =
+        subst (λ z. get_or plane1 z 0
+          ≡ planeSampleOld plane1 pw1 0 y) (add-zero (y * pw1)) hS10 in
+    let hidx20 : y * pw2 + 0 < length plane2 =
+        idx_lt_len plane2 pw2 ph2 y 0 hy2 (omega only hpw2) hl2 in
+    let hS20 : get_or plane2 (y * pw2 + 0) 0
+        ≡ planeSampleOld plane2 pw2 0 y =
+        sym (plane_sample_eq_get plane2 pw2 0 y hpw2 (omega only hpw2) hidx20) in
+    let hcr0 : get_or plane2 (y * pw2) 0
+        ≡ planeSampleOld plane2 pw2 0 y =
+        subst (λ z. get_or plane2 z 0
+          ≡ planeSampleOld plane2 pw2 0 y) (add-zero (y * pw2)) hS20 in
+    let p0eq : rgbaPixel (get_or plane0 (y * pw0) 0)
+                         (get_or plane1 (y * pw1) 0)
+                         (get_or plane2 (y * pw2) 0)
+        ≡ rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                    (planeSampleOld plane1 pw1 0 y)
+                    (planeSampleOld plane2 pw2 0 y) =
+        rgba_pixel_eq _ _ _ _ _ _ hy0pix hcb0 hcr0 in
+    let hrem : 0 + ((width - 1) / 2) ≡ dw - 1 = zero-add ((width - 1) / 2) ∙ hh in
+    let hp = pairLoop422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+        width height dw y 0 ((width - 1) / 2) hpw0 hpw1 hpw2
+        hw0 hw1 hw2 hh0 hh1 hh2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hrem in
+    let hpre0 : rgbaPixel (get_or plane0 (y * pw0) 0)
+                          (get_or plane1 (y * pw1) 0)
+                          (get_or plane2 (y * pw2) 0)
+                 ++ pairLoop422Fast plane0 pw0 plane1 pw1 plane2 pw2
+                      y 0 ((width - 1) / 2)
+        ≡ rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                    (planeSampleOld plane1 pw1 0 y)
+                    (planeSampleOld plane2 pw2 0 y)
+                 ++ pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2
+                      y 0 ((width - 1) / 2) =
+        ap (λ p. rgbaPixel (get_or plane0 (y * pw0) 0)
+                            (get_or plane1 (y * pw1) 0)
+                            (get_or plane2 (y * pw2) 0) ++ p) hp
+        ∙ ap (λ p. p ++ pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2
+                        y 0 ((width - 1) / 2)) p0eq in
+    (elim (eqb (width % 2) 0) as (λ k. (eqb (width % 2) 0 ≡ k)
+      → row422Fast plane0 pw0 plane1 pw1 plane2 pw2 width y
+        ≡ row422Old plane0 pw0 plane1 pw1 dw plane2 pw2 width y) [
+      | true ↦ λ hk.
+          let hmod0 : width % 2 ≡ 0 = (eqb-eq-true_iff (width % 2) 0).0 hk in
+          let hw2dw : width ≡ 2 * dw =
+              even_width_2dw width dw hd hwlo hwhi hmod0 in
+          let htail = tail422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+              width height dw y hpw0 hpw1 hpw2 hw0 hw1 hw2
+              hh0 hh1 hh2 hl0 hl1 hl2 hy hd hw2dw in
+          let hmain = ap (λ p. p ++ rgbaPixel (get_or plane0 (y * pw0 + (width - 1)) 0)
+                                           (get_or plane1 (y * pw1 + ((width - 1) / 2)) 0)
+                                           (get_or plane2 (y * pw2 + ((width - 1) / 2)) 0)) hpre0
+              ∙ ap (λ p. (rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                                    (planeSampleOld plane1 pw1 0 y)
+                                    (planeSampleOld plane2 pw2 0 y)
+                         ++ pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2
+                              y 0 ((width - 1) / 2)) ++ p) htail in
+          rw hk hmain
+      | false ↦ λ hk.
+          let A = rgbaPixel (get_or plane0 (y * pw0) 0)
+                            (get_or plane1 (y * pw1) 0)
+                            (get_or plane2 (y * pw2) 0)
+                   ++ pairLoop422Fast plane0 pw0 plane1 pw1 plane2 pw2
+                        y 0 ((width - 1) / 2) in
+          let hnil : A ++ [] ≡ A = append-nil A in
+          let hnil' : (rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                                 (planeSampleOld plane1 pw1 0 y)
+                                 (planeSampleOld plane2 pw2 0 y)
+                      ++ pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2
+                           y 0 ((width - 1) / 2)) ++ [] ≡
+              rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                        (planeSampleOld plane1 pw1 0 y)
+                        (planeSampleOld plane2 pw2 0 y)
+                      ++ pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2
+                           y 0 ((width - 1) / 2) =
+              append-nil (rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                                    (planeSampleOld plane1 pw1 0 y)
+                                    (planeSampleOld plane2 pw2 0 y)
+                         ++ pairLoop422Old plane0 pw0 plane1 pw1 dw plane2 pw2
+                              y 0 ((width - 1) / 2)) in
+          let hmain = hnil ∙ hpre0 ∙ sym hnil' in
+          rw hk hmain
+    ]) refl
+
+mod _ where
+  unfolding rows422Fast rows422Old
+  rows422_fast_eq :
+      (plane0 : List ℕ) (pw0 ph0 : ℕ)
+    → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+    → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+    → (width height dw y n : ℕ)
+    → 0 < pw0 → 0 < pw1 → 0 < pw2
+    → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+    → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+    → length plane0 ≡ pw0 * ph0
+    → length plane1 ≡ pw1 * ph1
+    → length plane2 ≡ pw2 * ph2
+    → 0 < dw → 3 ≤ dw
+    → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+    → y + n ≤ height
+    → rows422Fast plane0 pw0 plane1 pw1 plane2 pw2 width height y n
+      ≡ rows422Old plane0 pw0 plane1 pw1 dw plane2 pw2 width height y n
+  rows422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw y zero hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hl0 hl1 hl2 hd hd3 hwlo hwhi hyn = refl
+  rows422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw y (suc m) hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hl0 hl1 hl2 hd hd3 hwlo hwhi hyn =
+    let hy : y < height = omega only hyn in
+    let hrow = row422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+        width height dw y hpw0 hpw1 hpw2 hw0 hw1 hw2
+        hh0 hh1 hh2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi in
+    let htail : (y + 1) + m ≤ height = omega only hyn in
+    let ih = rows422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+        width height dw (y + 1) m hpw0 hpw1 hpw2 hw0 hw1 hw2
+        hh0 hh1 hh2 hl0 hl1 hl2 hd hd3 hwlo hwhi htail in
+    ap (λ p. row422Fast plane0 pw0 plane1 pw1 plane2 pw2 width y ++ p) ih
+    ∙ ap (λ p. p ++ rows422Old plane0 pw0 plane1 pw1 dw plane2 pw2
+                    width height (y + 1) m) hrow
+
+pub render_rows_422_eq :
+    (plane0 : List ℕ) (pw0 ph0 : ℕ)
+  → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+  → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+  → (width height dw : ℕ)
+  → 0 < pw0 → 0 < pw1 → 0 < pw2
+  → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+  → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+  → length plane0 ≡ pw0 * ph0
+  → length plane1 ≡ pw1 * ph1
+  → length plane2 ≡ pw2 * ph2
+  → 0 < dw → 3 ≤ dw
+  → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+  → rows422Fast plane0 pw0 plane1 pw1 plane2 pw2 width height 0 height
+    ≡ rows422Old plane0 pw0 plane1 pw1 dw plane2 pw2 width height 0 height
+render_rows_422_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+    width height dw hpw0 hpw1 hpw2 hw0 hw1 hw2
+    hh0 hh1 hh2 hl0 hl1 hl2 hd hd3 hwlo hwhi =
+  rows422_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+    width height dw 0 height hpw0 hpw1 hpw2 hw0 hw1 hw2
+    hh0 hh1 hh2 hl0 hl1 hl2 hd hd3 hwlo hwhi (omega only)
+-- ---- 4:2:0 (h2v2) fancy-upsample render model -------------------------------
+-- Fast paired-output loop over column-summed flat reads vs the old
+-- plane-sample reference with the libjpeg h2v2 vertical colsum + horizontal
+-- triangle filter.
+
+abbrev colsumFast420 : (plane : List ℕ) (pw y1 y2 c : ℕ) → ℕ
+colsumFast420 plane pw y1 y2 c =
+  3 * get_or plane (y1 * pw + c) 0 + get_or plane (y2 * pw + c) 0
+
+abbrev colsumOld420 : (plane : List ℕ) (pw y1 y2 c : ℕ) → ℕ
+colsumOld420 plane pw y1 y2 c =
+  3 * planeSampleOld plane pw c y1 + planeSampleOld plane pw c y2
+
+abbrev f420Chroma0 : (plane : List ℕ) (pw dh y : ℕ) → ℕ
+f420Chroma0 plane pw dh y =
+  (colsumFast420 plane pw (row440Cur y) (row440Other y dh) 0 * 4 + 8) / 16
+
+abbrev f420ChromaLast : (plane : List ℕ) (pw dh y c : ℕ) → ℕ
+f420ChromaLast plane pw dh y c =
+  (colsumFast420 plane pw (row440Cur y) (row440Other y dh) c * 4 + 7) / 16
+
+abbrev f420ChromaOdd : (plane : List ℕ) (pw dh y i : ℕ) → ℕ
+f420ChromaOdd plane pw dh y i =
+  h2v2OddF (colsumFast420 plane pw (row440Cur y) (row440Other y dh) i)
+           (colsumFast420 plane pw (row440Cur y) (row440Other y dh) (i + 1))
+
+abbrev f420ChromaEven : (plane : List ℕ) (pw dh y i : ℕ) → ℕ
+f420ChromaEven plane pw dh y i =
+  h2v2EvenF (colsumFast420 plane pw (row440Cur y) (row440Other y dh) (i + 1))
+            (colsumFast420 plane pw (row440Cur y) (row440Other y dh) i)
+
+abbrev up420Old : (plane : List ℕ) (pw dw dh y x : ℕ) → ℕ
+up420Old plane pw dw dh y x =
+  let r = row440Cur y in
+  let oth = row440Other y dh in
+  cond (eqb x 0) ((colsumOld420 plane pw r oth 0 * 4 + 8) / 16)
+    (cond (eqb x (2 * dw - 1)) ((colsumOld420 plane pw r oth (dw - 1) * 4 + 7) / 16)
+      (let c = x / 2 in
+       cond (eqb (x % 2) 0)
+         (h2v2EvenF (colsumOld420 plane pw r oth c)
+                    (colsumOld420 plane pw r oth (c - 1)))
+         (h2v2OddF (colsumOld420 plane pw r oth c)
+                   (colsumOld420 plane pw r oth (c + 1)))))
+
+abbrev pair420Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ) (dh y i : ℕ) → List ℕ
+pair420Fast plane0 pw0 plane1 pw1 plane2 pw2 dh y i =
+  rgbaPixel (f422Y plane0 pw0 y (2 * i + 1))
+            (f420ChromaOdd plane1 pw1 dh y i)
+            (f420ChromaOdd plane2 pw2 dh y i)
+  ++ rgbaPixel (f422Y plane0 pw0 y (2 * i + 2))
+               (f420ChromaEven plane1 pw1 dh y i)
+               (f420ChromaEven plane2 pw2 dh y i)
+
+abbrev pair420Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dw dh : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ) (y i : ℕ) → List ℕ
+pair420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 y i =
+  rgbaPixel (old422Y plane0 pw0 y (2 * i + 1))
+            (up420Old plane1 pw1 dw dh y (2 * i + 1))
+            (up420Old plane2 pw2 dw dh y (2 * i + 1))
+  ++ rgbaPixel (old422Y plane0 pw0 y (2 * i + 2))
+               (up420Old plane1 pw1 dw dh y (2 * i + 2))
+               (up420Old plane2 pw2 dw dh y (2 * i + 2))
+
+abbrev pairLoop420Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (dh y i : ℕ) → ℕ → List ℕ
+pairLoop420Fast plane0 pw0 plane1 pw1 plane2 pw2 dh y i zero = []
+pairLoop420Fast plane0 pw0 plane1 pw1 plane2 pw2 dh y i (suc r) =
+  pair420Fast plane0 pw0 plane1 pw1 plane2 pw2 dh y i
+  ++ pairLoop420Fast plane0 pw0 plane1 pw1 plane2 pw2 dh y (i + 1) r
+
+abbrev pairLoop420Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dw dh : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (y i : ℕ) → ℕ → List ℕ
+pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 y i zero = []
+pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 y i (suc r) =
+  pair420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 y i
+  ++ pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 y (i + 1) r
+
+abbrev row420Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (width dh y : ℕ) → List ℕ
+row420Fast plane0 pw0 plane1 pw1 plane2 pw2 width dh y =
+  rgbaPixel (get_or plane0 (y * pw0) 0)
+            (f420Chroma0 plane1 pw1 dh y)
+            (f420Chroma0 plane2 pw2 dh y)
+  ++ pairLoop420Fast plane0 pw0 plane1 pw1 plane2 pw2 dh y 0 ((width - 1) / 2)
+  ++ cond (eqb (width % 2) 0)
+       (rgbaPixel (f422Y plane0 pw0 y (width - 1))
+                  (f420ChromaLast plane1 pw1 dh y ((width - 1) / 2))
+                  (f420ChromaLast plane2 pw2 dh y ((width - 1) / 2)))
+       []
+
+abbrev row420Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dw dh : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (width y : ℕ) → List ℕ
+row420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 width y =
+  rgbaPixel (old422Y plane0 pw0 y 0)
+            (up420Old plane1 pw1 dw dh y 0)
+            (up420Old plane2 pw2 dw dh y 0)
+  ++ pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 y 0 ((width - 1) / 2)
+  ++ cond (eqb (width % 2) 0)
+       (rgbaPixel (old422Y plane0 pw0 y (width - 1))
+                  (up420Old plane1 pw1 dw dh y (width - 1))
+                  (up420Old plane2 pw2 dw dh y (width - 1)))
+       []
+
+abbrev rows420Fast :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (width height dh y : ℕ) → ℕ → List ℕ
+rows420Fast plane0 pw0 plane1 pw1 plane2 pw2 width height dh y zero = []
+rows420Fast plane0 pw0 plane1 pw1 plane2 pw2 width height dh y (suc n) =
+  row420Fast plane0 pw0 plane1 pw1 plane2 pw2 width dh y
+  ++ rows420Fast plane0 pw0 plane1 pw1 plane2 pw2 width height dh (y + 1) n
+
+abbrev rows420Old :
+    (plane0 : List ℕ) (pw0 : ℕ)
+  → (plane1 : List ℕ) (pw1 dw dh : ℕ)
+  → (plane2 : List ℕ) (pw2 : ℕ)
+  → (width height y : ℕ) → ℕ → List ℕ
+rows420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 width height y zero = []
+rows420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 width height y (suc n) =
+  row420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 width y
+  ++ rows420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 width height (y + 1) n
+
+mod _ where
+  unfolding up420Old
+  up420_zero : (plane : List ℕ) (pw dw dh y : ℕ)
+    → up420Old plane pw dw dh y 0
+      ≡ (colsumOld420 plane pw (row440Cur y) (row440Other y dh) 0 * 4 + 8) / 16
+  up420_zero plane pw dw dh y = refl
+
+  up420_last : (plane : List ℕ) (pw dw dh y : ℕ) → 0 < dw
+    → up420Old plane pw dw dh y (2 * dw - 1)
+      ≡ (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (dw - 1) * 4 + 7) / 16
+  up420_last plane pw dw dh y hd =
+    let h0 : eqb (2 * dw - 1) 0 ≡ false =
+        (eqb-eq-false_iff (2 * dw - 1) 0).1 (λ e. omega only (hd, e)) in
+    let hl : eqb (2 * dw - 1) (2 * dw - 1) ≡ true =
+        (eqb-eq-true_iff _ _).1 refl in
+    rw (h0, hl) refl
+
+  up420_odd : (plane : List ℕ) (pw dw dh y x : ℕ)
+    → eqb x 0 ≡ false → eqb x (2 * dw - 1) ≡ false
+    → eqb (x % 2) 0 ≡ false
+    → up420Old plane pw dw dh y x
+      ≡ h2v2OddF (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (x / 2))
+                 (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (x / 2 + 1))
+  up420_odd plane pw dw dh y x h0 hlast hm =
+    rw (h0, hlast, hm) refl
+
+  up420_even : (plane : List ℕ) (pw dw dh y x : ℕ)
+    → eqb x 0 ≡ false → eqb x (2 * dw - 1) ≡ false
+    → eqb (x % 2) 0 ≡ true
+    → up420Old plane pw dw dh y x
+      ≡ h2v2EvenF (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (x / 2))
+                  (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (x / 2 - 1))
+  up420_even plane pw dw dh y x h0 hlast hm =
+    rw (h0, hlast, hm) refl
+
+  up420_odd_at : (plane : List ℕ) (pw dw dh y i : ℕ) → i < dw - 1
+    → up420Old plane pw dw dh y (2 * i + 1)
+      ≡ h2v2OddF (colsumOld420 plane pw (row440Cur y) (row440Other y dh) i)
+                 (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (i + 1))
+  up420_odd_at plane pw dw dh y i hi =
+    let h0 : eqb (2 * i + 1) 0 ≡ false =
+        (eqb-eq-false_iff (2 * i + 1) 0).1 (λ e. omega only e) in
+    let hlast : eqb (2 * i + 1) (2 * dw - 1) ≡ false =
+        (eqb-eq-false_iff _ _).1 (λ e. omega only (hi, e)) in
+    let hm : eqb ((2 * i + 1) % 2) 0 ≡ false =
+        (eqb-eq-false_iff ((2 * i + 1) % 2) 0).1
+          (λ e. omega only (subst (λ z. z ≡ 0) (mod_odd2 i) e)) in
+    let h = up420_odd plane pw dw dh y (2 * i + 1) h0 hlast hm in
+    subst (λ z. up420Old plane pw dw dh y (2 * i + 1)
+      ≡ h2v2OddF (colsumOld420 plane pw (row440Cur y) (row440Other y dh) z)
+                 (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (z + 1)))
+      (div_odd2 i) h
+
+  up420_even_at : (plane : List ℕ) (pw dw dh y i : ℕ) → i < dw - 1
+    → up420Old plane pw dw dh y (2 * i + 2)
+      ≡ h2v2EvenF (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (i + 1))
+                  (colsumOld420 plane pw (row440Cur y) (row440Other y dh) i)
+  up420_even_at plane pw dw dh y i hi =
+    let h0 : eqb (2 * i + 2) 0 ≡ false =
+        (eqb-eq-false_iff (2 * i + 2) 0).1 (λ e. omega only e) in
+    let hlast : eqb (2 * i + 2) (2 * dw - 1) ≡ false =
+        (eqb-eq-false_iff _ _).1 (λ e. omega only (hi, e)) in
+    let hm : eqb ((2 * i + 2) % 2) 0 ≡ true =
+        (eqb-eq-true_iff _ _).1 (mod_even2 i) in
+    let h = up420_even plane pw dw dh y (2 * i + 2) h0 hlast hm in
+    let hd : (2 * i + 2) / 2 ≡ i + 1 = div_even2 i in
+    let h = subst (λ z. up420Old plane pw dw dh y (2 * i + 2)
+      ≡ h2v2EvenF (colsumOld420 plane pw (row440Cur y) (row440Other y dh) z)
+                  (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (z - 1))) hd h in
+    let heq : i + 1 - 1 ≡ i = omega only in
+    subst (λ z. up420Old plane pw dw dh y (2 * i + 2)
+      ≡ h2v2EvenF (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (i + 1))
+                  (colsumOld420 plane pw (row440Cur y) (row440Other y dh) z)) heq h
+mod _ where
+  unfolding colsumFast420 colsumOld420 f420Chroma0 f420ChromaOdd f420ChromaEven f420ChromaLast
+  colsum420_eq : (plane : List ℕ) (pw ph dh y c : ℕ)
+    → 0 < pw → c < pw → dh ≤ ph
+    → row440Cur y < dh → row440Other y dh < dh
+    → length plane ≡ pw * ph
+    → colsumFast420 plane pw (row440Cur y) (row440Other y dh) c
+      ≡ colsumOld420 plane pw (row440Cur y) (row440Other y dh) c
+  colsum420_eq plane pw ph dh y c hpw hc hdhp hrdh hothdh hlen =
+    let r = row440Cur y in
+    let oth = row440Other y dh in
+    let hrph : r < ph = omega only (hrdh, hdhp) in
+    let hoph : oth < ph = omega only (hothdh, hdhp) in
+    let idxr : r * pw + c < length plane = idx_lt_len plane pw ph r c hrph hc hlen in
+    let idxo : oth * pw + c < length plane = idx_lt_len plane pw ph oth c hoph hc hlen in
+    let h1 : get_or plane (r * pw + c) 0 ≡ planeSampleOld plane pw c r =
+        sym (plane_sample_eq_get plane pw c r hpw hc idxr) in
+    let h2 : get_or plane (oth * pw + c) 0 ≡ planeSampleOld plane pw c oth =
+        sym (plane_sample_eq_get plane pw c oth hpw hc idxo) in
+    ap (λ z. 3 * z + get_or plane (oth * pw + c) 0) h1
+    ∙ ap (λ z. 3 * planeSampleOld plane pw c r + z) h2
+
+  chroma420_odd_eq : (plane : List ℕ) (pw ph dw dh y i : ℕ)
+    → 0 < pw → i < dw - 1 → i + 1 < pw → dh ≤ ph
+    → row440Cur y < dh → row440Other y dh < dh
+    → length plane ≡ pw * ph
+    → f420ChromaOdd plane pw dh y i ≡ up420Old plane pw dw dh y (2 * i + 1)
+  chroma420_odd_eq plane pw ph dw dh y i hpw hi hip1 hdhp hrdh hothdh hlen =
+    let hip : i < pw = omega only hip1 in
+    let ci : colsumFast420 plane pw (row440Cur y) (row440Other y dh) i
+        ≡ colsumOld420 plane pw (row440Cur y) (row440Other y dh) i =
+        colsum420_eq plane pw ph dh y i hpw hip hdhp hrdh hothdh hlen in
+    let ci1 : colsumFast420 plane pw (row440Cur y) (row440Other y dh) (i + 1)
+        ≡ colsumOld420 plane pw (row440Cur y) (row440Other y dh) (i + 1) =
+        colsum420_eq plane pw ph dh y (i + 1) hpw hip1 hdhp hrdh hothdh hlen in
+    let hfast : f420ChromaOdd plane pw dh y i
+        ≡ h2v2OddF (colsumOld420 plane pw (row440Cur y) (row440Other y dh) i)
+                   (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (i + 1)) =
+        ap (λ a. h2v2OddF a (colsumFast420 plane pw (row440Cur y)
+                                  (row440Other y dh) (i + 1))) ci
+        ∙ ap (λ b. h2v2OddF (colsumOld420 plane pw (row440Cur y)
+                              (row440Other y dh) i) b) ci1 in
+    let hold = up420_odd_at plane pw dw dh y i hi in
+    hfast ∙ sym hold
+
+  chroma420_even_eq : (plane : List ℕ) (pw ph dw dh y i : ℕ)
+    → 0 < pw → i < dw - 1 → i + 1 < pw → dh ≤ ph
+    → row440Cur y < dh → row440Other y dh < dh
+    → length plane ≡ pw * ph
+    → f420ChromaEven plane pw dh y i ≡ up420Old plane pw dw dh y (2 * i + 2)
+  chroma420_even_eq plane pw ph dw dh y i hpw hi hip1 hdhp hrdh hothdh hlen =
+    let hip : i < pw = omega only hip1 in
+    let ci : colsumFast420 plane pw (row440Cur y) (row440Other y dh) i
+        ≡ colsumOld420 plane pw (row440Cur y) (row440Other y dh) i =
+        colsum420_eq plane pw ph dh y i hpw hip hdhp hrdh hothdh hlen in
+    let ci1 : colsumFast420 plane pw (row440Cur y) (row440Other y dh) (i + 1)
+        ≡ colsumOld420 plane pw (row440Cur y) (row440Other y dh) (i + 1) =
+        colsum420_eq plane pw ph dh y (i + 1) hpw hip1 hdhp hrdh hothdh hlen in
+    let hfast : f420ChromaEven plane pw dh y i
+        ≡ h2v2EvenF (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (i + 1))
+                    (colsumOld420 plane pw (row440Cur y) (row440Other y dh) i) =
+        ap (λ a. h2v2EvenF a (colsumFast420 plane pw (row440Cur y)
+                                   (row440Other y dh) i)) ci1
+        ∙ ap (λ b. h2v2EvenF (colsumOld420 plane pw (row440Cur y)
+                               (row440Other y dh) (i + 1)) b) ci in
+    let hold = up420_even_at plane pw dw dh y i hi in
+    hfast ∙ sym hold
+
+  chroma420_zero_eq : (plane : List ℕ) (pw ph dw dh y : ℕ)
+    → 0 < pw → dh ≤ ph
+    → row440Cur y < dh → row440Other y dh < dh
+    → length plane ≡ pw * ph
+    → f420Chroma0 plane pw dh y ≡ up420Old plane pw dw dh y 0
+  chroma420_zero_eq plane pw ph dw dh y hpw hdhp hrdh hothdh hlen =
+    let c0 : colsumFast420 plane pw (row440Cur y) (row440Other y dh) 0
+        ≡ colsumOld420 plane pw (row440Cur y) (row440Other y dh) 0 =
+        colsum420_eq plane pw ph dh y 0 hpw (omega only hpw) hdhp hrdh hothdh hlen in
+    let hfast : f420Chroma0 plane pw dh y
+        ≡ (colsumOld420 plane pw (row440Cur y) (row440Other y dh) 0 * 4 + 8) / 16 =
+        ap (λ s. (s * 4 + 8) / 16) c0 in
+    hfast ∙ sym (up420_zero plane pw dw dh y)
+
+  chroma420_last_eq : (plane : List ℕ) (pw ph dw dh y : ℕ)
+    → 0 < pw → 0 < dw → dw - 1 < pw → dh ≤ ph
+    → row440Cur y < dh → row440Other y dh < dh
+    → length plane ≡ pw * ph
+    → f420ChromaLast plane pw dh y (dw - 1) ≡ up420Old plane pw dw dh y (2 * dw - 1)
+  chroma420_last_eq plane pw ph dw dh y hpw hd hdwpw hdhp hrdh hothdh hlen =
+    let cl : colsumFast420 plane pw (row440Cur y) (row440Other y dh) (dw - 1)
+        ≡ colsumOld420 plane pw (row440Cur y) (row440Other y dh) (dw - 1) =
+        colsum420_eq plane pw ph dh y (dw - 1) hpw hdwpw hdhp hrdh hothdh hlen in
+    let hfast : f420ChromaLast plane pw dh y (dw - 1)
+        ≡ (colsumOld420 plane pw (row440Cur y) (row440Other y dh) (dw - 1) * 4 + 7) / 16 =
+        ap (λ s. (s * 4 + 7) / 16) cl in
+    hfast ∙ sym (up420_last plane pw dw dh y hd)
+
+mod _ where
+  unfolding pair420Fast pair420Old rgbaPixel
+  pair420_fast_eq :
+      (plane0 : List ℕ) (pw0 ph0 : ℕ)
+    → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+    → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+    → (width height dw dh y i : ℕ)
+    → 0 < pw0 → 0 < pw1 → 0 < pw2
+    → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+    → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+    → dh ≤ ph1 → dh ≤ ph2
+    → length plane0 ≡ pw0 * ph0
+    → length plane1 ≡ pw1 * ph1
+    → length plane2 ≡ pw2 * ph2
+    → y < height
+    → 0 < dw → 3 ≤ dw
+    → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+    → 0 < dh → height ≤ 2 * dh
+    → i < dw - 1
+    → pair420Fast plane0 pw0 plane1 pw1 plane2 pw2 dh y i
+      ≡ pair420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 y i
+  pair420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw dh y i hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hdh
+      hheight2dh hi =
+    let hx2lt : 2 * i + 2 < width = omega only (hi, hwlo) in
+    let hx1lt : 2 * i + 1 < width = omega only hx2lt in
+    let hx1pw0 : 2 * i + 1 < pw0 = omega only (hx1lt, hw0) in
+    let hx2pw0 : 2 * i + 2 < pw0 = omega only (hx2lt, hw0) in
+    let hx1pw1 : 2 * i + 1 < pw1 = omega only (hx1lt, hw1) in
+    let hx2pw1 : 2 * i + 2 < pw1 = omega only (hx2lt, hw1) in
+    let hipw1 : i + 1 < pw1 = omega only hx1pw1 in
+    let hx1pw2 : 2 * i + 1 < pw2 = omega only (hx1lt, hw2) in
+    let hx2pw2 : 2 * i + 2 < pw2 = omega only (hx2lt, hw2) in
+    let hipw2 : i + 1 < pw2 = omega only hx1pw2 in
+    let hy0 : y < ph0 = omega only (hy, hh0) in
+    let hrdh : row440Cur y < dh = div2_lt y dh (omega only (hy, hheight2dh)) in
+    let hothdh : row440Other y dh < dh = row440Other_lt_dh y dh hdh hrdh in
+    let y1 : f422Y plane0 pw0 y (2 * i + 1) ≡ old422Y plane0 pw0 y (2 * i + 1) =
+        fastY_422_eq plane0 pw0 ph0 (2 * i + 1) y hpw0 hx1pw0 hy0 hl0 in
+    let cb1 : f420ChromaOdd plane1 pw1 dh y i
+        ≡ up420Old plane1 pw1 dw dh y (2 * i + 1) =
+        chroma420_odd_eq plane1 pw1 ph1 dw dh y i hpw1 hi hipw1 hdhp1 hrdh hothdh hl1 in
+    let cr1 : f420ChromaOdd plane2 pw2 dh y i
+        ≡ up420Old plane2 pw2 dw dh y (2 * i + 1) =
+        chroma420_odd_eq plane2 pw2 ph2 dw dh y i hpw2 hi hipw2 hdhp2 hrdh hothdh hl2 in
+    let hpx1 : rgbaPixel (f422Y plane0 pw0 y (2 * i + 1))
+                         (f420ChromaOdd plane1 pw1 dh y i)
+                         (f420ChromaOdd plane2 pw2 dh y i)
+        ≡ rgbaPixel (old422Y plane0 pw0 y (2 * i + 1))
+                    (up420Old plane1 pw1 dw dh y (2 * i + 1))
+                    (up420Old plane2 pw2 dw dh y (2 * i + 1)) =
+        rgba_pixel_eq _ _ _ _ _ _ y1 cb1 cr1 in
+    let y2 : f422Y plane0 pw0 y (2 * i + 2) ≡ old422Y plane0 pw0 y (2 * i + 2) =
+        fastY_422_eq plane0 pw0 ph0 (2 * i + 2) y hpw0 hx2pw0 hy0 hl0 in
+    let cb2 : f420ChromaEven plane1 pw1 dh y i
+        ≡ up420Old plane1 pw1 dw dh y (2 * i + 2) =
+        chroma420_even_eq plane1 pw1 ph1 dw dh y i hpw1 hi hipw1 hdhp1 hrdh hothdh hl1 in
+    let cr2 : f420ChromaEven plane2 pw2 dh y i
+        ≡ up420Old plane2 pw2 dw dh y (2 * i + 2) =
+        chroma420_even_eq plane2 pw2 ph2 dw dh y i hpw2 hi hipw2 hdhp2 hrdh hothdh hl2 in
+    let hpx2 : rgbaPixel (f422Y plane0 pw0 y (2 * i + 2))
+                         (f420ChromaEven plane1 pw1 dh y i)
+                         (f420ChromaEven plane2 pw2 dh y i)
+        ≡ rgbaPixel (old422Y plane0 pw0 y (2 * i + 2))
+                    (up420Old plane1 pw1 dw dh y (2 * i + 2))
+                    (up420Old plane2 pw2 dw dh y (2 * i + 2)) =
+        rgba_pixel_eq _ _ _ _ _ _ y2 cb2 cr2 in
+    ap (λ p. rgbaPixel (f422Y plane0 pw0 y (2 * i + 1))
+                        (f420ChromaOdd plane1 pw1 dh y i)
+                        (f420ChromaOdd plane2 pw2 dh y i) ++ p) hpx2
+    ∙ ap (λ p. p ++ rgbaPixel (old422Y plane0 pw0 y (2 * i + 2))
+                             (up420Old plane1 pw1 dw dh y (2 * i + 2))
+                             (up420Old plane2 pw2 dw dh y (2 * i + 2))) hpx1
+mod _ where
+  unfolding pairLoop420Fast pairLoop420Old
+  pairLoop420_fast_eq :
+      (plane0 : List ℕ) (pw0 ph0 : ℕ)
+    → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+    → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+    → (width height dw dh y i rem : ℕ)
+    → 0 < pw0 → 0 < pw1 → 0 < pw2
+    → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+    → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+    → dh ≤ ph1 → dh ≤ ph2
+    → length plane0 ≡ pw0 * ph0
+    → length plane1 ≡ pw1 * ph1
+    → length plane2 ≡ pw2 * ph2
+    → y < height
+    → 0 < dw → 3 ≤ dw
+    → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+    → 0 < dh → height ≤ 2 * dh
+    → i + rem ≡ dw - 1
+    → pairLoop420Fast plane0 pw0 plane1 pw1 plane2 pw2 dh y i rem
+      ≡ pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 y i rem
+  pairLoop420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw dh y i zero hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hdh hhe hrem = refl
+  pairLoop420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw dh y i (suc r) hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hdh hhe hrem =
+    let hi : i < dw - 1 = omega only hrem in
+    let htail : (i + 1) + r ≡ dw - 1 = omega only hrem in
+    let hpix = pair420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+        width height dw dh y i hpw0 hpw1 hpw2 hw0 hw1 hw2
+        hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hdh hhe hi in
+    let ih = pairLoop420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+        width height dw dh y (i + 1) r hpw0 hpw1 hpw2 hw0 hw1 hw2
+        hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hdh hhe htail in
+    ap (λ p. pair420Fast plane0 pw0 plane1 pw1 plane2 pw2 dh y i ++ p) ih
+    ∙ ap (λ p. p ++ pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2
+                    y (i + 1) r) hpix
+
+mod _ where
+  unfolding row420Fast row420Old rgbaPixel
+  row420_fast_eq :
+      (plane0 : List ℕ) (pw0 ph0 : ℕ)
+    → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+    → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+    → (width height dw dh y : ℕ)
+    → 0 < pw0 → 0 < pw1 → 0 < pw2
+    → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+    → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+    → dh ≤ ph1 → dh ≤ ph2
+    → length plane0 ≡ pw0 * ph0
+    → length plane1 ≡ pw1 * ph1
+    → length plane2 ≡ pw2 * ph2
+    → y < height
+    → 0 < dw → 3 ≤ dw
+    → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+    → 0 < dh → height ≤ 2 * dh
+    → row420Fast plane0 pw0 plane1 pw1 plane2 pw2 width dh y
+      ≡ row420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 width y
+  row420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw dh y hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hdh hhe =
+    let hy0 : y < ph0 = omega only (hy, hh0) in
+    let hrdh : row440Cur y < dh = div2_lt y dh (omega only (hy, hhe)) in
+    let hothdh : row440Other y dh < dh = row440Other_lt_dh y dh hdh hrdh in
+    let hh : (width - 1) / 2 ≡ dw - 1 =
+        half_eq_dw width dw hd hwlo hwhi in
+    -- first pixel (x = 0)
+    let hidx00 : y * pw0 + 0 < length plane0 =
+        idx_lt_len plane0 pw0 ph0 y 0 hy0 (omega only hpw0) hl0 in
+    let hS00 : get_or plane0 (y * pw0 + 0) 0
+        ≡ planeSampleOld plane0 pw0 0 y =
+        sym (plane_sample_eq_get plane0 pw0 0 y hpw0 (omega only hpw0) hidx00) in
+    let hy0pix : get_or plane0 (y * pw0) 0
+        ≡ planeSampleOld plane0 pw0 0 y =
+        subst (λ z. get_or plane0 z 0
+          ≡ planeSampleOld plane0 pw0 0 y) (add-zero (y * pw0)) hS00 in
+    let hcb0 : f420Chroma0 plane1 pw1 dh y ≡ up420Old plane1 pw1 dw dh y 0 =
+        chroma420_zero_eq plane1 pw1 ph1 dw dh y hpw1 hdhp1 hrdh hothdh hl1 in
+    let hcr0 : f420Chroma0 plane2 pw2 dh y ≡ up420Old plane2 pw2 dw dh y 0 =
+        chroma420_zero_eq plane2 pw2 ph2 dw dh y hpw2 hdhp2 hrdh hothdh hl2 in
+    let p0eq : rgbaPixel (get_or plane0 (y * pw0) 0)
+                         (f420Chroma0 plane1 pw1 dh y)
+                         (f420Chroma0 plane2 pw2 dh y)
+        ≡ rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                    (up420Old plane1 pw1 dw dh y 0)
+                    (up420Old plane2 pw2 dw dh y 0) =
+        rgba_pixel_eq _ _ _ _ _ _ hy0pix hcb0 hcr0 in
+    let hrem : 0 + ((width - 1) / 2) ≡ dw - 1 = zero-add ((width - 1) / 2) ∙ hh in
+    let hp = pairLoop420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+        width height dw dh y 0 ((width - 1) / 2) hpw0 hpw1 hpw2
+        hw0 hw1 hw2 hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hdh hhe hrem in
+    let hpre0 : rgbaPixel (get_or plane0 (y * pw0) 0)
+                          (f420Chroma0 plane1 pw1 dh y)
+                          (f420Chroma0 plane2 pw2 dh y)
+                 ++ pairLoop420Fast plane0 pw0 plane1 pw1 plane2 pw2
+                      dh y 0 ((width - 1) / 2)
+        ≡ rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                    (up420Old plane1 pw1 dw dh y 0)
+                    (up420Old plane2 pw2 dw dh y 0)
+                 ++ pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2
+                      y 0 ((width - 1) / 2) =
+        ap (λ p. rgbaPixel (get_or plane0 (y * pw0) 0)
+                            (f420Chroma0 plane1 pw1 dh y)
+                            (f420Chroma0 plane2 pw2 dh y) ++ p) hp
+        ∙ ap (λ p. p ++ pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2
+                        y 0 ((width - 1) / 2)) p0eq in
+    (elim (eqb (width % 2) 0) as (λ k. (eqb (width % 2) 0 ≡ k)
+      → row420Fast plane0 pw0 plane1 pw1 plane2 pw2 width dh y
+        ≡ row420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 width y) [
+      | true ↦ λ hk.
+          let hmod0 : width % 2 ≡ 0 = (eqb-eq-true_iff (width % 2) 0).0 hk in
+          let hw2dw : width ≡ 2 * dw =
+              even_width_2dw width dw hd hwlo hwhi hmod0 in
+          let hx0 : width - 1 < pw0 = omega only (hw2dw, hw0, hd) in
+          let hidx0t : y * pw0 + (width - 1) < length plane0 =
+              idx_lt_len plane0 pw0 ph0 y (width - 1) hy0 hx0 hl0 in
+          let hybt : get_or plane0 (y * pw0 + (width - 1)) 0
+              ≡ planeSampleOld plane0 pw0 (width - 1) y =
+              sym (plane_sample_eq_get plane0 pw0 (width - 1) y hpw0 hx0 hidx0t) in
+          let hdwp1 : dw - 1 < pw1 = omega only (hd, hw2dw, hw1) in
+          let hdwp2 : dw - 1 < pw2 = omega only (hd, hw2dw, hw2) in
+          let hbcb : f420ChromaLast plane1 pw1 dh y (dw - 1)
+              ≡ up420Old plane1 pw1 dw dh y (2 * dw - 1) =
+              chroma420_last_eq plane1 pw1 ph1 dw dh y hpw1 hd hdwp1 hdhp1 hrdh hothdh hl1 in
+          let hbcr : f420ChromaLast plane2 pw2 dh y (dw - 1)
+              ≡ up420Old plane2 pw2 dw dh y (2 * dw - 1) =
+              chroma420_last_eq plane2 pw2 ph2 dw dh y hpw2 hd hdwp2 hdhp2 hrdh hothdh hl2 in
+          let hxlast : width - 1 ≡ 2 * dw - 1 = omega only (hw2dw, hd) in
+          let cbTail : f420ChromaLast plane1 pw1 dh y ((width - 1) / 2)
+              ≡ up420Old plane1 pw1 dw dh y (width - 1) =
+              let step1 : f420ChromaLast plane1 pw1 dh y ((width - 1) / 2)
+                  ≡ up420Old plane1 pw1 dw dh y (2 * dw - 1) =
+                  subst (λ z. f420ChromaLast plane1 pw1 dh y z
+                    ≡ up420Old plane1 pw1 dw dh y (2 * dw - 1))
+                    (sym hh) hbcb in
+              subst (λ z. f420ChromaLast plane1 pw1 dh y ((width - 1) / 2)
+                ≡ up420Old plane1 pw1 dw dh y z) (sym hxlast) step1 in
+          let crTail : f420ChromaLast plane2 pw2 dh y ((width - 1) / 2)
+              ≡ up420Old plane2 pw2 dw dh y (width - 1) =
+              let step1 : f420ChromaLast plane2 pw2 dh y ((width - 1) / 2)
+                  ≡ up420Old plane2 pw2 dw dh y (2 * dw - 1) =
+                  subst (λ z. f420ChromaLast plane2 pw2 dh y z
+                    ≡ up420Old plane2 pw2 dw dh y (2 * dw - 1))
+                    (sym hh) hbcr in
+              subst (λ z. f420ChromaLast plane2 pw2 dh y ((width - 1) / 2)
+                ≡ up420Old plane2 pw2 dw dh y z) (sym hxlast) step1 in
+          let htailPix : rgbaPixel (get_or plane0 (y * pw0 + (width - 1)) 0)
+                                  (f420ChromaLast plane1 pw1 dh y ((width - 1) / 2))
+                                  (f420ChromaLast plane2 pw2 dh y ((width - 1) / 2))
+              ≡ rgbaPixel (planeSampleOld plane0 pw0 (width - 1) y)
+                          (up420Old plane1 pw1 dw dh y (width - 1))
+                          (up420Old plane2 pw2 dw dh y (width - 1)) =
+              rgba_pixel_eq _ _ _ _ _ _ hybt cbTail crTail in
+          let hmain = ap (λ p. p ++ rgbaPixel (get_or plane0 (y * pw0 + (width - 1)) 0)
+                                           (f420ChromaLast plane1 pw1 dh y ((width - 1) / 2))
+                                           (f420ChromaLast plane2 pw2 dh y ((width - 1) / 2))) hpre0
+              ∙ ap (λ p. (rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                                    (up420Old plane1 pw1 dw dh y 0)
+                                    (up420Old plane2 pw2 dw dh y 0)
+                         ++ pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2
+                              y 0 ((width - 1) / 2)) ++ p) htailPix in
+          rw hk hmain
+      | false ↦ λ hk.
+          let A = rgbaPixel (get_or plane0 (y * pw0) 0)
+                            (f420Chroma0 plane1 pw1 dh y)
+                            (f420Chroma0 plane2 pw2 dh y)
+                   ++ pairLoop420Fast plane0 pw0 plane1 pw1 plane2 pw2
+                        dh y 0 ((width - 1) / 2) in
+          let hnil : A ++ [] ≡ A = append-nil A in
+          let hnil' : (rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                                 (up420Old plane1 pw1 dw dh y 0)
+                                 (up420Old plane2 pw2 dw dh y 0)
+                      ++ pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2
+                           y 0 ((width - 1) / 2)) ++ [] ≡
+              rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                        (up420Old plane1 pw1 dw dh y 0)
+                        (up420Old plane2 pw2 dw dh y 0)
+                      ++ pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2
+                           y 0 ((width - 1) / 2) =
+              append-nil (rgbaPixel (planeSampleOld plane0 pw0 0 y)
+                                    (up420Old plane1 pw1 dw dh y 0)
+                                    (up420Old plane2 pw2 dw dh y 0)
+                         ++ pairLoop420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2
+                              y 0 ((width - 1) / 2)) in
+          let hmain = hnil ∙ hpre0 ∙ sym hnil' in
+          rw hk hmain
+    ]) refl
+
+mod _ where
+  unfolding rows420Fast rows420Old
+  rows420_fast_eq :
+      (plane0 : List ℕ) (pw0 ph0 : ℕ)
+    → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+    → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+    → (width height dw dh y n : ℕ)
+    → 0 < pw0 → 0 < pw1 → 0 < pw2
+    → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+    → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+    → dh ≤ ph1 → dh ≤ ph2
+    → length plane0 ≡ pw0 * ph0
+    → length plane1 ≡ pw1 * ph1
+    → length plane2 ≡ pw2 * ph2
+    → 0 < dw → 3 ≤ dw
+    → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+    → 0 < dh → height ≤ 2 * dh
+    → y + n ≤ height
+    → rows420Fast plane0 pw0 plane1 pw1 plane2 pw2 width height dh y n
+      ≡ rows420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 width height y n
+  rows420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw dh y zero hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hd hd3 hwlo hwhi hdh hhe hyn = refl
+  rows420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+      width height dw dh y (suc m) hpw0 hpw1 hpw2 hw0 hw1 hw2
+      hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hd hd3 hwlo hwhi hdh hhe hyn =
+    let hy : y < height = omega only hyn in
+    let hrow = row420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+        width height dw dh y hpw0 hpw1 hpw2 hw0 hw1 hw2
+        hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hy hd hd3 hwlo hwhi hdh hhe in
+    let htail : (y + 1) + m ≤ height = omega only hyn in
+    let ih = rows420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+        width height dw dh (y + 1) m hpw0 hpw1 hpw2 hw0 hw1 hw2
+        hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hd hd3 hwlo hwhi hdh hhe htail in
+    ap (λ p. row420Fast plane0 pw0 plane1 pw1 plane2 pw2 width dh y ++ p) ih
+    ∙ ap (λ p. p ++ rows420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2
+                    width height (y + 1) m) hrow
+
+pub render_rows_420_eq :
+    (plane0 : List ℕ) (pw0 ph0 : ℕ)
+  → (plane1 : List ℕ) (pw1 ph1 : ℕ)
+  → (plane2 : List ℕ) (pw2 ph2 : ℕ)
+  → (width height dw dh : ℕ)
+  → 0 < pw0 → 0 < pw1 → 0 < pw2
+  → width ≤ pw0 → width ≤ pw1 → width ≤ pw2
+  → height ≤ ph0 → height ≤ ph1 → height ≤ ph2
+  → dh ≤ ph1 → dh ≤ ph2
+  → length plane0 ≡ pw0 * ph0
+  → length plane1 ≡ pw1 * ph1
+  → length plane2 ≡ pw2 * ph2
+  → 0 < dw → 3 ≤ dw
+  → 2 * dw - 1 ≤ width → width ≤ 2 * dw
+  → 0 < dh → height ≤ 2 * dh
+  → rows420Fast plane0 pw0 plane1 pw1 plane2 pw2 width height dh 0 height
+    ≡ rows420Old plane0 pw0 plane1 pw1 dw dh plane2 pw2 width height 0 height
+render_rows_420_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+    width height dw dh hpw0 hpw1 hpw2 hw0 hw1 hw2
+    hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hd hd3 hwlo hwhi hdh hhe =
+  rows420_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
+    width height dw dh 0 height hpw0 hpw1 hpw2 hw0 hw1 hw2
+    hh0 hh1 hh2 hdhp1 hdhp2 hl0 hl1 hl2 hd hd3 hwlo hwhi hdh hhe (omega only)
