@@ -154,21 +154,136 @@ beyond `Prim.Axiom.lem`/`Prim.Axiom.ac` were added.
 
 ## Remaining / limits (honest scope)
 
-- Only RGBA8888 packed decode/encode and grayscale8 packed decode/encode are
-  wired.  Planar YCbCr/gray decode modes (including the encoder's raw planar
-  YUV input support), YCbCr/format-code encode (4:4:4, 4:2:2, 4:4:0, 4:1:1,
-  4:1:0, 4:0:0, RGB888), ICC APP2/COM gain-map markers, arbitrary
-  stride/row-padding, and header-dependent output span selection from
-  amendment 001 §3 are not implemented yet; the shim's status 4 retry
-  convention and raw-field validation are ready for them.
-- `jpeg_parse` still uses the pure-C marker probe rather than libjpeg header
-  parsing; it reports color_space as gray=1 / 3 for any 3-component stream and
-  leaves `out_fmt=0` (decode fills `out_fmt=3` for RGBA or `2` for gray).
-  Replace once header marker
-  extraction (APPn/EXIF/ICC) is wired.
+- Only RGBA8888 packed decode/encode and grayscale8 packed decode/encode plus
+  the branch-`shimmore` additions (libjpeg header probe, planar YCbCr 4:4:4,
+  ICC/COM markers—see addendum below) are wired.  True planar 4:2:0/4:2:2
+  encode/decode, other YCbCr format codes (4:2:2, 4:4:0, 4:1:1, 4:1:0, 4:0:0),
+  RGB888 encode/decode, stride/row-padding, and header-dependent output span
+  selection from amendment 001 §3 are not implemented yet; the shim's status 4
+  retry convention and raw-field validation are ready for them.
+- `jpeg_parse` still uses the pure-C marker probe; `jpeg_probe_libjpeg` is the
+  libjpeg-backed alternative for complete streams (see addendum).  `jpeg_parse`
+  reports color_space as gray=1 / 3 for any 3-component stream and leaves
+  `out_fmt=0`; libjpeg probe reports the libjpeg JCS value (1 gray, 2 RGB,
+  3 YCbCr) and also leaves `out_fmt=0`.
 - HEIF/AVIF (libheif, HEVC/AV1) remains TODO-extern from amendment 002.
 - No differential test against the pinned libultrahdr/libjpeg build yet; no
   pixel-exact or `decode∘encode = identity` claim (lossy).  Codec correctness,
   C memory safety, ABI layout, loader/linker and the final executable remain
   trusted/test-level; proofs are MIR-only and conditional on the foreign axioms.
 - Error detail strings are suppressed/unchecked; only status codes are mapped.
+
+## Extended coverage addendum (branch `shimmore`, base `59c2c3d`)
+
+Adds a libjpeg-backed header probe, planar YCbCr 4:4:4 encode/decode, and
+ICC/COM marker write/read while keeping the pure-C marker probe.  `SPEC.md`,
+`SPEC.lock.md`, amendments, specs and proofs are unchanged; the shim remains
+the trusted foreign kernel behind `#[total]` axioms.
+
+### New C exports (`shim/codec.c`)
+
+- `uint32_t shim_jpeg_probe_libjpeg(const uint8_t *data, size_t len, ShimJpegHeaderInfo *info)`
+  - `jpeg_create_decompress` / `jpeg_mem_src` / `jpeg_read_header(TRUE)`.
+    Fills width/height/num_components, max and per-component sampling factors
+    from `comp_info`, ceiling-scaled plane_width/plane_height,
+    `color_space = jpeg_color_space` (libjpeg JCS: 1 gray, 2 RGB, 3 YCbCr),
+    `out_fmt = 0`.  Restricts dims to 1..8192, components to {1,3}, sampling
+    factors to 1..4 (else status 1).  Requires a complete stream through SOS:
+    the tiny header-only SOF fixture without SOS is rejected (status 1) by
+    libjpeg, while `shim_jpeg_parse` still accepts it.  Status 3 on null
+    info/data or len < 2; status 1 on libjpeg/malformed/heap failure.  No
+    density fields: `JpegHeaderInfo` layout is unchanged (76 bytes).
+- `uint32_t shim_jpeg_encode_ycbcr444(const uint8_t *y, size_t y_len, const uint8_t *u, size_t u_len, const uint8_t *v, size_t v_len, uint32_t width, uint32_t height, uint32_t quality, uint8_t *out, size_t out_cap, size_t *out_len)`
+  - Three full-resolution planar planes, each at least `width*height` bytes
+    (else status 3).  `input_components=3`, `in_color_space=JCS_YCbCr`,
+    `jpeg_set_defaults` + `jpeg_set_colorspace(JCS_YCbCr)`, then forces
+    `comp_info[0..2].{h,v}_samp_factor = 1` for 4:4:4;
+    `jpeg_set_quality(quality, TRUE)`, `dct_method=JDCT_ISLOW`.  Rows are
+    interleaved into a per-call C-heap buffer before `jpeg_write_scanlines`;
+    the buffer is freed on every path including longjmp.
+- `uint32_t shim_jpeg_decode_ycbcr444(const uint8_t *data, size_t len, uint32_t *out_dims, uint8_t *y_out, size_t y_cap, uint8_t *u_out, size_t u_cap, uint8_t *v_out, size_t v_cap, uint32_t *out_written)`
+  - Requires a 3-component source.  `out_color_space=JCS_YCbCr`;
+    `jpeg_read_scanlines` into a C-heap row buffer, then deinterleaves into
+    three full-resolution planes.  4:4:4 sources need no upsampling; 4:2:2 /
+    4:2:0 / 4:4:0 sources are upsampled to full-resolution chroma by libjpeg
+    (true 4:2:0 planar output via raw_data_out is not implemented).
+    `out_dims = {width, height, 3, out_fmt=6}` (`24bppYCbCr444`).  Per-plane
+    required bytes = `width*height`; if any plane cap is too small returns
+    status 4 with `*out_written = required` and no plane write.  Status 0 on
+    success with `*out_written = width*height`; 1 on non-3-component,
+    malformed/libjpeg error or heap failure; 3 on null/short args.
+- `uint32_t shim_jpeg_encode_rgba8888_meta(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height, uint32_t quality, const uint8_t *icc, size_t icc_len, const uint8_t *com, size_t com_len, uint8_t *out, size_t out_cap, size_t *out_len)`
+  - RGBA8888 encode with optional metadata markers written after
+    `jpeg_start_compress` and before scanlines: non-empty `icc` via
+    `jpeg_write_icc_profile` (APP2 ICC_PROFILE; libjpeg splits profiles above
+    one marker's capacity), non-empty `com` via
+    `jpeg_write_marker(JPEG_COM, ...)`.  COM payload capped at 65533 bytes and
+    ICC payload at `UINT_MAX` (status 3).  Shares the internal
+    `shim_encode_kernel` with RGBA/gray/YCbCr444 encoders; existing RGBA/gray
+    encode outputs are unchanged.
+- `uint32_t shim_jpeg_read_icc(const uint8_t *data, size_t len, uint8_t *icc_out, size_t icc_cap, uint32_t *icc_len)`
+  - Saves APP2 markers via `jpeg_save_markers` before `jpeg_read_header`, then
+    `jpeg_read_icc_profile` reassembles the profile into a malloc'd buffer
+    tracked in the per-call context and freed before return.  Status 0 copies
+    `*icc_len <= icc_cap`; status 4 with `*icc_len = required > icc_cap` and no
+    output write; status 1 when no ICC profile/malformed/libjpeg failure;
+    status 3 on null/short args.  `*icc_len` is zeroed on entry.
+- `uint32_t shim_jpeg_read_com(const uint8_t *data, size_t len, uint8_t *com_out, size_t com_cap, uint32_t *com_len)`
+  - Saves COM markers via `jpeg_save_markers(JPEG_COM)` before header parse;
+    copies the first COM marker found in libjpeg's marker list (newest-first,
+    so with multiple COM markers it returns the last one in the file; single
+    COM is roundtripped).  Same status/zeroing semantics as ICC read.
+
+### Rattle attachment and axioms
+
+`src/codecshim.rt` adds six foreign axioms and matching `#[total]` wrappers:
+`shim_jpeg_probe_libjpeg` / `jpeg_probe_libjpeg` (Option with the same
+`jpegProbeDimsOk` postcondition as `jpeg_probe`; raw fields still validated by
+`jpeg_header_ok`), `shim_jpeg_encode_ycbcr444` / `jpeg_encode_ycbcr444`,
+`shim_jpeg_decode_ycbcr444` / `jpeg_decode_ycbcr444`,
+`shim_jpeg_encode_rgba8888_meta` / `jpeg_encode_rgba_meta`,
+`shim_jpeg_read_icc` / `jpeg_read_icc`, `shim_jpeg_read_com` / `jpeg_read_com`.
+`jpeg_probe` over `shim_jpeg_parse` is kept unchanged.  Verdict now prints 12
+shim foreign axioms (6 previous + 6 new) plus the two logic axioms
+`Prim.Axiom.lem`/`Prim.Axiom.ac`; `//:uhdr` remains proved with the default
+tactic.  Verdict axioms file: 12545 bytes.
+
+### Verified results (`shimmore`)
+
+- `bazel build //:uhdr //verify:codecshim_verify --jobs=1` — green; verdict
+  lists the 12 foreign axioms including the struct layout reliance on
+  `JpegHeaderInfo`/`JpegDecodeDims`.
+- `bazel-bin/verify/codecshim_verify` — exits 0.  New runtime observations:
+  - `jpeg_probe_libjpeg` matches `jpeg_parse` on the 8x8 RGBA fixture
+    (8x8/3, max sampling 2x2, chroma planes 4x4, color_space=3, out_fmt=0),
+    the gray fixture (8x8/1, 1x1 sampling, plane 8x8, color_space=1) and the
+    8x8 YCbCr 4:4:4 fixture (8x8/3, 1x1 sampling, planes 8x8, color_space=3);
+    the header-only fixture without SOS returns `None` from
+    `jpeg_probe_libjpeg` while `jpeg_parse` returns dims 64x32/3.
+  - 8x8 planar YCbCr 4:4:4 planes (`Y=16*(x+y)`, `U=140+2x`,
+    `V=80+2y`) encode at q85 to 642 bytes (envelope ok, header probes agree
+    8x8/3 with all sampling factors 1); decode returns status 0, dims
+    8x8/3/out_fmt=6, written=64 with Y/U/V values inside the ±25-ish lossy
+    windows and swapped-plane checks; encode capacity (8-byte cap) returns 4
+    with needed > 8; decode with a 16-byte U plane returns 4 with required 64,
+    out_fmt=6 and no writes to the other planes.
+  - RGBA encode with 24-byte ICC and 5-byte COM ("hello") produces an
+    envelope-valid JPEG that still probes as 8x8/3 and decodes to RGBA8888
+    (status 0, out_fmt=3, written=256, alpha 255).  `jpeg_read_icc` returns
+    exact 24 bytes, `jpeg_read_com` exact 5 bytes; 8-byte ICC cap and 2-byte
+    COM cap return status 4 with required sizes 24 and 5; plain JPEG without
+    markers returns status 1 with len 0 for both.
+- Standalone ASan/UBSan C harness (gcc 13.3, `-fsanitize=address,undefined`,
+  linking `libjpeg.so.8`, leak detection on) passed: probe/dims/YCbCr 4:4:4
+  roundtrip and capacity/invalid/malformed paths; RGBA meta encode with a
+  70000-byte ICC (split across two APP2 markers; encoded 70700 bytes) and
+  COM, exact ICC/COM readback, short-capacity status 4, no-marker status 1,
+  COM > 65533 status 3, with no leaks/UB.
+- Honest scope notes: 4:2:0/4:2:2 planar encode (`raw_data_out`/raw DCT MCU
+  layout) is deferred; `decode_ycbcr444` accepts any 3-component JPEG and
+  returns full-res upsampled planes.  ICC/COM metadata encode is exposed only
+  on RGBA8888 (the shared kernel would allow other formats).  COM encode
+  writes a single marker (<=65533 bytes) and read returns one marker.  Density
+  remains outside the fixed `JpegHeaderInfo` layout.  Codec correctness, C
+  memory safety, layout/ABI and linkage remain trusted/test-level, proofs
+  conditional on the foreign axioms.
