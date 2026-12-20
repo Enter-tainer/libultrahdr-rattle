@@ -80,6 +80,7 @@ use uhdr::jpegifdct::{fdct_islow, JIBlock};
 use uhdr::jpegseg::{SofComp, SosComp, std_lum_ac_bits, std_lum_ac_vals, std_lum_dc_bits, std_lum_dc_vals, std_lum_quant, write_app0_default, write_dht, write_dqt_zigzag, write_eoi, write_sof0, write_soi, write_sos, write_std_lum_dc_dht};
 use uhdr::jpeggrayenc::{build_qtable, dc_category, k_zigzag_nat, mcu_count, quantize_islow_fast};
 use uhdr::mpf::mpf_block_be;
+use core::simd::prelude::*;
 
 const SDR_WHITE_NITS: f32 = 203.0;
 const DEFAULT_TARGET_PEAK: f32 = 1600.0;
@@ -268,6 +269,8 @@ struct P3Tables {
     b_lin: Vec<f32>,
     g_u: Vec<f32>,
     g_v: Vec<f32>,
+    r_idx: Vec<u16>,
+    b_idx: Vec<u16>,
 }
 
 fn build_p3_tables(grid: &Vec<f32>) -> P3Tables {
@@ -286,14 +289,20 @@ fn build_p3_tables(grid: &Vec<f32>) -> P3Tables {
     let mut r_lin: Vec<f32> = Vec::with_capacity(65536);
     let mut b_lin: Vec<f32> = Vec::with_capacity(65536);
     let mut g_u: Vec<f32> = Vec::with_capacity(65536);
+    let mut r_idx: Vec<u16> = Vec::with_capacity(65536);
+    let mut b_idx: Vec<u16> = Vec::with_capacity(65536);
     let mut y: usize = 0;
     while y < 256 {
         let mut c: usize = 0;
         while c < 256 {
             let rg: f32 = clamp_pixel_float(yn[y] + 1.402 * vn[c]);
-            r_lin.push(grid[grid_idx(rg, 1023.0)]);
+            let rix = grid_idx(rg, 1023.0);
+            r_lin.push(grid[rix]);
+            r_idx.push(rix as u16);
             let bg: f32 = clamp_pixel_float(yn[y] + 1.772 * un[c]);
-            b_lin.push(grid[grid_idx(bg, 1023.0)]);
+            let bix = grid_idx(bg, 1023.0);
+            b_lin.push(grid[bix]);
+            b_idx.push(bix as u16);
             g_u.push(yn[y] - 0.344136268 * un[c]);
             c = c + 1;
         }
@@ -310,6 +319,8 @@ fn build_p3_tables(grid: &Vec<f32>) -> P3Tables {
         b_lin,
         g_u,
         g_v,
+        r_idx,
+        b_idx,
     }
 }
 
@@ -317,8 +328,20 @@ fn build_p3_tables(grid: &Vec<f32>) -> P3Tables {
 #[inline(always)]
 fn ycc_srgb_lin_fast(tables: &P3Tables, grid: &Vec<f32>, img: &YccImage, x: usize, y: usize) -> Color {
     let yi: usize = y * img.stride_y + x;
-    let cx: usize = x / img.rh;
-    let cy: usize = y / img.rv;
+    let cx: usize = if img.rh == 1 {
+        x
+    } else if img.rh == 2 {
+        x >> 1
+    } else {
+        x / img.rh
+    };
+    let cy: usize = if img.rv == 1 {
+        y
+    } else if img.rv == 2 {
+        y >> 1
+    } else {
+        y / img.rv
+    };
     let ci: usize = cy * img.stride_c + cx;
     let yb: usize = img.y[yi] as usize;
     let cb: usize = img.cb[ci] as usize;
@@ -359,8 +382,20 @@ fn lut_factor_fast(lut: &GainLut, ch: u32, gain: f32) -> f32 {
 #[inline(always)]
 fn ycc_yuv_at(img: &YccImage, x: usize, y: usize) -> (f32, f32, f32) {
     let yi: usize = y * img.stride_y + x;
-    let cx: usize = x / img.rh;
-    let cy: usize = y / img.rv;
+    let cx: usize = if img.rh == 1 {
+        x
+    } else if img.rh == 2 {
+        x >> 1
+    } else {
+        x / img.rh
+    };
+    let cy: usize = if img.rv == 1 {
+        y
+    } else if img.rv == 2 {
+        y >> 1
+    } else {
+        y / img.rv
+    };
     let ci: usize = cy * img.stride_c + cx;
     let inv: f32 = 1.0 / 255.0;
     let yv: f32 = (img.y[yi] as f32) * inv;
@@ -875,6 +910,35 @@ fn affine_byte(g: f32, mn: f32, mx: f32) -> u8 {
     }
 }
 
+/// Eight `affine_byte` results at once for the common `mx > mn` case; exact
+/// per-lane binary32 order and branch semantics (NaN/edge lanes select 0).
+#[inline(always)]
+fn affine_bytes8(g: f32x8, mn: f32, mx: f32) -> u8x8 {
+    let zero = f32x8::splat(0.0);
+    let one = f32x8::splat(1.0);
+    let mnv = f32x8::splat(mn);
+    let mxv = f32x8::splat(mx);
+    let hi = f32x8::splat(255.0);
+    let valid = g.simd_gt(mnv);
+    let high = g.simd_ge(mxv);
+    let denom = mxv - mnv;
+    let mapped = (g - mnv) / denom;
+    let m_lo = mapped.simd_lt(zero);
+    let m_hi = mapped.simd_gt(one);
+    let m1 = m_hi.select(one, mapped);
+    let m2 = m_lo.select(zero, m1);
+    let q = m2 * hi + f32x8::splat(0.5);
+    let q_lo = q.simd_lt(zero);
+    let q_hi = q.simd_gt(hi);
+    let q1 = q_hi.select(hi, q);
+    let q2 = q_lo.select(zero, q1);
+    let qb = q2.cast::<u8>();
+    let v255 = u8x8::splat(255);
+    let v0 = u8x8::splat(0);
+    let hi_out = high.select(v255, qb);
+    valid.select(hi_out, v0)
+}
+
 /// Fast bake-local equivalent of `prepare_encode(..., realtime=true, gamma=1,
 /// offsets 0, hdr_is_linear=false, use_luminance=true, use_base_cg=true)`.
 /// It uses the same binary32 operation order as the proved helpers but:
@@ -1166,6 +1230,149 @@ fn compute_gain_fast(sdr_nits: f32, hdr_nits: f32, logtab: &[f32]) -> f32 {
     gain
 }
 
+/// Eight channel-1 sRGB-grid indices `grid_idx(clamp(g_u - g_v), 1023)` with
+/// vector clamp/multiply and scalar final float->int conversion.
+fn g_idx8(gu: [f32; 8], gv: [f32; 8]) -> [u32; 8] {
+    let gg: f32x8 = f32x8::from_array(gu) - f32x8::from_array(gv);
+    let ggc: f32x8 = clamp_unit8v(gg);
+    let q: f32x8 = ggc * f32x8::splat(1023.0) + f32x8::splat(0.5);
+    let qcl: f32x8 =
+        q.simd_ge(f32x8::splat(1023.0)).select(f32x8::splat(1023.0), q);
+    let qa: [f32; 8] = qcl.to_array();
+    let mut ia: [u32; 8] = [0; 8];
+    let mut i: usize = 0;
+    while i < 8 {
+        ia[i] = qa[i] as u32;
+        i = i + 1;
+    }
+    ia
+}
+#[inline(always)]
+fn g_lin8(grid: &[f32], gu: [f32; 8], gv: [f32; 8]) -> [f32; 8] {
+    let ia: [u32; 8] = g_idx8(gu, gv);
+    let mut out: [f32; 8] = [0.0; 8];
+    let mut i: usize = 0;
+    while i < 8 {
+        out[i] = rd_f32(grid, ia[i] as usize);
+        i = i + 1;
+    }
+    out
+}
+
+// ---- Unchecked indexed reads for validated hot loops (unproved CLI) --------
+#[inline(always)]
+fn rd_u8(s: &[u8], i: usize) -> u8 {
+    unsafe { *s.get_unchecked(i) }
+}
+#[inline(always)]
+fn rd_u16(s: &[u16], i: usize) -> u16 {
+    unsafe { *s.get_unchecked(i) }
+}
+#[inline(always)]
+fn rd_f32(s: &[f32], i: usize) -> f32 {
+    unsafe { *s.get_unchecked(i) }
+}
+#[inline(always)]
+fn wr_f32(s: &mut [f32], i: usize, v: f32) -> () {
+    unsafe { *s.get_unchecked_mut(i) = v; }
+}
+#[inline(always)]
+fn rd_u32(s: &[u32], i: usize) -> u32 {
+    unsafe { *s.get_unchecked(i) }
+}
+#[inline(always)]
+fn wr_u16(s: &mut [u16], i: usize, v: u16) -> () {
+    unsafe { *s.get_unchecked_mut(i) = v; }
+}
+#[inline(always)]
+fn clamp_unit8v(x: f32x8) -> f32x8 {
+    let zero = f32x8::splat(0.0);
+    let one = f32x8::splat(1.0);
+    let neg = x.simd_lt(zero);
+    let big = x.simd_gt(one);
+    let c = big.select(one, x);
+    neg.select(zero, c)
+}
+
+/// Eight-lane `log2_fast`: exponent/mantissa from vector bit casts, scalar
+/// table gathers (the only lane-wise loads), vector interpolation and exponent
+/// add; invalid/subnormal lanes fall back to the scalar helper exactly.
+fn log2_fast8(x: f32x8, tab: &[f32]) -> f32x8 {
+    let xa: [f32; 8] = x.to_array();
+    let mut e_a: [f32; 8] = [0.0; 8];
+    let mut fracs: [f32; 8] = [0.0; 8];
+    let mut t1s: [f32; 8] = [0.0; 8];
+    let mut t2s: [f32; 8] = [0.0; 8];
+    let mut va: [bool; 8] = [false; 8];
+    let mut all_valid: bool = true;
+    let inv8192: f32 = 1.0 / 8192.0;
+    let mut i: usize = 0;
+    while i < 8 {
+        let xv: f32 = xa[i];
+        let bits: u32 = xv.to_bits();
+        let expb: u32 = (bits >> 23) & 0xFF;
+        e_a[i] = ((expb as i32) - 127) as f32;
+        let mant: u32 = bits & 0x007FFFFF;
+        let idx: usize = (mant >> 13) as usize;
+        fracs[i] = ((mant & 0x1FFF) as f32) * inv8192;
+        t1s[i] = rd_f32(tab, idx);
+        t2s[i] = rd_f32(tab, idx + 1);
+        let ok: bool = xv > 0.0 && !(xv > 3.0e38) && expb != 0 && expb != 255;
+        va[i] = ok;
+        if !ok {
+            all_valid = false;
+        }
+        i = i + 1;
+    }
+    let one = f32x8::splat(1.0);
+    let fracv: f32x8 = f32x8::from_array(fracs);
+    let t1v: f32x8 = f32x8::from_array(t1s);
+    let t2v: f32x8 = f32x8::from_array(t2s);
+    let t = t1v * (one - fracv) + t2v * fracv;
+    let mut res: f32x8 = f32x8::from_array(e_a) + t;
+    if !all_valid {
+        let mut ra: [f32; 8] = res.to_array();
+        let mut j: usize = 0;
+        while j < 8 {
+            if !va[j] {
+                ra[j] = log2_fast(xa[j], tab);
+            }
+            j = j + 1;
+        }
+        res = f32x8::from_array(ra);
+    }
+    res
+}
+
+/// Eight `compute_gain_fast` channels at once (same constants, division,
+/// log2 and dark-clamp comparison semantics per lane).
+fn compute_gain8(sdr_nits: f32x8, hdr_nits: f32x8, logtab: &[f32]) -> f32x8 {
+    let eps = f32x8::splat(1e-7);
+    let ratio: f32x8 = (hdr_nits + eps) / (sdr_nits + eps);
+    let gain: f32x8 = log2_fast8(ratio, logtab);
+    let dark = sdr_nits.simd_lt(f32x8::splat(2.0 / 255.0));
+    let over = gain.simd_gt(f32x8::splat(2.3));
+    let mask = dark & over;
+    mask.select(f32x8::splat(2.3), gain)
+}
+
+/// Eight BT.709 -> Display P3 gamut conversions with negative clipping in the
+/// same left-associative binary32 order as `hdr_conv_fast`.
+fn hdr_conv_709_p3_8(hr: f32x8, hg: f32x8, hb: f32x8) -> (f32x8, f32x8, f32x8) {
+    let zero = f32x8::splat(0.0);
+    let r = (hr * f32x8::splat(0.822462) + hg * f32x8::splat(0.177537))
+        + hb * f32x8::splat(0.000001);
+    let g = (hr * f32x8::splat(0.033194) + hg * f32x8::splat(0.966807))
+        - hb * f32x8::splat(0.000001);
+    let b = (hr * f32x8::splat(0.017083) + hg * f32x8::splat(0.072398))
+        + hb * f32x8::splat(0.91052);
+    (
+        r.simd_lt(zero).select(zero, r),
+        g.simd_lt(zero).select(zero, g),
+        b.simd_lt(zero).select(zero, b),
+    )
+}
+
 /// BestQuality two-pass multichannel generator matching libultrahdr v2.0.2's
 /// generateGainMap over the reference decode path:
 ///  * SDR: `sampleYuv420` block average of YCbCr planes -> float `p3YuvToRgb`
@@ -1231,23 +1438,385 @@ fn prepare_two_pass_multi_f(
     let mut mx0: f32 = -128.0;
     let mut mx1: f32 = -128.0;
     let mut mx2: f32 = -128.0;
-    let mut gains: Vec<f32> = Vec::with_capacity(mw * mh * 3);
+    let mut gains: Vec<f32> = vec![0.0f32; mw * mh * 3];
+    let mut goff: usize = 0;
     let k_block: f32 = (s * s) as f32;
+    let ident_ok: bool = hdr_cg == sdr_cg || hdr_cg > 2 || sdr_cg > 2;
+    let rh0: usize = sdr_ycc.rh;
+    let rv0: usize = sdr_ycc.rv;
+    if s == 1 && ident_ok && rh0 <= 2 && rv0 <= 2 {
+        // Identity gamut: every channel uses one of 1024 discrete HDR PQ
+        // values and one of 1024 discrete SDR sRGB-grid values, so the exact
+        // scalar computeGain result is a 1024x1024 lookup table built once.
+        let sh_h: u32 = if rh0 == 2 { 1 } else { 0 };
+        let sh_v: u32 = if rv0 == 2 { 1 } else { 0 };
+        let r_idx_sl: &[u16] = p3t.r_idx.as_slice();
+        let b_idx_sl: &[u16] = p3t.b_idx.as_slice();
+        let g_u_sl: &[f32] = p3t.g_u.as_slice();
+        let g_v_sl: &[f32] = p3t.g_v.as_slice();
+        let grid_sl: &[f32] = srgb_grid.as_slice();
+        let pqs: &[f32] = pq_from_q.as_slice();
+        let logtab_sl: &[f32] = logtab.as_slice();
+        let mut glookup: Vec<f32> = vec![0.0f32; 1024 * 1024];
+        let mut gl_sl = glookup.as_mut_slice();
+        let s203v = f32x8::splat(203.0);
+        let mut qi: usize = 0;
+        while qi < 1024 {
+            let hqn: f32 = rd_f32(pqs, qi) * 10000.0;
+            let hqv: f32x8 = f32x8::splat(hqn);
+            let base: usize = qi * 1024;
+            let mut si: usize = 0;
+            while si < 1024 {
+                let srv: f32x8 = Simd::from_slice(&grid_sl[si..si + 8]);
+                let g8: f32x8 = compute_gain8(srv * s203v, hqv, logtab_sl);
+                let ga: [f32; 8] = g8.to_array();
+                let mut k: usize = 0;
+                while k < 8 {
+                    wr_f32(gl_sl, base + si + k, ga[k]);
+                    k = k + 1;
+                }
+                si = si + 8;
+            }
+            qi = qi + 1;
+        }
+        let glkp: &[f32] = gl_sl;
+        let ys: &[u8] = sdr_ycc.y.as_slice();
+        let cbs: &[u8] = sdr_ycc.cb.as_slice();
+        let crs: &[u8] = sdr_ycc.cr.as_slice();
+        let mut gains_sl = gains.as_mut_slice();
+        let mut mn0v = f32x8::splat(127.0);
+        let mut mn1v = f32x8::splat(127.0);
+        let mut mn2v = f32x8::splat(127.0);
+        let mut mx0v = f32x8::splat(-128.0);
+        let mut mx1v = f32x8::splat(-128.0);
+        let mut mx2v = f32x8::splat(-128.0);
+        let mut y: usize = 0;
+        while y < mh {
+            let cy: usize = y >> sh_v;
+            let ybase: usize = y * sdr_ycc.stride_y;
+            let cbase: usize = cy * sdr_ycc.stride_c;
+            let hrow: usize = y * width * 3;
+            let mut x: usize = 0;
+            while x + 8 <= mw {
+                let mut gra: [f32; 8] = [0.0; 8];
+                let mut gga: [f32; 8] = [0.0; 8];
+                let mut gba: [f32; 8] = [0.0; 8];
+                let mut i: usize = 0;
+                while i < 8 {
+                    let xp: usize = x + i;
+                    let off3: usize = hrow + xp * 3;
+                    let qr: usize = rd_u16(hdr_pq, off3) as usize;
+                    let qg: usize = rd_u16(hdr_pq, off3 + 1) as usize;
+                    let qb: usize = rd_u16(hdr_pq, off3 + 2) as usize;
+                    let yb: usize = rd_u8(ys, ybase + xp) as usize;
+                    let cx: usize = xp >> sh_h;
+                    let cb: usize = rd_u8(cbs, cbase + cx) as usize;
+                    let cr: usize = rd_u8(crs, cbase + cx) as usize;
+                    let ybc: usize = yb * 256 + cb;
+                    let ybr: usize = yb * 256 + cr;
+                    let ridx: usize = rd_u16(r_idx_sl, ybr) as usize;
+                    let bidx: usize = rd_u16(b_idx_sl, ybc) as usize;
+                    let gg: f32 = rd_f32(g_u_sl, ybc) - rd_f32(g_v_sl, cr);
+                    let ggc: f32 = if gg < 0.0 {
+                        0.0
+                    } else if gg > 1.0 {
+                        1.0
+                    } else {
+                        gg
+                    };
+                    let mut gi: f32 = ggc * 1023.0 + 0.5;
+                    if gi <= 0.0 {
+                        gi = 0.0;
+                    } else if gi >= 1023.0 {
+                        gi = 1023.0;
+                    }
+                    let gidx: usize = gi as usize;
+                    gra[i] = rd_f32(glkp, qr * 1024 + ridx);
+                    gga[i] = rd_f32(glkp, qg * 1024 + gidx);
+                    gba[i] = rd_f32(glkp, qb * 1024 + bidx);
+                    i = i + 1;
+                }
+                let gr: f32x8 = f32x8::from_array(gra);
+                let gg8: f32x8 = f32x8::from_array(gga);
+                let gb: f32x8 = f32x8::from_array(gba);
+                mn0v = gr.simd_lt(mn0v).select(gr, mn0v);
+                mx0v = mx0v.simd_lt(gr).select(gr, mx0v);
+                mn1v = gg8.simd_lt(mn1v).select(gg8, mn1v);
+                mx1v = mx1v.simd_lt(gg8).select(gg8, mx1v);
+                mn2v = gb.simd_lt(mn2v).select(gb, mn2v);
+                mx2v = mx2v.simd_lt(gb).select(gb, mx2v);
+                let mut k: usize = 0;
+                while k < 8 {
+                    wr_f32(gains_sl, goff, gra[k]);
+                    wr_f32(gains_sl, goff + 1, gga[k]);
+                    wr_f32(gains_sl, goff + 2, gba[k]);
+                    goff = goff + 3;
+                    k = k + 1;
+                }
+                x = x + 8;
+            }
+            while x < mw {
+                let off3: usize = hrow + x * 3;
+                let qr: usize = rd_u16(hdr_pq, off3) as usize;
+                let qg: usize = rd_u16(hdr_pq, off3 + 1) as usize;
+                let qb: usize = rd_u16(hdr_pq, off3 + 2) as usize;
+                let yb: usize = rd_u8(ys, ybase + x) as usize;
+                let cx: usize = x >> sh_h;
+                let cb: usize = rd_u8(cbs, cbase + cx) as usize;
+                let cr: usize = rd_u8(crs, cbase + cx) as usize;
+                let ybc: usize = yb * 256 + cb;
+                let ybr: usize = yb * 256 + cr;
+                let ridx: usize = rd_u16(r_idx_sl, ybr) as usize;
+                let bidx: usize = rd_u16(b_idx_sl, ybc) as usize;
+                let gg: f32 = rd_f32(g_u_sl, ybc) - rd_f32(g_v_sl, cr);
+                let ggc: f32 = if gg < 0.0 {
+                    0.0
+                } else if gg > 1.0 {
+                    1.0
+                } else {
+                    gg
+                };
+                let mut gi: f32 = ggc * 1023.0 + 0.5;
+                if gi <= 0.0 {
+                    gi = 0.0;
+                } else if gi >= 1023.0 {
+                    gi = 1023.0;
+                }
+                let gidx: usize = gi as usize;
+                let g0: f32 = rd_f32(glkp, qr * 1024 + ridx);
+                let g1: f32 = rd_f32(glkp, qg * 1024 + gidx);
+                let g2: f32 = rd_f32(glkp, qb * 1024 + bidx);
+                wr_f32(gains_sl, goff, g0);
+                wr_f32(gains_sl, goff + 1, g1);
+                wr_f32(gains_sl, goff + 2, g2);
+                goff = goff + 3;
+                mn0 = fmin_step(mn0, g0);
+                mx0 = fmax_step(mx0, g0);
+                mn1 = fmin_step(mn1, g1);
+                mx1 = fmax_step(mx1, g1);
+                mn2 = fmin_step(mn2, g2);
+                mx2 = fmax_step(mx2, g2);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        let a0: [f32; 8] = mn0v.to_array();
+        let a1: [f32; 8] = mn1v.to_array();
+        let a2: [f32; 8] = mn2v.to_array();
+        let b0: [f32; 8] = mx0v.to_array();
+        let b1: [f32; 8] = mx1v.to_array();
+        let b2: [f32; 8] = mx2v.to_array();
+        let mut j: usize = 0;
+        while j < 8 {
+            mn0 = fmin_step(mn0, a0[j]);
+            mn1 = fmin_step(mn1, a1[j]);
+            mn2 = fmin_step(mn2, a2[j]);
+            mx0 = fmax_step(mx0, b0[j]);
+            mx1 = fmax_step(mx1, b1[j]);
+            mx2 = fmax_step(mx2, b2[j]);
+            j = j + 1;
+        }
+    } else if s == 1 {
+        let rh: usize = sdr_ycc.rh;
+        let rv: usize = sdr_ycc.rv;
+        let sh_h: u32 = if rh == 2 { 1 } else { 0 };
+        let sh_v: u32 = if rv == 2 { 1 } else { 0 };
+        let gmode: u32 = if hdr_cg == sdr_cg || hdr_cg > 2 || sdr_cg > 2 {
+            0
+        } else if hdr_cg == 0 && sdr_cg == 1 {
+            1
+        } else {
+            2
+        };
+        let r_lin_sl: &[f32] = p3t.r_lin.as_slice();
+        let b_lin_sl: &[f32] = p3t.b_lin.as_slice();
+        let g_u_sl: &[f32] = p3t.g_u.as_slice();
+        let g_v_sl: &[f32] = p3t.g_v.as_slice();
+        let grid_sl: &[f32] = srgb_grid.as_slice();
+        let pqs: &[f32] = pq_from_q.as_slice();
+        let logtab_sl: &[f32] = logtab.as_slice();
+        let mut gains_sl = gains.as_mut_slice();
+        let mut mn0v = f32x8::splat(127.0);
+        let mut mn1v = f32x8::splat(127.0);
+        let mut mn2v = f32x8::splat(127.0);
+        let mut mx0v = f32x8::splat(-128.0);
+        let mut mx1v = f32x8::splat(-128.0);
+        let mut mx2v = f32x8::splat(-128.0);
+        let mut y: usize = 0;
+        while y < mh {
+            let cy: usize = y >> sh_v;
+            let ybase: usize = y * sdr_ycc.stride_y;
+            let cbase: usize = cy * sdr_ycc.stride_c;
+            let hrow: usize = y * width * 3;
+            let mut x: usize = 0;
+            while x + 8 <= mw {
+                let mut hr_a: [f32; 8] = [0.0; 8];
+                let mut hg_a: [f32; 8] = [0.0; 8];
+                let mut hb_a: [f32; 8] = [0.0; 8];
+                let mut sr_a: [f32; 8] = [0.0; 8];
+                let mut sg_a: [f32; 8] = [0.0; 8];
+                let mut sb_a: [f32; 8] = [0.0; 8];
+                let mut gu_a: [f32; 8] = [0.0; 8];
+                let mut gv_a: [f32; 8] = [0.0; 8];
+                let mut i: usize = 0;
+                while i < 8 {
+                    let xp: usize = x + i;
+                    let off3: usize = hrow + xp * 3;
+                    let qr: usize = rd_u16(hdr_pq, off3) as usize;
+                    let qg: usize = rd_u16(hdr_pq, off3 + 1) as usize;
+                    let qb: usize = rd_u16(hdr_pq, off3 + 2) as usize;
+                    hr_a[i] = rd_f32(pqs, qr);
+                    hg_a[i] = rd_f32(pqs, qg);
+                    hb_a[i] = rd_f32(pqs, qb);
+                    let yb: usize = rd_u8(sdr_ycc.y.as_slice(), ybase + xp) as usize;
+                    let cx: usize = xp >> sh_h;
+                    let cb: usize = rd_u8(sdr_ycc.cb.as_slice(), cbase + cx) as usize;
+                    let cr: usize = rd_u8(sdr_ycc.cr.as_slice(), cbase + cx) as usize;
+                    let ybc: usize = yb * 256 + cb;
+                    let ybr: usize = yb * 256 + cr;
+                    sr_a[i] = rd_f32(r_lin_sl, ybr);
+                    sb_a[i] = rd_f32(b_lin_sl, ybc);
+                    gu_a[i] = rd_f32(g_u_sl, ybc);
+                    gv_a[i] = rd_f32(g_v_sl, cr);
+                    i = i + 1;
+                }
+                sg_a = g_lin8(grid_sl, gu_a, gv_a);
+                let hrv: f32x8 = f32x8::from_array(hr_a);
+                let hgv: f32x8 = f32x8::from_array(hg_a);
+                let hbv: f32x8 = f32x8::from_array(hb_a);
+                let (hr2, hg2, hb2) = if gmode == 1 {
+                    hdr_conv_709_p3_8(hrv, hgv, hbv)
+                } else if gmode == 2 {
+                    let mut rr: [f32; 8] = hr_a;
+                    let mut gg: [f32; 8] = hg_a;
+                    let mut bb: [f32; 8] = hb_a;
+                    let mut j: usize = 0;
+                    while j < 8 {
+                        let (r, g, b) = hdr_conv_fast(rr[j], gg[j], bb[j], hdr_cg, sdr_cg);
+                        rr[j] = r;
+                        gg[j] = g;
+                        bb[j] = b;
+                        j = j + 1;
+                    }
+                    (f32x8::from_array(rr), f32x8::from_array(gg), f32x8::from_array(bb))
+                } else {
+                    (hrv, hgv, hbv)
+                };
+                let srv: f32x8 = f32x8::from_array(sr_a);
+                let sgv: f32x8 = f32x8::from_array(sg_a);
+                let sbv: f32x8 = f32x8::from_array(sb_a);
+                let hrn: f32x8 = hr2 * f32x8::splat(10000.0);
+                let hgn: f32x8 = hg2 * f32x8::splat(10000.0);
+                let hbn: f32x8 = hb2 * f32x8::splat(10000.0);
+                let srn: f32x8 = srv * f32x8::splat(203.0);
+                let sgn: f32x8 = sgv * f32x8::splat(203.0);
+                let sbn: f32x8 = sbv * f32x8::splat(203.0);
+                let gr: f32x8 = compute_gain8(srn, hrn, logtab_sl);
+                let gg8: f32x8 = compute_gain8(sgn, hgn, logtab_sl);
+                let gb: f32x8 = compute_gain8(sbn, hbn, logtab_sl);
+                mn0v = gr.simd_lt(mn0v).select(gr, mn0v);
+                mx0v = mx0v.simd_lt(gr).select(gr, mx0v);
+                mn1v = gg8.simd_lt(mn1v).select(gg8, mn1v);
+                mx1v = mx1v.simd_lt(gg8).select(gg8, mx1v);
+                mn2v = gb.simd_lt(mn2v).select(gb, mn2v);
+                mx2v = mx2v.simd_lt(gb).select(gb, mx2v);
+                let gra: [f32; 8] = gr.to_array();
+                let gga: [f32; 8] = gg8.to_array();
+                let gba: [f32; 8] = gb.to_array();
+                let mut k: usize = 0;
+                while k < 8 {
+                    wr_f32(gains_sl, goff, gra[k]);
+                    wr_f32(gains_sl, goff + 1, gga[k]);
+                    wr_f32(gains_sl, goff + 2, gba[k]);
+                    goff = goff + 3;
+                    k = k + 1;
+                }
+                x = x + 8;
+            }
+            while x < mw {
+                let off3: usize = hrow + x * 3;
+                let hlin = Color {
+                    r: rd_f32(pqs, rd_u16(hdr_pq, off3) as usize),
+                    g: rd_f32(pqs, rd_u16(hdr_pq, off3 + 1) as usize),
+                    b: rd_f32(pqs, rd_u16(hdr_pq, off3 + 2) as usize),
+                };
+                let yb: usize = rd_u8(sdr_ycc.y.as_slice(), ybase + x) as usize;
+                let cx: usize = x >> sh_h;
+                let cb: usize = rd_u8(sdr_ycc.cb.as_slice(), cbase + cx) as usize;
+                let cr: usize = rd_u8(sdr_ycc.cr.as_slice(), cbase + cx) as usize;
+                let ybc: usize = yb * 256 + cb;
+                let ybr: usize = yb * 256 + cr;
+                let gg0: f32 = rd_f32(g_u_sl, ybc) - rd_f32(g_v_sl, cr);
+                let ggc: f32 = if gg0 < 0.0 {
+                    0.0
+                } else if gg0 > 1.0 {
+                    1.0
+                } else {
+                    gg0
+                };
+                let mut gi: f32 = ggc * 1023.0 + 0.5;
+                if gi <= 0.0 {
+                    gi = 0.0;
+                } else if gi >= 1023.0 {
+                    gi = 1023.0;
+                }
+                let sdr = Color {
+                    r: rd_f32(r_lin_sl, ybr),
+                    g: rd_f32(grid_sl, gi as usize),
+                    b: rd_f32(b_lin_sl, ybc),
+                };
+                let (hr, hg, hb) = if hdr_cg != sdr_cg && hdr_cg <= 2 && sdr_cg <= 2 {
+                    hdr_conv_fast(hlin.r, hlin.g, hlin.b, hdr_cg, sdr_cg)
+                } else {
+                    (hlin.r, hlin.g, hlin.b)
+                };
+                let hrn = hr * 10000.0;
+                let hgn = hg * 10000.0;
+                let hbn = hb * 10000.0;
+                let srn = sdr.r * 203.0;
+                let sgn = sdr.g * 203.0;
+                let sbn = sdr.b * 203.0;
+                let g0 = compute_gain_fast(srn, hrn, logtab_sl);
+                let g1 = compute_gain_fast(sgn, hgn, logtab_sl);
+                let g2 = compute_gain_fast(sbn, hbn, logtab_sl);
+                wr_f32(gains_sl, goff, g0);
+                wr_f32(gains_sl, goff + 1, g1);
+                wr_f32(gains_sl, goff + 2, g2);
+                goff = goff + 3;
+                mn0 = fmin_step(mn0, g0);
+                mx0 = fmax_step(mx0, g0);
+                mn1 = fmin_step(mn1, g1);
+                mx1 = fmax_step(mx1, g1);
+                mn2 = fmin_step(mn2, g2);
+                mx2 = fmax_step(mx2, g2);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        let a0: [f32; 8] = mn0v.to_array();
+        let a1: [f32; 8] = mn1v.to_array();
+        let a2: [f32; 8] = mn2v.to_array();
+        let b0: [f32; 8] = mx0v.to_array();
+        let b1: [f32; 8] = mx1v.to_array();
+        let b2: [f32; 8] = mx2v.to_array();
+        let mut j: usize = 0;
+        while j < 8 {
+            mn0 = fmin_step(mn0, a0[j]);
+            mn1 = fmin_step(mn1, a1[j]);
+            mn2 = fmin_step(mn2, a2[j]);
+            mx0 = fmax_step(mx0, b0[j]);
+            mx1 = fmax_step(mx1, b1[j]);
+            mx2 = fmax_step(mx2, b2[j]);
+            j = j + 1;
+        }
+    } else {
     let mut y: usize = 0;
     while y < mh {
         let mut x: usize = 0;
         while x < mw {
             let hlin: Color;
             let sdr: Color;
-            if s == 1 {
-                let off3 = (y * width + x) * 3;
-                hlin = Color {
-                    r: pq_from_q[hdr_pq[off3] as usize],
-                    g: pq_from_q[hdr_pq[off3 + 1] as usize],
-                    b: pq_from_q[hdr_pq[off3 + 2] as usize],
-                };
-                sdr = ycc_srgb_lin_fast(p3t, srgb_grid, sdr_ycc, x, y);
-            } else {
+            {
                 let mut hr: f32 = 0.0;
                 let mut hg: f32 = 0.0;
                 let mut hb: f32 = 0.0;
@@ -1287,9 +1856,10 @@ fn prepare_two_pass_multi_f(
             let g0: f32 = compute_gain_fast(sdr_r_nits, hdr_r_nits, logtab);
             let g1: f32 = compute_gain_fast(sdr_g_nits, hdr_g_nits, logtab);
             let g2: f32 = compute_gain_fast(sdr_b_nits, hdr_b_nits, logtab);
-            gains.push(g0);
-            gains.push(g1);
-            gains.push(g2);
+            gains[goff] = g0;
+            gains[goff + 1] = g1;
+            gains[goff + 2] = g2;
+            goff = goff + 3;
             mn0 = fmin_step(mn0, g0);
             mx0 = fmax_step(mx0, g0);
             mn1 = fmin_step(mn1, g1);
@@ -1299,6 +1869,7 @@ fn prepare_two_pass_multi_f(
             x = x + 1;
         }
         y = y + 1;
+    }
     }
     let flt_min: f32 = 1.1754943508222875e-38;
     let flt_max: f32 = 3.4028234663852886e38;
@@ -1314,11 +1885,19 @@ fn prepare_two_pass_multi_f(
         return None;
     }
     let (cmin, cmax) = calibrate_gain_range(mmin, mmax, flt_min, flt_max);
-    let mut out: Vec<u8> = Vec::with_capacity(gains.len());
+    let mut out: Vec<u8> = vec![0u8; gains.len()];
     let mut gi: usize = 0;
-    while gi < gains.len() {
-        out.push(affine_byte(gains[gi], cmin, cmax));
-        gi = gi + 1;
+    if cmax > cmin {
+        while gi + 8 <= gains.len() {
+            let g8: f32x8 = Simd::from_slice(&gains[gi..gi + 8]);
+            let b8: u8x8 = affine_bytes8(g8, cmin, cmax);
+            out[gi..gi + 8].copy_from_slice(&b8.to_array());
+            gi = gi + 8;
+        }
+        while gi < gains.len() {
+            out[gi] = affine_byte(gains[gi], cmin, cmax);
+            gi = gi + 1;
+        }
     }
     Some(EncodeStage { meta, map_bytes: out })
 }
@@ -1700,6 +2279,114 @@ fn render_hdr_linear(
 }
 
 
+/// Finish one HDR pixel: optional SDR gamut conversion, gain-map factor
+/// apply, PQ OETF table, and 10-bit channel quantization.  Mirrors the inline
+/// chain in `render_hdr_pq_gamma_f32` binary32-for-binary32.
+#[inline(always)]
+fn hdr_pq_finish(
+    mut srgb: Color, gc: Color, channels: usize,
+    need_sdr_conv: bool, need_hdr_conv: bool, sdr_src: u32, hdr_src: u32,
+    lut: &GainLut,
+    off_sr: f32, off_sg: f32, off_sb: f32,
+    off_hr: f32, off_hg: f32, off_hb: f32,
+    pq_oetf_grid: &Vec<f32>,
+    out: &mut Vec<u16>, oi: usize,
+) -> () {
+    if need_sdr_conv {
+        srgb = gamut_convert(srgb, sdr_src, hdr_src);
+        srgb = Color {
+            r: clip_negatives(srgb.r),
+            g: clip_negatives(srgb.g),
+            b: clip_negatives(srgb.b),
+        };
+    }
+    let ar: f32;
+    let ag: f32;
+    let ab: f32;
+    if channels == 1 {
+        let f0 = lut_factor_fast(lut, 0, gc.r);
+        ar = (srgb.r + off_sr) * f0 - off_hr;
+        ag = (srgb.g + off_sr) * f0 - off_hr;
+        ab = (srgb.b + off_sr) * f0 - off_hr;
+    } else {
+        let f0 = lut_factor_fast(lut, 0, gc.r);
+        let f1 = lut_factor_fast(lut, 1, gc.g);
+        let f2 = lut_factor_fast(lut, 2, gc.b);
+        ar = (srgb.r + off_sr) * f0 - off_hr;
+        ag = (srgb.g + off_sg) * f1 - off_hg;
+        ab = (srgb.b + off_sb) * f2 - off_hb;
+    }
+    let mut sr: f32 = (ar * 203.0) / 10000.0;
+    let mut sg: f32 = (ag * 203.0) / 10000.0;
+    let mut sb: f32 = (ab * 203.0) / 10000.0;
+    if need_hdr_conv {
+        let c = gamut_convert(Color { r: sr, g: sg, b: sb }, sdr_src, hdr_src);
+        sr = c.r;
+        sg = c.g;
+        sb = c.b;
+    }
+    sr = clamp_pixel_float(sr);
+    sg = clamp_pixel_float(sg);
+    sb = clamp_pixel_float(sb);
+    let pr: f32 = pq_oetf_grid[grid_idx(sr, 65535.0)];
+    let pg: f32 = pq_oetf_grid[grid_idx(sg, 65535.0)];
+    let pb: f32 = pq_oetf_grid[grid_idx(sb, 65535.0)];
+    out[oi] = grid_idx(pr, 1023.0) as u16;
+    out[oi + 1] = grid_idx(pg, 1023.0) as u16;
+    out[oi + 2] = grid_idx(pb, 1023.0) as u16;
+}
+
+/// Build the exact 1024x1024 output table for scalar-channel HDR apply:
+/// index `sdr_grid_index * 1024 + gain_lut_index` -> final 10-bit PQ channel
+/// value.  Mirrors the scalar `hdr_pq_finish` chain for gamma==1 and
+/// identical offsets (all three channels share this table).
+fn build_render_out_table(
+    srgb_grid: &Vec<f32>, pq_oetf_grid: &Vec<f32>, lut: &GainLut,
+    off_sr: f32, off_hr: f32,
+) -> Vec<u16> {
+    let grid_sl: &[f32] = srgb_grid.as_slice();
+    let pq_sl: &[f32] = pq_oetf_grid.as_slice();
+    let lut_sl: &[u32] = lut.table0.as_slice();
+    let mut fvals: Vec<f32> = vec![0.0f32; 1024];
+    let mut fsl = fvals.as_mut_slice();
+    let mut fi: usize = 0;
+    while fi < 1024 {
+        wr_f32(fsl, fi, f32::from_bits(rd_u32(lut_sl, fi)));
+        fi = fi + 1;
+    }
+    let f_sl: &[f32] = fsl;
+    let mut tab: Vec<u16> = vec![0u16; 1024 * 1024];
+    let mut tsl = tab.as_mut_slice();
+    let os_v: f32x8 = f32x8::splat(off_sr);
+    let oh_v: f32x8 = f32x8::splat(off_hr);
+    let s203: f32x8 = f32x8::splat(203.0);
+    let s10000: f32x8 = f32x8::splat(10000.0);
+    let mut si: usize = 0;
+    while si < 1024 {
+        let sv: f32 = rd_f32(grid_sl, si);
+        let svv: f32x8 = f32x8::splat(sv);
+        let base: usize = si * 1024;
+        let mut fj: usize = 0;
+        while fj < 1024 {
+            let fv: f32x8 = Simd::from_slice(&f_sl[fj..fj + 8]);
+            let ar: f32x8 = (svv + os_v) * fv - oh_v;
+            let xv: f32x8 = clamp_unit8v((ar * s203) / s10000);
+            let xa: [f32; 8] = xv.to_array();
+            let mut oa: [u16; 8] = [0; 8];
+            let mut k: usize = 0;
+            while k < 8 {
+                let pr: f32 = rd_f32(pq_sl, grid_idx(xa[k], 65535.0));
+                oa[k] = grid_idx(pr, 1023.0) as u16;
+                k = k + 1;
+            }
+            tsl[base + fj..base + fj + 8].copy_from_slice(&oa);
+            fj = fj + 8;
+        }
+        si = si + 1;
+    }
+    tab
+}
+
 /// Reference HDR UltraHDR decode to the encoder's PQ gamma representation:
 /// decodes the primary to YCbCr planes and the gain map (scalar gray or RGB),
 /// applies the source metadata through the float `p3YuvToRgb` + 10-bit
@@ -1792,22 +2479,317 @@ fn render_hdr_pq_gamma_f32(
     let off_hg: f32 = meta.offset_hdr.1;
     let off_hb: f32 = meta.offset_hdr.2;
     let np: usize = width * height;
-    let mut out: Vec<u16> = Vec::with_capacity(np * 3);
+    let mut out: Vec<u16> = vec![0u16; np * 3];
+    let mut oi: usize = 0;
+    let fast_ok: bool = int_scale && channels == 1
+        && !need_sdr_conv && !need_hdr_conv
+        && ycc.rh <= 2 && ycc.rv <= 2
+        && lut.gamma_inv0 == 1.0;
+    if fast_ok {
+        // Eight-pixel vector path for scalar scaled gain maps: row map
+        // neighbours are normalized once per map row, per-pixel Shepard IDW
+        // uses unchecked L1 loads, and the gain-apply/PQ tail runs in f32x8.
+        let sh_h: u32 = if ycc.rh == 2 { 1 } else { 0 };
+        let sh_v: u32 = if ycc.rv == 2 { 1 } else { 0 };
+        let r_lin_sl: &[f32] = p3t.r_lin.as_slice();
+        let b_lin_sl: &[f32] = p3t.b_lin.as_slice();
+        let g_u_sl: &[f32] = p3t.g_u.as_slice();
+        let g_v_sl: &[f32] = p3t.g_v.as_slice();
+        let grid_sl: &[f32] = srgb_grid.as_slice();
+        let norm_sl: &[f32] = norm8.as_slice();
+        let gm_sl: &[u8] = gm_bytes.as_slice();
+        let pqg_sl: &[f32] = pq_oetf_grid.as_slice();
+        let lut_sl: &[u32] = lut.table0.as_slice();
+        let r_idx_sl: &[u16] = p3t.r_idx.as_slice();
+        let b_idx_sl: &[u16] = p3t.b_idx.as_slice();
+        let use_tab: bool = np >= 4000000;
+        let otab: Vec<u16> = if use_tab {
+            build_render_out_table(srgb_grid, pq_oetf_grid, &lut, off_sr, off_hr)
+        } else {
+            Vec::new()
+        };
+        let ot_sl: &[u16] = otab.as_slice();
+        let mut low_row: Vec<f32> = vec![0.0f32; gm_w];
+        let mut high_row: Vec<f32> = vec![0.0f32; gm_w];
+        let low_sl = low_row.as_mut_slice();
+        let high_sl = high_row.as_mut_slice();
+        let ys: &[u8] = ycc.y.as_slice();
+        let cbs: &[u8] = ycc.cb.as_slice();
+        let crs: &[u8] = ycc.cr.as_slice();
+        let wd_sl: &[f32] = wd.as_slice();
+        let wnr_sl: &[f32] = wnr.as_slice();
+        let wnb_sl: &[f32] = wnb.as_slice();
+        let wc_sl: &[f32] = wc.as_slice();
+        let mut y: usize = 0;
+        while y < height {
+            let yl0: usize = y / s_int;
+            let yo: usize = y % s_int;
+            let yl: usize = if yl0 < gm_h - 1 { yl0 } else { gm_h - 1 };
+            let yu: usize = if yl + 1 < gm_h { yl + 1 } else { gm_h - 1 };
+            let row_yl: usize = yl * gm_w;
+            let row_yu: usize = yu * gm_w;
+            let yl_eq: bool = yl == yu;
+            let wrow: usize = yo * s_int * 4;
+            let mut c: usize = 0;
+            while c < gm_w {
+                wr_f32(low_sl, c, rd_f32(norm_sl, rd_u8(gm_sl, c + row_yl) as usize));
+                wr_f32(high_sl, c, rd_f32(norm_sl, rd_u8(gm_sl, c + row_yu) as usize));
+                c = c + 1;
+            }
+            let cy: usize = y >> sh_v;
+            let ybase: usize = y * ycc.stride_y;
+            let cbase: usize = cy * ycc.stride_c;
+            let mut x: usize = 0;
+            let mut xl0: usize = 0;
+            let mut xo: usize = 0;
+            while x + 8 <= width {
+                let mut sr_a: [f32; 8] = [0.0; 8];
+                let mut sg_a: [f32; 8] = [0.0; 8];
+                let mut sb_a: [f32; 8] = [0.0; 8];
+                let mut ridx_a: [u16; 8] = [0; 8];
+                let mut bidx_a: [u16; 8] = [0; 8];
+                let mut gu_a: [f32; 8] = [0.0; 8];
+                let mut gv_a: [f32; 8] = [0.0; 8];
+                let mut eb1: [f32; 8] = [0.0; 8];
+                let mut eb2: [f32; 8] = [0.0; 8];
+                let mut eb3: [f32; 8] = [0.0; 8];
+                let mut eb4: [f32; 8] = [0.0; 8];
+                let mut wb0: [f32; 8] = [0.0; 8];
+                let mut wb1: [f32; 8] = [0.0; 8];
+                let mut wb2: [f32; 8] = [0.0; 8];
+                let mut wb3: [f32; 8] = [0.0; 8];
+                let mut i: usize = 0;
+                while i < 8 {
+                    let xp: usize = x + i;
+                    let xl: usize = if xl0 < gm_w - 1 { xl0 } else { gm_w - 1 };
+                    let xu: usize = if xl + 1 < gm_w { xl + 1 } else { gm_w - 1 };
+                    let xl_eq: bool = xl == xu;
+                    let wsl: &[f32] = if xl_eq && yl_eq {
+                        wc_sl
+                    } else if xl_eq {
+                        wnr_sl
+                    } else if yl_eq {
+                        wnb_sl
+                    } else {
+                        wd_sl
+                    };
+                    let off: usize = wrow + xo * 4;
+                    eb1[i] = rd_f32(low_sl, xl);
+                    eb2[i] = rd_f32(high_sl, xl);
+                    eb3[i] = rd_f32(low_sl, xu);
+                    eb4[i] = rd_f32(high_sl, xu);
+                    wb0[i] = rd_f32(wsl, off);
+                    wb1[i] = rd_f32(wsl, off + 1);
+                    wb2[i] = rd_f32(wsl, off + 2);
+                    wb3[i] = rd_f32(wsl, off + 3);
+                    let yb: usize = rd_u8(ys, ybase + xp) as usize;
+                    let cx: usize = xp >> sh_h;
+                    let cb: usize = rd_u8(cbs, cbase + cx) as usize;
+                    let cr: usize = rd_u8(crs, cbase + cx) as usize;
+                    let ybc: usize = yb * 256 + cb;
+                    let ybr: usize = yb * 256 + cr;
+                    if use_tab {
+                        ridx_a[i] = rd_u16(r_idx_sl, ybr);
+                        bidx_a[i] = rd_u16(b_idx_sl, ybc);
+                    } else {
+                        sr_a[i] = rd_f32(r_lin_sl, ybr);
+                        sb_a[i] = rd_f32(b_lin_sl, ybc);
+                    }
+                    gu_a[i] = rd_f32(g_u_sl, ybc);
+                    gv_a[i] = rd_f32(g_v_sl, cr);
+                    xo = xo + 1;
+                    if xo == s_int {
+                        xo = 0;
+                        xl0 = xl0 + 1;
+                    }
+                    i = i + 1;
+                }
+                let gidx_a: [u32; 8] = g_idx8(gu_a, gv_a);
+                if !use_tab {
+                    let mut gi: usize = 0;
+                    while gi < 8 {
+                        sg_a[gi] = rd_f32(grid_sl, gidx_a[gi] as usize);
+                        gi = gi + 1;
+                    }
+                }
+                let e1v: f32x8 = f32x8::from_array(eb1);
+                let e2v: f32x8 = f32x8::from_array(eb2);
+                let e3v: f32x8 = f32x8::from_array(eb3);
+                let e4v: f32x8 = f32x8::from_array(eb4);
+                let w0v: f32x8 = f32x8::from_array(wb0);
+                let w1v: f32x8 = f32x8::from_array(wb1);
+                let w2v: f32x8 = f32x8::from_array(wb2);
+                let w3v: f32x8 = f32x8::from_array(wb3);
+                let gv: f32x8 = e1v * w0v + e2v * w1v + e3v * w2v + e4v * w3v;
+                // Gain-inverse grid index for channel 0 (gamma==1 fast path).
+                let mut gq: [f32; 8] = gv.to_array();
+                let mut fidx_a: [usize; 8] = [0; 8];
+                i = 0;
+                while i < 8 {
+                    let mut gi: f32 = gq[i] * 1023.0 + 0.5;
+                    if gi <= 0.0 {
+                        gi = 0.0;
+                    } else if gi >= 1023.0 {
+                        gi = 1023.0;
+                    }
+                    fidx_a[i] = gi as usize;
+                    i = i + 1;
+                }
+                if use_tab {
+                    i = 0;
+                    while i < 8 {
+                        let fi: usize = fidx_a[i];
+                        wr_u16(
+                            out.as_mut_slice(), oi,
+                            rd_u16(ot_sl, (ridx_a[i] as usize) * 1024 + fi),
+                        );
+                        wr_u16(
+                            out.as_mut_slice(), oi + 1,
+                            rd_u16(ot_sl, (gidx_a[i] as usize) * 1024 + fi),
+                        );
+                        wr_u16(
+                            out.as_mut_slice(), oi + 2,
+                            rd_u16(ot_sl, (bidx_a[i] as usize) * 1024 + fi),
+                        );
+                        oi = oi + 3;
+                        i = i + 1;
+                    }
+                } else {
+                    let mut f0_a: [f32; 8] = [0.0; 8];
+                    i = 0;
+                    while i < 8 {
+                        f0_a[i] = f32::from_bits(rd_u32(lut_sl, fidx_a[i]));
+                        i = i + 1;
+                    }
+                    let srv: f32x8 = f32x8::from_array(sr_a);
+                    let sgv: f32x8 = f32x8::from_array(sg_a);
+                    let sbv: f32x8 = f32x8::from_array(sb_a);
+                    let f0v: f32x8 = f32x8::from_array(f0_a);
+                    let os_v = f32x8::splat(off_sr);
+                    let oh_v = f32x8::splat(off_hr);
+                    let ar: f32x8 = (srv + os_v) * f0v - oh_v;
+                    let ag: f32x8 = (sgv + os_v) * f0v - oh_v;
+                    let ab: f32x8 = (sbv + os_v) * f0v - oh_v;
+                    let s203 = f32x8::splat(203.0);
+                    let s10000 = f32x8::splat(10000.0);
+                    let cr_v: f32x8 = clamp_unit8v((ar * s203) / s10000);
+                    let cg_v: f32x8 = clamp_unit8v((ag * s203) / s10000);
+                    let cb_v: f32x8 = clamp_unit8v((ab * s203) / s10000);
+                    let cra: [f32; 8] = cr_v.to_array();
+                    let cga: [f32; 8] = cg_v.to_array();
+                    let cba: [f32; 8] = cb_v.to_array();
+                    let mut pr_a: [f32; 8] = [0.0; 8];
+                    let mut pg_a: [f32; 8] = [0.0; 8];
+                    let mut pb_a: [f32; 8] = [0.0; 8];
+                    i = 0;
+                    while i < 8 {
+                        pr_a[i] = rd_f32(pqg_sl, grid_idx(cra[i], 65535.0));
+                        pg_a[i] = rd_f32(pqg_sl, grid_idx(cga[i], 65535.0));
+                        pb_a[i] = rd_f32(pqg_sl, grid_idx(cba[i], 65535.0));
+                        i = i + 1;
+                    }
+                    let prv: f32x8 = f32x8::from_array(pr_a);
+                    let pgv: f32x8 = f32x8::from_array(pg_a);
+                    let pbv: f32x8 = f32x8::from_array(pb_a);
+                    let prod_a: [f32; 8] = prv.to_array();
+                    let pog_a: [f32; 8] = pgv.to_array();
+                    let pob_a: [f32; 8] = pbv.to_array();
+                    i = 0;
+                    while i < 8 {
+                        wr_u16(out.as_mut_slice(), oi, grid_idx(prod_a[i], 1023.0) as u16);
+                        wr_u16(out.as_mut_slice(), oi + 1, grid_idx(pog_a[i], 1023.0) as u16);
+                        wr_u16(out.as_mut_slice(), oi + 2, grid_idx(pob_a[i], 1023.0) as u16);
+                        oi = oi + 3;
+                        i = i + 1;
+                    }
+                }
+                x = x + 8;
+            }
+            // Tail pixels use the scalar Shepard expression.
+            while x < width {
+                let xl0: usize = x / s_int;
+                let xo: usize = x % s_int;
+                let xl: usize = if xl0 < gm_w - 1 { xl0 } else { gm_w - 1 };
+                let xu: usize = if xl + 1 < gm_w { xl + 1 } else { gm_w - 1 };
+                let xl_eq: bool = xl == xu;
+                let wsl: &[f32] = if xl_eq && yl_eq {
+                    wc_sl
+                } else if xl_eq {
+                    wnr_sl
+                } else if yl_eq {
+                    wnb_sl
+                } else {
+                    wd_sl
+                };
+                let off: usize = wrow + xo * 4;
+                let e1: f32 = rd_f32(low_sl, xl);
+                let e2: f32 = rd_f32(high_sl, xl);
+                let e3: f32 = rd_f32(low_sl, xu);
+                let e4: f32 = rd_f32(high_sl, xu);
+                let g0: f32 = e1 * rd_f32(wsl, off)
+                    + e2 * rd_f32(wsl, off + 1)
+                    + e3 * rd_f32(wsl, off + 2)
+                    + e4 * rd_f32(wsl, off + 3);
+                let yb: usize = rd_u8(ys, ybase + x) as usize;
+                let cx: usize = x >> sh_h;
+                let cb: usize = rd_u8(cbs, cbase + cx) as usize;
+                let cr: usize = rd_u8(crs, cbase + cx) as usize;
+                let ybc: usize = yb * 256 + cb;
+                let ybr: usize = yb * 256 + cr;
+                let gg: f32 = rd_f32(g_u_sl, ybc) - rd_f32(g_v_sl, cr);
+                let ggc: f32 = if gg < 0.0 {
+                    0.0
+                } else if gg > 1.0 {
+                    1.0
+                } else {
+                    gg
+                };
+                let mut gi: f32 = ggc * 1023.0 + 0.5;
+                if gi <= 0.0 {
+                    gi = 0.0;
+                } else if gi >= 1023.0 {
+                    gi = 1023.0;
+                }
+                if use_tab {
+                    let mut fi: f32 = g0 * 1023.0 + 0.5;
+                    if fi <= 0.0 {
+                        fi = 0.0;
+                    } else if fi >= 1023.0 {
+                        fi = 1023.0;
+                    }
+                    let fidx: usize = fi as usize;
+                    let ridx: usize = rd_u16(r_idx_sl, ybr) as usize;
+                    let bidx: usize = rd_u16(b_idx_sl, ybc) as usize;
+                    let gidx: usize = gi as usize;
+                    wr_u16(out.as_mut_slice(), oi, rd_u16(ot_sl, ridx * 1024 + fidx));
+                    wr_u16(out.as_mut_slice(), oi + 1, rd_u16(ot_sl, gidx * 1024 + fidx));
+                    wr_u16(out.as_mut_slice(), oi + 2, rd_u16(ot_sl, bidx * 1024 + fidx));
+                } else {
+                    let srgb = Color {
+                        r: rd_f32(r_lin_sl, ybr),
+                        g: rd_f32(grid_sl, gi as usize),
+                        b: rd_f32(b_lin_sl, ybc),
+                    };
+                    hdr_pq_finish(
+                        srgb, Color { r: g0, g: g0, b: g0 }, 1,
+                        false, false, sdr_src, hdr_src,
+                        &lut, off_sr, off_sg, off_sb, off_hr, off_hg, off_hb,
+                        pq_oetf_grid, &mut out, oi,
+                    );
+                }
+                oi = oi + 3;
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    } else {
     let mut y: usize = 0;
     while y < height {
-        let mut x: usize = 0;
-        while x < width {
-            let mut srgb = ycc_srgb_lin_fast(p3t, srgb_grid, &ycc, x, y);
-            if need_sdr_conv {
-                srgb = gamut_convert(srgb, sdr_src, hdr_src);
-                srgb = Color {
-                    r: clip_negatives(srgb.r),
-                    g: clip_negatives(srgb.g),
-                    b: clip_negatives(srgb.b),
-                };
-            }
-            let gc: Color;
-            if is_same {
+        if is_same {
+            let mut x: usize = 0;
+            while x < width {
+                let srgb = ycc_srgb_lin_fast(p3t, srgb_grid, &ycc, x, y);
+                let gc: Color;
                 if channels == 1 {
                     let g0: f32 = norm8[gm_bytes[y * width + x] as usize];
                     gc = Color { r: g0, g: g0, b: g0 };
@@ -1819,60 +2801,129 @@ fn render_hdr_pq_gamma_f32(
                         b: norm8[gm_bytes[p0 + 2] as usize],
                     };
                 }
-            } else if int_scale {
+                hdr_pq_finish(
+                    srgb, gc, channels, need_sdr_conv, need_hdr_conv, sdr_src, hdr_src,
+                    &lut, off_sr, off_sg, off_sb, off_hr, off_hg, off_hb,
+                    pq_oetf_grid, &mut out, oi,
+                );
+                oi = oi + 3;
+                x = x + 1;
+            }
+        } else if int_scale {
+            // Map-cell block loop: hoist row/column geometry so map-cell
+            // neighbour lookups happen once per s x s block, and no runtime
+            // division/modulo remains in the inner pixel loop.
+            let yl0: usize = y / s_int;
+            let yo: usize = y % s_int;
+            let yl: usize = if yl0 < gm_h - 1 { yl0 } else { gm_h - 1 };
+            let yu: usize = if yl + 1 < gm_h { yl + 1 } else { gm_h - 1 };
+            let row_yl: usize = yl * gm_w;
+            let row_yu: usize = yu * gm_w;
+            let yl_eq: bool = yl == yu;
+            let wrow: usize = yo * s_int * 4;
+            let mut xl0: usize = 0;
+            let mut x: usize = 0;
+            while x < width {
+                let xl: usize = if xl0 < gm_w - 1 { xl0 } else { gm_w - 1 };
+                let xu: usize = if xl + 1 < gm_w { xl + 1 } else { gm_w - 1 };
+                let xl_eq: bool = xl == xu;
+                let weights: &Vec<f32> = if xl_eq && yl_eq {
+                    &wc
+                } else if xl_eq {
+                    &wnr
+                } else if yl_eq {
+                    &wnb
+                } else {
+                    &wd
+                };
                 if channels == 1 {
-                    let g0 = sample_gain_scalar_shep(
-                        &gm_bytes, &norm8, gm_w, gm_h, x, y, s_int, &wd, &wnr, &wnb, &wc,
-                    );
+                    let e1: f32 = norm8[gm_bytes[xl + row_yl] as usize];
+                    let e2: f32 = norm8[gm_bytes[xl + row_yu] as usize];
+                    let e3: f32 = norm8[gm_bytes[xu + row_yl] as usize];
+                    let e4: f32 = norm8[gm_bytes[xu + row_yu] as usize];
+                    let mut xo: usize = 0;
+                    while xo < s_int && x < width {
+                        let off: usize = wrow + xo * 4;
+                        let g0: f32 = e1 * weights[off]
+                            + e2 * weights[off + 1]
+                            + e3 * weights[off + 2]
+                            + e4 * weights[off + 3];
+                        let srgb = ycc_srgb_lin_fast(p3t, srgb_grid, &ycc, x, y);
+                        hdr_pq_finish(
+                            srgb, Color { r: g0, g: g0, b: g0 }, 1,
+                            need_sdr_conv, need_hdr_conv, sdr_src, hdr_src,
+                            &lut, off_sr, off_sg, off_sb, off_hr, off_hg, off_hb,
+                            pq_oetf_grid, &mut out, oi,
+                        );
+                        oi = oi + 3;
+                        x = x + 1;
+                        xo = xo + 1;
+                    }
+                } else {
+                    let p1: usize = (xl + row_yl) * 3;
+                    let p2: usize = (xl + row_yu) * 3;
+                    let p3: usize = (xu + row_yl) * 3;
+                    let p4: usize = (xu + row_yu) * 3;
+                    let r1: f32 = norm8[gm_bytes[p1] as usize];
+                    let r2: f32 = norm8[gm_bytes[p2] as usize];
+                    let r3: f32 = norm8[gm_bytes[p3] as usize];
+                    let r4: f32 = norm8[gm_bytes[p4] as usize];
+                    let g1: f32 = norm8[gm_bytes[p1 + 1] as usize];
+                    let g2: f32 = norm8[gm_bytes[p2 + 1] as usize];
+                    let g3: f32 = norm8[gm_bytes[p3 + 1] as usize];
+                    let g4: f32 = norm8[gm_bytes[p4 + 1] as usize];
+                    let b1: f32 = norm8[gm_bytes[p1 + 2] as usize];
+                    let b2: f32 = norm8[gm_bytes[p2 + 2] as usize];
+                    let b3: f32 = norm8[gm_bytes[p3 + 2] as usize];
+                    let b4: f32 = norm8[gm_bytes[p4 + 2] as usize];
+                    let mut xo: usize = 0;
+                    while xo < s_int && x < width {
+                        let off: usize = wrow + xo * 4;
+                        let w0: f32 = weights[off];
+                        let w1: f32 = weights[off + 1];
+                        let w2: f32 = weights[off + 2];
+                        let w3: f32 = weights[off + 3];
+                        let gc = Color {
+                            r: r1 * w0 + r2 * w1 + r3 * w2 + r4 * w3,
+                            g: g1 * w0 + g2 * w1 + g3 * w2 + g4 * w3,
+                            b: b1 * w0 + b2 * w1 + b3 * w2 + b4 * w3,
+                        };
+                        let srgb = ycc_srgb_lin_fast(p3t, srgb_grid, &ycc, x, y);
+                        hdr_pq_finish(
+                            srgb, gc, 3,
+                            need_sdr_conv, need_hdr_conv, sdr_src, hdr_src,
+                            &lut, off_sr, off_sg, off_sb, off_hr, off_hg, off_hb,
+                            pq_oetf_grid, &mut out, oi,
+                        );
+                        oi = oi + 3;
+                        x = x + 1;
+                        xo = xo + 1;
+                    }
+                }
+                xl0 = xl0 + 1;
+            }
+        } else {
+            let mut x: usize = 0;
+            while x < width {
+                let srgb = ycc_srgb_lin_fast(p3t, srgb_grid, &ycc, x, y);
+                let gc: Color;
+                if channels == 1 {
+                    let g0 = sample_gain_scalar_float(&gm_bytes, &norm8, gm_w, gm_h, x, y, scale_f);
                     gc = Color { r: g0, g: g0, b: g0 };
                 } else {
-                    gc = sample_gain_rgb_shep(
-                        &gm_bytes, &norm8, gm_w, gm_h, x, y, s_int, &wd, &wnr, &wnb, &wc,
-                    );
+                    gc = sample_gain_rgb_float(&gm_bytes, &norm8, gm_w, gm_h, x, y, scale_f);
                 }
-            } else if channels == 1 {
-                let g0 = sample_gain_scalar_float(&gm_bytes, &norm8, gm_w, gm_h, x, y, scale_f);
-                gc = Color { r: g0, g: g0, b: g0 };
-            } else {
-                gc = sample_gain_rgb_float(&gm_bytes, &norm8, gm_w, gm_h, x, y, scale_f);
+                hdr_pq_finish(
+                    srgb, gc, channels, need_sdr_conv, need_hdr_conv, sdr_src, hdr_src,
+                    &lut, off_sr, off_sg, off_sb, off_hr, off_hg, off_hb,
+                    pq_oetf_grid, &mut out, oi,
+                );
+                oi = oi + 3;
+                x = x + 1;
             }
-            let ar: f32;
-            let ag: f32;
-            let ab: f32;
-            if channels == 1 {
-                let f0 = lut_factor_fast(&lut, 0, gc.r);
-                ar = (srgb.r + off_sr) * f0 - off_hr;
-                ag = (srgb.g + off_sr) * f0 - off_hr;
-                ab = (srgb.b + off_sr) * f0 - off_hr;
-            } else {
-                let f0 = lut_factor_fast(&lut, 0, gc.r);
-                let f1 = lut_factor_fast(&lut, 1, gc.g);
-                let f2 = lut_factor_fast(&lut, 2, gc.b);
-                ar = (srgb.r + off_sr) * f0 - off_hr;
-                ag = (srgb.g + off_sg) * f1 - off_hg;
-                ab = (srgb.b + off_sb) * f2 - off_hb;
-            }
-            let mut sr: f32 = (ar * 203.0) / 10000.0;
-            let mut sg: f32 = (ag * 203.0) / 10000.0;
-            let mut sb: f32 = (ab * 203.0) / 10000.0;
-            if need_hdr_conv {
-                let c = gamut_convert(Color { r: sr, g: sg, b: sb }, sdr_src, hdr_src);
-                sr = c.r;
-                sg = c.g;
-                sb = c.b;
-            }
-            sr = clamp_pixel_float(sr);
-            sg = clamp_pixel_float(sg);
-            sb = clamp_pixel_float(sb);
-            let pr: f32 = pq_oetf_grid[grid_idx(sr, 65535.0)];
-            let pg: f32 = pq_oetf_grid[grid_idx(sg, 65535.0)];
-            let pb: f32 = pq_oetf_grid[grid_idx(sb, 65535.0)];
-            out.push(grid_idx(pr, 1023.0) as u16);
-            out.push(grid_idx(pg, 1023.0) as u16);
-            out.push(grid_idx(pb, 1023.0) as u16);
-            x = x + 1;
         }
         y = y + 1;
+    }
     }
     Some(out)
 }
@@ -3728,6 +4779,7 @@ fn main() -> u8 {
     } else {
         P3Tables {
             r_lin: Vec::new(), b_lin: Vec::new(), g_u: Vec::new(), g_v: Vec::new(),
+            r_idx: Vec::new(), b_idx: Vec::new(),
         }
     };
     let mut hdr_f_lut: Vec<u16> = Vec::new();
@@ -3887,14 +4939,20 @@ fn main() -> u8 {
             println!("Error: multichannel gain map has unexpected byte count {}", stage.map_bytes.len());
             return 1;
         }
-        let mut rgba: Vec<u8> = Vec::with_capacity(np * 4);
+        let mut rgba: Vec<u8> = vec![0u8; np * 4];
+        let mb_sl: &[u8] = stage.map_bytes.as_slice();
+        let rgba_sl = rgba.as_mut_slice();
         let mut gi: usize = 0;
+        let mut oi: usize = 0;
         while gi < np {
             let off = gi * 3;
-            rgba.push(stage.map_bytes[off]);
-            rgba.push(stage.map_bytes[off + 1]);
-            rgba.push(stage.map_bytes[off + 2]);
-            rgba.push(255);
+            unsafe {
+                *rgba_sl.get_unchecked_mut(oi) = *mb_sl.get_unchecked(off);
+                *rgba_sl.get_unchecked_mut(oi + 1) = *mb_sl.get_unchecked(off + 1);
+                *rgba_sl.get_unchecked_mut(oi + 2) = *mb_sl.get_unchecked(off + 2);
+                *rgba_sl.get_unchecked_mut(oi + 3) = 255;
+            }
+            oi = oi + 4;
             gi = gi + 1;
         }
         // Reference encodes RGB888 gain maps as 3-component 4:4:4 JPEG.
