@@ -960,9 +960,6 @@ fn read_ext_fb(bytes: &[u8], fb: FastBits, size: u32) -> Option<(i16, FastBits)>
     let Some((val, fb1)) = fb_read_bits(bytes, fb, size) else {
         return None;
     };
-    if val >= (1u32 << size) {
-        return None;
-    }
     if val > 32767 {
         return None;
     }
@@ -1006,9 +1003,7 @@ fn fill_ac_fast(
             return None;
         };
         fb_l = fb1;
-        if sym > 255 {
-            return None;
-        }
+        // huff_decode_fb_fast proves sym <= 255 on Some.
         let run: usize = (sym >> 4) as usize;
         let size: u32 = (sym & 15) as u32;
         if size == 0 {
@@ -1039,6 +1034,206 @@ fn fill_ac_fast(
         }
     }
     Some(fb_l)
+}
+
+// ---- Fast 32-bit ISLOW IDCT (wrapping-exact for decoded blocks) -----------
+
+/// Dequantise one 8-coefficient row `row` into 8 i32 lanes (`coeff * quant`).
+#[total]
+#[inline(always)]
+fn deq_row_vec(coeff: &[i16; 64], quant: &[u8], row: usize) -> i32x8
+    requires { row < 8 × length quant.now ≡ 64 }
+{
+    let base: usize = row * 8;
+    let c: i16x8 = Simd::from_slice(&coeff[base..base + 8]);
+    let q: u8x8 = Simd::from_slice(&quant[base..base + 8]);
+    c.cast::<i32>() * q.cast::<i32>()
+}
+
+/// Scalar i32 1-D ISLOW kernel (wrapping) matching `islow_kernel` operations.
+#[total]
+#[inline(always)]
+fn islow_kernel_i32(
+    d0: i32, d1: i32, d2: i32, d3: i32,
+    d4: i32, d5: i32, d6: i32, d7: i32,
+) -> (i32, i32, i32, i32, i32, i32, i32, i32)
+{
+    let z2a = d2;
+    let z3a = d6;
+    let z1a = z2a.wrapping_add(z3a).wrapping_mul(4433);
+    let tmp2 = z1a.wrapping_add(z3a.wrapping_mul(-15137));
+    let tmp3 = z1a.wrapping_add(z2a.wrapping_mul(6270));
+    let z2b = d0;
+    let z3b = d4;
+    let tmp0e = z2b.wrapping_add(z3b).wrapping_shl(13);
+    let tmp1e = z2b.wrapping_sub(z3b).wrapping_shl(13);
+    let tmp10 = tmp0e.wrapping_add(tmp3);
+    let tmp13 = tmp0e.wrapping_sub(tmp3);
+    let tmp11 = tmp1e.wrapping_add(tmp2);
+    let tmp12 = tmp1e.wrapping_sub(tmp2);
+    let o0 = d7;
+    let o1 = d5;
+    let o2 = d3;
+    let o3 = d1;
+    let z1o = o0.wrapping_add(o3);
+    let z2o = o1.wrapping_add(o2);
+    let z3o = o0.wrapping_add(o2);
+    let z4o = o1.wrapping_add(o3);
+    let z5 = z3o.wrapping_add(z4o).wrapping_mul(9633);
+    let t0a = o0.wrapping_mul(2446);
+    let t1a = o1.wrapping_mul(16819);
+    let t2a = o2.wrapping_mul(25172);
+    let t3a = o3.wrapping_mul(12299);
+    let z1m = z1o.wrapping_mul(-7373);
+    let z2m = z2o.wrapping_mul(-20995);
+    let z3m = z3o.wrapping_mul(-16069).wrapping_add(z5);
+    let z4m = z4o.wrapping_mul(-3196).wrapping_add(z5);
+    let t0f = t0a.wrapping_add(z1m.wrapping_add(z3m));
+    let t1f = t1a.wrapping_add(z2m.wrapping_add(z4m));
+    let t2f = t2a.wrapping_add(z2m.wrapping_add(z3m));
+    let t3f = t3a.wrapping_add(z1m.wrapping_add(z4m));
+    (tmp10, tmp11, tmp12, tmp13, t0f, t1f, t2f, t3f)
+}
+
+/// Branch-free 10-bit range mask (`range_mask_i64`) in 32-bit arithmetic.
+#[total]
+#[inline(always)]
+fn range_mask_i32(x: i32) -> u8 {
+    let m: i32 = x & 1023;
+    let s: i32 = (m ^ 512) - 512;
+    let v: i32 = s + 128;
+    let pos: i32 = v & !(v >> 31);
+    let clamped: i32 = pos.min(255);
+    clamped as u8
+}
+
+/// Out-of-line exact 64-bit ISLOW fallback for the fast i32 IDCT path.
+#[total]
+#[inline(never)]
+fn idct_slow64(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
+    requires { length quant.now ≡ 64 }
+{
+    idct_islow_into(coeff, quant, out);
+}
+
+/// One pass-2 i32 IDCT row starting at `b` in `tmp`, writing 8 output bytes.
+#[total]
+#[inline(always)]
+fn idct_row_i32(tmp: &[i32; 64], b: usize, out: &mut [u8; 64]) -> ()
+    requires { b + 8 ≤ 64 }
+{
+    let sh18 = 18u32;
+    let k = islow_kernel_i32(tmp[b], tmp[b + 1], tmp[b + 2], tmp[b + 3],
+                             tmp[b + 4], tmp[b + 5], tmp[b + 6], tmp[b + 7]);
+    let x0 = range_mask_i32((k.0.wrapping_add(k.7).wrapping_add(131072)) >> sh18);
+    let x7 = range_mask_i32((k.0.wrapping_sub(k.7).wrapping_add(131072)) >> sh18);
+    let x1 = range_mask_i32((k.1.wrapping_add(k.6).wrapping_add(131072)) >> sh18);
+    let x6 = range_mask_i32((k.1.wrapping_sub(k.6).wrapping_add(131072)) >> sh18);
+    let x2 = range_mask_i32((k.2.wrapping_add(k.5).wrapping_add(131072)) >> sh18);
+    let x5 = range_mask_i32((k.2.wrapping_sub(k.5).wrapping_add(131072)) >> sh18);
+    let x3 = range_mask_i32((k.3.wrapping_add(k.4).wrapping_add(131072)) >> sh18);
+    let x4 = range_mask_i32((k.3.wrapping_sub(k.4).wrapping_add(131072)) >> sh18);
+    out[b] = x0;
+    out[b + 1] = x1;
+    out[b + 2] = x2;
+    out[b + 3] = x3;
+    out[b + 4] = x4;
+    out[b + 5] = x5;
+    out[b + 6] = x6;
+    out[b + 7] = x7;
+}
+
+/// Fast ISLOW IDCT: pass 1 (columns) in 8-lane i32 SIMD, pass 2 (rows) in
+/// wrapping i32 arithmetic with the exact range mask.  For dequantised input
+/// magnitude ≤ 35000 pass-1 intermediates stay in signed 32-bit; pass 2 only
+/// needs the low 10 bits of `(x + 131072) >> 18`, which wrapping i32 preserves
+/// exactly.  Above the bound it falls back to the proved 64-bit
+/// `idct_islow_into`, so output is byte-identical for every input.
+#[total]
+fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
+    requires { length quant.now ≡ 64 }
+{
+    let d0 = deq_row_vec(coeff, quant, 0);
+    let d1 = deq_row_vec(coeff, quant, 1);
+    let d2 = deq_row_vec(coeff, quant, 2);
+    let d3 = deq_row_vec(coeff, quant, 3);
+    let d4 = deq_row_vec(coeff, quant, 4);
+    let d5 = deq_row_vec(coeff, quant, 5);
+    let d6 = deq_row_vec(coeff, quant, 6);
+    let d7 = deq_row_vec(coeff, quant, 7);
+    let m0 = d0.abs().simd_max(d1.abs());
+    let m1 = d2.abs().simd_max(d3.abs());
+    let m2 = d4.abs().simd_max(d5.abs());
+    let m3 = d6.abs().simd_max(d7.abs());
+    let m4 = m0.simd_max(m1);
+    let m5 = m2.simd_max(m3);
+    let maxd: i32 = m4.simd_max(m5).reduce_max();
+    if maxd > 35000 {
+        idct_slow64(coeff, quant, out);
+        return;
+    }
+    let c13 = i32x8::splat(13);
+    let z2a = d2;
+    let z3a = d6;
+    let z1a = (z2a + z3a) * i32x8::splat(4433);
+    let tmp2 = z1a + z3a * i32x8::splat(-15137);
+    let tmp3 = z1a + z2a * i32x8::splat(6270);
+    let z2b = d0;
+    let z3b = d4;
+    let tmp0e = (z2b + z3b) << c13;
+    let tmp1e = (z2b - z3b) << c13;
+    let tmp10 = tmp0e + tmp3;
+    let tmp13 = tmp0e - tmp3;
+    let tmp11 = tmp1e + tmp2;
+    let tmp12 = tmp1e - tmp2;
+    let o0 = d7;
+    let o1 = d5;
+    let o2 = d3;
+    let o3 = d1;
+    let z1o = o0 + o3;
+    let z2o = o1 + o2;
+    let z3o = o0 + o2;
+    let z4o = o1 + o3;
+    let z5 = (z3o + z4o) * i32x8::splat(9633);
+    let t0a = o0 * i32x8::splat(2446);
+    let t1a = o1 * i32x8::splat(16819);
+    let t2a = o2 * i32x8::splat(25172);
+    let t3a = o3 * i32x8::splat(12299);
+    let z1m = z1o * i32x8::splat(-7373);
+    let z2m = z2o * i32x8::splat(-20995);
+    let z3m = z3o * i32x8::splat(-16069) + z5;
+    let z4m = z4o * i32x8::splat(-3196) + z5;
+    let t0f = t0a + (z1m + z3m);
+    let t1f = t1a + (z2m + z4m);
+    let t2f = t2a + (z2m + z3m);
+    let t3f = t3a + (z1m + z4m);
+    let c1024 = i32x8::splat(1024);
+    let sh11 = i32x8::splat(11);
+    let y0 = (tmp10 + t3f + c1024) >> sh11;
+    let y7 = (tmp10 - t3f + c1024) >> sh11;
+    let y1 = (tmp11 + t2f + c1024) >> sh11;
+    let y6 = (tmp11 - t2f + c1024) >> sh11;
+    let y2 = (tmp12 + t1f + c1024) >> sh11;
+    let y5 = (tmp12 - t1f + c1024) >> sh11;
+    let y3 = (tmp13 + t0f + c1024) >> sh11;
+    let y4 = (tmp13 - t0f + c1024) >> sh11;
+    let mut tmp: [i32; 64] = [0; 64];
+    y0.copy_to_slice(&mut tmp[0..8]);
+    y1.copy_to_slice(&mut tmp[8..16]);
+    y2.copy_to_slice(&mut tmp[16..24]);
+    y3.copy_to_slice(&mut tmp[24..32]);
+    y4.copy_to_slice(&mut tmp[32..40]);
+    y5.copy_to_slice(&mut tmp[40..48]);
+    y6.copy_to_slice(&mut tmp[48..56]);
+    y7.copy_to_slice(&mut tmp[56..64]);
+    idct_row_i32(&tmp, 0, out);
+    idct_row_i32(&tmp, 8, out);
+    idct_row_i32(&tmp, 16, out);
+    idct_row_i32(&tmp, 24, out);
+    idct_row_i32(&tmp, 32, out);
+    idct_row_i32(&tmp, 40, out);
+    idct_row_i32(&tmp, 48, out);
+    idct_row_i32(&tmp, 56, out);
 }
 
 /// Decode one baseline block over the wider bit state, matching `decode_block`.
@@ -1106,7 +1301,7 @@ fn decode_block_fast(
     let Some(fb3) = fill_ac_fast(1, bytes, fb2, ac, &mut coeff) else {
         return None;
     };
-    idct_islow_into(&coeff, quant, blk);
+    idct_fast_into(&coeff, quant, blk);
     Some((dc_val, fb3))
 }
 
