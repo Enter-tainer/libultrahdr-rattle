@@ -576,3 +576,136 @@ walks bits symbol-by-symbol (no 8-bit lookup table yet), coefficient fill /
 block loop overhead, and the color rendering path (bounds checks in
 `plane_sample`/`colsum_v`, YCbCr integer conversion, RGBA packing); gray is
 ~4.1x and color ~5.5x above libjpeg-turbo.
+## 10. End-to-end pure JPEGR pipeline vs shim drivers and C++ (branch `purerunbench`)
+
+Status date: 2026-12-20, branch `purerunbench`, base HEAD `7c5898a` (`purerun`
+pure encode/decode drivers present).  No `src/`, `specs/` or `proofs/` changes;
+the harness is the separate unproved Bazel package `bench/purepipeline/`
+(`purepipeline_perf`, O3 whole-program, `proved=False`, `cc_deps=[]`) plus
+`bench/purepipeline/bench.cpp` for the C++ libultrahdr baseline and
+`bench/purepipeline/run.sh` for the interleaved driver.  Summary output is in
+`bench/purepipeline/last_run_summary.txt`; raw lines in
+`/home/mgt/.hermes/cache/scratch/purepipeline_raw.txt`.
+
+### 10.1 Method and inputs
+
+- Fixed 512x512 (262144 px) synthetic SDR/HDR RGBA8888 gradient, the
+  `verify/purerun` `make_rgba` pattern (`r=(x*17+y*7+3)%256`, etc., bright
+  branch `(v*3+k)/2%256` for HDR).  Parameters match `verify/purerun`:
+  `s=8`, `rgb_quality=90`, `gm_quality=90`, `realtime=true`, `min_log2=0`,
+  `max_log2=8`, boost request 1/1000, `gamma=1`, `hdr_white_nits=1000`,
+  `target_disp_peak=-1`, `write_xmp=false`, `hdr_is_linear=false`,
+  `use_luminance=true`, `use_base_cg=true`; decode render calls
+  `(out_tf=0, src_gamut=0, dst_gamut=0)`.
+- Pure/shim encode use the same SDR/HDR pair.  Pure encode emits
+  `399770` B JPEGR (4:4:4 primary `395660` B + 64x64 gray gain map `2362` B +
+  container); shim encode emits `212694` B (libjpeg 4:2:0 primary `208579` B +
+  64x64 gray `2367` B + container).  Pure decode consumes the pure JPEGR;
+  shim decode consumes the shim JPEGR.  The synthetic gradient is much noisier
+  than section 9's ramp pattern, so absolute stream sizes and per-pixel costs
+  are not comparable across sections.
+- Each executable does 1 warmup + `ITERS=5` timed calls per E2E driver and per
+  component, printing `ns` and `ns_per_px` (`E2E`) or `ns_per_call` (`COMP`).
+  15 rounds interleaved (`o3` Rattle vs `c` C++ rotating first), each process
+  pinned with `taskset -c 5`; min/median over the 15 per-process values.
+  Host: 12 vCPU x86-64 ("Genuine Intel(R) 0000"), kernel 6.8.0-155-generic;
+  load average ~3 at start because sibling worktrees were building, C++ runs
+  showed ~8% min-vs-median spread (a single earlier C++ run under load ~8 was
+  ~2x slower), Rattle O3 spread ~1%.  Treat min as the cleaner estimate and
+  median as typical under this shared host.
+- C++ baseline: local Release static `libuhdr.a` v2.0.2 from the earlier
+  `difftest` CMake build (`/home/mgt/.hermes/cache/scratch/ultrahdr-build/`),
+  g++ `-O3 -std=c++17`, linked against `libjpeg.so.8 -lpthread`.  C++ raw HDR
+  intent rejects RGBA8888, so the same 8-bit HDR gradient is packed into
+  `32bppRGBA1010102` with HLG transfer (10-bit values rounded from the 8-bit
+  samples), SDR stays RGBA8888/SRGB; realtime preset, q90 both, scale 8,
+  single-channel gain map, gamma 1, boost 1/1000, target peak 1000.  Decode
+  uses libultrahdr defaults (64bppRGBAHalfFloat, LINEAR, max display boost
+  FLT_MAX) whereas Rattle renders RGBA8888/LINEAR with weight 1.0.  Both main
+  JPEGs are 4:4:4 and stream sizes are close (`399974` vs `399770` B), so the
+  C++ comparison is directional, not bit-identical.  Keep the C++ build
+  directory/link line in `bench/purepipeline/README.md`.
+
+### 10.2 Measured end-to-end numbers (512x512, s=8, q90; min/median of 15)
+
+| Pipeline | Build/path | min ns/px | median ns/px | median ms/image | median ratio |
+|---|---|---:|---:|---:|---:|
+| `enc_pure` (`encode_jpegr_full_pure`) | Rattle O3 whole-program | 209.616 | 211.489 | 55.441 | 23.34x shim, 5.84x C++ |
+| `enc_shim` (`encode_jpegr_full`, shim) | Rattle O3 -> libjpeg shim | 7.957 | 9.061 | 2.375 | 1.0 |
+| `enc_cpp` (`uhdr_encode`, 4:4:4) | C++ libultrahdr v2.0.2 | 33.445 | 36.242 | 9.501 | 4.0x shim |
+| `dec_pure` (`decode_render_full_pure`) | Rattle O3 whole-program | 121.552 | 122.807 | 32.193 | 2.57x shim, 1.72x C++ |
+| `dec_shim` (`decode_render_full`, shim) | Rattle O3 -> libjpeg shim | 47.033 | 47.758 | 12.519 | 1.0 |
+| `dec_cpp` (`uhdr_decode`, HalfFloat/LINEAR) | C++ libultrahdr v2.0.2 | 67.971 | 71.341 | 18.702 | 1.49x shim |
+
+- Pure encode is **23.3x** slower than the shim drivers and **5.8x** slower
+  than the C++ reference; pure decode is **2.57x** slower than the shim path
+  and **1.72x** slower than C++ (C++ decode uses a different output format/
+  transfer/boost).  The encode gap is the dominant end-to-end issue.
+- The C++ encode/decode paths are slower than invoking only libjpeg through
+  the shim (`enc_cpp` 9.5 ms vs shim driver 2.4 ms; `dec_cpp` 18.7 ms vs shim
+  driver 12.5 ms) because they include libultrahdr's own conversion/gain-map/
+  apply pipeline and metadata work, not just the codec calls.
+
+### 10.3 Component breakdown (Rattle O3; min/median ns per call, n=15)
+
+One call per 512x512 pipeline image unless noted; median ms = median ns / 1e6.
+`enc_prepare` includes metadata derivation/validation + `imggen`; `enc_imggen`
+is timed separately.  `dec_probe` is 1000 calls per process to stabilise the
+~0.2 us probe.  `dec_apply` is the shared `apply_decoded` stage used by both
+drivers.
+
+| Component | What | min ns/call | median ns/call | median ms/image | share of driver |
+|---|---|---:|---:|---:|---:|
+| `enc_prepare` | `prepare_encode` | 628867.20 | 640980.40 | 0.641 | 1.16% of pure enc |
+| `enc_imggen` | `gen_gainmap_rgba8888` (64x64 map) | 629449.20 | 637423.80 | 0.637 | 1.15% of pure enc (99.4% of prepare) |
+| `enc_color_pure` | `encode_color_jpeg` 4:4:4 q90 | 53914211.40 | 54540970.00 | 54.541 | 98.38% of pure enc |
+| `enc_gray_pure` | `encode_jpeg_gray_pure` 64x64 q90 | 184749.40 | 189181.60 | 0.189 | 0.34% of pure enc |
+| `enc_finalize` | `finalize_encode` | 24264.00 | 27820.00 | 0.028 | 0.05% of pure enc |
+| `enc_color_shim` | `jpeg_encode_rgba` (4:2:0) | 1192869.60 | 1219197.00 | 1.219 | shim enc color stage |
+| `enc_gray_shim` | `jpeg_encode_gray` 64x64 | 14862.80 | 15087.80 | 0.015 | shim enc gray stage |
+| `dec_probe` | `probe_plan` | 176.59 | 192.87 | 0.0002 | negligible |
+| `dec_color_pure` | `decode_color_jpeg` 4:4:4 | 21443551.20 | 21550248.60 | 21.550 | 66.94% of pure dec |
+| `dec_gray_pure` | `decode_jpeg_gray_pure` 64x64 | 74749.40 | 76756.00 | 0.077 | 0.24% of pure dec |
+| `dec_apply` | `apply_decoded` (shared) | 10423623.20 | 10476833.40 | 10.477 | 32.54% of pure dec / 83.7% of shim dec |
+| `dec_color_shim` | `jpeg_decode_rgba` (4:2:0) | 1826078.60 | 1847908.80 | 1.848 | shim dec color stage |
+| `dec_gray_shim` | `jpeg_decode_gray` 64x64 | 20156.40 | 20578.40 | 0.021 | shim dec gray stage |
+
+Sum checks: pure encode components sum to 55.399 ms vs E2E 55.441 ms
+(+0.042 ms guard/returns); shim encode components 1.903 ms vs E2E 2.375 ms
+(+0.472 ms — `encrun` zeroes a 2 MB primary buffer + 64 KB gain-map buffer per
+call and copies both out); pure decode components 32.104 ms vs E2E 32.193 ms
+(+0.089 ms output `Vec`s); shim decode components 12.346 ms vs E2E 12.519 ms
+(+0.173 ms — 1 MB base buffer zeroing/copies).
+
+### 10.4 Hotspots and interpretation
+
+- **Pure encode = pure colour encode.**  `enc_color_pure` alone is 98.4% of
+  the 55.4 ms pure encode; `imggen` is only 1.15% (0.64 ms) at s=8 because the
+  map is 64x64, gray encode 0.34%, finalize 0.05%.  Pure colour encode is
+  44.7x slower than the shim colour encode (`54.541` vs `1.219` ms).  The pure
+  encoder emits 12288 8x8 blocks (4:4:4) vs libjpeg's 6144 (4:2:0), so
+  normalising by blocks still leaves ~22x per-block overhead.  Using section
+  9's isolated `fdct` ~1.63 us/block gives ~20 ms of the 54.5 ms (~37%) as DCT
+  work; the rest is per-pixel YCbCr/sampling, block scan and Huffman emission
+  on this noisier gradient (pure primary 395.7 KB vs section 9's 205.4 KB on
+  the ramp pattern).  The same `fdct`/Huffman path is the primary encode
+  optimisation target.
+- **Pure decode = colour decode + shared apply.**  `dec_color_pure` is 66.9%
+  (21.55 ms) and the shared `apply_decoded` 32.5% (10.48 ms).  Pure colour
+  decode is 11.7x slower than shim colour decode (`21.55` vs `1.848` ms) on the
+  same 4:4:4 file, but because the 10.48 ms apply stage dominates the 12.5 ms
+  shim decode, the end-to-end pure decode ratio is only 2.57x.  Gray gain-map
+  decode/encode are tiny at s=8 (0.08/0.19 ms).
+- **Shim path overhead is driver allocations**, notably in `encrun` (~0.47 ms
+  of its 2.38 ms encode, ~20%), not the codec shim itself.
+- **Optimization priorities from these numbers:** (1) pure colour encoder
+  `fdct`/Huffman/per-pixel path (biggest absolute win, ~54 ms/image); (2)
+  pure colour decoder (~21.5 ms/image); (3) `imggen` (~0.64 ms) and gray
+  codecs are minor at s=8; apply is shared and already ~10.5 ms/image
+  (~40 ns/px).  No optimisation was attempted in this task.
+- Dev-build scratch note: a temporary default dev binary built and ran the
+  encode drivers/components but trace-trapped (SIGTRAP) in the 512x512 pure
+  colour decode (likely unoptimised recursion stack/table exhaustion), so only
+  the requested O3 whole-program build is reported; the dev target was removed
+  from the committed harness.  `bazel build //:uhdr --jobs=1` was re-run green
+  after the harness work, and no `src/`, `specs/` or `proofs/` files changed.
