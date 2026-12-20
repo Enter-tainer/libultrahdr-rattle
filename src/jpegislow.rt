@@ -19,7 +19,8 @@
 ghost {
     from Rattle.uhdr.specs.JpegIslow use
         add64, sub64, mul64, shl64, shr64, descale11, descale18, deqZ,
-        rangeMaskF, islowKernelF, islowColTupleF, islowRowTupleF, islowIdctF
+        rangeMaskF, islowKernelF, islowColTupleF, islowRowTupleF,
+        islowTmpListF, islowRowsFromTmpF, islowIdctF
 };
 
 // ---- Total 64-bit wrapping helpers -----------------------------------------
@@ -234,6 +235,83 @@ fn islow_row(tmp: &[i64; 64], y: usize)
 
 // ---- Public 8x8 integer IDCT ------------------------------------------------
 
+/// Pass 1 over counted columns `u=0..8`: dequantise each vertical frequency
+/// and write the descale-11 workspace cells `tmp[y*8+u]` (row-major).
+#[total]
+#[inline(always)]
+fn islow_columns(coeff: &[i16; 64], quant: &[u8]) -> [i64; 64]
+    requires { length quant.now ≡ 64 }
+    ensures { result ≡ islowTmpListF coeff.now quant.now }
+{
+    let mut tmp: [i64; 64] = [0i64; 64];
+    for u in 0..8usize {
+        let d0 = deq_i64(coeff[8 * 0 + u], quant[8 * 0 + u]);
+        let d1 = deq_i64(coeff[8 * 1 + u], quant[8 * 1 + u]);
+        let d2 = deq_i64(coeff[8 * 2 + u], quant[8 * 2 + u]);
+        let d3 = deq_i64(coeff[8 * 3 + u], quant[8 * 3 + u]);
+        let d4 = deq_i64(coeff[8 * 4 + u], quant[8 * 4 + u]);
+        let d5 = deq_i64(coeff[8 * 5 + u], quant[8 * 5 + u]);
+        let d6 = deq_i64(coeff[8 * 6 + u], quant[8 * 6 + u]);
+        let d7 = deq_i64(coeff[8 * 7 + u], quant[8 * 7 + u]);
+        let k = islow_kernel(d0, d1, d2, d3, d4, d5, d6, d7);
+        let y0 = descale11_i64(add_i64(k.0, k.7));
+        let y7 = descale11_i64(sub_i64(k.0, k.7));
+        let y1 = descale11_i64(add_i64(k.1, k.6));
+        let y6 = descale11_i64(sub_i64(k.1, k.6));
+        let y2 = descale11_i64(add_i64(k.2, k.5));
+        let y5 = descale11_i64(sub_i64(k.2, k.5));
+        let y3 = descale11_i64(add_i64(k.3, k.4));
+        let y4 = descale11_i64(sub_i64(k.3, k.4));
+        tmp[8 * 0 + u] = y0;
+        tmp[8 * 1 + u] = y1;
+        tmp[8 * 2 + u] = y2;
+        tmp[8 * 3 + u] = y3;
+        tmp[8 * 4 + u] = y4;
+        tmp[8 * 5 + u] = y5;
+        tmp[8 * 6 + u] = y6;
+        tmp[8 * 7 + u] = y7;
+    }
+    tmp
+}
+
+/// Pass 2 over counted rows `y=0..8`: run the shared kernel on
+/// `tmp[y*8+0..7]`, descale by 18 and range-mask into the output bytes.
+#[total]
+#[inline(always)]
+fn islow_rows(tmp: &[i64; 64]) -> [u8; 64]
+    ensures { result ≡ islowRowsFromTmpF tmp.now }
+{
+    let mut spatial: [u8; 64] = [0u8; 64];
+    for y in 0..8usize {
+        let d0 = tmp[8 * y + 0];
+        let d1 = tmp[8 * y + 1];
+        let d2 = tmp[8 * y + 2];
+        let d3 = tmp[8 * y + 3];
+        let d4 = tmp[8 * y + 4];
+        let d5 = tmp[8 * y + 5];
+        let d6 = tmp[8 * y + 6];
+        let d7 = tmp[8 * y + 7];
+        let k = islow_kernel(d0, d1, d2, d3, d4, d5, d6, d7);
+        let x0 = range_mask_i64(descale18_i64(add_i64(k.0, k.7)));
+        let x7 = range_mask_i64(descale18_i64(sub_i64(k.0, k.7)));
+        let x1 = range_mask_i64(descale18_i64(add_i64(k.1, k.6)));
+        let x6 = range_mask_i64(descale18_i64(sub_i64(k.1, k.6)));
+        let x2 = range_mask_i64(descale18_i64(add_i64(k.2, k.5)));
+        let x5 = range_mask_i64(descale18_i64(sub_i64(k.2, k.5)));
+        let x3 = range_mask_i64(descale18_i64(add_i64(k.3, k.4)));
+        let x4 = range_mask_i64(descale18_i64(sub_i64(k.3, k.4)));
+        spatial[8 * y + 0] = x0;
+        spatial[8 * y + 1] = x1;
+        spatial[8 * y + 2] = x2;
+        spatial[8 * y + 3] = x3;
+        spatial[8 * y + 4] = x4;
+        spatial[8 * y + 5] = x5;
+        spatial[8 * y + 6] = x6;
+        spatial[8 * y + 7] = x7;
+    }
+    spatial
+}
+
 /// libjpeg-turbo `JDCT_ISLOW` 8x8 IDCT with during-call dequantisation,
 /// writing the row-major spatial byte block (`y*8+x`) into the caller's
 /// fixed 64-byte buffer `out` (same inverse level shift and range clamp).
@@ -249,42 +327,8 @@ pub fn idct_islow_into(
     requires { length quant.now ≡ 64 }
     ensures { out.new ≡ islowIdctF coeff.now quant.now }
 {
-    let c0 = islow_col(coeff, quant, 0);
-    let c1 = islow_col(coeff, quant, 1);
-    let c2 = islow_col(coeff, quant, 2);
-    let c3 = islow_col(coeff, quant, 3);
-    let c4 = islow_col(coeff, quant, 4);
-    let c5 = islow_col(coeff, quant, 5);
-    let c6 = islow_col(coeff, quant, 6);
-    let c7 = islow_col(coeff, quant, 7);
-    let tmp: [i64; 64] = [
-        c0.0, c1.0, c2.0, c3.0, c4.0, c5.0, c6.0, c7.0,
-        c0.1, c1.1, c2.1, c3.1, c4.1, c5.1, c6.1, c7.1,
-        c0.2, c1.2, c2.2, c3.2, c4.2, c5.2, c6.2, c7.2,
-        c0.3, c1.3, c2.3, c3.3, c4.3, c5.3, c6.3, c7.3,
-        c0.4, c1.4, c2.4, c3.4, c4.4, c5.4, c6.4, c7.4,
-        c0.5, c1.5, c2.5, c3.5, c4.5, c5.5, c6.5, c7.5,
-        c0.6, c1.6, c2.6, c3.6, c4.6, c5.6, c6.6, c7.6,
-        c0.7, c1.7, c2.7, c3.7, c4.7, c5.7, c6.7, c7.7,
-    ];
-    let r0 = islow_row(&tmp, 0);
-    let r1 = islow_row(&tmp, 1);
-    let r2 = islow_row(&tmp, 2);
-    let r3 = islow_row(&tmp, 3);
-    let r4 = islow_row(&tmp, 4);
-    let r5 = islow_row(&tmp, 5);
-    let r6 = islow_row(&tmp, 6);
-    let r7 = islow_row(&tmp, 7);
-    let spatial: [u8; 64] = [
-        r0.0, r0.1, r0.2, r0.3, r0.4, r0.5, r0.6, r0.7,
-        r1.0, r1.1, r1.2, r1.3, r1.4, r1.5, r1.6, r1.7,
-        r2.0, r2.1, r2.2, r2.3, r2.4, r2.5, r2.6, r2.7,
-        r3.0, r3.1, r3.2, r3.3, r3.4, r3.5, r3.6, r3.7,
-        r4.0, r4.1, r4.2, r4.3, r4.4, r4.5, r4.6, r4.7,
-        r5.0, r5.1, r5.2, r5.3, r5.4, r5.5, r5.6, r5.7,
-        r6.0, r6.1, r6.2, r6.3, r6.4, r6.5, r6.6, r6.7,
-        r7.0, r7.1, r7.2, r7.3, r7.4, r7.5, r7.6, r7.7,
-    ];
+    let tmp = islow_columns(coeff, quant);
+    let spatial = islow_rows(&tmp);
     *out = spatial;
 }
 
