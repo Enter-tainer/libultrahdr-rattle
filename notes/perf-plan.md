@@ -525,3 +525,54 @@ are byte-identical to libjpeg-turbo shim encodes on the 64x48 q90 fixture, and
 4:2:0 output decodes validly (non-identical bytes: libjpeg RGBA conversion /
 fancy h2v2 downsample differs from pure binary32 YCbCr + box 2x2).  Full
 `bazel build //:uhdr` and `bazel run //:uhdr.dev` green.
+## 10. Pure-Rattle JPEG decoder hot-path optimization (branch `optdec`)
+
+Status date: 2026-12-20, branch `optdec`, base HEAD `7c5898a`.  Sources touched:
+`src/jpegislow.rt`, `src/jpegbits.rt`, `src/jpeggraydec.rt`,
+`src/jpegcolordec.rt`, and loop-invariant records in `proofs/Invariants.antt`.
+All existing public/internal ensures remain exact and are proved
+(`bazel build //:uhdr` green, 272 s verdict build); `bazel run //:uhdr.dev`
+passes.  `verify/jpeggraydec` and `verify/jpegcolordec` still report all
+fixtures bit-exact (`libjpeg_islow_exact=true`, color `exact=true`,
+diff_pixels=0), and bench checksums are unchanged from the baseline
+(`dec_gray chk=1260`, `dec_color chk=2615`, same lengths).
+
+Changes:
+- `#[inline(always)]` on `jpegislow` arithmetic/dequant/range-mask helpers,
+  `islow_kernel`, `islow_col`, `islow_row`, `idct_islow`, plus `jpegbits`
+  bit-reader/table helpers and decoder read-ext/sign-extend helpers.  The
+  isolated `idct_islow` micro-kernel drops from ~203 ns/block to ~34.5 ns (~5.9x).
+- Recursive per-block/per-pixel/per-coefficient loops replaced by while/nested
+  loops: `fill_ac`, `write_block` (plus a k=0 aligned 8x8 fast path),
+  `decode_blocks` in grayscale; `write_plane_block`, `decode_comp_blocks`,
+  `decode_mcus`, `render_row`, `render_rows` in color.  Simple loop invariants
+  are supplied in `proofs/Invariants.antt` and discharged automatically.
+- Color 4:2:0 renderer `render_rows_420`: caches each chroma column sum once
+  per output row instead of re-reading it for every pixel (same h2v2 fancy
+  triangle filter; byte-identical output), and preallocates the output Vec with
+  `Vec::with_capacity(pix_bytes)` instead of growing from empty.
+- Decoder hot path now uses a wider `FastBits` bit buffer (`nbits<=32`,
+  same 0xFF 0x00 stuffing skip and 0xFF marker/end-of-data stop as `get_bit`),
+  with iterative canonical Huffman decode over it (`huff_decode_fb_fast`);
+  marker/EOF and range validation semantics are unchanged on valid streams and
+  verify malformed cases still return None.  Existing recursive spec functions
+  (`get_bits`, `huff_decode_symbol`, `decode_blocks`, `decode_mcus`, ...) are
+  kept with their proofs; the new fast helpers carry totality/reader-invariant
+  contracts (and are not spec-equality linked to `readBits`/`huffDecodeFrom`,
+  which is the honest remaining formal gap vs the old paths).
+
+Measured with `bench/purejpeg/run.sh` O3 whole-program, same synthetic 512x512
+q90 fixtures, 15 interleaved rounds, `taskset -c 5` (2026-12-20):
+
+| Kernel | Baseline O3 min / med ns/px | This branch min / med ns/px | Speedup (median) | Ratio vs shim (med) |
+|---|---:|---:|---:|---:|
+| dec_gray pure | 8.779 / 8.822 | 5.284 / 5.326 | 1.66x | 4.14x (was 6.83x) |
+| dec_color pure 4:2:0 | 28.801 / 29.126 | 12.660 / 12.745 | 2.29x | 5.45x (was 12.43x) |
+
+Micro-kernels (O3 median): `idct_islow` 203.2 -> 34.51 ns/block
+(derived 0.54 ns/px); `ycbcr_to_rgb` unchanged ~4.07 ns/px (now a noticeable
+share of color decode).  Remaining hotspots: canonical Huffman decode still
+walks bits symbol-by-symbol (no 8-bit lookup table yet), coefficient fill /
+block loop overhead, and the color rendering path (bounds checks in
+`plane_sample`/`colsum_v`, YCbCr integer conversion, RGBA packing); gray is
+~4.1x and color ~5.5x above libjpeg-turbo.

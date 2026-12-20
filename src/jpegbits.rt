@@ -123,6 +123,190 @@ pub struct BitReader {
     pub nbits: u32,
 }
 
+/// Wider bit reader state for the decoder hot path: `buf` holds `nbits`
+/// (0..=32) pending bits right-aligned with `buf < 2^nbits`; entropy bytes
+/// are loaded with the same 0xFF 0x00 stuffing skip and 0xFF marker /
+/// end-of-data stop as `get_bit`, but without per-bit bookkeeping.
+#[derive(Clone, Copy)]
+pub struct FastBits {
+    pub pos: usize,
+    pub buf: u32,
+    pub nbits: u32,
+}
+
+/// Fill `fb` up to `want` pending bits (stopping at marker/end-of-data or
+/// when the byte slice ends) without consuming any bits.
+#[total]
+#[inline(always)]
+pub fn fb_fill_up_to(bytes: &[u8], fb: FastBits, want: u32) -> FastBits
+    requires { fb.pos ≤ length bytes.now }
+    requires { fb.nbits ≤ 32 }
+    requires { fb.buf < 2 ^ fb.nbits }
+    requires { want ≤ 24 }
+    ensures { result.pos ≤ length bytes.now }
+    ensures { result.nbits ≤ 32 }
+    ensures { result.buf < 2 ^ result.nbits }
+{
+    let mut pos: usize = fb.pos;
+    let mut buf: u32 = fb.buf;
+    let mut nbits: u32 = fb.nbits;
+    while nbits < want {
+        if pos >= bytes.len() {
+            return FastBits { pos, buf, nbits };
+        }
+        let b = byte_at(bytes, pos);
+        if b == 0xFF {
+            if pos + 1 >= bytes.len() {
+                return FastBits { pos, buf, nbits };
+            }
+            let nxt = byte_at(bytes, pos + 1);
+            if nxt != 0 {
+                return FastBits { pos, buf, nbits };
+            }
+            buf = buf.wrapping_shl(8).wrapping_add(255u32);
+            nbits = nbits + 8;
+            pos = pos + 2;
+        } else {
+            buf = buf.wrapping_shl(8).wrapping_add(b as u32);
+            nbits = nbits + 8;
+            pos = pos + 1;
+        }
+    }
+    FastBits { pos, buf, nbits }
+}
+
+/// Read `n` bits MSB-first (n ≤ 16) from the wider bit state; None on
+/// marker/end-of-data before enough bits are available.
+#[total]
+#[inline(always)]
+pub fn fb_read_bits(bytes: &[u8], fb: FastBits, n: u32) -> Option<(u32, FastBits)>
+    requires { fb.pos ≤ length bytes.now }
+    requires { fb.nbits ≤ 32 }
+    requires { fb.buf < 2 ^ fb.nbits }
+    requires { n ≤ 16 }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 32)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if n == 0 {
+        return Some((0u32, fb));
+    }
+    let f1 = fb_fill_up_to(bytes, fb, n);
+    if f1.nbits < n {
+        return None;
+    }
+    let shift = f1.nbits - n;
+    let val = f1.buf >> shift;
+    let mask = if shift == 0 {
+        0u32
+    } else {
+        (1u32 << shift).wrapping_sub(1u32)
+    };
+    let buf2 = f1.buf & mask;
+    Some((val, FastBits { pos: f1.pos, buf: buf2, nbits: shift }))
+}
+
+/// Read one bit from the wider bit state; None on marker/end-of-data.
+#[total]
+#[inline(always)]
+pub fn fb_read_bit(bytes: &[u8], fb: FastBits) -> Option<(u32, FastBits)>
+    requires { fb.pos ≤ length bytes.now }
+    requires { fb.nbits ≤ 32 }
+    requires { fb.buf < 2 ^ fb.nbits }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 32)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let f1 = fb_fill_up_to(bytes, fb, 1u32);
+    if f1.nbits == 0 {
+        return None;
+    }
+    let nb = f1.nbits;
+    let bit = (f1.buf >> (nb - 1)) & 1u32;
+    let mask = if nb == 1 {
+        0u32
+    } else {
+        (1u32 << (nb - 1)).wrapping_sub(1u32)
+    };
+    let buf2 = f1.buf & mask;
+    Some((bit, FastBits { pos: f1.pos, buf: buf2, nbits: nb - 1 }))
+}
+
+/// Iterative canonical Huffman decode over the wider bit state: same
+/// bit-by-bit Annex C matching as `huff_decode_symbol_fast` / `decode_loop`.
+#[total]
+#[inline(always)]
+pub fn huff_decode_fb_fast(
+    table: &HuffTable,
+    bytes: &[u8],
+    fb: FastBits,
+) -> Option<(u32, FastBits)>
+    requires { fb.pos ≤ length bytes.now }
+    requires { fb.nbits ≤ 32 }
+    requires { fb.buf < 2 ^ fb.nbits }
+    requires { length table.now.counts ≡ 16 }
+    requires { length table.now.symbols ≤ 256 }
+    requires { sumCounts table.now.counts ≡ length table.now.symbols }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 32)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let mut fuel_l: usize = 16;
+    let mut len_l: usize = 0;
+    let mut first_l: u32 = 0;
+    let mut valptr_l: u32 = 0;
+    let mut code_l: u32 = 0;
+    let mut fb_l: FastBits = fb;
+    while fuel_l > 0 {
+        if len_l >= 16 {
+            return None;
+        }
+        let Some((bit, fb1)) = fb_read_bit(bytes, fb_l) else {
+            return None;
+        };
+        fb_l = fb1;
+        let c = counts_at(&table.counts, len_l) as u32;
+        let l1 = len_l + 1;
+        let code1 = code_l.wrapping_mul(2).wrapping_add(bit);
+        let next_first = first_l.wrapping_add(c).wrapping_mul(2);
+        let next_valptr = valptr_l.wrapping_add(c);
+        if c != 0 && code1 >= first_l && code1 < first_l.wrapping_add(c) {
+            let off = code1 - first_l;
+            let idx = valptr_l.wrapping_add(off);
+            let i = idx as usize;
+            if i < table.symbols.len() {
+                let s = table.symbols[i];
+                return Some((s as u32, fb_l));
+            }
+            return None;
+        }
+        first_l = next_first;
+        valptr_l = next_valptr;
+        code_l = code1;
+        len_l = l1;
+        fuel_l = fuel_l - 1;
+    }
+    None
+}
+
 /// Result of a read operation.  `status`: 0 = bit(s) produced, 1 = JPEG
 /// marker hit (0xFF followed by a nonzero byte; `marker` is that byte),
 /// 2 = end of data / truncated 0xFF (`marker` = 0xFF in the truncated case).
@@ -140,6 +324,7 @@ pub struct ReadStep {
 
 /// Consume the next pending bit from a nonempty bit buffer.
 #[total]
+#[inline(always)]
 fn consume_bit(st: BitReader) -> ReadStep
     requires { 0 < st.nbits }
     requires { st.nbits ≤ 8 }
@@ -164,6 +349,7 @@ fn consume_bit(st: BitReader) -> ReadStep
 /// is skipped); a 0xFF followed by a nonzero byte or by end-of-data is a
 /// marker/stop signal; an exhausted slice is status 2.
 #[total]
+#[inline(always)]
 pub fn get_bit(bytes: &[u8], st: BitReader) -> ReadStep
     requires { st.pos ≤ length bytes.now }
     requires { st.nbits ≤ 8 }
@@ -272,8 +458,49 @@ pub fn get_bits(bytes: &[u8], st: BitReader, n: u32) -> ReadStep
     }
 }
 
+/// Iterative bit reader for the decoder hot path: same MSB-first accumulation
+/// and marker/end-of-data status semantics as `get_bits`, with the reader
+/// cursor invariants preserved; avoids the per-bit recursion chain.
+#[total]
+#[inline(always)]
+pub fn get_bits_fast(bytes: &[u8], st: BitReader, n: u32) -> ReadStep
+    requires { n ≤ 32 }
+    requires { st.pos ≤ length bytes.now }
+    requires { st.nbits ≤ 8 }
+    requires { st.buf < 2 ^ st.nbits }
+    ensures { result.pos ≤ length bytes.now }
+    ensures { result.nbits ≤ 8 }
+    ensures { result.buf < 2 ^ result.nbits }
+{
+    let mut nl: u32 = n;
+    let mut st_l: BitReader = st;
+    let mut val: u32 = 0;
+    while nl > 0 {
+        let r = get_bit(bytes, st_l);
+        if r.status != 0 {
+            return r;
+        }
+        val = val.wrapping_mul(2u32).wrapping_add(r.value);
+        st_l = BitReader {
+            pos: r.pos,
+            buf: r.buf,
+            nbits: r.nbits,
+        };
+        nl = nl - 1;
+    }
+    ReadStep {
+        status: 0,
+        value: val,
+        marker: 0,
+        pos: st_l.pos,
+        buf: st_l.buf,
+        nbits: st_l.nbits,
+    }
+}
+
 /// Indexed read of a byte list (slice) with the `get_or` spec value.
 #[total]
+#[inline(always)]
 fn slice_at_u8(xs: &[u8], pos: usize) -> u8
     requires { pos + 1 ≤ length xs.now }
     ensures { result ≡ get_or xs.now pos 0 }
@@ -283,6 +510,7 @@ fn slice_at_u8(xs: &[u8], pos: usize) -> u8
 
 /// Indexed read of a u32 list (slice) with the `get_or` spec value.
 #[total]
+#[inline(always)]
 fn slice_at_u32(xs: &[u32], pos: usize) -> u32
     requires { pos + 1 ≤ length xs.now }
     ensures { result ≡ get_or xs.now pos 0 }
@@ -292,6 +520,7 @@ fn slice_at_u32(xs: &[u32], pos: usize) -> u32
 
 /// Indexed read of the 16-entry count array, bounded by its fixed length.
 #[total]
+#[inline(always)]
 fn counts_at(counts: &[u8; 16], idx: usize) -> u8
     requires { idx + 1 ≤ 16 }
     ensures { result ≡ get_or counts.now idx 0 }
@@ -621,6 +850,7 @@ fn decode_loop(
 /// using canonical bit-by-bit matching (T.81 F.2.2.3).  Returns the symbol
 /// and the new reader state, or `None` on marker/end-of-data/no match.
 #[total]
+#[inline(always)]
 pub fn huff_decode_symbol(
     table: &HuffTable,
     bytes: &[u8],
@@ -638,6 +868,76 @@ pub fn huff_decode_symbol(
     }
 {
     decode_loop(&table.counts, &table.symbols, bytes, st, 16, 0, 0, 0, 0)
+}
+
+/// Iterative canonical Huffman decode for the decoder hot path: same
+/// bit-by-bit Annex C matching as `huff_decode_symbol` (same counts/first/
+/// valptr/code walk, marker/end-of-data failure, length cap), with reader
+/// cursor invariants on a successful symbol; avoids the per-bit recursion.
+#[total]
+#[inline(always)]
+pub fn huff_decode_symbol_fast(
+    table: &HuffTable,
+    bytes: &[u8],
+    st: BitReader,
+) -> Option<(u32, BitReader)>
+    requires { st.pos ≤ length bytes.now }
+    requires { st.nbits ≤ 8 }
+    requires { st.buf < 2 ^ st.nbits }
+    requires { length table.now.counts ≡ 16 }
+    requires { length table.now.symbols ≤ 256 }
+    requires { sumCounts table.now.counts ≡ length table.now.symbols }
+    ensures {
+        elim result [
+            | Some p ↦
+                (p.1.pos ≤ length bytes.now)
+              × (p.1.nbits ≤ 8)
+              × (p.1.buf < 2 ^ p.1.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    let mut fuel_l: usize = 16;
+    let mut len_l: usize = 0;
+    let mut first_l: u32 = 0;
+    let mut valptr_l: u32 = 0;
+    let mut code_l: u32 = 0;
+    let mut st_l: BitReader = st;
+    while fuel_l > 0 {
+        if len_l >= 16 {
+            return None;
+        }
+        let r = get_bit(bytes, st_l);
+        if r.status != 0 {
+            return None;
+        }
+        st_l = BitReader {
+            pos: r.pos,
+            buf: r.buf,
+            nbits: r.nbits,
+        };
+        let c = counts_at(&table.counts, len_l) as u32;
+        let l1 = len_l + 1;
+        let code1 = code_l.wrapping_mul(2).wrapping_add(r.value);
+        let next_first = first_l.wrapping_add(c).wrapping_mul(2);
+        let next_valptr = valptr_l.wrapping_add(c);
+        if c != 0 && code1 >= first_l && code1 < first_l.wrapping_add(c) {
+            let off = code1 - first_l;
+            let idx = valptr_l.wrapping_add(off);
+            let i = idx as usize;
+            if i < table.symbols.len() {
+                let s = table.symbols[i];
+                return Some((s as u32, st_l));
+            }
+            return None;
+        }
+        first_l = next_first;
+        valptr_l = next_valptr;
+        code_l = code1;
+        len_l = l1;
+        fuel_l = fuel_l - 1;
+    }
+    None
 }
 
 // ---- Constructors / small helpers ------------------------------------------
