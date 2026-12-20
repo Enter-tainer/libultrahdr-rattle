@@ -44,11 +44,14 @@ from Rattle.uhdr.crate.needs use
     imapply-sample_gain-byte_at-3-requires-goal,
     imapply-apply_row-returns-goal,
     imapply-apply_rows-returns-goal
-from Rattle.uhdr.specs.GainSample use bilinearIndexF, bilinearNextIndexF
+from RattleIeee.Convert use of_int
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits
+from Rattle.uhdr.specs.GainSample use bilinearIndexF, bilinearNextIndexF, bilinearCoordF, bilinearFracF
 from Rattle.uhdr.specs.ImApply use
     ApplyPixelWordOut, ApplyRowOut, ApplyRowAppendOut,
     ApplyMapOut, ApplyMapAppendOut, le32BytesF,
-    SrgbLutOut, SrgbLutAppendOut, NormLutOut, NormLutAppendOut
+    SrgbLutOut, SrgbLutAppendOut, NormLutOut, NormLutAppendOut,
+    XGeomOut, XTableOut, XTableAppendOut, GainRowOut, GainRowPreOut, SrgbWordOut
 from native.List use get_elem?
 from std.Option use some, none
 from Rattle.uhdr.crate.needs use
@@ -58,7 +61,17 @@ from Rattle.uhdr.crate.needs use
     imapply-norm_lut_at-returns-goal,
     imapply-apply_row_pre-returns-goal,
     imapply-apply_rows_pre-returns-goal,
-    imapply-apply_rows_pre-returns-clause-unnamed-2-goal
+    imapply-apply_rows_pre-returns-clause-unnamed-2-goal,
+    imapply-make_x_geom-returns-goal,
+    imapply-make_row_geom-returns-goal,
+    imapply-fill_x_table-returns-goal,
+    imapply-sample_gain_row-byte_at-requires-goal,
+    imapply-sample_gain_row-byte_at-2-requires-goal,
+    imapply-sample_gain_row-byte_at-3-requires-goal,
+    imapply-sample_gain_row-byte_at-4-requires-goal,
+    imapply-sample_gain_row-overflow_add-s11-goal,
+    imapply-apply_row_pre-apply_pixel_pre-word-requires-clause-unnamed-21-goal,
+    imapply-apply_pixel_pre-returns-goal
 
 -- ---- Index bounds -----------------------------------------------------------
 
@@ -641,3 +654,374 @@ imapply-apply_rows_pre-returns-clause-unnamed-2 known =
         total
   ]
 
+-- ---- Precomputed column geometry and table ---------------------------------
+
+pub imapply-make_x_geom-returns {𝓁} :
+    imapply-make_x_geom-returns-goal {𝓁}
+unfolding XGeomOut
+imapply-make_x_geom-returns known =
+  let xf = known.u32_to_f32-xf.result in
+  let mapx = known.bilinear_coord_fast-map_x.result in
+  let sx = known.args.geom.now.sx in
+  let maxxf = known.args.geom.now.max_xf in
+  let maxx = known.args.gm_w - 1 in
+  let xfEq : xf ≡ of_int binary32 (pos known.args.x) =
+      known.u32_to_f32-xf.ensures.value in
+  let mapEq0 : mapx ≡ bilinearCoordF xf sx maxxf =
+      known.bilinear_coord_fast-map_x.ensures.value in
+  let mapEq : mapx ≡ bilinearCoordF (of_int binary32 (pos known.args.x)) sx maxxf =
+      mapEq0 ∙ ap (λ z. bilinearCoordF z sx maxxf) xfEq in
+  let x0Eq : known.bilinear_index-x0.result ≡ bilinearIndexF mapx maxx =
+      known.bilinear_index-x0.ensures.value in
+  let x0Goal : known.bilinear_index-x0.result ≡
+      bilinearIndexF (bilinearCoordF (of_int binary32 (pos known.args.x)) sx maxxf) maxx =
+      x0Eq ∙ ap (λ m. bilinearIndexF m maxx) mapEq in
+  let x1Eq : known.bilinear_next_index-x1.result ≡ bilinearNextIndexF known.bilinear_index-x0.result maxx =
+      known.bilinear_next_index-x1.ensures.value in
+  let x1Goal : known.bilinear_next_index-x1.result ≡ bilinearNextIndexF known.bilinear_index-x0.result maxx =
+      x1Eq in
+  let fxEq : known.bilinear_frac_fast-fx.result ≡
+      bilinearFracF mapx known.bilinear_index-x0.result =
+      known.bilinear_frac_fast-fx.ensures.value in
+  let fxGoal : known.bilinear_frac_fast-fx.result ≡
+      bilinearFracF (bilinearCoordF (of_int binary32 (pos known.args.x)) sx maxxf)
+        known.bilinear_index-x0.result =
+      fxEq ∙ ap (λ m. bilinearFracF m known.bilinear_index-x0.result) mapEq in
+  (x0Goal, x1Goal, fxGoal)
+
+pub imapply-make_row_geom-returns {𝓁} :
+    imapply-make_row_geom-returns-goal {𝓁}
+unfolding GainRowPreOut GainRowOut
+imapply-make_row_geom-returns known =
+  let yf = known.u32_to_f32-yf.result in
+  let mapy = known.bilinear_coord_fast-map_y.result in
+  let sy = known.args.geom.now.sy in
+  let maxyf = known.args.geom.now.max_yf in
+  let maxy = known.args.gm_h - 1 in
+  let yfEq : yf ≡ of_int binary32 (pos known.args.y) =
+      known.u32_to_f32-yf.ensures.value in
+  let mapEq0 : mapy ≡ bilinearCoordF yf sy maxyf =
+      known.bilinear_coord_fast-map_y.ensures.value in
+  let mapEq : mapy ≡ bilinearCoordF (of_int binary32 (pos known.args.y)) sy maxyf =
+      mapEq0 ∙ ap (λ z. bilinearCoordF z sy maxyf) yfEq in
+  let y0Eq : known.bilinear_index-y0.result ≡ bilinearIndexF mapy maxy =
+      known.bilinear_index-y0.ensures.value in
+  let y0Goal : known.bilinear_index-y0.result ≡
+      bilinearIndexF (bilinearCoordF (of_int binary32 (pos known.args.y)) sy maxyf) maxy =
+      y0Eq ∙ ap (λ m. bilinearIndexF m maxy) mapEq in
+  let y1Eq : known.bilinear_next_index-y1.result ≡ bilinearNextIndexF known.bilinear_index-y0.result maxy =
+      known.bilinear_next_index-y1.ensures.value in
+  let y1Goal : known.bilinear_next_index-y1.result ≡ bilinearNextIndexF known.bilinear_index-y0.result maxy =
+      y1Eq in
+  let fyEq : known.bilinear_frac_fast-fy.result ≡
+      bilinearFracF mapy known.bilinear_index-y0.result =
+      known.bilinear_frac_fast-fy.ensures.value in
+  let fyGoal : known.bilinear_frac_fast-fy.result ≡
+      bilinearFracF (bilinearCoordF (of_int binary32 (pos known.args.y)) sy maxyf)
+        known.bilinear_index-y0.result =
+      fyEq ∙ ap (λ m. bilinearFracF m known.bilinear_index-y0.result) mapEq in
+  ((y0Goal, y1Goal, fyGoal), refl, refl)
+
+pub imapply-fill_x_table-returns {𝓁} :
+    imapply-fill_x_table-returns-goal {𝓁}
+unfolding XTableAppendOut XTableOut XGeomOut
+imapply-fill_x_table-returns known =
+  let rem = known.args.rem in
+  let rs : rem ≡ suc (rem - 1) = omega only known.if-rem-eq0.is in
+  let g = known.make_x_geom-g.result in
+  let pred : XGeomOut known.args.idx known.args.gm_w
+      known.args.geom.now.sx known.args.geom.now.max_xf g.x0 g.x1 g.fx =
+      known.make_x_geom-g.ensures.value in
+  let p0 : known.borrow-push.new ≡ known.args.out0.old ++ [ g.x0 ] =
+      known.push.ensures.value in
+  let p1 : known.borrow-push-2.new ≡ known.args.out1.old ++ [ g.x1 ] =
+      known.push-2.ensures.value in
+  let pf : known.borrow-push-3.new ≡ known.args.outf.old ++ [ g.fx ] =
+      known.push-3.ensures.value in
+  let recApp : XTableAppendOut known.args.gm_w known.args.geom.now.sx
+      known.args.geom.now.max_xf (known.args.idx + 1) (rem - 1)
+      known.borrow-push.new known.borrow-push-2.new known.borrow-push-3.new
+      known.args.out0.new known.args.out1.new known.args.outf.new =
+      known.fill_x_table.ensures.value in
+  let (r0', r1', rf', eq0', eq1', eqf', trow') = recApp in
+  let eq0 : known.args.out0.new ≡ known.args.out0.old ++ (g.x0 ∷ r0') =
+      eq0' ∙ ap (λ l. l ++ r0') p0
+        ∙ append_assoc known.args.out0.old [ g.x0 ] r0' in
+  let eq1 : known.args.out1.new ≡ known.args.out1.old ++ (g.x1 ∷ r1') =
+      eq1' ∙ ap (λ l. l ++ r1') p1
+        ∙ append_assoc known.args.out1.old [ g.x1 ] r1' in
+  let eqf : known.args.outf.new ≡ known.args.outf.old ++ (g.fx ∷ rf') =
+      eqf' ∙ ap (λ l. l ++ rf') pf
+        ∙ append_assoc known.args.outf.old [ g.fx ] rf' in
+  let trowGoal : XTableOut known.args.gm_w known.args.geom.now.sx
+      known.args.geom.now.max_xf known.args.idx (suc (rem - 1))
+      (g.x0 ∷ r0') (g.x1 ∷ r1') (g.fx ∷ rf') =
+      (g.x0, g.x1, g.fx, r0', r1', rf', pred, refl, refl, refl, trow') in
+  (g.x0 ∷ r0', g.x1 ∷ r1', g.fx ∷ rf', eq0, eq1, eqf, rw rs trowGoal)
+
+-- Column-table lookup: entry x has the geometry for that column.
+pub XTableOut_at :
+    (gm_w : ℕ) → (sx maxXf : Float) → (idx rem x : ℕ)
+    → (xs0 xs1 : List ℕ) → (fxs : List Float)
+    → (a b : ℕ) → (c : Float)
+    → XTableOut gm_w sx maxXf idx rem xs0 xs1 fxs
+    → get_elem? xs0 x ≡ some a
+    → get_elem? xs1 x ≡ some b
+    → get_elem? fxs x ≡ some c
+    → x < rem
+    → XGeomOut (idx + x) gm_w sx maxXf a b c
+unfolding XTableOut get_elem?
+XTableOut_at gm_w sx maxXf idx zero x xs0 xs1 fxs a b c h g0 g1 gf hk =
+  let (e0, e1, ef) = h in
+  let ge : get_elem? [] x ≡ some a =
+      subst (λ l. get_elem? l x ≡ some a) e0 g0 in
+  grind only (ge)
+XTableOut_at gm_w sx maxXf idx (suc n) zero xs0 xs1 fxs a b c h g0 g1 gf hk =
+  let (a0, b0, c0, r0, r1, rf, pred, e0, e1, ef, rec) = h in
+  let ga : get_elem? (a0 ∷ r0) zero ≡ some a =
+      subst (λ l. get_elem? l zero ≡ some a) e0 g0 in
+  let gb : get_elem? (b0 ∷ r1) zero ≡ some b =
+      subst (λ l. get_elem? l zero ≡ some b) e1 g1 in
+  let gc : get_elem? (c0 ∷ rf) zero ≡ some c =
+      subst (λ l. get_elem? l zero ≡ some c) ef gf in
+  let ea : a0 ≡ a = grind only (ga) in
+  let eb : b0 ≡ b = grind only (gb) in
+  let ec : c0 ≡ c = grind only (gc) in
+  let p1 : XGeomOut idx gm_w sx maxXf a b0 c0 =
+      subst (λ z. XGeomOut idx gm_w sx maxXf z b0 c0) ea pred in
+  let p2 : XGeomOut idx gm_w sx maxXf a b c0 =
+      subst (λ z. XGeomOut idx gm_w sx maxXf a z c0) eb p1 in
+  let p3 : XGeomOut idx gm_w sx maxXf a b c =
+      subst (λ z. XGeomOut idx gm_w sx maxXf a b z) ec p2 in
+  let z : idx + zero ≡ idx = omega in
+  subst (λ k. XGeomOut k gm_w sx maxXf a b c) (sym z) p3
+XTableOut_at gm_w sx maxXf idx (suc n) (suc m) xs0 xs1 fxs a b c h g0 g1 gf hk =
+  let (a0, b0, c0, r0, r1, rf, pred, e0, e1, ef, rec) = h in
+  let ga : get_elem? (a0 ∷ r0) (suc m) ≡ some a =
+      subst (λ l. get_elem? l (suc m) ≡ some a) e0 g0 in
+  let gb : get_elem? (b0 ∷ r1) (suc m) ≡ some b =
+      subst (λ l. get_elem? l (suc m) ≡ some b) e1 g1 in
+  let gc : get_elem? (c0 ∷ rf) (suc m) ≡ some c =
+      subst (λ l. get_elem? l (suc m) ≡ some c) ef gf in
+  let gr0 : get_elem? r0 m ≡ some a = grind only ga in
+  let gr1 : get_elem? r1 m ≡ some b = grind only gb in
+  let grf : get_elem? rf m ≡ some c = grind only gc in
+  let hk' : m < n = omega only hk in
+  let rr = XTableOut_at gm_w sx maxXf (idx + 1) n m r0 r1 rf a b c rec gr0 gr1 grf hk' in
+  let z : (idx + 1) + m ≡ idx + suc m = omega in
+  subst (λ k. XGeomOut k gm_w sx maxXf a b c) z rr
+
+-- ---- Sample byte-read bounds ----------------------------------------------
+
+pub imapply-sample_gain_row-byte_at-requires {𝓁} :
+    imapply-sample_gain_row-byte_at-requires-goal {𝓁}
+unfolding GainRowPreOut GainRowOut XGeomOut
+imapply-sample_gain_row-byte_at-requires known =
+  let x0 = known.args.x0 in
+  let y0 = known.args.row.now.y0 in
+  let b0 = known.args.row.now.base0 in
+  let maxx = known.args.gm_w - 1 in
+  let maxy = known.args.gm_h - 1 in
+  let mapx = bilinearCoordF (of_int binary32 (pos known.args.x))
+      known.args.geom.now.sx known.args.geom.now.max_xf in
+  let mapy = bilinearCoordF (of_int binary32 (pos known.args.y))
+      known.args.geom.now.sy known.args.geom.now.max_yf in
+  let hX0 : bilinearIndexF mapx maxx ≤ maxx = bilinearIndexF_le mapx maxx in
+  let hY0 : bilinearIndexF mapy maxy ≤ maxy = bilinearIndexF_le mapy maxy in
+  let (gx0eq, gx1eq, gfgeq) = known.requires.xgeom_ok in
+  let ((ry0eq, ry1eq, rfyeq), rb0eq, rb1eq) = known.requires.row_ok in
+  let hx0le : x0 ≤ known.args.gm_w - 1 =
+      subst (λ z. z ≤ known.args.gm_w - 1) (sym gx0eq) hX0 in
+  let hy0le : y0 ≤ known.args.gm_h - 1 =
+      subst (λ z. z ≤ known.args.gm_h - 1) (sym ry0eq) hY0 in
+  let hx0lt : x0 < known.args.gm_w =
+      omega only (hx0le, known.requires.gm_w_pos) in
+  let hy0lt : y0 < known.args.gm_h =
+      omega only (hy0le, known.requires.gm_h_pos) in
+  let idxlt : x0 + y0 * known.args.gm_w <
+      known.args.gm_w * known.args.gm_h =
+      gain_idx_lt x0 y0 known.args.gm_w known.args.gm_h hx0lt hy0lt in
+  let b0Eq : b0 ≡ y0 * known.args.gm_w = rb0eq in
+  let pEq : x0 + b0 ≡ x0 + y0 * known.args.gm_w =
+      ap (λ z. x0 + z) b0Eq in
+  let pLt : x0 + b0 < known.args.gm_w * known.args.gm_h =
+      subst (λ z. z < known.args.gm_w * known.args.gm_h) (sym pEq) idxlt in
+  omega only (pLt, known.requires.gm_cover)
+
+-- Similar bounds for the other three bilinear byte reads.
+pub imapply-sample_gain_row-byte_at-2-requires {𝓁} :
+    imapply-sample_gain_row-byte_at-2-requires-goal {𝓁}
+unfolding GainRowPreOut GainRowOut XGeomOut
+imapply-sample_gain_row-byte_at-2-requires known =
+  let x1 = known.args.x1 in
+  let y0 = known.args.row.now.y0 in
+  let b0 = known.args.row.now.base0 in
+  let maxx = known.args.gm_w - 1 in
+  let maxy = known.args.gm_h - 1 in
+  let mapy = bilinearCoordF (of_int binary32 (pos known.args.y))
+      known.args.geom.now.sy known.args.geom.now.max_yf in
+  let hX1 : bilinearNextIndexF known.args.x0 maxx ≤ maxx = bilinearNextIndexF_le known.args.x0 maxx in
+  let hY0 : bilinearIndexF mapy maxy ≤ maxy = bilinearIndexF_le mapy maxy in
+  let (gx0eq, gx1eq, gfgeq) = known.requires.xgeom_ok in
+  let ((ry0eq, ry1eq, rfyeq), rb0eq, rb1eq) = known.requires.row_ok in
+  let hx1le : x1 ≤ known.args.gm_w - 1 =
+      subst (λ z. z ≤ known.args.gm_w - 1) (sym gx1eq) hX1 in
+  let hy0le : y0 ≤ known.args.gm_h - 1 =
+      subst (λ z. z ≤ known.args.gm_h - 1) (sym ry0eq) hY0 in
+  let hx1lt : x1 < known.args.gm_w =
+      omega only (hx1le, known.requires.gm_w_pos) in
+  let hy0lt : y0 < known.args.gm_h =
+      omega only (hy0le, known.requires.gm_h_pos) in
+  let idxlt : x1 + y0 * known.args.gm_w < known.args.gm_w * known.args.gm_h =
+      gain_idx_lt x1 y0 known.args.gm_w known.args.gm_h hx1lt hy0lt in
+  let b0Eq : b0 ≡ y0 * known.args.gm_w = rb0eq in
+  let pEq : x1 + b0 ≡ x1 + y0 * known.args.gm_w = ap (λ z. x1 + z) b0Eq in
+  let pLt : x1 + b0 < known.args.gm_w * known.args.gm_h =
+      subst (λ z. z < known.args.gm_w * known.args.gm_h) (sym pEq) idxlt in
+  omega only (pLt, known.requires.gm_cover)
+
+pub imapply-sample_gain_row-byte_at-3-requires {𝓁} :
+    imapply-sample_gain_row-byte_at-3-requires-goal {𝓁}
+unfolding GainRowPreOut GainRowOut XGeomOut
+imapply-sample_gain_row-byte_at-3-requires known =
+  let x0 = known.args.x0 in
+  let y1 = known.args.row.now.y1 in
+  let b1 = known.args.row.now.base1 in
+  let maxx = known.args.gm_w - 1 in
+  let maxy = known.args.gm_h - 1 in
+  let mapx = bilinearCoordF (of_int binary32 (pos known.args.x)) known.args.geom.now.sx known.args.geom.now.max_xf in
+  let hX0 : bilinearIndexF mapx maxx ≤ maxx = bilinearIndexF_le mapx maxx in
+  let hY1 : bilinearNextIndexF known.args.row.now.y0 maxy ≤ maxy = bilinearNextIndexF_le known.args.row.now.y0 maxy in
+  let (gx0eq, gx1eq, gfgeq) = known.requires.xgeom_ok in
+  let ((ry0eq, ry1eq, rfyeq), rb0eq, rb1eq) = known.requires.row_ok in
+  let hx0le : x0 ≤ known.args.gm_w - 1 = subst (λ z. z ≤ known.args.gm_w - 1) (sym gx0eq) hX0 in
+  let hy1le : y1 ≤ known.args.gm_h - 1 = subst (λ z. z ≤ known.args.gm_h - 1) (sym ry1eq) hY1 in
+  let hx0lt : x0 < known.args.gm_w = omega only (hx0le, known.requires.gm_w_pos) in
+  let hy1lt : y1 < known.args.gm_h = omega only (hy1le, known.requires.gm_h_pos) in
+  let idxlt : x0 + y1 * known.args.gm_w < known.args.gm_w * known.args.gm_h = gain_idx_lt x0 y1 known.args.gm_w known.args.gm_h hx0lt hy1lt in
+  let b1Eq : b1 ≡ y1 * known.args.gm_w = rb1eq in
+  let pEq : x0 + b1 ≡ x0 + y1 * known.args.gm_w = ap (λ z. x0 + z) b1Eq in
+  let pLt : x0 + b1 < known.args.gm_w * known.args.gm_h = subst (λ z. z < known.args.gm_w * known.args.gm_h) (sym pEq) idxlt in
+  omega only (pLt, known.requires.gm_cover)
+
+pub imapply-sample_gain_row-byte_at-4-requires {𝓁} :
+    imapply-sample_gain_row-byte_at-4-requires-goal {𝓁}
+unfolding GainRowPreOut GainRowOut XGeomOut
+imapply-sample_gain_row-byte_at-4-requires known =
+  let x1 = known.args.x1 in
+  let y1 = known.args.row.now.y1 in
+  let b1 = known.args.row.now.base1 in
+  let maxx = known.args.gm_w - 1 in
+  let maxy = known.args.gm_h - 1 in
+  let hX1 : bilinearNextIndexF known.args.x0 maxx ≤ maxx = bilinearNextIndexF_le known.args.x0 maxx in
+  let hY1 : bilinearNextIndexF known.args.row.now.y0 maxy ≤ maxy = bilinearNextIndexF_le known.args.row.now.y0 maxy in
+  let (gx0eq, gx1eq, gfgeq) = known.requires.xgeom_ok in
+  let ((ry0eq, ry1eq, rfyeq), rb0eq, rb1eq) = known.requires.row_ok in
+  let hx1le : x1 ≤ known.args.gm_w - 1 = subst (λ z. z ≤ known.args.gm_w - 1) (sym gx1eq) hX1 in
+  let hy1le : y1 ≤ known.args.gm_h - 1 = subst (λ z. z ≤ known.args.gm_h - 1) (sym ry1eq) hY1 in
+  let hx1lt : x1 < known.args.gm_w = omega only (hx1le, known.requires.gm_w_pos) in
+  let hy1lt : y1 < known.args.gm_h = omega only (hy1le, known.requires.gm_h_pos) in
+  let idxlt : x1 + y1 * known.args.gm_w < known.args.gm_w * known.args.gm_h = gain_idx_lt x1 y1 known.args.gm_w known.args.gm_h hx1lt hy1lt in
+  let b1Eq : b1 ≡ y1 * known.args.gm_w = rb1eq in
+  let pEq : x1 + b1 ≡ x1 + y1 * known.args.gm_w = ap (λ z. x1 + z) b1Eq in
+  let pLt : x1 + b1 < known.args.gm_w * known.args.gm_h = subst (λ z. z < known.args.gm_w * known.args.gm_h) (sym pEq) idxlt in
+  omega only (pLt, known.requires.gm_cover)
+
+pub imapply-sample_gain_row-overflow_add-s11 {𝓁} :
+    imapply-sample_gain_row-overflow_add-s11-goal {𝓁}
+unfolding GainRowPreOut GainRowOut XGeomOut
+imapply-sample_gain_row-overflow_add-s11 known =
+  let x1 = known.args.x1 in
+  let y1 = known.args.row.now.y1 in
+  let b1 = known.args.row.now.base1 in
+  let maxx = known.args.gm_w - 1 in
+  let maxy = known.args.gm_h - 1 in
+  let hX1 : bilinearNextIndexF known.args.x0 maxx ≤ maxx = bilinearNextIndexF_le known.args.x0 maxx in
+  let hY1 : bilinearNextIndexF known.args.row.now.y0 maxy ≤ maxy = bilinearNextIndexF_le known.args.row.now.y0 maxy in
+  let (gx0eq, gx1eq, gfgeq) = known.requires.xgeom_ok in
+  let ((ry0eq, ry1eq, rfyeq), rb0eq, rb1eq) = known.requires.row_ok in
+  let hx1le : x1 ≤ known.args.gm_w - 1 = subst (λ z. z ≤ known.args.gm_w - 1) (sym gx1eq) hX1 in
+  let hy1le : y1 ≤ known.args.gm_h - 1 = subst (λ z. z ≤ known.args.gm_h - 1) (sym ry1eq) hY1 in
+  let hx1lt : x1 < known.args.gm_w = omega only (hx1le, known.requires.gm_w_pos) in
+  let hy1lt : y1 < known.args.gm_h = omega only (hy1le, known.requires.gm_h_pos) in
+  let idxlt : x1 + y1 * known.args.gm_w < known.args.gm_w * known.args.gm_h = gain_idx_lt x1 y1 known.args.gm_w known.args.gm_h hx1lt hy1lt in
+  let b1Eq : b1 ≡ y1 * known.args.gm_w = rb1eq in
+  let pEq : x1 + b1 ≡ x1 + y1 * known.args.gm_w = ap (λ z. x1 + z) b1Eq in
+  let pLt : x1 + b1 < known.args.gm_w * known.args.gm_h = subst (λ z. z < known.args.gm_w * known.args.gm_h) (sym pEq) idxlt in
+  omega only (pLt, known.requires.gm_cover, known.ranges.gm-length)
+
+-- ---- Row builder passes the table's column geometry ------------------------
+
+pub imapply-apply_row_pre-apply_pixel_pre-word-requires-clause-unnamed-21 {𝓁} :
+    imapply-apply_row_pre-apply_pixel_pre-word-requires-clause-unnamed-21-goal {𝓁}
+imapply-apply_row_pre-apply_pixel_pre-word-requires-clause-unnamed-21 known =
+  let hxlt : known.args.x < known.args.width =
+      omega only (known.requires.row_span, known.if-rem-eq0.is) in
+  let r = XTableOut_at known.args.gm_w known.args.geom.now.sx known.args.geom.now.max_xf
+      0 known.args.width known.args.x known.args.xt0.now known.args.xt1.now known.args.xtf.now
+      known.element-xt0.value known.element-xt1.value known.element-xtf.value
+      known.requires.xtable_ok known.element-xt0.is known.element-xt1.is known.element-xtf.is hxlt in
+  let z : 0 + known.args.x ≡ known.args.x = omega in
+  subst (λ k. XGeomOut k known.args.gm_w known.args.geom.now.sx known.args.geom.now.max_xf
+      known.element-xt0.value known.element-xt1.value known.element-xtf.value) z r
+
+pub lin_from_word_ok :
+    (base : List ℕ) → (off target w : ℕ) → (lin : Color32) →
+    off ≡ target
+    → w ≡ rd32Le base off
+    → SrgbWordOut w lin.r lin.g lin.b
+    → SrgbInvOetfColorOut (baseColorAtF base target).r (baseColorAtF base target).g
+        (baseColorAtF base target).b lin.r lin.g lin.b
+unfolding baseColorAtF SrgbWordOut SrgbInvOetfColorOut rgba8888f
+lin_from_word_ok base off target w lin offEq weq h =
+  let h1 = subst (λ z. SrgbWordOut z lin.r lin.g lin.b) weq h in
+  let h2 = subst (λ e. SrgbWordOut (rd32Le base e) lin.r lin.g lin.b) offEq h1 in
+  h2
+
+pub imapply-apply_pixel_pre-returns {𝓁} :
+    imapply-apply_pixel_pre-returns-goal {𝓁}
+unfolding ApplyPixelWordOut SrgbWordOut SrgbInvOetfColorOut
+imapply-apply_pixel_pre-returns known =
+  let offR = known.off.result in
+  let target = (known.args.y * known.args.width + known.args.x) * 4 in
+  let linC = known.linear_from_word-lin.result in
+  let wR = known.rd32_le-w.result in
+  let linOk : SrgbInvOetfColorOut (baseColorAtF known.args.base.now target).r
+      (baseColorAtF known.args.base.now target).g
+      (baseColorAtF known.args.base.now target).b linC.r linC.g linC.b =
+      lin_from_word_ok known.args.base.now offR target wR linC known.off.is
+        known.rd32_le-w.ensures.value known.linear_from_word-lin.ensures.value in
+  let gR = known.sample_gain_row-g.result in
+  let gOk : gR ≡ sampleGainF known.args.gm.now known.args.width known.args.height
+      known.args.gm_w known.args.gm_h known.args.x known.args.y =
+      known.sample_gain_row-g.ensures.value in
+  let resC = known.apply_gain_pre-res.result in
+  let resOk : ApplyGainPixelOut linC gR
+      known.args.meta.now.gamma.0 known.args.meta.now.min_content_boost.0
+      known.args.meta.now.max_content_boost.0 known.args.meta.now.offset_sdr.0
+      known.args.meta.now.offset_hdr.0 known.args.weight resC.r resC.g resC.b =
+      grind only (known.apply_gain_pre-res.ensures.value, known.requires.gain_pre) in
+  elim known.if-src_cg-dst_cg.branch [
+    | inl way ↦
+        let (qr0, qg0, qb0) = way.output_linear_pre_ident-q.ensures.value in
+        let eqSD : known.args.src_cg ≡ known.args.dst_cg = way.if-src_cg-dst_cg.is in
+        let qr : way.output_linear_pre_ident-q.result.r ≡
+            (outputLinearPreF known.args.src_cg known.args.dst_cg resC).r =
+            qr0 ∙ ap (λ z. (outputLinearPreF known.args.src_cg z resC).r) eqSD in
+        let qg : way.output_linear_pre_ident-q.result.g ≡
+            (outputLinearPreF known.args.src_cg known.args.dst_cg resC).g =
+            qg0 ∙ ap (λ z. (outputLinearPreF known.args.src_cg z resC).g) eqSD in
+        let qb : way.output_linear_pre_ident-q.result.b ≡
+            (outputLinearPreF known.args.src_cg known.args.dst_cg resC).b =
+            qb0 ∙ ap (λ z. (outputLinearPreF known.args.src_cg z resC).b) eqSD in
+        let wGoal =
+            way.value-is ∙ way.write_rgba8888_pre.ensures.value in
+        (linC, gR, resC, way.output_linear_pre_ident-q.result,
+          (linOk, gOk, resOk, qr, qg, qb, wGoal))
+    | inr way ↦
+        let (qr, qg, qb) = way.output_linear_pre-q.ensures.value in
+        let wGoal =
+            way.value-is ∙ way.write_rgba8888_pre-else-src_cg-dst_cg.ensures.value in
+        (linC, gR, resC, way.output_linear_pre-q.result,
+          (linOk, gOk, resOk, qr, qg, qb, wGoal))
+  ]
