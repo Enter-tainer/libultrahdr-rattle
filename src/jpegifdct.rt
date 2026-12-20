@@ -29,6 +29,8 @@ ghost {
         quantISLOWF, quantSafeISLOWF, clampI16F
 };
 
+use core::simd::prelude::*;
+
 /// Natural-order centered 8x8 block, 64 signed samples/coefficients.
 pub type JIBlock = [i64; 64];
 
@@ -215,7 +217,7 @@ fn fwd_rows(block: &JIBlock) -> [i64; 64]
 /// the kernel, then descale frequencies 0/4 by 2 and the rest by 15 into the
 /// eight vertical-frequency outputs `v=0..7`, stored at `out[v*8+u]`.
 #[total]
-#[inline(never)]
+#[inline(always)]
 fn fwd_cols(tmp: &[i64; 64]) -> [i64; 64]
     ensures { result ≡ fwdColsFromTmpF tmp.now }
 {
@@ -261,6 +263,205 @@ pub fn fdct_islow(block: &JIBlock) -> [i64; 64]
 {
     let tmp = fwd_rows(block);
     fwd_cols(&tmp)
+}
+
+// ---- Fast 8-bit-bounded i32x8 FDCT -----------------------------------------
+
+/// Transpose an 8x8 matrix of i32x8 rows (each lane an x column) to i32x8
+/// columns (each lane a y row).  Integer AVX2 unpack pattern.
+#[total]
+#[inline(always)]
+fn transpose8_i32(v: [i32x8; 8]) -> [i32x8; 8]
+{
+    let a0 = simd_swizzle!(v[0], v[1], [0, 8, 1, 9, 4, 12, 5, 13]);
+    let a1 = simd_swizzle!(v[0], v[1], [2, 10, 3, 11, 6, 14, 7, 15]);
+    let b0 = simd_swizzle!(v[2], v[3], [0, 8, 1, 9, 4, 12, 5, 13]);
+    let b1 = simd_swizzle!(v[2], v[3], [2, 10, 3, 11, 6, 14, 7, 15]);
+    let c0 = simd_swizzle!(v[4], v[5], [0, 8, 1, 9, 4, 12, 5, 13]);
+    let c1 = simd_swizzle!(v[4], v[5], [2, 10, 3, 11, 6, 14, 7, 15]);
+    let d0 = simd_swizzle!(v[6], v[7], [0, 8, 1, 9, 4, 12, 5, 13]);
+    let d1 = simd_swizzle!(v[6], v[7], [2, 10, 3, 11, 6, 14, 7, 15]);
+    let t0 = simd_swizzle!(a0, b0, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let t1 = simd_swizzle!(a0, b0, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let t2 = simd_swizzle!(a1, b1, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let t3 = simd_swizzle!(a1, b1, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let u0 = simd_swizzle!(c0, d0, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let u1 = simd_swizzle!(c0, d0, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let u2 = simd_swizzle!(c1, d1, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let u3 = simd_swizzle!(c1, d1, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let o0 = simd_swizzle!(t0, u0, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let o1 = simd_swizzle!(t1, u1, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let o2 = simd_swizzle!(t2, u2, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let o3 = simd_swizzle!(t3, u3, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let o4 = simd_swizzle!(t0, u0, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let o5 = simd_swizzle!(t1, u1, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let o6 = simd_swizzle!(t2, u2, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let o7 = simd_swizzle!(t3, u3, [4, 5, 6, 7, 12, 13, 14, 15]);
+    [o0, o1, o2, o3, o4, o5, o6, o7]
+}
+
+/// Shared forward LL&M butterfly on eight i32x8 column vectors (8 lanes).
+#[total]
+#[inline(always)]
+fn fwd_kernel_v(
+    d0: i32x8, d1: i32x8, d2: i32x8, d3: i32x8,
+    d4: i32x8, d5: i32x8, d6: i32x8, d7: i32x8,
+) -> (i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8)
+{
+    let tmp0 = d0 + d7;
+    let tmp7 = d0 - d7;
+    let tmp1 = d1 + d6;
+    let tmp6 = d1 - d6;
+    let tmp2 = d2 + d5;
+    let tmp5 = d2 - d5;
+    let tmp3 = d3 + d4;
+    let tmp4 = d3 - d4;
+    let tmp10 = tmp0 + tmp3;
+    let tmp13 = tmp0 - tmp3;
+    let tmp11 = tmp1 + tmp2;
+    let tmp12 = tmp1 - tmp2;
+    let ze = (tmp12 + tmp13) * i32x8::splat(4433i32);
+    let out2 = ze + tmp13 * i32x8::splat(6270i32);
+    let out6 = ze + tmp12 * i32x8::splat(-15137i32);
+    let o0 = tmp4;
+    let o1 = tmp5;
+    let o2 = tmp6;
+    let o3 = tmp7;
+    let z1 = o0 + o3;
+    let z2 = o1 + o2;
+    let z3 = o0 + o2;
+    let z4 = o1 + o3;
+    let z5 = (z3 + z4) * i32x8::splat(9633i32);
+    let t0 = o0 * i32x8::splat(2446i32);
+    let t1 = o1 * i32x8::splat(16819i32);
+    let t2 = o2 * i32x8::splat(25172i32);
+    let t3 = o3 * i32x8::splat(12299i32);
+    let z1m = z1 * i32x8::splat(-7373i32);
+    let z2m = z2 * i32x8::splat(-20995i32);
+    let z3m = z3 * i32x8::splat(-16069i32) + z5;
+    let z4m = z4 * i32x8::splat(-3196i32) + z5;
+    let out7 = t0 + (z1m + z3m);
+    let out5 = t1 + (z2m + z4m);
+    let out3 = t2 + (z2m + z3m);
+    let out1 = t3 + (z1m + z4m);
+    (
+        tmp10 + tmp11, out1, out2, out3,
+        tmp10 - tmp11, out5, out6, out7,
+    )
+}
+
+/// Cold fallback for `fdct_islow_fast` on out-of-range samples: run the exact
+/// 64-bit path and keep each lane's low 32 bits (legal 8-bit blocks never
+/// reach this path).
+#[total]
+#[inline(never)]
+fn fdct_islow_slow_i32(block: &JIBlock) -> [i32; 64]
+{
+    let c = fdct_islow(block);
+    let mut out: [i32; 64] = [0i32; 64];
+    let v0: i32x8 = Simd::from_slice(&c[0..8]).cast::<i32>();
+    let v1: i32x8 = Simd::from_slice(&c[8..16]).cast::<i32>();
+    let v2: i32x8 = Simd::from_slice(&c[16..24]).cast::<i32>();
+    let v3: i32x8 = Simd::from_slice(&c[24..32]).cast::<i32>();
+    let v4: i32x8 = Simd::from_slice(&c[32..40]).cast::<i32>();
+    let v5: i32x8 = Simd::from_slice(&c[40..48]).cast::<i32>();
+    let v6: i32x8 = Simd::from_slice(&c[48..56]).cast::<i32>();
+    let v7: i32x8 = Simd::from_slice(&c[56..64]).cast::<i32>();
+    v0.copy_to_slice(&mut out[0..8]);
+    v1.copy_to_slice(&mut out[8..16]);
+    v2.copy_to_slice(&mut out[16..24]);
+    v3.copy_to_slice(&mut out[24..32]);
+    v4.copy_to_slice(&mut out[32..40]);
+    v5.copy_to_slice(&mut out[40..48]);
+    v6.copy_to_slice(&mut out[48..56]);
+    v7.copy_to_slice(&mut out[56..64]);
+    out
+}
+
+/// Fast ISLOW FDCT for blocks whose samples all lie in [-128, 127]: the
+/// integer butterfly runs in 8-lane i32x8 arithmetic (values bounded so no
+/// i32 wrap occurs) with two 8x8 transposes around the row/column passes.
+/// Blocks outside that range take the exact 64-bit `fdct_islow` path (their
+/// low 32 bits are returned; legal encoder blocks are inside the range).
+#[total]
+#[inline(never)]
+pub fn fdct_islow_fast(block: &JIBlock) -> [i32; 64]
+{
+    let bias = i64x8::splat(128i64);
+    let mask = i64x8::splat(-256i64);
+    let mut bad = i64x8::splat(0i64);
+    let t0: i64x8 = Simd::from_slice(&block[0..8]);
+    bad = bad | ((t0 + bias) & mask);
+    let r0: i32x8 = t0.cast::<i32>();
+    let t1: i64x8 = Simd::from_slice(&block[8..16]);
+    bad = bad | ((t1 + bias) & mask);
+    let r1: i32x8 = t1.cast::<i32>();
+    let t2: i64x8 = Simd::from_slice(&block[16..24]);
+    bad = bad | ((t2 + bias) & mask);
+    let r2: i32x8 = t2.cast::<i32>();
+    let t3: i64x8 = Simd::from_slice(&block[24..32]);
+    bad = bad | ((t3 + bias) & mask);
+    let r3: i32x8 = t3.cast::<i32>();
+    let t4: i64x8 = Simd::from_slice(&block[32..40]);
+    bad = bad | ((t4 + bias) & mask);
+    let r4: i32x8 = t4.cast::<i32>();
+    let t5: i64x8 = Simd::from_slice(&block[40..48]);
+    bad = bad | ((t5 + bias) & mask);
+    let r5: i32x8 = t5.cast::<i32>();
+    let t6: i64x8 = Simd::from_slice(&block[48..56]);
+    bad = bad | ((t6 + bias) & mask);
+    let r6: i32x8 = t6.cast::<i32>();
+    let t7: i64x8 = Simd::from_slice(&block[56..64]);
+    bad = bad | ((t7 + bias) & mask);
+    let r7: i32x8 = t7.cast::<i32>();
+    if bad.simd_ne(i64x8::splat(0i64)).any() {
+        return fdct_islow_slow_i32(block);
+    }
+    let r = [r0, r1, r2, r3, r4, r5, r6, r7];
+    let cols = transpose8_i32(r);
+    let k = fwd_kernel_v(
+        cols[0], cols[1], cols[2], cols[3],
+        cols[4], cols[5], cols[6], cols[7],
+    );
+    let sh2 = i32x8::splat(2i32);
+    let d1024 = i32x8::splat(1024i32);
+    let sh11 = i32x8::splat(11i32);
+    let ro = [
+        k.0 << sh2,
+        (k.1 + d1024) >> sh11,
+        (k.2 + d1024) >> sh11,
+        (k.3 + d1024) >> sh11,
+        k.4 << sh2,
+        (k.5 + d1024) >> sh11,
+        (k.6 + d1024) >> sh11,
+        (k.7 + d1024) >> sh11,
+    ];
+    let rows = transpose8_i32(ro);
+    let kc = fwd_kernel_v(
+        rows[0], rows[1], rows[2], rows[3],
+        rows[4], rows[5], rows[6], rows[7],
+    );
+    let d2 = i32x8::splat(2i32);
+    let d16384 = i32x8::splat(16384i32);
+    let sh15 = i32x8::splat(15i32);
+    let c0: i32x8 = (kc.0 + d2) >> sh2;
+    let c1: i32x8 = (kc.1 + d16384) >> sh15;
+    let c2: i32x8 = (kc.2 + d16384) >> sh15;
+    let c3: i32x8 = (kc.3 + d16384) >> sh15;
+    let c4: i32x8 = (kc.4 + d2) >> sh2;
+    let c5: i32x8 = (kc.5 + d16384) >> sh15;
+    let c6: i32x8 = (kc.6 + d16384) >> sh15;
+    let c7: i32x8 = (kc.7 + d16384) >> sh15;
+    let mut out: [i32; 64] = [0i32; 64];
+    c0.copy_to_slice(&mut out[0..8]);
+    c1.copy_to_slice(&mut out[8..16]);
+    c2.copy_to_slice(&mut out[16..24]);
+    c3.copy_to_slice(&mut out[24..32]);
+    c4.copy_to_slice(&mut out[32..40]);
+    c5.copy_to_slice(&mut out[40..48]);
+    c6.copy_to_slice(&mut out[48..56]);
+    c7.copy_to_slice(&mut out[56..64]);
+    out
 }
 
 // ---- Forward quantization (jcdctmgr.c ISLOW divisor q << 3) ----------------
