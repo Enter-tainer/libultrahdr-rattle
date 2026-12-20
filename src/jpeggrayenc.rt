@@ -34,6 +34,7 @@ ghost {
     sof0Segment, sosSegment, zigzagToNatural
 };
 ghost { from Rattle.uhdr.specs.JpegDct use kZeroF };
+ghost { from Rattle.uhdr.specs.JpegIfdct use quantSafeISLOWF };
 ghost { from Rattle.uhdr.specs.JpegColor use levelShiftF, quantCoeffF };
 ghost { from native.List use get_or };
 ghost { from RattleIntegers.Integer use pos };
@@ -43,12 +44,11 @@ use crate::jpegseg::{
     SofComp, SosComp, std_lum_quant, std_lum_dc_bits, std_lum_dc_vals,
     std_lum_ac_bits, std_lum_ac_vals, write_soi, write_eoi, write_app0_default,
     write_dqt_zigzag, write_dht, write_std_lum_dc_dht, write_sof0, write_sos,
-    zigzag_to_natural,
 };
 use crate::jpegbits::{
-    put_bits, flush_bits, build_huff_table, huff_encode_symbol, HuffTable,
+    flush_bits, build_huff_table, huff_encode_symbol, HuffTable,
 };
-use crate::jpegifdct::{fdct_islow, quantize_islow_safe, JIBlock};
+use crate::jpegifdct::{fdct_islow, JIBlock};
 use crate::jpegcolor::quantize_coeff;
 
 /// Empty bit-writer state (bytes, bit buffer, pending bits).
@@ -88,6 +88,36 @@ pub fn qtab_get_or(qtab: &[u8], i: usize) -> u8
     if i < qtab.len() { qtab[i] } else { 0 }
 }
 
+/// Bounded direct quant-table read (caller proves `i` in range).
+#[total]
+#[inline(always)]
+fn qtab_at(qtab: &[u8], i: usize) -> u8
+    requires { i < length qtab.now }
+    ensures { result ≡ get_or qtab.now i 0 }
+{
+    qtab[i]
+}
+
+/// Bounded direct coefficient read from the fixed 64-entry block.
+#[total]
+#[inline(always)]
+fn block_at(c: &JIBlock, i: usize) -> i64
+    requires { i < 64 }
+    ensures { result ≡ get_or c.now i (pos 0) }
+{
+    c[i]
+}
+
+/// Zigzag position -> natural-raster index table (T.81 Figure A.6), identical
+/// to `JpegSeg::kJpegZigzag`.  Kept as a const array here so indexing it does
+/// not copy a 64-byte table on every entropy-scan step.
+pub const k_zigzag_nat: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+];
+
 /// Zigzag position -> natural-order FDCT coefficient index.  The T.81 natural
 /// raster index `n = row*8 + col` has row = vertical frequency and col =
 /// horizontal; `jpegifdct::fdct_islow` emits coefficients in this natural
@@ -96,10 +126,10 @@ pub fn qtab_get_or(qtab: &[u8], i: usize) -> u8
 #[inline(always)]
 pub fn zigzag_nat(k: usize) -> usize
     requires { k < 64 }
+    ensures { result ≡ zigzagToNatural k }
+    ensures { result < 64 }
 {
-    let b: u8 = k as u8;
-    let n: u8 = zigzag_to_natural(b);
-    n as usize
+    k_zigzag_nat[k] as usize
 }
 
 // ---- Huffman category and amplitude bits -----------------------------------
@@ -196,6 +226,45 @@ fn sample_at(gray: &[u8], width: usize, height: usize, x: usize, y: usize) -> i6
     i64::from(v) - 128
 }
 
+/// One 8-sample row of an interior 8x8 block at pixel origin (x0, y0) and
+/// block row `ry` (`0..7`).  When the eight row bytes are in range of `gray`
+/// they are read directly (single range check for the row instead of eight
+/// per-sample branches); otherwise each sample uses the edge-clamped
+/// `sample_at`, which is identical within the image.
+#[total]
+#[inline(always)]
+fn sample_row_fast(
+    gray: &[u8], width: usize, height: usize, x0: usize, y0: usize, ry: usize,
+    b: usize,
+) -> (i64, i64, i64, i64, i64, i64, i64, i64)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+{
+    let y: usize = y0.wrapping_add(ry);
+    if gray.len() >= 8 && b <= gray.len() - 8 {
+        (
+            i64::from(gray[b]) - 128,
+            i64::from(gray[b + 1]) - 128,
+            i64::from(gray[b + 2]) - 128,
+            i64::from(gray[b + 3]) - 128,
+            i64::from(gray[b + 4]) - 128,
+            i64::from(gray[b + 5]) - 128,
+            i64::from(gray[b + 6]) - 128,
+            i64::from(gray[b + 7]) - 128
+        )
+    } else {
+        (
+            sample_at(gray, width, height, x0.wrapping_add(0), y),
+            sample_at(gray, width, height, x0.wrapping_add(1), y),
+            sample_at(gray, width, height, x0.wrapping_add(2), y),
+            sample_at(gray, width, height, x0.wrapping_add(3), y),
+            sample_at(gray, width, height, x0.wrapping_add(4), y),
+            sample_at(gray, width, height, x0.wrapping_add(5), y),
+            sample_at(gray, width, height, x0.wrapping_add(6), y),
+            sample_at(gray, width, height, x0.wrapping_add(7), y)
+        )
+    }
+}
+
 /// 8x8 level-shifted sample block in row-major order (`y*8 + x`).
 #[total]
 fn sample_block(
@@ -203,7 +272,35 @@ fn sample_block(
 ) -> JIBlock
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
 {
-    [
+    if x0.wrapping_add(7) < width && y0.wrapping_add(7) < height {
+        let b0: usize = y0.wrapping_mul(width).wrapping_add(x0);
+        let b1: usize = b0.wrapping_add(width);
+        let b2: usize = b1.wrapping_add(width);
+        let b3: usize = b2.wrapping_add(width);
+        let b4: usize = b3.wrapping_add(width);
+        let b5: usize = b4.wrapping_add(width);
+        let b6: usize = b5.wrapping_add(width);
+        let b7: usize = b6.wrapping_add(width);
+        let r0 = sample_row_fast(gray, width, height, x0, y0, 0, b0);
+        let r1 = sample_row_fast(gray, width, height, x0, y0, 1, b1);
+        let r2 = sample_row_fast(gray, width, height, x0, y0, 2, b2);
+        let r3 = sample_row_fast(gray, width, height, x0, y0, 3, b3);
+        let r4 = sample_row_fast(gray, width, height, x0, y0, 4, b4);
+        let r5 = sample_row_fast(gray, width, height, x0, y0, 5, b5);
+        let r6 = sample_row_fast(gray, width, height, x0, y0, 6, b6);
+        let r7 = sample_row_fast(gray, width, height, x0, y0, 7, b7);
+        [
+            r0.0, r0.1, r0.2, r0.3, r0.4, r0.5, r0.6, r0.7,
+            r1.0, r1.1, r1.2, r1.3, r1.4, r1.5, r1.6, r1.7,
+            r2.0, r2.1, r2.2, r2.3, r2.4, r2.5, r2.6, r2.7,
+            r3.0, r3.1, r3.2, r3.3, r3.4, r3.5, r3.6, r3.7,
+            r4.0, r4.1, r4.2, r4.3, r4.4, r4.5, r4.6, r4.7,
+            r5.0, r5.1, r5.2, r5.3, r5.4, r5.5, r5.6, r5.7,
+            r6.0, r6.1, r6.2, r6.3, r6.4, r6.5, r6.6, r6.7,
+            r7.0, r7.1, r7.2, r7.3, r7.4, r7.5, r7.6, r7.7
+        ]
+    } else {
+        [
                 sample_at(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(0)),
         sample_at(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(0)),
         sample_at(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(0)),
@@ -269,6 +366,7 @@ fn sample_block(
         sample_at(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(7)),
         sample_at(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(7))
     ]
+    }
 }
 
 // ---- Entropy coding helpers ------------------------------------------------
@@ -286,6 +384,90 @@ pub fn quantize_safe(coeff: f32, q: u8) -> i16
     }
 }
 
+/// Chunked T.81 bit writer: append the low `n` bits of `bits` MSB-first in one
+/// pass, emitting all completed bytes (with 0xFF stuffing) from a 64-bit
+/// accumulator instead of walking one bit at a time.  Same state invariant as
+/// `put_bits` (`nbits` ≤ 7 pending bits right-aligned in `bitbuf`).
+#[total]
+#[inline(always)]
+pub fn gray_put_bits(
+    state: (Vec<u8>, u32, u32), bits: u32, n: u32,
+) -> (Vec<u8>, u32, u32)
+    requires { n ≤ 32 × state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    if n == 0 {
+        return state;
+    }
+    let (mut bytes, buf, nb) = state;
+    let low: u32 = if n < 32 { bits & ((1u32 << n) - 1) } else { bits };
+    let acc: u64 = (buf as u64) * (1u64 << n) + (low as u64);
+    let total: u32 = nb + n;
+    let emit: u32 = total / 8;
+    let new_nb: u32 = total % 8;
+    let mut i: u32 = emit;
+    while i > 0 {
+        let shift: u32 = new_nb + (i * 8 - 8);
+        let byte: u8 = ((acc >> shift) & 255) as u8;
+        bytes.push(byte);
+        if byte == 0xFF {
+            bytes.push(0);
+        }
+        i = i - 1;
+    }
+    let new_buf: u32 = if new_nb == 0 {
+        0
+    } else {
+        (acc & ((1u64 << new_nb) - 1)) as u32
+    };
+    (bytes, new_buf, new_nb)
+}
+
+/// Fast exact ISLOW quantizer: mathematically identical to
+/// `quantize_islow_safe` (sign-magnitude `(abs(coeff) + 4*q) / (8*q)`,
+/// clamped to i16, q = 0 guarded to 0).  Coefficients below `4*q` quantize to
+/// zero without dividing; large magnitudes clamp without dividing; the
+/// remaining range fits u32, so the floor division uses a 32-bit quotient
+/// instead of the 64-bit checked path.
+#[total]
+#[inline(always)]
+pub fn quantize_islow_fast(coeff: i64, q: u8) -> i16
+    ensures { result ≡ quantSafeISLOWF coeff q }
+{
+    if q == 0 {
+        0i16
+    } else {
+        let mag: u64 = coeff.unsigned_abs();
+        let q64: u64 = q as u64;
+        let zero_lim: u64 = q64 * 4u64;
+        if mag < zero_lim {
+            0i16
+        } else {
+            let neg = coeff < 0;
+            let thresh: u64 = q64 * 262140u64;
+            if mag >= thresh {
+                if neg {
+                    -32768i16
+                } else {
+                    32767i16
+                }
+            } else {
+                let mag32: u32 = mag as u32;
+                let q32: u32 = q as u32;
+                let sum: u32 = mag32 + q32 * 4u32;
+                let div: u32 = q32 * 8u32;
+                let z: u32 = sum / div;
+                let signed: i32 = if neg {
+                    0i32 - (z as i32)
+                } else {
+                    z as i32
+                };
+                signed as i16
+            }
+        }
+    }
+}
+
 /// Append the Huffman code of `sym` from `table` to the bit writer state.
 #[total]
 #[inline(always)]
@@ -300,7 +482,7 @@ pub fn huff_put(
     if let Some((code, len)) = huff_encode_symbol(table, sym) {
         if len <= 32 {
             let n: u32 = len as u32;
-            put_bits(state, code, n)
+            gray_put_bits(state, code, n)
         } else {
             state
         }
@@ -321,9 +503,38 @@ pub fn emit_value(
 {
     let bits = value_bits(v, cat);
     if cat <= 32 {
-        put_bits(state, bits, cat)
+        gray_put_bits(state, bits, cat)
     } else {
         state
+    }
+}
+
+/// Append a Huffman symbol code and its `cat` amplitude bits in a single
+/// writer call when both fit in one 32-bit chunk (the common case); falls
+/// back to two separate appends for oversized lengths/categories.
+#[total]
+#[inline(always)]
+pub fn huff_put_value(
+    state: (Vec<u8>, u32, u32), table: &HuffTable, sym: u8, v: i32, cat: u32,
+) -> (Vec<u8>, u32, u32)
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length table.now.codes ≡ length table.now.symbols }
+    requires { length table.now.lens ≡ length table.now.symbols }
+    requires { cat ≡ dcCategoryF v }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    let vb = value_bits(v, cat);
+    if let Some((code, len)) = huff_encode_symbol(table, sym) {
+        let l: u32 = len as u32;
+        if l <= 32 && cat < 32 && l + cat <= 32 {
+            let combined: u32 = (code << cat) | vb;
+            gray_put_bits(state, combined, l + cat)
+        } else {
+            let s1 = if l <= 32 { gray_put_bits(state, code, l) } else { state };
+            if cat <= 32 { gray_put_bits(s1, vb, cat) } else { s1 }
+        }
+    } else {
+        if cat <= 32 { gray_put_bits(state, vb, cat) } else { state }
     }
 }
 
@@ -355,9 +566,9 @@ pub fn ac_run_terms(
         return state;
     }
     let nat: usize = zigzag_nat(k);
-    let q: u8 = qtab_get_or(qtab, k);
-    let coeff: i64 = block_get_or_block(coeffs, nat);
-    let qc: i16 = quantize_islow_safe(coeff, q);
+    let q: u8 = qtab_at(qtab, k);
+    let coeff: i64 = block_at(coeffs, nat);
+    let qc: i16 = quantize_islow_fast(coeff, q);
     let c32: i32 = qc as i32;
     if c32 == 0 {
         if run == 15 {
@@ -370,8 +581,7 @@ pub fn ac_run_terms(
         let cat = dc_category(c32);
         let sy: u32 = ((run << 4) | cat) & 0xFF;
         let sym: u8 = sy as u8;
-        let st1 = huff_put(state, table, sym);
-        let st2 = emit_value(st1, c32, cat);
+        let st2 = huff_put_value(state, table, sym, c32, cat);
         ac_run_terms(k + 1, 0, coeffs, qtab, table, st2)
     }
 }
@@ -404,14 +614,13 @@ fn encode_block(
 {
     let blk = sample_block(gray, width, height, x0, y0);
     let coeffs = fdct_islow(&blk);
-    let dc_q: i16 = quantize_islow_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
+    let dc_q: i16 = quantize_islow_fast(block_at(&coeffs, 0), qtab_at(qtab, 0));
     let dc32: i32 = dc_q as i32;
     let diff: i32 = dc32.wrapping_sub(prev_dc);
     let cat = dc_category(diff);
     let sy: u32 = cat & 0xFF;
     let sym: u8 = sy as u8;
-    let st1 = huff_put(state, dc_table, sym);
-    let st2 = emit_value(st1, diff, cat);
+    let st2 = huff_put_value(state, dc_table, sym, diff, cat);
     let st3 = ac_run_terms(1, 0, &coeffs, qtab, ac_table, st2);
     (st3, dc32)
 }
@@ -554,14 +763,15 @@ pub fn encode_jpeg_gray_pure(
     let ac_bits = std_lum_ac_bits();
     let ac_vals = std_lum_ac_vals();
     let ac_table = build_huff_table(ac_bits, &ac_vals);
-    let mut state = empty_state();
+    let mut state: (Vec<u8>, u32, u32) =
+        (Vec::with_capacity(width * height / 2 + 1024), 0, 0);
     let mut prev_dc: i32 = 0;
     let mcu_y: usize = mcu_count(height);
     let (st1, _) = scan_rows(
         mcu_y, 0, gray, width, height, &qtab, &dc_table, &ac_table, state, prev_dc,
     );
     let (ent, _bn, _rem) = flush_bits(st1);
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(640 + ent.len());
     write_headers(&mut out, width, height, &qtab);
     out.extend_from_bytes(&ent);
     write_eoi(&mut out);
