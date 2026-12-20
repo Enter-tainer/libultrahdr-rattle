@@ -86,39 +86,85 @@ New exports (ABI matches `src/codecshim.rt`):
   status predicates remain valid (4 is already `kShimMemError`).  No new logic
   axioms were added.
 
+## Grayscale addendum (branch `shimgray`, base `bbf01b4`)
+
+Gain maps are frequently 1-channel, so the shim now also exposes grayscale
+encode/decode with the same memory-only contract and status codes:
+
+- `uint32_t shim_jpeg_encode_gray8(const uint8_t *gray, size_t len, uint32_t width, uint32_t height, uint32_t quality, uint8_t *out, size_t out_cap, size_t *out_len)`
+  - Input is packed 1 byte/pixel (`len ≥ width*height`, dims 1..8192, quality
+    ≤ 100, else status 3).  `in_color_space = JCS_GRAYSCALE`,
+    `input_components = 1`, `jpeg_set_defaults` +
+    `jpeg_set_colorspace(JCS_GRAYSCALE)` + `jpeg_set_quality(quality, TRUE)`,
+    `dct_method = JDCT_ISLOW`; default destination manager and cleanup shared
+    with the RGBA encoder.  Output is a 1-component grayscale baseline JPEG;
+    status 0/4/1/3 semantics and `out_len` identical to the RGBA encoder.
+- `uint32_t shim_jpeg_decode_gray8(const uint8_t *data, size_t len, uint32_t *out_dims, uint8_t *out_buf, size_t out_cap, uint32_t *out_written)`
+  - `out_color_space = JCS_GRAYSCALE`; 1-component sources stay 1 byte/pixel,
+    3-component sources are converted to gray by libjpeg.  `out_dims` is
+    `{width, height, source num_components (1 or 3), out_fmt=2}` where 2 is
+    `uhdr_img_fmt_t 8bppYCbCr400`; required bytes are `width*height`.  Status
+    0/4/1/3 and cleanup semantics identical to the RGBA decoder.
+- `shim_jpeg_parse` already handled 1-component SOFs: it reports
+  `num_components=1`, `color_space=1`, unit sampling factors and 8x8 plane
+  dims for the encoded gray gradient.
+
+Rattle (`src/codecshim.rt`) adds the two foreign axioms
+`uhdr::codecshim::shim_jpeg_decode_gray8` (status ∈ {0,1,3,4}, requires
+`len ≥ 2`; on 0 `written ≤ out.len`, dims valid and `out_fmt=2`; on 4
+`written > out.len`, `out_fmt=2`) and
+`uhdr::codecshim::shim_jpeg_encode_gray8` (status ∈ {0,1,3,4}; requires dims
+1..8192, quality ≤ 100 and `width*height ≤ gray.len`; on 0
+`4 ≤ out_len ≤ out.len`; on 4 `out.len < out_len`) plus the wrappers
+`jpeg_decode_gray` and `jpeg_encode_gray` with matching contracts.  Proofs
+discharge via the default tactic; `//:uhdr` stays proved.  No new logic axioms
+beyond `Prim.Axiom.lem`/`Prim.Axiom.ac` were added.
+
 ## Verified commands / results
 
-- `bazel build //verify:codecshim_verify --jobs=1` — green; verdict printed the
-  four foreign axioms (`shim_jpeg_soi_ok`, `shim_jpeg_parse`,
-  `shim_jpeg_decode_rgba8888`, `shim_jpeg_encode_rgba8888`) plus `repr(C)`
-  reliance on `JpegHeaderInfo` and `JpegDecodeDims`, and the existing
+- `bazel build //verify:codecshim_verify --jobs=1` — green; verdict printed
+  six foreign axioms (`shim_jpeg_soi_ok`, `shim_jpeg_parse`,
+  `shim_jpeg_decode_rgba8888`, `shim_jpeg_encode_rgba8888`,
+  `shim_jpeg_decode_gray8`, `shim_jpeg_encode_gray8`) plus `repr(C)` reliance
+  on `JpegHeaderInfo`/`JpegDecodeDims` and the existing
   `Prim.Axiom.lem`/`Prim.Axiom.ac`; `codecshim_verify.verdict.axioms` written
-  (4024 bytes).
+  (6352 bytes).
 - `bazel-bin/verify/codecshim_verify` — exits 0.  Runtime observations:
   existing 64x32 header fixture passes; 8x8 RGBA gradient encodes via libjpeg
   (655 bytes at q85, SOI/EOI envelope ok) and probes as 8x8/3 components;
   capacity probe with an 8-byte destination returns status 4 with needed=655;
   decode back returns status 0, dims 8x8/3/out_fmt=3, written=256, alpha 255,
   corner/centre RGB within the ±40 lossy window; decode capacity probe with 16
-  bytes returns status 4 with written=256; malformed bytes return 1 (checked in
-  standalone C harness).
+  bytes returns status 4 with written=256; 8x8 synthetic gray gradient
+  (value=16*(x+y)) encodes as a 1-component JPEG (status 0, probe
+  8x8/1/color_space=1/envelope ok; 8-byte encode capacity probe status 4) and
+  decodes back with status 0, dims 8x8/1/out_fmt=2, written=64, decoded
+  corners/centre within lossy bounds (0 ≤ 40, 90..170, 224 ≥ 180); 16-byte
+  gray decode capacity probe returns status 4 with out_fmt=2 and written=64;
+  the 3-component RGBA JPEG decoded to gray reports source components=3,
+  out_fmt=2, written=64 with converted luminance (black ≤ 60, white ≥ 150).
 - `bazel build //:uhdr --jobs=1` — green.
 - Standalone C harness under gcc 13.3 with `-fsanitize=address,undefined`
   linking `libjpeg.so.8` passed encode/decode/capacity/malformed cases and a
   1-channel grayscale decode (dims components=1, RGBA replicated, alpha 255)
-  with no leaks/UB.
+  with no leaks/UB.  The gray addendum harness passed gray encode/decode
+  roundtrip (341 bytes at q85, 8x8 gray), both capacity-too-small status 4
+  paths, malformed input status 1 and 3-component→gray conversion with clean
+  ASan/UBSan.
 
 ## Remaining / limits (honest scope)
 
-- Only RGBA8888 decode and RGBA8888 -> baseline YCbCr 4:2:0 JPEG encode are
-  wired.  Planar YCbCr/gray decode modes, YCbCr/gray/format-code encode
-  (4:4:4, 4:2:2, 4:4:0, 4:1:1, 4:1:0, 4:0:0, RGB888), ICC APP2/COM gain-map
-  markers, arbitrary stride/row-padding, and header-dependent output span
-  selection from amendment 001 §3 are not implemented yet; the shim's status 4
-  retry convention and raw-field validation are ready for them.
+- Only RGBA8888 packed decode/encode and grayscale8 packed decode/encode are
+  wired.  Planar YCbCr/gray decode modes (including the encoder's raw planar
+  YUV input support), YCbCr/format-code encode (4:4:4, 4:2:2, 4:4:0, 4:1:1,
+  4:1:0, 4:0:0, RGB888), ICC APP2/COM gain-map markers, arbitrary
+  stride/row-padding, and header-dependent output span selection from
+  amendment 001 §3 are not implemented yet; the shim's status 4 retry
+  convention and raw-field validation are ready for them.
 - `jpeg_parse` still uses the pure-C marker probe rather than libjpeg header
   parsing; it reports color_space as gray=1 / 3 for any 3-component stream and
-  leaves `out_fmt=0` (decode fills `out_fmt=3`).  Replace once header marker
+  leaves `out_fmt=0` (decode fills `out_fmt=3` for RGBA or `2` for gray).
+  Replace once header marker
   extraction (APPn/EXIF/ICC) is wired.
 - HEIF/AVIF (libheif, HEVC/AV1) remains TODO-extern from amendment 002.
 - No differential test against the pinned libultrahdr/libjpeg build yet; no
