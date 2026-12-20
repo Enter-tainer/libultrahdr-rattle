@@ -42,9 +42,13 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   `huffDecodeBits` bit-list walk equal to `huffDecodeFrom`, canonical-walk induction
   (`decode_canon_walk` / `decode_canon_bits` / `huff_decode_from_canon` / `decode_from_len8`),
   and the runtime wide-decode loop-control model `fbDecodeLoopM` proven equal to that walk
-  (`fb_decode_loop_eq` / `fb_decode_loop_from_eq` / `fb_len8_fallback_canon`).  Open gaps:
-  top-level `huff_decode_fb_fast` short-LUT branch assembly (loop and LUT short models are
-  proved separately) and wide `huff_decode_fb_wide`, Q20 `ycbcr8_row_simd` per-lane proof /
+  (`fb_decode_loop_eq` / `fb_decode_loop_from_eq` / `fb_len8_fallback_canon`).  New in
+  fastproof10: top-level short-LUT arm model `fbShortLutM` (`fb_short_lut_arm_eq`,
+  `reconstruct_head_mod`, `widthBits_inj`, `decEntry_div`, `decEntry_mod`) proving the
+  8-bit peek, LUT entry lookup, short-length guard and `l`-bit consumption equal the
+  canonical bit walk for any canonical short code.  Open gaps:
+  initial fill/`fb_fill_up_to` wiring and long-branch join for the full top-level
+  `huff_decode_fb_fast` equality, wide `huff_decode_fb_wide`, Q20 `ycbcr8_row_simd` per-lane proof /
   `fill_blocks_color_420` block equality, runtime Vec contract lifts for byte-list render models.
 - **Known blockers / deferred**: `fmt_g6` formal ensures blocked by core `rounded_word` None arm
   (`notes/fmtg6-core-blocker.md`); `fraction_to_float` ExpFinite only conditional on
