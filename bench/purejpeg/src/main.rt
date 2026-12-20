@@ -1,0 +1,400 @@
+//! Performance harness: pure-Rattle JPEG codec kernels vs the libjpeg-turbo C
+//! shim, on fixed 512x512 synthetic images at quality 90.
+//!
+//! Unproved Rust-dialect binary (`proved = False`), observations only.
+//! Kernels measured (warmup 1 call, then ITERS timed calls per line):
+//!   dec_gray_pure / dec_gray_shim   : same 512x512 grayscale fixture (q90)
+//!   dec_color_pure / dec_color_shim : same 512x512 4:2:0 RGBA fixture (q90)
+//!   enc_gray_pure / enc_gray_shim   : same 512x512 1-channel input (q90)
+//!   enc_color_pure / enc_color_shim : same 512x512 RGBA input (q90; pure emits
+//!                                     4:4:4, shim/libjpeg defaults 4:2:0)
+//! Each line prints ns for all ITERS calls and ns_per_px (512*512 px each).
+//! Run the executable several times and aggregate min/median in run.sh.
+
+#![dialect(Rust)]
+
+use std::time::Instant;
+use uhdr::codeciface::JpegDecodeDims;
+use uhdr::codecshim::{
+    jpeg_decode_gray, jpeg_decode_rgba, jpeg_encode_gray, jpeg_encode_rgba,
+};
+use uhdr::jpegcolordec::decode_color_jpeg;
+use uhdr::jpegcolorenc::encode_color_jpeg;
+use uhdr::jpegcolor::{quantize_coeff, rgb_to_ycbcr, ycbcr_to_rgb};
+use uhdr::jpegdct::fdct;
+use uhdr::jpegislow::idct_islow;
+use uhdr::jpeggraydec::decode_jpeg_gray_pure;
+use uhdr::jpeggrayenc::{encode_jpeg_gray_pure, quantize_safe};
+
+const W: usize = 512;
+const H: usize = 512;
+const PX: usize = W * H;
+const Q: u32 = 90;
+const ITERS: usize = 5;
+const CAP: usize = 2 * 1024 * 1024;
+
+fn make_fill(n: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(n);
+    for i in 0..n {
+        v.push(((i * 37 + 11) % 256) as u8);
+    }
+    v
+}
+
+fn sample_gray(p: &[u8]) -> u64 {
+    let n = p.len();
+    (p[0] as u64) + (p[n / 2] as u64) + (p[n - 1] as u64)
+}
+
+fn sample_rgba(p: &[u8]) -> u64 {
+    let n = p.len();
+    (p[0] as u64) + (p[1] as u64) + (p[n - 4] as u64) + (p[n - 1] as u64)
+}
+
+fn main() -> u8 {
+    let gray = make_fill(PX);
+    let rgba = make_fill(PX * 4);
+
+    // Fixtures: shim libjpeg encodes once, outside the timed region.  Both
+    // pure and shim decoders consume these exact bytes.
+    let mut fbuf = vec![0u8; CAP];
+    let mut glen: usize = 0;
+    let gcode = jpeg_encode_gray(&gray, W as u32, H as u32, Q, fbuf.as_mut_slice(), &mut glen);
+    if gcode != 0 || glen < 4 {
+        println!("ERR fixture_gray code={} len={}", gcode, glen);
+        return 1;
+    }
+    let gray_fix = fbuf[..glen].to_vec();
+
+    let mut cbuf = vec![0u8; CAP];
+    let mut clen: usize = 0;
+    let ccode = jpeg_encode_rgba(&rgba, W as u32, H as u32, Q, cbuf.as_mut_slice(), &mut clen);
+    if ccode != 0 || clen < 4 {
+        println!("ERR fixture_color code={} len={}", ccode, clen);
+        return 1;
+    }
+    let color_fix = cbuf[..clen].to_vec();
+    println!(
+        "FIXTURE gray_bytes={} color_bytes={} px={} q={} iters={}",
+        glen, clen, PX, Q, ITERS
+    );
+
+    // ---- decode gray, pure ----
+    let warm = match decode_jpeg_gray_pure(&gray_fix) {
+        Some(img) => img.pixels.len(),
+        None => {
+            println!("ERR dec_gray_pure warm returned None");
+            return 1;
+        }
+    };
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_jpeg_gray_pure(&gray_fix) {
+            Some(img) => {
+                chk += sample_gray(&img.pixels);
+                len_sum += img.pixels.len();
+            }
+            None => {
+                println!("ERR dec_gray_pure returned None");
+                return 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL dec_gray_pure px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, warm, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- decode gray, shim ----
+    let mut outg = vec![0u8; PX];
+    let mut dims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+    let mut written: u32 = 0;
+    let wcode = jpeg_decode_gray(&gray_fix, &mut dims, outg.as_mut_slice(), &mut written);
+    if wcode != 0 || written as usize != PX {
+        println!("ERR dec_gray_shim warm code={} written={}", wcode, written);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        dims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+        written = 0;
+        let code = jpeg_decode_gray(&gray_fix, &mut dims, outg.as_mut_slice(), &mut written);
+        if code != 0 || written as usize != PX {
+            bad += 1;
+        }
+        chk += sample_gray(&outg);
+        len_sum += written as usize;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL dec_gray_shim px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- decode color (4:2:0 fixture), pure ----
+    let warmc = match decode_color_jpeg(&color_fix) {
+        Some(img) => img.pixels.len(),
+        None => {
+            println!("ERR dec_color_pure warm returned None");
+            return 1;
+        }
+    };
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_color_jpeg(&color_fix) {
+            Some(img) => {
+                chk += sample_rgba(&img.pixels);
+                len_sum += img.pixels.len();
+            }
+            None => {
+                println!("ERR dec_color_pure returned None");
+                return 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL dec_color_pure px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, warmc, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- decode color (4:2:0 fixture), shim ----
+    let mut outr = vec![0u8; PX * 4];
+    let mut dims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+    let mut written: u32 = 0;
+    let wcode = jpeg_decode_rgba(&color_fix, &mut dims, outr.as_mut_slice(), &mut written);
+    if wcode != 0 || written as usize != PX * 4 {
+        println!("ERR dec_color_shim warm code={} written={}", wcode, written);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        dims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+        written = 0;
+        let code = jpeg_decode_rgba(&color_fix, &mut dims, outr.as_mut_slice(), &mut written);
+        if code != 0 || written as usize != PX * 4 {
+            bad += 1;
+        }
+        chk += sample_rgba(&outr);
+        len_sum += written as usize;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL dec_color_shim px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- encode gray q90, pure ----
+    let warmg = match encode_jpeg_gray_pure(&gray, W, H, Q) {
+        Some(v) => v.len(),
+        None => {
+            println!("ERR enc_gray_pure warm returned None");
+            return 1;
+        }
+    };
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_jpeg_gray_pure(&gray, W, H, Q) {
+            Some(v) => {
+                chk += (v[0] as u64) + (v[v.len() - 1] as u64);
+                len_sum += v.len();
+            }
+            None => {
+                println!("ERR enc_gray_pure returned None");
+                return 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL enc_gray_pure px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, warmg, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- encode gray q90, shim ----
+    let mut enc = vec![0u8; CAP];
+    let mut elen: usize = 0;
+    let ecode = jpeg_encode_gray(&gray, W as u32, H as u32, Q, enc.as_mut_slice(), &mut elen);
+    if ecode != 0 || elen < 4 {
+        println!("ERR enc_gray_shim warm code={} len={}", ecode, elen);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        elen = 0;
+        let code = jpeg_encode_gray(&gray, W as u32, H as u32, Q, enc.as_mut_slice(), &mut elen);
+        if code != 0 || elen < 4 {
+            bad += 1;
+        } else {
+            chk += (enc[0] as u64) + (enc[elen - 1] as u64);
+            len_sum += elen;
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL enc_gray_shim px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- encode color (RGBA q90 -> 4:4:4), pure ----
+    let warmc = match encode_color_jpeg(&rgba, W, H, Q) {
+        Some(v) => v.len(),
+        None => {
+            println!("ERR enc_color_pure warm returned None");
+            return 1;
+        }
+    };
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_color_jpeg(&rgba, W, H, Q) {
+            Some(v) => {
+                chk += (v[0] as u64) + (v[v.len() - 1] as u64);
+                len_sum += v.len();
+            }
+            None => {
+                println!("ERR enc_color_pure returned None");
+                return 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL enc_color_pure px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, warmc, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- encode color (RGBA q90 -> libjpeg 4:2:0), shim ----
+    let mut enc = vec![0u8; CAP];
+    let mut elen: usize = 0;
+    let ecode = jpeg_encode_rgba(&rgba, W as u32, H as u32, Q, enc.as_mut_slice(), &mut elen);
+    if ecode != 0 || elen < 4 {
+        println!("ERR enc_color_shim warm code={} len={}", ecode, elen);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        elen = 0;
+        let code = jpeg_encode_rgba(&rgba, W as u32, H as u32, Q, enc.as_mut_slice(), &mut elen);
+        if code != 0 || elen < 4 {
+            bad += 1;
+        } else {
+            chk += (enc[0] as u64) + (enc[elen - 1] as u64);
+            len_sum += elen;
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL enc_color_shim px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- component micro-kernels (hotspot attribution) ----
+    // Called with varying inputs so O3 cannot fold the work away.  Each line
+    // reports ns per call; divide/multiply by the per-image call counts noted
+    // in README (gray encode: 4096 blocks + 262144 quantize calls; color
+    // encode: 262144 rgb_to_ycbcr + 12288 blocks/quantizes; gray decode: 4096
+    // idct blocks; color 4:2:0 decode: 6144 idct blocks + 262144
+    // ycbcr_to_rgb) to get these primitives' share of the codec ns/px.
+    let mut blk: [f32; 64] = [0.0f32; 64];
+    for i in 0..64usize {
+        blk[i] = ((i * 37 + 11) % 256) as f32 - 128.0;
+    }
+    let n_fdct: usize = 20000;
+    let warm_f = fdct(&blk);
+    let mut acc: f64 = warm_f[0] as f64;
+    let t0 = Instant::now();
+    for it in 0..n_fdct {
+        blk[it % 64] = ((it * 13 + 7) % 256) as f32 - 128.0;
+        let out = fdct(&blk);
+        acc += out[0] as f64 + out[63] as f64;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO fdct calls={} chk={} ns={} ns_per_call={}",
+        n_fdct, acc, ns, (ns as f64) / (n_fdct as f64)
+    );
+
+    let mut iq: [i16; 64] = [0i16; 64];
+    let mut qy: [u8; 64] = [0u8; 64];
+    for i in 0..64usize {
+        iq[i] = (((i * 7 + 3) % 41) as i32 - 20) as i16;
+        qy[i] = ((i * 5 + 9) % 40 + 4) as u8;
+    }
+    let n_idct: usize = 20000;
+    let warm_i = idct_islow(&iq, &qy);
+    let mut acc: u64 = warm_i[0] as u64;
+    let t0 = Instant::now();
+    for it in 0..n_idct {
+        iq[it % 64] = (((it * 11 + 5) % 41) as i32 - 20) as i16;
+        let out = idct_islow(&iq, &qy);
+        acc += out[0] as u64 + out[63] as u64;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO idct_islow calls={} chk={} ns={} ns_per_call={}",
+        n_idct, acc, ns, (ns as f64) / (n_idct as f64)
+    );
+
+    let n_q: usize = 1000000;
+    let mut acc: i64 = (quantize_safe(12.5f32, 16u8) as i64) + (quantize_coeff(12.5f32, 16u8) as i64);
+    let t0 = Instant::now();
+    for it in 0..n_q {
+        let v = ((it % 512) as f32) * 0.125f32 - 16.0f32;
+        acc += quantize_safe(v, 16u8) as i64;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO quantize_safe calls={} chk={} ns={} ns_per_call={}",
+        n_q, acc, ns, (ns as f64) / (n_q as f64)
+    );
+
+    let n_c: usize = 1000000;
+    let mut acc: u64 = 0;
+    let t0 = Instant::now();
+    for it in 0..n_c {
+        let v = (it % 256) as u8;
+        let (yy, cb, cr) = rgb_to_ycbcr(v, ((it * 3) % 256) as u8, ((it * 7 + 1) % 256) as u8);
+        acc += yy as u64 + cb as u64 + cr as u64;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO rgb_to_ycbcr calls={} chk={} ns={} ns_per_call={}",
+        n_c, acc, ns, (ns as f64) / (n_c as f64)
+    );
+
+    let mut acc: u64 = 0;
+    let t0 = Instant::now();
+    for it in 0..n_c {
+        let v = (it % 256) as u8;
+        let (rr, gg, bb) = ycbcr_to_rgb(v, ((it * 3) % 256) as u8, ((it * 7 + 1) % 256) as u8);
+        acc += rr as u64 + gg as u64 + bb as u64;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "MICRO ycbcr_to_rgb calls={} chk={} ns={} ns_per_call={}",
+        n_c, acc, ns, (ns as f64) / (n_c as f64)
+    );
+
+    0
+}
