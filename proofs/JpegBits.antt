@@ -1,0 +1,620 @@
+-- Concrete vectors for the JPEG entropy bitstream and canonical Huffman
+-- (specs/JpegBits.antt).
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegBits ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, true, false, inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌, Bool
+from Prim.Native.Nat use suc, zero, bit_and, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌%◌, ◌^◌
+from native.Nat use mod-eq_of_lt, pow-suc, mod-add-mod
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
+from native.List use length, get_or, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none
+from std.List use append-nil
+from native.Bits use bit_and-two-pow-sub-one, two-pow-le-two-pow, two-pow-lt-two-pow
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from std.Option use Option, some, none
+from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true
+from Rattle.uhdr.types use jpegbits-BitReader as BitReader
+from Rattle.uhdr.specs.JpegBits use
+    bwPutBits, bwPushBit, bwPushOut, bwFlush, bwFlushOut, readBit, readBits,
+    canonicalAt, canonicalFrom, buildCodeList, buildLensList,
+    stuffed, huffEncodeSymbol, huffDecode, huffDecodeFrom, wadd, wmul
+from Rattle.uhdr.crate.needs use
+    jpegbits-slice_at_u8-returns-goal,
+    jpegbits-slice_at_u32-returns-goal,
+    jpegbits-counts_at-returns-goal,
+    jpegbits-get_bits-returns-goal,
+    jpegbits-canonical_at-returns-then-k-c-goal,
+    jpegbits-canonical_at-canonical_at-requires-goal,
+    jpegbits-canonical_at-returns-goal,
+    jpegbits-build_huff_codes-returns-clause-unnamed-3-goal,
+    jpegbits-build_huff_table-returns-clause-unnamed-5-goal,
+    jpegbits-build_huff_table-returns-clause-unnamed-6-goal,
+    jpegbits-decode_loop-returns-then-i-len-goal,
+    jpegbits-decode_loop-returns-then-code1-wrapping_add-goal,
+    jpegbits-decode_loop-returns-goal
+
+-- ---- Bit writer vectors ----------------------------------------------------
+
+-- One zero bit stays pending in the bit buffer.
+pub put1_zero : (bwPutBits [] 0 0 0 1) ≡ ([], 0, 1)
+put1_zero = refl
+
+-- Eight ones emit 0xFF and its automatic stuffing 0x00.
+pub put8_ff : (bwPutBits [] 0 0 255 8) ≡ ([ 255, 0 ], 0, 0)
+put8_ff = refl
+
+-- Sixteen-bit value crossing two bytes (0xABCD).
+pub put16_abcd : (bwPutBits [] 0 0 43981 16) ≡ ([ 171, 205 ], 0, 0)
+put16_abcd = refl
+
+-- Sixteen-bit value 0xFF0F stuffs the first byte and continues with 0x0F.
+pub put16_ff0f : (bwPutBits [] 0 0 65295 16) ≡ ([ 255, 0, 15 ], 0, 0)
+put16_ff0f = refl
+
+-- Flush a single zero bit: pads seven 1-bits -> 0x7F.
+pub flush_zero1 : (bwFlush [] 0 1) ≡ ([ 127 ], 0, 0)
+flush_zero1 = refl
+
+-- Flush pending 101 (3 bits): 10111111 = 0xBF.
+pub flush_101 : (bwFlush [] 5 3) ≡ ([ 191 ], 0, 0)
+flush_101 = refl
+
+-- Flush pending single 1 bit: 11111111 = 0xFF with stuffing 0x00.
+pub flush_one1 : (bwFlush [] 1 1) ≡ ([ 255, 0 ], 0, 0)
+flush_one1 = refl
+
+-- Flush with no pending bits emits nothing.
+pub flush_empty : (bwFlush [ 1, 2 ] 0 0) ≡ ([ 1, 2 ], 0, 0)
+flush_empty = refl
+
+-- ---- Bit reader vectors ----------------------------------------------------
+
+abbrev pub start0 : BitReader
+start0 = record { pos = 0; buf = 0; nbits = 0 }
+
+-- Read one bit of 0xA5 = 1010_0101: first bit 1, remaining 0x25 pending.
+pub read_first_bit :
+    readBit [ 165 ] start0 ≡ record {
+      status = 0; value = 1; marker = 0;
+      pos = 1; buf = 37; nbits = 7
+    }
+read_first_bit = refl
+
+-- Read eight bits of 0xA5 in one call.
+pub read8_a5 :
+    readBits [ 165 ] start0 8 ≡ record {
+      status = 0; value = 165; marker = 0;
+      pos = 1; buf = 0; nbits = 0
+    }
+read8_a5 = refl
+
+-- Stuffed byte 0xFF 0x00: unstuff skips the 0x00 and returns 0xFF, then 0x5A.
+pub read_stuffed_ff :
+    readBits [ 255, 0, 90 ] start0 8 ≡ record {
+      status = 0; value = 255; marker = 0;
+      pos = 2; buf = 0; nbits = 0
+    }
+read_stuffed_ff = refl
+
+pub read_after_stuff :
+    let s1 : BitReader = record { pos = 2; buf = 0; nbits = 0 } in
+    readBits [ 255, 0, 90 ] s1 8 ≡ record {
+      status = 0; value = 90; marker = 0;
+      pos = 3; buf = 0; nbits = 0
+    }
+read_after_stuff = refl
+
+-- Marker hit: 0xFF followed by 0xD0 reports status 1, marker 0xD0, state kept.
+pub read_marker :
+    readBit [ 255, 208 ] start0 ≡ record {
+      status = 1; value = 0; marker = 208;
+      pos = 0; buf = 0; nbits = 0
+    }
+read_marker = refl
+
+-- End of data reports status 2.
+pub read_eof : readBit [] start0 ≡ record {
+      status = 2; value = 0; marker = 0;
+      pos = 0; buf = 0; nbits = 0
+    }
+read_eof = refl
+
+-- Trailing 0xFF with no following byte is a stop signal with marker 0xFF.
+pub read_trunc_ff : readBit [ 255 ] start0 ≡ record {
+      status = 2; value = 0; marker = 255;
+      pos = 0; buf = 0; nbits = 0
+    }
+read_trunc_ff = refl
+
+-- ---- Canonical Huffman vectors --------------------------------------------
+
+-- counts [1,2]: len 1 has symbol 0 code 0; len 2 shifts left to code 2 and
+-- assigns symbols 1,2 codes 2 and 3.
+pub canonical_0 : canonicalAt [ 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] 0
+    ≡ some (0, 1)
+canonical_0 = refl
+
+pub canonical_1 : canonicalAt [ 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] 1
+    ≡ some (2, 2)
+canonical_1 = refl
+
+pub canonical_2 : canonicalAt [ 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] 2
+    ≡ some (3, 2)
+canonical_2 = refl
+
+-- Empty length-1 slot still shifts the code: counts [0,2] gives 00, 01.
+pub canonical_empty_lvl : canonicalAt
+    [ 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] 1 ≡ some (1, 2)
+canonical_empty_lvl = refl
+
+-- Missing beyond the counts returns none.
+pub canonical_none : canonicalAt
+    [ 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] 3 ≡ none
+canonical_none = refl
+
+abbrev pub tinyCounts : List ℕ
+tinyCounts = [ 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+pub build_tiny_codes : buildCodeList tinyCounts 0 3 ≡ [ 0, 2, 3 ]
+build_tiny_codes = refl
+
+pub build_tiny_lens : buildLensList tinyCounts 0 3 ≡ [ 1, 2, 2 ]
+build_tiny_lens = refl
+
+-- Encode lookup for symbol 9 present with code 3 len 2; missing -> none.
+pub encode_present :
+    huffEncodeSymbol [ 5, 9, 12 ] [ 0, 2, 3 ] [ 1, 2, 2 ] 9 ≡ some (2, 2)
+encode_present = refl
+
+pub encode_missing :
+    huffEncodeSymbol [ 5, 9, 12 ] [ 0, 2, 3 ] [ 1, 2, 2 ] 7 ≡ none
+encode_missing = refl
+
+-- Decode roundtrip: symbols 0,1,2 encode bits 0 | 10 | 11 = 01011, flush
+-- pads to 01011111 = 0x5F.  Decode symbol 0 consumes one bit.
+pub decode_sym0 :
+    huffDecode tinyCounts [ 0, 1, 2 ] [ 95 ] start0 ≡
+      some (0, record { pos = 1; buf = 95; nbits = 7 })
+decode_sym0 = refl
+
+-- After symbol 0 (state buf=47 nbits=7, bits 0101111), symbol 1 consumes
+-- bits 10 -> buf=15 nbits=5 (bits 01111).
+pub decode_sym1 :
+    huffDecode tinyCounts [ 0, 1, 2 ] [ 95 ]
+      (record { pos = 1; buf = 95; nbits = 7 }) ≡
+      some (1, record { pos = 1; buf = 31; nbits = 5 })
+decode_sym1 = refl
+
+-- Symbol 2 consumes bits 11 -> buf=3 nbits=3 (bits 111).
+pub decode_sym2 :
+    huffDecode tinyCounts [ 0, 1, 2 ] [ 95 ]
+      (record { pos = 1; buf = 31; nbits = 5 }) ≡
+      some (2, record { pos = 1; buf = 7; nbits = 3 })
+decode_sym2 = refl
+
+-- Empty stream fails to decode.
+pub decode_eof : huffDecode tinyCounts [ 0, 1, 2 ] [] start0 ≡ none
+decode_eof = refl
+
+-- Marker stream fails to decode.
+pub decode_marker : huffDecode tinyCounts [ 0, 1, 2 ] [ 255, 217 ] start0 ≡ none
+decode_marker = refl
+
+-- ---- Standard JPEG DC luminance Huffman table vector ------------------------
+
+abbrev pub stdCounts : List ℕ
+stdCounts = [ 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub stdSymbols : List ℕ
+stdSymbols = [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 ]
+
+pub std_codes : buildCodeList stdCounts 0 12
+    ≡ [ 0, 2, 3, 4, 5, 6, 14, 30, 62, 126, 254, 510 ]
+std_codes = refl
+
+pub std_lens : buildLensList stdCounts 0 12
+    ≡ [ 2, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9 ]
+std_lens = refl
+
+-- Category 6 has code 1110 (14, length 4); padded with 1s = 11101111 = 0xEF.
+pub std_encode_6 :
+    huffEncodeSymbol stdSymbols
+      [ 0, 2, 3, 4, 5, 6, 14, 30, 62, 126, 254, 510 ]
+      [ 2, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9 ] 6 ≡ some (14, 4)
+std_encode_6 = refl
+
+pub std_decode_6 :
+    huffDecode stdCounts stdSymbols [ 239 ] start0 ≡
+      some (6, record { pos = 1; buf = 15; nbits = 4 })
+std_decode_6 = refl
+
+-- Output of writing eight 0xFF bits is a stuffed byte list.
+pub put8_ff_stuffed : stuffed (bwPutBits [] 0 0 255 8).0 ≡ true
+put8_ff_stuffed = refl
+
+-- ---- Proofs: wrapping arithmetic and list builders --------------------------
+
+pub bitmask32 : (x : ℕ) → bit_and x 4294967295 ≡ x % 4294967296
+bitmask32 x = bit_and-two-pow-sub-one 32 x ∙ omega
+
+pub wrap_add_eq : (r a b : ℕ) → r < 2 ^ 32 → r % 2 ^ 32 ≡ (a + b) % 2 ^ 32
+    → r ≡ wadd a b
+unfolding wadd
+wrap_add_eq r a b hr h = sym (mod-eq_of_lt hr) ∙ h
+
+pub wrap_mul_eq : (r a b : ℕ) → r < 2 ^ 32 → r % 2 ^ 32 ≡ (a * b) % 2 ^ 32
+    → r ≡ wmul a b
+unfolding wmul
+wrap_mul_eq r a b hr h = sym (mod-eq_of_lt hr) ∙ h
+
+pub buildCodeList_len :
+    (counts : List ℕ) → (k n : ℕ) → length (buildCodeList counts k n) ≡ n
+unfolding buildCodeList
+buildCodeList_len counts k zero = refl
+buildCodeList_len counts k (suc n) =
+    ap suc (buildCodeList_len counts (k + 1) n)
+
+pub buildLensList_len :
+    (counts : List ℕ) → (k n : ℕ) → length (buildLensList counts k n) ≡ n
+unfolding buildLensList
+buildLensList_len counts k zero = refl
+buildLensList_len counts k (suc n) =
+    ap suc (buildLensList_len counts (k + 1) n)
+
+pub buildLists_len :
+    (counts : List ℕ) → (k n : ℕ)
+    → length (buildCodeList counts k n) ≡ length (buildLensList counts k n)
+buildLists_len counts k n =
+    buildCodeList_len counts k n ∙ sym (buildLensList_len counts k n)
+
+-- ---- Proof answers for indexed readers -------------------------------------
+
+pub jpegbits-slice_at_u8-returns {𝓁} : jpegbits-slice_at_u8-returns-goal {𝓁}
+jpegbits-slice_at_u8-returns known =
+  let h : known.args.pos < length known.args.xs.now = omega only known.requires in
+  grind only (known.element-xs.is, get_elem?-eq-get_or known.args.xs.now 0 h)
+
+pub jpegbits-slice_at_u32-returns {𝓁} : jpegbits-slice_at_u32-returns-goal {𝓁}
+jpegbits-slice_at_u32-returns known =
+  let h : known.args.pos < length known.args.xs.now = omega only known.requires in
+  grind only (known.element-xs.is, get_elem?-eq-get_or known.args.xs.now 0 h)
+
+pub jpegbits-counts_at-returns {𝓁} : jpegbits-counts_at-returns-goal {𝓁}
+jpegbits-counts_at-returns known =
+  let h : known.args.idx < length known.args.counts.now =
+      omega only (known.requires, known.ranges.counts-length) in
+  grind only (known.element-counts.is,
+      get_elem?-eq-get_or known.args.counts.now 0 h)
+
+-- ---- Stuffing invariant lemmas ---------------------------------------------
+
+pub and_true_parts : (a b : Bool) → (a && b) ≡ true
+    → (a ≡ true) × (b ≡ true)
+and_true_parts true true h = (refl, refl)
+and_true_parts true false h = absurd (false≢true h)
+and_true_parts false true h = absurd (false≢true h)
+and_true_parts false false h = absurd (false≢true h)
+
+pub not_true_eq_false : (b : Bool) → not b ≡ true → b ≡ false
+not_true_eq_false true h = absurd (false≢true h)
+not_true_eq_false false h = refl
+
+pub zero_ne_255 : zero ≢ 255
+zero_ne_255 e = absurd (omega only e)
+
+pub stuffed_one : (x : ℕ) → x ≢ 255 → stuffed [ x ] ≡ true
+unfolding stuffed
+stuffed_one x hx =
+  let e : eqb x 255 ≡ false = (eqb-eq-false_iff x 255).1 hx in
+  rw e refl
+
+pub stuffed_append_one :
+    (bs : List ℕ) → (x : ℕ) → stuffed bs ≡ true → x ≢ 255
+    → stuffed (bs ++ [ x ]) ≡ true
+unfolding stuffed
+stuffed_append_one [] x h hx = stuffed_one x hx
+stuffed_append_one (y ∷ []) x h hx =
+  let e : eqb y 255 ≡ false = not_true_eq_false (eqb y 255) h in
+  let hx1 : stuffed [ x ] ≡ true = stuffed_one x hx in
+  rw (e, hx1) refl
+stuffed_append_one (y ∷ z ∷ zs) x h hx =
+  let parts : (cond (eqb y 255) (eqb z 0) true ≡ true)
+      × (stuffed (z ∷ zs) ≡ true) =
+    and_true_parts (cond (eqb y 255) (eqb z 0) true)
+      (stuffed (z ∷ zs)) h in
+  let hp = parts.0 in
+  let hrest = parts.1 in
+  let ih : stuffed ((z ∷ zs) ++ [ x ]) ≡ true =
+    stuffed_append_one (z ∷ zs) x hrest hx in
+  rw (hp, ih) refl
+
+pub stuffed_ff_nil : stuffed [ 255, 0 ] ≡ true
+unfolding stuffed
+stuffed_ff_nil =
+  let e1 : eqb 255 255 ≡ true = (eqb-eq-true_iff 255 255).1 refl in
+  let e2 : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+  let h0 : stuffed [ 0 ] ≡ true = stuffed_one 0 zero_ne_255 in
+  rw (e1, e2, h0) refl
+
+pub stuffed_append_ff :
+    (bs : List ℕ) → stuffed bs ≡ true
+    → stuffed (bs ++ [ 255, 0 ]) ≡ true
+unfolding stuffed
+stuffed_append_ff [] h = stuffed_ff_nil
+stuffed_append_ff (y ∷ []) h =
+  let e : eqb y 255 ≡ false = not_true_eq_false (eqb y 255) h in
+  rw (e, stuffed_ff_nil) refl
+stuffed_append_ff (y ∷ z ∷ zs) h =
+  let parts : (cond (eqb y 255) (eqb z 0) true ≡ true)
+      × (stuffed (z ∷ zs) ≡ true) =
+    and_true_parts (cond (eqb y 255) (eqb z 0) true)
+      (stuffed (z ∷ zs)) h in
+  let hp = parts.0 in
+  let hrest = parts.1 in
+  let ih : stuffed ((z ∷ zs) ++ [ 255, 0 ]) ≡ true =
+    stuffed_append_ff (z ∷ zs) hrest in
+  rw (hp, ih) refl
+
+pub eqb_true_eq255 : (e : ℕ) → eqb e 255 ≡ true → e ≡ 255
+eqb_true_eq255 e h = (eqb-eq-true_iff e 255).0 h
+
+pub eqb_false_neq255 : (e : ℕ) → eqb e 255 ≡ false → e ≢ 255
+eqb_false_neq255 e h = (eqb-eq-false_iff e 255).0 h
+
+pub cond_byte_stuffed :
+    (bs : List ℕ) → (e : ℕ) → stuffed bs ≡ true
+    → stuffed (cond (eqb e 255) (bs ++ [ e, 0 ]) (bs ++ [ e ])) ≡ true
+cond_byte_stuffed bs e h =
+  (elim (eqb e 255) as (λ k. (eqb e 255 ≡ k)
+      → stuffed (cond k (bs ++ [ e, 0 ]) (bs ++ [ e ])) ≡ true)
+    [ true ↦
+        λ hk.
+          let ee : e ≡ 255 = eqb_true_eq255 e hk in
+          subst (λ z. stuffed (bs ++ [ z, 0 ]) ≡ true) (sym ee)
+            (stuffed_append_ff bs h)
+    | false ↦
+        λ hk.
+          let ne : e ≢ 255 = eqb_false_neq255 e hk in
+          stuffed_append_one bs e h ne
+    ]) refl
+
+pub bwPush_stuffed :
+    (bs : List ℕ) → (buf nb bit : ℕ)
+    → stuffed bs ≡ true
+    → stuffed (bwPushBit bs buf nb bit).0 ≡ true
+unfolding bwPushBit bwPushOut
+bwPush_stuffed bs buf nb bit h =
+  (elim (eqb (nb + 1) 8) as (λ k.
+      (eqb (nb + 1) 8 ≡ k)
+      → stuffed (cond k
+          (cond (eqb (buf * 2 + bit) 255)
+            (bs ++ [ buf * 2 + bit, 0 ])
+            (bs ++ [ buf * 2 + bit ]))
+          bs) ≡ true)
+    [ true ↦ λ hk. cond_byte_stuffed bs (buf * 2 + bit) h
+    | false ↦ λ hk. h
+    ]) refl
+
+pub bwPutBits_stuffed :
+    (bs : List ℕ) → (buf nb bits n : ℕ)
+    → stuffed bs ≡ true
+    → stuffed (bwPutBits bs buf nb bits n).0 ≡ true
+unfolding bwPutBits
+bwPutBits_stuffed bs buf nb bits zero h = h
+bwPutBits_stuffed bs buf nb bits (suc n) h =
+  let bit = bit_and (bits / 2 ^ n) 1 in
+  let step = bwPushBit bs buf nb bit in
+  bwPutBits_stuffed step.0 step.1 step.2 bits n
+    (bwPush_stuffed bs buf nb bit h)
+
+pub bwFlush_stuffed :
+    (bs : List ℕ) → (buf nb : ℕ)
+    → stuffed bs ≡ true
+    → stuffed (bwFlush bs buf nb).0 ≡ true
+unfolding bwFlush bwFlushOut
+bwFlush_stuffed bs buf nb h =
+  (elim (eqb nb 0) as (λ k. (eqb nb 0 ≡ k)
+      → stuffed (cond k bs
+          (let rem = 8 - nb in
+           let byte = buf * 2 ^ rem + (2 ^ rem - 1) in
+           cond (eqb byte 255) (bs ++ [ byte, 0 ]) (bs ++ [ byte ])))
+        ≡ true)
+    [ true ↦ λ hk. h
+    | false ↦
+        λ hk.
+          let rem = 8 - nb in
+          let byte = buf * 2 ^ rem + (2 ^ rem - 1) in
+          cond_byte_stuffed bs byte h
+    ]) refl
+
+-- ---- Proof answers: Huffman builders and bit accumulation -------------------
+
+pub jpegbits-build_huff_codes-returns-clause-unnamed-3 {𝓁} :
+    jpegbits-build_huff_codes-returns-clause-unnamed-3-goal {𝓁}
+jpegbits-build_huff_codes-returns-clause-unnamed-3 known =
+  grind only (
+    known.build_codes_loop.ensures.value,
+    known.build_codes_loop.ensures.unnamed-2,
+    known.new-code.ensures.value,
+    known.new-len.ensures.value,
+    known.len-2.ensures.value,
+    buildCodeList_len known.args.counts.now 0 known.len-2.result,
+    buildLensList_len known.args.counts.now 0 known.len-2.result,
+    append-nil)
+
+pub jpegbits-build_huff_table-returns-clause-unnamed-5 {𝓁} :
+    jpegbits-build_huff_table-returns-clause-unnamed-5-goal {𝓁}
+jpegbits-build_huff_table-returns-clause-unnamed-5 known =
+  grind only (
+    known.build_codes_loop.ensures.value,
+    known.build_codes_loop.ensures.unnamed-2,
+    known.new-code.ensures.value,
+    known.new-len.ensures.value,
+    known.len-2.ensures.value,
+    buildCodeList_len known.args.counts 0 known.len-2.result,
+    append-nil)
+
+pub jpegbits-build_huff_table-returns-clause-unnamed-6 {𝓁} :
+    jpegbits-build_huff_table-returns-clause-unnamed-6-goal {𝓁}
+jpegbits-build_huff_table-returns-clause-unnamed-6 known =
+  grind only (
+    known.build_codes_loop.ensures.value,
+    known.build_codes_loop.ensures.unnamed-2,
+    known.new-code.ensures.value,
+    known.new-len.ensures.value,
+    known.len-2.ensures.value,
+    buildLensList_len known.args.counts 0 known.len-2.result,
+    append-nil)
+
+pub not_eqb00 : not (eqb 0 0) ≡ false
+not_eqb00 =
+  let e : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+  ap not e
+
+pub jpegbits-get_bits-returns {𝓁} : jpegbits-get_bits-returns-goal {𝓁}
+unfolding readBits wadd wmul
+jpegbits-get_bits-returns known =
+  let ns : known.args.n ≡ suc (known.args.n - 1) =
+    omega only known.if-n-eq0.is in
+  let p = 2 ^ (known.args.n - 1) in
+  let hlt : 2 ^ (known.args.n - 1) < 2 ^ 32 =
+    two-pow-lt-two-pow (known.args.n - 1) 32
+      (omega only (known.requires.unnamed-1, known.if-n-eq0.is)) in
+  let shift_eq : ((1 * 2 ^ (known.args.n - 1)) % 2 ^ 32) ≡ p =
+    mod-eq_of_lt (omega only hlt) ∙ omega in
+  let raw_mul : known.wrapping_mul.result % 2 ^ 32
+      ≡ (known.get_bit-r.result.value
+          * ((1 * 2 ^ (known.args.n - 1)) % 2 ^ 32)) % 2 ^ 32 =
+    known.wrapping_mul.ensures.low_bits in
+  let mul_mod : known.wrapping_mul.result % 2 ^ 32
+      ≡ (known.get_bit-r.result.value * p) % 2 ^ 32 =
+    subst (λ z. known.wrapping_mul.result % 2 ^ 32
+        ≡ (known.get_bit-r.result.value * z) % 2 ^ 32) shift_eq raw_mul in
+  let mul_eq : known.wrapping_mul.result
+      ≡ wmul known.get_bit-r.result.value p =
+    wrap_mul_eq known.wrapping_mul.result known.get_bit-r.result.value p
+      known.wrapping_mul.range mul_mod in
+  let raw_add : known.wrapping_add.result % 2 ^ 32
+      ≡ (known.wrapping_mul.result + known.get_bits-r2.result.value) % 2 ^ 32 =
+    known.wrapping_add.ensures.low_bits in
+  let add_eq : known.wrapping_add.result
+      ≡ wadd known.wrapping_mul.result known.get_bits-r2.result.value =
+    wrap_add_eq known.wrapping_add.result known.wrapping_mul.result
+      known.get_bits-r2.result.value known.wrapping_add.range raw_add in
+  let mod_sw : ((known.get_bit-r.result.value * p) % 2 ^ 32
+        + known.get_bits-r2.result.value) % 2 ^ 32
+      ≡ (known.get_bit-r.result.value * p + known.get_bits-r2.result.value) % 2 ^ 32 =
+    mod-add-mod (known.get_bit-r.result.value * p) (2 ^ 32)
+      known.get_bits-r2.result.value in
+  let r = known.get_bit-r.ensures.value in
+  let r2 = known.get_bits-r2.ensures.value in
+  let s1 : known.get_bit-r.result.status ≡ 0 = known.if-status-ne0.is in
+  let s2 : known.get_bits-r2.result.status ≡ 0 = known.if-status-ne0-2.is in
+  grind only (ns, r, r2, s1, s2, not_eqb00, mul_eq, add_eq, mod_sw)
+
+pub jpegbits-decode_loop-returns-then-i-len {𝓁} :
+    jpegbits-decode_loop-returns-then-i-len-goal {𝓁}
+unfolding huffDecodeFrom wadd wmul
+jpegbits-decode_loop-returns-then-i-len known =
+  let nf : known.args.fuel ≡ suc (known.args.fuel - 1) =
+    omega only known.if-fuel-eq0.is in
+  let r = known.get_bit-r.ensures.value in
+  let s1 : known.get_bit-r.result.status ≡ 0 = known.if-status-ne0.is in
+  let cEq : get_or known.args.counts.now known.args.len 0 ≡ known.c.result =
+    sym known.counts_at.ensures.value ∙ sym known.c.is in
+  let wmulEq : known.wrapping_mul.result ≡ wmul known.args.code 2 =
+    wrap_mul_eq known.wrapping_mul.result known.args.code 2
+      known.wrapping_mul.range known.wrapping_mul.ensures.low_bits in
+  let code1a : known.wrapping_add-code1.result
+      ≡ wadd known.wrapping_mul.result known.get_bit-r.result.value =
+    wrap_add_eq known.wrapping_add-code1.result known.wrapping_mul.result
+      known.get_bit-r.result.value known.wrapping_add-code1.range
+      known.wrapping_add-code1.ensures.low_bits in
+  let code1Eq : known.wrapping_add-code1.result
+      ≡ wadd (wmul known.args.code 2) known.get_bit-r.result.value =
+    subst (λ z. known.wrapping_add-code1.result
+        ≡ wadd z known.get_bit-r.result.value) wmulEq code1a in
+  let addBaseEq : known.wrapping_add.result
+      ≡ wadd known.args.first known.c.result =
+    wrap_add_eq known.wrapping_add.result known.args.first known.c.result
+      known.wrapping_add.range known.wrapping_add.ensures.low_bits in
+  let upperEq : known.wrapping_add-then-code1-first.result
+      ≡ wadd known.args.first known.c.result =
+    wrap_add_eq known.wrapping_add-then-code1-first.result
+      known.args.first known.c.result
+      known.wrapping_add-then-code1-first.range
+      known.wrapping_add-then-code1-first.ensures.low_bits in
+  let mulNext0 : known.wrapping_mul-next_first.result
+      ≡ wmul known.wrapping_add.result 2 =
+    wrap_mul_eq known.wrapping_mul-next_first.result
+      known.wrapping_add.result 2
+      known.wrapping_mul-next_first.range
+      known.wrapping_mul-next_first.ensures.low_bits in
+  let nextFirstEq : known.wrapping_mul-next_first.result
+      ≡ wmul (wadd known.args.first known.c.result) 2 =
+    subst (λ z. known.wrapping_mul-next_first.result ≡ wmul z 2)
+      addBaseEq mulNext0 in
+  let nextValptrEq : known.wrapping_add-next_valptr.result
+      ≡ wadd known.args.valptr known.c.result =
+    wrap_add_eq known.wrapping_add-next_valptr.result
+      known.args.valptr known.c.result
+      known.wrapping_add-next_valptr.range
+      known.wrapping_add-next_valptr.ensures.low_bits in
+  let wrapIdx : known.wrapping_add-idx.result
+      ≡ wadd known.args.valptr known.off.result =
+    wrap_add_eq known.wrapping_add-idx.result known.args.valptr
+      known.off.result known.wrapping_add-idx.range
+      known.wrapping_add-idx.ensures.low_bits in
+  let idx1 : known.wrapping_add-idx.result
+      ≡ wadd known.args.valptr
+          (known.wrapping_add-code1.result - known.args.first) =
+    subst (λ z. known.wrapping_add-idx.result
+        ≡ wadd known.args.valptr z) known.off.is wrapIdx in
+  let idxEq : known.wrapping_add-idx.result
+      ≡ wadd known.args.valptr
+          ((wadd (wmul known.args.code 2) known.get_bit-r.result.value)
+            - known.args.first) =
+    subst (λ z. known.wrapping_add-idx.result
+        ≡ wadd known.args.valptr (z - known.args.first)) code1Eq idx1 in
+  let eqbC0 : eqb known.c.result 0 ≡ false =
+    (eqb-eq-false_iff known.c.result 0).1 known.if-c-ne0.is in
+  let hle : known.args.first
+      ≤ wadd (wmul known.args.code 2) known.get_bit-r.result.value =
+    subst (λ z. known.args.first ≤ z) code1Eq known.if-code1-first.is in
+  let ble : leb known.args.first
+      (wadd (wmul known.args.code 2) known.get_bit-r.result.value) ≡ true =
+    (leb-eq-true_iff _ _).1 hle in
+  let hlt0 : wadd (wmul known.args.code 2) known.get_bit-r.result.value
+      < known.wrapping_add-then-code1-first.result =
+    subst (λ z. z < known.wrapping_add-then-code1-first.result) code1Eq
+      known.if-code1-wrapping_add.is in
+  let hlt : wadd (wmul known.args.code 2) known.get_bit-r.result.value
+      < wadd known.args.first known.c.result =
+    subst (λ z. wadd (wmul known.args.code 2) known.get_bit-r.result.value < z)
+      upperEq hlt0 in
+  let blt : ltb
+      (wadd (wmul known.args.code 2) known.get_bit-r.result.value)
+      (wadd known.args.first known.c.result) ≡ true =
+    (ltb-eq-true_iff _ _).1 hlt in
+  let hIdx : known.wrapping_add-idx.result
+      < length known.args.symbols.now =
+    omega only (known.i.is, known.len.ensures.value, known.if-i-len.is) in
+  let hIdxSpec : wadd known.args.valptr
+        ((wadd (wmul known.args.code 2) known.get_bit-r.result.value)
+          - known.args.first)
+      < length known.args.symbols.now =
+    subst (λ z. z < length known.args.symbols.now) idxEq hIdx in
+  let bltIdx : ltb
+      (wadd known.args.valptr
+        ((wadd (wmul known.args.code 2) known.get_bit-r.result.value)
+          - known.args.first))
+      (length known.args.symbols.now) ≡ true =
+    (ltb-eq-true_iff _ _).1 hIdxSpec in
+  let iEq : known.i.result ≡ known.wrapping_add-idx.result = known.i.is in
+  let symEq : known.slice_at_u8-s.result
+      ≡ get_or known.args.symbols.now known.i.result 0 =
+    known.slice_at_u8-s.ensures.value in
+  let notEqb : not (eqb 0 0) ≡ false = not_eqb00 in
+  let s1eq : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+  grind only (nf, r, s1, notEqb, cEq, eqbC0, code1Eq, upperEq, ble, blt,
+      bltIdx, idxEq, iEq, symEq, nextFirstEq, nextValptrEq, known.off.is)

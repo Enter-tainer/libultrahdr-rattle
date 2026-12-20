@@ -1,0 +1,573 @@
+//! Baseline JPEG entropy bitstream and canonical Huffman primitives.
+//!
+//! ITU-T T.81: Annex C (canonical Huffman code construction), F.1.2.3 (byte
+//! stuffing: a 0xFF entropy byte is followed by 0x00), F.2.2.3 (canonical
+//! bit-by-bit Huffman decoding), and F.1.2.1 (bit padding: fill the final
+//! partial byte with 1-bits).  The writer state is functional
+//! `(bytes, bitbuf, nbits)`: pending bits are right-aligned in `bitbuf`
+//! (arrival order), `nbits` < 8 after each emitted byte.  The reader state is
+//! `BitReader { pos, buf, nbits }` over the input slice passed alongside it;
+//! `buf` holds the pending bits right-aligned, next bit at the top of the
+//! `nbits` valid bits.  All routines are total and bounds-safe.
+
+ghost { from Rattle.uhdr.specs.Meta use rd8 };
+ghost { from native.List use get_or };
+ghost { from Rattle.uhdr.specs.JpegBits use bwPutBits, bwPushBit, bwFlush, stuffed, readBit, readBits, consumeBit, sumCounts, canonicalFrom, canonicalAt, buildCodeList, buildLensList, huffEncodeFrom, huffEncodeSymbol, huffDecodeFrom, huffDecode };
+
+use crate::misc::byte_at;
+
+// ---- Bit writer -----------------------------------------------------------
+
+/// Append one bit (`bit` is 0 or 1) to the writer state.  When the eighth
+/// pending bit completes a byte, emit it and, if the byte is 0xFF, append the
+/// stuffing 0x00.  State invariant: `nbits` ≤ 7 and `bitbuf < 2^nbits`.
+#[total]
+fn put_bit(state: (Vec<u8>, u32, u32), bit: u32) -> (Vec<u8>, u32, u32)
+    requires { bit ≤ 1 }
+    requires { state.2 ≤ 7 }
+    requires { state.1 < 2 ^ state.2 }
+    requires { state.1 ≤ 127 }
+    ensures { result.0 ≡ (bwPushBit state.0 state.1 state.2 bit).0 }
+    ensures { result.1 ≡ (bwPushBit state.0 state.1 state.2 bit).1 }
+    ensures { result.2 ≡ (bwPushBit state.0 state.1 state.2 bit).2 }
+    ensures { result.2 ≤ 7 }
+    ensures { result.1 < 2 ^ result.2 }
+{
+    let (mut bytes, buf, nbits) = state;
+    let nb1 = nbits + 1;
+    let buf1 = buf * 2 + bit;
+    if nb1 == 8 {
+        let byte = buf1 as u8;
+        bytes.push(byte);
+        if buf1 == 0xFF {
+            bytes.push(0);
+        }
+        (bytes, 0, 0)
+    } else {
+        (bytes, buf1, nb1)
+    }
+}
+
+/// Write `bits` MSB-first: the top `n` bits of the low `n`-bit field of
+/// `bits` (bit `n-1` down to bit 0) are appended to the state, with 0xFF
+/// byte stuffing.  `n ≤ 32`; the output grows by at most two bytes per input
+/// bit, hence at most `2 * n` bytes.
+#[total]
+pub fn put_bits(state: (Vec<u8>, u32, u32), bits: u32, n: u32) -> (Vec<u8>, u32, u32)
+    requires { n ≤ 32 }
+    requires { state.2 ≤ 7 }
+    requires { state.1 < 2 ^ state.2 }
+    requires { state.1 ≤ 127 }
+    ensures { result.0 ≡ (bwPutBits state.0 state.1 state.2 bits n).0 }
+    ensures { result.1 ≡ (bwPutBits state.0 state.1 state.2 bits n).1 }
+    ensures { result.2 ≡ (bwPutBits state.0 state.1 state.2 bits n).2 }
+    ensures { result.2 ≤ 7 }
+    ensures { result.1 < 2 ^ result.2 }
+    ensures { length result.0 ≤ length state.0 + 2 * n }
+{
+    if n == 0 {
+        return state;
+    }
+    let bit = (bits >> (n - 1)) & 1;
+    let s1 = put_bit(state, bit);
+    put_bits(s1, bits, n - 1)
+}
+
+/// Flush the writer: pad the remaining low bits of the final partial byte
+/// with 1-bits (T.81 F.1.2.1) and emit it with stuffing; clears the pending
+/// bit buffer.  Emits nothing when no bits are pending.
+#[total]
+pub fn flush_bits(state: (Vec<u8>, u32, u32)) -> (Vec<u8>, u32, u32)
+    requires { state.2 ≤ 7 }
+    requires { state.1 < 2 ^ state.2 }
+    requires { state.1 ≤ 127 }
+    ensures { result.0 ≡ (bwFlush state.0 state.1 state.2).0 }
+    ensures { result.1 ≡ (bwFlush state.0 state.1 state.2).1 }
+    ensures { result.2 ≡ (bwFlush state.0 state.1 state.2).2 }
+    ensures { result.1 ≡ 0 }
+    ensures { result.2 ≡ 0 }
+    ensures { length result.0 ≤ length state.0 + 2 }
+{
+    let (mut bytes, buf, nb) = state;
+    if nb == 0 {
+        return (bytes, 0, 0);
+    }
+    let rem = 8 - nb;
+    let byte = (buf << rem) + ((1u32 << rem) - 1);
+    bytes.push(byte as u8);
+    if byte == 0xFF {
+        bytes.push(0);
+    }
+    (bytes, 0, 0)
+}
+
+// ---- Bit reader -----------------------------------------------------------
+
+/// Reader cursor state over the byte slice supplied to the reader functions.
+/// `pos` is the next unread byte; `buf` holds `nbits` (0..=8) pending bits in
+/// the low bits, with the next bit at position `nbits - 1`.  Invariant:
+/// `buf < 2^nbits`.
+#[derive(Clone, Copy)]
+pub struct BitReader {
+    pub pos: usize,
+    pub buf: u32,
+    pub nbits: u32,
+}
+
+/// Result of a read operation.  `status`: 0 = bit(s) produced, 1 = JPEG
+/// marker hit (0xFF followed by a nonzero byte; `marker` is that byte),
+/// 2 = end of data / truncated 0xFF (`marker` = 0xFF in the truncated case).
+/// `value` is the bit or accumulated bits.  `pos/buf/nbits` are the updated
+/// reader state.
+#[derive(Clone, Copy)]
+pub struct ReadStep {
+    pub status: u32,
+    pub value: u32,
+    pub marker: u32,
+    pub pos: usize,
+    pub buf: u32,
+    pub nbits: u32,
+}
+
+/// Consume the next pending bit from a nonempty bit buffer.
+#[total]
+fn consume_bit(st: BitReader) -> ReadStep
+    requires { 0 < st.nbits }
+    requires { st.nbits ≤ 8 }
+    requires { st.buf < 2 ^ st.nbits }
+    ensures { result ≡ consumeBit st }
+{
+    let nb = st.nbits;
+    let bit = (st.buf >> (nb - 1)) & 1;
+    let mask = (1u32 << (nb - 1)) - 1;
+    ReadStep {
+        status: 0,
+        value: bit,
+        marker: 0,
+        pos: st.pos,
+        buf: st.buf & mask,
+        nbits: nb - 1,
+    }
+}
+
+/// Read one bit, MSB-first.  If no bits are buffered, load the next entropy
+/// byte from `bytes`: a 0xFF 0x00 pair is a stuffed data byte 0xFF (the 0x00
+/// is skipped); a 0xFF followed by a nonzero byte or by end-of-data is a
+/// marker/stop signal; an exhausted slice is status 2.
+#[total]
+pub fn get_bit(bytes: &[u8], st: BitReader) -> ReadStep
+    requires { st.pos ≤ length bytes.now }
+    requires { st.nbits ≤ 8 }
+    requires { st.buf < 2 ^ st.nbits }
+    ensures { result ≡ readBit bytes.now st }
+    ensures { result.pos ≤ length bytes.now }
+    ensures { result.nbits ≤ 8 }
+    ensures { result.buf < 2 ^ result.nbits }
+{
+    if st.nbits > 0 {
+        return consume_bit(st);
+    }
+    if st.pos >= bytes.len() {
+        return ReadStep {
+            status: 2,
+            value: 0,
+            marker: 0,
+            pos: st.pos,
+            buf: 0,
+            nbits: 0,
+        };
+    }
+    if byte_at(bytes, st.pos) == 0xFF {
+        if st.pos + 1 >= bytes.len() {
+            return ReadStep {
+                status: 2,
+                value: 0,
+                marker: 0xFF,
+                pos: st.pos,
+                buf: 0,
+                nbits: 0,
+            };
+        }
+        let nxt = byte_at(bytes, st.pos + 1);
+        if nxt == 0x00 {
+            let st1 = BitReader {
+                pos: st.pos + 2,
+                buf: 0xFF,
+                nbits: 8,
+            };
+            return consume_bit(st1);
+        }
+        return ReadStep {
+            status: 1,
+            value: 0,
+            marker: nxt as u32,
+            pos: st.pos,
+            buf: st.buf,
+            nbits: st.nbits,
+        };
+    }
+    let st1 = BitReader {
+        pos: st.pos + 1,
+        buf: byte_at(bytes, st.pos) as u32,
+        nbits: 8,
+    };
+    consume_bit(st1)
+}
+
+/// Read `n` bits MSB-first (`n ≤ 32`), returning the accumulated value in
+/// `value`.  A marker or end-of-data stops the read and is reported via
+/// `status`/`marker`; the state is the state after the last consumed bit.
+#[total]
+pub fn get_bits(bytes: &[u8], st: BitReader, n: u32) -> ReadStep
+    requires { n ≤ 32 }
+    requires { st.pos ≤ length bytes.now }
+    requires { st.nbits ≤ 8 }
+    requires { st.buf < 2 ^ st.nbits }
+    ensures { result ≡ readBits bytes.now st n }
+    ensures { result.pos ≤ length bytes.now }
+    ensures { result.nbits ≤ 8 }
+    ensures { result.buf < 2 ^ result.nbits }
+{
+    if n == 0 {
+        return ReadStep {
+            status: 0,
+            value: 0,
+            marker: 0,
+            pos: st.pos,
+            buf: st.buf,
+            nbits: st.nbits,
+        };
+    }
+    let r = get_bit(bytes, st);
+    if r.status != 0 {
+        return r;
+    }
+    let st1 = BitReader {
+        pos: r.pos,
+        buf: r.buf,
+        nbits: r.nbits,
+    };
+    let r2 = get_bits(bytes, st1, n - 1);
+    if r2.status != 0 {
+        return r2;
+    }
+    ReadStep {
+        status: 0,
+        value: r.value
+            .wrapping_mul(1u32 << (n - 1))
+            .wrapping_add(r2.value),
+        marker: 0,
+        pos: r2.pos,
+        buf: r2.buf,
+        nbits: r2.nbits,
+    }
+}
+
+/// Indexed read of a byte list (slice) with the `get_or` spec value.
+#[total]
+fn slice_at_u8(xs: &[u8], pos: usize) -> u8
+    requires { pos + 1 ≤ length xs.now }
+    ensures { result ≡ get_or xs.now pos 0 }
+{
+    xs[pos]
+}
+
+/// Indexed read of a u32 list (slice) with the `get_or` spec value.
+#[total]
+fn slice_at_u32(xs: &[u32], pos: usize) -> u32
+    requires { pos + 1 ≤ length xs.now }
+    ensures { result ≡ get_or xs.now pos 0 }
+{
+    xs[pos]
+}
+
+/// Indexed read of the 16-entry count array, bounded by its fixed length.
+#[total]
+fn counts_at(counts: &[u8; 16], idx: usize) -> u8
+    requires { idx + 1 ≤ 16 }
+    ensures { result ≡ get_or counts.now idx 0 }
+{
+    counts[idx]
+}
+
+// ---- Canonical Huffman codes (T.81 Annex C) --------------------------------
+
+/// Canonical code tables, indexed parallel to the symbol list: entry `i`
+/// belongs to `symbols[i]` with `code[i]` (`len` bits, `len[i]`).
+#[derive(Drop)]
+pub struct HuffCodes {
+    pub code: Vec<u32>,
+    pub len: Vec<u8>,
+}
+
+/// Huffman table for one DHT class/id: `counts[l]` codes of length `l+1`
+/// (16 entries), `symbols` in canonical order, plus the derived canonical
+/// codes and lengths parallel to `symbols`.
+#[derive(Drop)]
+pub struct HuffTable {
+    pub counts: [u8; 16],
+    pub symbols: Vec<u8>,
+    pub codes: Vec<u32>,
+    pub lens: Vec<u8>,
+}
+
+/// Resolve the canonical `(code, length)` for symbol index `k` by walking the
+/// 16 length counts starting at `idx`.  `first` is the first canonical code
+/// for the current level; on moving to the next level the code shifts left
+/// and the count is subtracted from `k` (Annex C).  Returns None when the
+/// counts end before reaching `k`.
+#[total]
+fn canonical_at(
+    counts: &[u8; 16],
+    idx: usize,
+    lvl: u32,
+    k: u32,
+    code: u32,
+) -> Option<(u32, u8)>
+    requires { idx ≤ 16 }
+    requires { length counts.now ≡ 16 }
+    requires { lvl ≡ idx + 1 }
+    ensures {
+        result ≡ canonicalFrom (16 - idx) counts.now idx lvl k code
+    }
+{
+    if idx == 16 {
+        return None;
+    }
+    let c = counts_at(counts, idx) as u32;
+    if k < c {
+        return Some((code.wrapping_add(k), lvl as u8));
+    }
+    canonical_at(
+        counts,
+        idx + 1,
+        lvl + 1,
+        k - c,
+        code.wrapping_add(c).wrapping_mul(2),
+    )
+}
+
+/// Tail loop appending canonical codes and lengths for symbol indices
+/// `k .. k + rem - 1` to the two output vectors (parallel to symbol order).
+#[total]
+fn build_codes_loop(
+    counts: &[u8; 16],
+    symbols_len: usize,
+    k: usize,
+    rem: usize,
+    out_code: &mut Vec<u32>,
+    out_len: &mut Vec<u8>,
+) -> ()
+    requires { length counts.now ≡ 16 }
+    requires { k + rem ≡ symbols_len }
+    requires { symbols_len ≤ 256 }
+    ensures { out_code.new ≡ out_code.old ++ buildCodeList counts.now k rem }
+    ensures { out_len.new ≡ out_len.old ++ buildLensList counts.now k rem }
+{
+    if rem == 0 {
+        return;
+    }
+    let opt = canonical_at(counts, 0, 1, k as u32, 0);
+    if let Some((c, l)) = opt {
+        out_code.push(c);
+        out_len.push(l);
+    } else {
+        out_code.push(0);
+        out_len.push(0);
+    }
+    build_codes_loop(counts, symbols_len, k + 1, rem - 1, out_code, out_len)
+}
+
+/// Build the canonical code and length lists from DHT counts and symbol list
+/// (Annex C: code starts 0; assign one code per symbol at each length; shift
+/// left when the length advances, including empty length slots).  Valid DHT
+/// input has the counts summing to the symbol count (at most 256 for baseline
+/// JPEG, 8-bit symbol alphabet).
+#[total]
+pub fn build_huff_codes(counts: &[u8; 16], symbols: &[u8]) -> HuffCodes
+    requires { length counts.now ≡ 16 }
+    requires { length symbols.now ≤ 256 }
+    requires { sumCounts counts.now ≡ length symbols.now }
+    ensures { result.code ≡ buildCodeList counts.now 0 (length symbols.now) }
+    ensures { result.len ≡ buildLensList counts.now 0 (length symbols.now) }
+    ensures { length result.code ≡ length result.len }
+{
+    let mut code = Vec::new();
+    let mut len = Vec::new();
+    build_codes_loop(counts, symbols.len(), 0, symbols.len(), &mut code, &mut len);
+    HuffCodes { code, len }
+}
+
+/// Build the full `HuffTable` from DHT counts and symbol list.
+#[total]
+pub fn build_huff_table(counts: [u8; 16], symbols: &[u8]) -> HuffTable
+    requires { length counts ≡ 16 }
+    requires { length symbols.now ≤ 256 }
+    requires { sumCounts counts ≡ length symbols.now }
+    ensures { result.counts ≡ counts }
+    ensures { length result.symbols ≡ length symbols.now }
+    ensures { result.codes ≡ buildCodeList counts 0 (length symbols.now) }
+    ensures { result.lens ≡ buildLensList counts 0 (length symbols.now) }
+    ensures { length result.codes ≡ length symbols.now }
+    ensures { length result.lens ≡ length symbols.now }
+{
+    let mut code = Vec::new();
+    let mut len = Vec::new();
+    build_codes_loop(&counts, symbols.len(), 0, symbols.len(), &mut code, &mut len);
+    let mut sym = Vec::new();
+    sym.extend_from_bytes(symbols);
+    HuffTable {
+        counts,
+        symbols: sym,
+        codes: code,
+        lens: len,
+    }
+}
+
+/// Search the table's symbols for `sym`, with `fuel` remaining entries and
+/// cursor `pos` into the parallel symbol/code/lens arrays.
+#[total]
+fn encode_scan(
+    symbols: &[u8],
+    codes: &[u32],
+    lens: &[u8],
+    fuel: usize,
+    pos: usize,
+    sym: u8,
+) -> Option<(u32, u8)>
+    requires { fuel + pos ≡ length symbols.now }
+    requires { length symbols.now ≡ length codes.now }
+    requires { length symbols.now ≡ length lens.now }
+    ensures {
+        result ≡ huffEncodeFrom fuel symbols.now codes.now lens.now sym pos
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    let s = slice_at_u8(symbols, pos);
+    let c = slice_at_u32(codes, pos);
+    let l = slice_at_u8(lens, pos);
+    if s == sym {
+        return Some((c, l));
+    }
+    encode_scan(symbols, codes, lens, fuel - 1, pos + 1, sym)
+}
+
+/// Look up the canonical `(code, len)` for symbol `sym` in `table`; returns
+/// `None` when the symbol is not present in the table.
+#[total]
+pub fn huff_encode_symbol(table: &HuffTable, sym: u8) -> Option<(u32, u8)>
+    requires { length table.now.codes ≡ length table.now.symbols }
+    requires { length table.now.lens ≡ length table.now.symbols }
+    ensures {
+        result ≡ huffEncodeSymbol table.now.symbols table.now.codes table.now.lens sym
+    }
+{
+    encode_scan(
+        &table.symbols,
+        &table.codes,
+        &table.lens,
+        table.symbols.len(),
+        0,
+        sym,
+    )
+}
+
+/// Decode-loop worker: canonical bit-by-bit decode (T.81 F.2.2.3).  `len` is
+/// the number of bits read so far (0..16), `first` the first canonical code
+/// at the next length, `valptr` the symbol index of that length's first
+/// symbol, `code` the bits accumulated so far.  `fuel` is the number of
+/// remaining length levels (`16 - len`); a zero-fuel end means no code
+/// matched.  Returns the decoded symbol and updated reader state.
+#[total]
+fn decode_loop(
+    counts: &[u8; 16],
+    symbols: &[u8],
+    bytes: &[u8],
+    st: BitReader,
+    fuel: usize,
+    len: usize,
+    first: u32,
+    valptr: u32,
+    code: u32,
+) -> Option<(u32, BitReader)>
+    requires { st.pos ≤ length bytes.now }
+    requires { st.nbits ≤ 8 }
+    requires { st.buf < 2 ^ st.nbits }
+    requires { length counts.now ≡ 16 }
+    requires { len + fuel ≡ 16 }
+    ensures {
+        result ≡ huffDecodeFrom
+            counts.now symbols.now bytes.now st fuel len first valptr code
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    if len >= 16 {
+        return None;
+    }
+    let r = get_bit(bytes, st);
+    if r.status != 0 {
+        return None;
+    }
+    let c = counts_at(counts, len) as u32;
+    let l1 = len + 1;
+    let code1 = code.wrapping_mul(2).wrapping_add(r.value);
+    let st1 = BitReader {
+        pos: r.pos,
+        buf: r.buf,
+        nbits: r.nbits,
+    };
+    let next_first = first.wrapping_add(c).wrapping_mul(2);
+    let next_valptr = valptr.wrapping_add(c);
+    if c != 0 && code1 >= first && code1 < first.wrapping_add(c) {
+        let off = code1 - first;
+        let idx = valptr.wrapping_add(off);
+        let i = idx as usize;
+        if i < symbols.len() {
+            let s = slice_at_u8(symbols, i);
+            return Some((s as u32, st1));
+        }
+        return None;
+    }
+    decode_loop(counts, symbols, bytes, st1, fuel - 1, l1, next_first, next_valptr, code1)
+}
+
+/// Decode one Huffman symbol from the entropy stream at reader state `st`
+/// using canonical bit-by-bit matching (T.81 F.2.2.3).  Returns the symbol
+/// and the new reader state, or `None` on marker/end-of-data/no match.
+#[total]
+pub fn huff_decode_symbol(
+    table: &HuffTable,
+    bytes: &[u8],
+    st: BitReader,
+) -> Option<(u32, BitReader)>
+    requires { st.pos ≤ length bytes.now }
+    requires { st.nbits ≤ 8 }
+    requires { st.buf < 2 ^ st.nbits }
+    requires { length table.now.counts ≡ 16 }
+    requires { length table.now.symbols ≤ 256 }
+    requires { sumCounts table.now.counts ≡ length table.now.symbols }
+    ensures {
+        result ≡ huffDecode
+            table.now.counts table.now.symbols bytes.now st
+    }
+{
+    decode_loop(&table.counts, &table.symbols, bytes, st, 16, 0, 0, 0, 0)
+}
+
+// ---- Constructors / small helpers ------------------------------------------
+
+/// Initial empty writer state.
+#[total]
+pub fn writer_empty() -> (Vec<u8>, u32, u32) {
+    (Vec::new(), 0, 0)
+}
+
+/// Initial reader state at byte offset 0 with no pending bits.
+#[total]
+pub fn reader_start() -> BitReader {
+    BitReader { pos: 0, buf: 0, nbits: 0 }
+}
