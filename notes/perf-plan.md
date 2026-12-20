@@ -1294,4 +1294,38 @@ ns/px = median ns / 262144.
   exact=1024`, `PURERUN 17x13 encode=Some len=3117 probe_stage=0`,
   `pure_vs_shim exact=884`, `guards_ok=true`; `bazel build //:uhdr
   //bench/purepipeline:purepipeline_perf //verify/purerun:purerun_verify
-  --jobs=1` completed green.
+  `--jobs=1` completed green.
+
+## 16. Pure pipeline default 4:2:0 primary (`pure420`, 2026-12-20)
+
+- Master: `fca1a79` + `pure420` branch.  `purerun` gains
+  `encode_jpegr_full_pure_420` (primary via pure 4:2:0 encoder); verify and
+  bench cover both the new 420 default (`enc_pure`/`dec_pure`) and the 4:4:4
+  regression (`enc_pure_444`/`dec_pure_444`).  512x512 s=8 q=90, 15 interleaved
+  pinned-core rounds, host loaded by sibling worktrees (relative comparisons
+  reliable; see raw `/home/mgt/.hermes/cache/scratch/purepipeline_raw420.txt`).
+- **End-to-end median (min) ns/px**: `enc_pure` 18.884 (18.788) =
+  4.950 ms/img, **1.77x faster than C++** (33.411 / 8.759 ms), 2.37x slower
+  than shim (7.980 / 2.092 ms).  `dec_pure` 24.301 (24.218) = 6.370 ms/img,
+  **2.77x faster than C++** (67.311 / 17.645 ms), 1.43x slower than shim
+  (17.043 / 4.468 ms).  4:4:4 pure variants remain: `enc_pure_444` 30.760
+  (8.064 ms), `dec_pure_444` 36.982 (9.695 ms).
+- **Stream size**: pure 420 213046 B vs shim 212694 B, C++ 399974 B (4:4:4),
+  pure 444 401157 B.  Fixture checks `bad=0`; lengths as above.
+- **Breakdown med**: `enc_color_pure420` 4.135 ms (4.135/4.950 = 83.5% of pure
+  420 encode), `enc_prepare` 0.665, gray 0.046, finalize 0.027;
+  `dec_color_pure420` 3.769 ms, `dec_apply` 2.563 ms, gray 0.045 (sum 6.377
+  vs E2E 6.370).
+  (Enc 444 component 7.282 ms in this run; dec 444 component 7.093 ms.)
+- **Verification**: `verify/purerun` exit 0 — 420 16x16 len=2942, 17x13
+  len=2983; both pure-vs-shim exact 1024/1024 and 884/884; 444 len=3123/3117
+  exact too; `guards_ok=true`.  `verify/jpegcolorenc` hashes unchanged,
+  `simd_rgb_exhaustive_2p24_bad=0`.  Full `//:uhdr` build green.
+- **Why**: libultrahdr's normal primary JPEG is 4:2:0; pure 420 cuts stream
+  from 401157 to 213046 B (matching shim) and halves color encode/decode
+  cost (444 encode 7.28 ms -> 420 4.14 ms; 444 decode 7.09 -> 3.77 ms),
+  making end-to-end pure enc/dec 1.77x / 2.77x faster than C++ while keeping
+  pure-encoded->pure-decoded bytes identical to libjpeg-shim decode of the
+  same pure stream.  Caveat (as before): C++ baseline is directional
+  (1010102/HLG HDR pack, HalfFloat/LINEAR/FLT_MAX decode vs Rattle
+  RGBA8888/LINEAR/weight 1.0).

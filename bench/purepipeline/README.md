@@ -68,3 +68,11 @@ for the earlier after-wave run, section 13 for the linear apply path, section
 14 for the preceding measurement, and section 15 for the current numbers,
 component breakdown (pure colour encode 89.9% of pure encode, pure colour
 decode 71.9% / apply 27.3% of pure decode) and caveats.
+
+Latest measurement on `pure420` (master `fca1a79` + 420 default/see section
+16; 15 interleaved pinned-core rounds, 512x512 s=8 q90): `enc_pure` (420
+default) median 18.884 ns/px (4.950 ms/img; **1.77x faster than C++**,
+2.37x shim); `dec_pure` (420 default) median 24.301 ns/px (6.370 ms/img;
+**2.77x faster than C++**, 1.43x shim); `enc_pure_444` 30.760 (8.064 ms),
+`dec_pure_444` 36.982 (9.695 ms); pure stream 213046 B vs shim 212694 B,
+C++ 399974 B; pure-420 encode->decode byte-exact vs shim on verify fixtures.

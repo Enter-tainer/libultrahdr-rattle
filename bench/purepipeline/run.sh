@@ -74,7 +74,7 @@ print()
 print("## End-to-end pipeline (512x512, s=8, q90; ns/px, ms/image = median ns/px * 262144 / 1e6)")
 print("pipeline       build            min ns/px  med ns/px  med ms/img  n")
 e2e_builds = {"o3": "Rattle O3", "c": "C++ libultrahdr"}
-for name in ["enc_pure", "enc_shim", "enc_cpp", "dec_pure", "dec_shim", "dec_cpp"]:
+for name in ["enc_pure", "enc_pure_444", "enc_shim", "enc_cpp", "dec_pure", "dec_pure_444", "dec_shim", "dec_cpp"]:
     for tag in ["o3", "c"]:
         vals = e2e.get((tag, name))
         if not vals:
@@ -86,9 +86,9 @@ print("## Component breakdown (ns per call; one call per 512x512 pipeline image;
 print("component        build            min ns/call  med ns/call  med ms  n")
 blds = {"o3": "Rattle O3", "c": "C++ libultrahdr"}
 for name in [
-    "enc_prepare", "enc_imggen", "enc_color_pure", "enc_gray_pure", "enc_finalize",
+    "enc_prepare", "enc_imggen", "enc_color_pure", "enc_color_pure420", "enc_gray_pure", "enc_finalize",
     "enc_color_shim", "enc_gray_shim",
-    "dec_probe", "dec_color_pure", "dec_gray_pure", "dec_apply",
+    "dec_probe", "dec_color_pure", "dec_color_pure420", "dec_gray_pure", "dec_apply",
     "dec_color_shim", "dec_gray_shim",
 ]:
     for tag in ["o3", "c"]:

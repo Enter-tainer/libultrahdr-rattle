@@ -4,9 +4,11 @@
 //!
 //! Unproved Rust-dialect binary (`proved = False`), observations only.
 //! Each E2E line is 1 warmup + ITERS timed calls of the whole driver:
-//!   enc_pure : encode_jpegr_full_pure
+//!   enc_pure : encode_jpegr_full_pure_420 (default, 4:2:0 primary)
+//!   enc_pure_444 : encode_jpegr_full_pure (4:4:4 variant)
 //!   enc_shim : encode_jpegr_full (libjpeg-turbo shim)
-//!   dec_pure : decode_render_full_pure on the pure-encoded JPEGR
+//!   dec_pure : decode_render_full_pure on the pure 4:2:0 JPEGR
+//!   dec_pure_444 : decode_render_full_pure on the pure 4:4:4 JPEGR
 //!   dec_shim : decode_render_full on the shim-encoded JPEGR
 //! COMP lines time the constituent calls (one call per pipeline image) so the
 //! whole-driver numbers can be attributed: prepare_encode (+ imggen separately),
@@ -29,10 +31,12 @@ use uhdr::encrun::encode_jpegr_full;
 use uhdr::encstage::prepare_encode;
 use uhdr::imggen::gen_gainmap_rgba8888;
 use uhdr::jpegcolordec::decode_color_jpeg;
-use uhdr::jpegcolorenc::encode_color_jpeg;
+use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
 use uhdr::jpeggraydec::decode_jpeg_gray_pure;
 use uhdr::jpeggrayenc::encode_jpeg_gray_pure;
-use uhdr::purerun::{decode_render_full_pure, encode_jpegr_full_pure};
+use uhdr::purerun::{
+    decode_render_full_pure, encode_jpegr_full_pure, encode_jpegr_full_pure_420,
+};
 
 const W: usize = 512;
 const H: usize = 512;
@@ -79,8 +83,8 @@ fn main() -> u8 {
     let sdr = make_rgba(W, H, false);
     let hdr = make_rgba(W, H, true);
 
-    // ---- whole pure driver: encode ----
-    let pure_fix = match encode_jpegr_full_pure(
+    // ---- whole pure driver: encode (default 4:2:0) ----
+    let pure_fix = match encode_jpegr_full_pure_420(
         &sdr, &hdr, W, H, S,
         true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
         1000.0f32, -1.0f32,
@@ -93,6 +97,46 @@ fn main() -> u8 {
         }
     };
     let pure_bytes = pure_fix.len();
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_jpegr_full_pure_420(
+            &sdr, &hdr, W, H, S,
+            true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
+            1000.0f32, -1.0f32,
+            false, false, true, true, RQ, GQ,
+        ) {
+            Some(v) => {
+                chk += sample_pair(&v);
+                len_sum += v.len();
+            }
+            None => {
+                bad += 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "E2E enc_pure px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- whole pure driver: encode (4:4:4 variant) ----
+    let pure_fix_444 = match encode_jpegr_full_pure(
+        &sdr, &hdr, W, H, S,
+        true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
+        1000.0f32, -1.0f32,
+        false, false, true, true, RQ, GQ,
+    ) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc_pure_444 warm returned None");
+            return 1;
+        }
+    };
+    let pure_bytes_444 = pure_fix_444.len();
     let mut chk: u64 = 0;
     let mut len_sum: usize = 0;
     let mut bad: u32 = 0;
@@ -115,7 +159,7 @@ fn main() -> u8 {
     }
     let ns = t0.elapsed().as_nanos();
     println!(
-        "E2E enc_pure px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        "E2E enc_pure_444 px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
         PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
     );
 
@@ -160,11 +204,11 @@ fn main() -> u8 {
     );
 
     println!(
-        "FIXTURE px={} pure_bytes={} shim_bytes={} s={} rq={} gq={} iters={}",
-        PX, pure_bytes, shim_bytes, S, RQ, GQ, ITERS
+        "FIXTURE px={} pure_bytes={} pure444_bytes={} shim_bytes={} s={} rq={} gq={} iters={}",
+        PX, pure_bytes, pure_bytes_444, shim_bytes, S, RQ, GQ, ITERS
     );
 
-    // ---- whole pure driver: decode+render ----
+    // ---- whole pure driver: decode+render (default 4:2:0) ----
     let warm_out = match decode_render_full_pure(&pure_fix, 0, 0, 0) {
         Some(v) => v.len(),
         None => {
@@ -197,6 +241,42 @@ fn main() -> u8 {
     let ns = t0.elapsed().as_nanos();
     println!(
         "E2E dec_pure px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- whole pure driver: decode+render (4:4:4 variant) ----
+    let warm_out_444 = match decode_render_full_pure(&pure_fix_444, 0, 0, 0) {
+        Some(v) => v.len(),
+        None => {
+            println!("ERR dec_pure_444 warm returned None");
+            return 1;
+        }
+    };
+    if warm_out_444 != PX * 4 {
+        println!("ERR dec_pure_444 warm len={}", warm_out_444);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_render_full_pure(&pure_fix_444, 0, 0, 0) {
+            Some(v) => {
+                if v.len() != PX * 4 {
+                    bad += 1;
+                }
+                chk += sample_rgba(&v);
+                len_sum += v.len();
+            }
+            None => {
+                bad += 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "E2E dec_pure_444 px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
         PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
     );
 
@@ -327,6 +407,34 @@ fn main() -> u8 {
     println!(
         "COMP enc_color_pure px={} calls={} bad={} warm_len={} len_sum={} chk={} ns={} ns_per_call={}",
         PX, ITERS, bad, prim_len, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // pure 4:2:0 colour encode (default primary)
+    let prim420 = match encode_color_jpeg_420(&sdr, W, H, RQ) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc_color_pure420 warm returned None");
+            return 1;
+        }
+    };
+    let prim420_len = prim420.len();
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_color_jpeg_420(&sdr, W, H, RQ) {
+            Some(v) => {
+                chk += sample_pair(&v);
+                len_sum += v.len();
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP enc_color_pure420 px={} calls={} bad={} warm_len={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, prim420_len, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
     );
 
     // pure gain-map gray encode (64x64)
@@ -467,8 +575,22 @@ fn main() -> u8 {
             return 1;
         }
     };
-    let pprimary = &pure_fix[pranges.primary_begin..pranges.primary_begin + pranges.primary_size];
+    let pprimary420 = &pure_fix[pranges.primary_begin..pranges.primary_begin + pranges.primary_size];
     let psecondary = &pure_fix[pranges.secondary_begin..pranges.secondary_begin + pranges.secondary_size];
+
+    let plan444 = probe_plan(&pure_fix_444);
+    if plan444.stage != 0 {
+        println!("ERR probe_plan pure444 stage={}", plan444.stage);
+        return 1;
+    }
+    let pranges444 = match plan444.ranges {
+        Some(r) => r,
+        None => {
+            println!("ERR probe_plan pure444 ranges None");
+            return 1;
+        }
+    };
+    let pprimary444 = &pure_fix_444[pranges444.primary_begin..pranges444.primary_begin + pranges444.primary_size];
 
     // probe_plan (1000 calls for a stable micro number)
     let n_probe: usize = 1000;
@@ -484,16 +606,16 @@ fn main() -> u8 {
         PX, n_probe, pchk, ns, (ns as f64) / (n_probe as f64)
     );
 
-    // pure colour decode of primary (4:4:4)
-    let pimg = match decode_color_jpeg(pprimary) {
+    // pure colour decode of primary (4:4:4 regression)
+    let pimg444 = match decode_color_jpeg(pprimary444) {
         Some(im) => im,
         None => {
             println!("ERR dec_color_pure warm returned None");
             return 1;
         }
     };
-    if pimg.width != W || pimg.height != H {
-        println!("ERR dec_color_pure dims {}x{}", pimg.width, pimg.height);
+    if pimg444.width != W || pimg444.height != H {
+        println!("ERR dec_color_pure dims {}x{}", pimg444.width, pimg444.height);
         return 1;
     }
     let mut chk: u64 = 0;
@@ -501,7 +623,7 @@ fn main() -> u8 {
     let mut bad: u32 = 0;
     let t0 = Instant::now();
     for _ in 0..ITERS {
-        match decode_color_jpeg(pprimary) {
+        match decode_color_jpeg(pprimary444) {
             Some(im) => {
                 chk += sample_rgba(&im.pixels);
                 len_sum += im.pixels.len();
@@ -512,6 +634,37 @@ fn main() -> u8 {
     let ns = t0.elapsed().as_nanos();
     println!(
         "COMP dec_color_pure px={} calls={} bad={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // pure colour decode of primary (4:2:0 default)
+    let pimg = match decode_color_jpeg(pprimary420) {
+        Some(im) => im,
+        None => {
+            println!("ERR dec_color_pure420 warm returned None");
+            return 1;
+        }
+    };
+    if pimg.width != W || pimg.height != H {
+        println!("ERR dec_color_pure420 dims {}x{}", pimg.width, pimg.height);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_color_jpeg(pprimary420) {
+            Some(im) => {
+                chk += sample_rgba(&im.pixels);
+                len_sum += im.pixels.len();
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP dec_color_pure420 px={} calls={} bad={} len_sum={} chk={} ns={} ns_per_call={}",
         PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
     );
 
