@@ -1,0 +1,272 @@
+-- Complete baseline multi-table / multi-component JPEG header and entropy
+-- scan spec (ITU-T T.81), mirroring `src/jpegmulti.rt`.
+--
+-- Reuses `specs/JpegSeg.antt`'s SOF0/SOS parsers (`parseSof0At`,
+-- `parseSosAt`) and byte readers.  DQT supports multiple tables per segment
+-- (Pq 0 = 8-bit, Pq 1 = 16-bit big-endian, Tq 0..3, 64 zigzag-order values);
+-- DHT supports multiple tables per segment (class 0 DC / 1 AC, id 0..3,
+-- 16 counts, sum(counts) symbols in 1..256).  The marker walk appends tables
+-- in encounter order while carrying the accumulator state forward; SOS stops
+-- at the entropy start offset and `skipEntropyFrom` scans byte-stuffed and
+-- restart-marker entropy data to EOI or the next marker.
+
+from Prim.Native.Nat use ℕ, zero, suc, bit_and, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, take, drop, get_or
+from std.Option use Option, none, some
+from Rattle.uhdr.specs.Meta use rd8, rd16
+from Rattle.uhdr.types use
+    jpegmulti-DqtTable as DqtTable,
+    jpegmulti-DhtTable as DhtTable,
+    jpegmulti-JpegFrame as JpegFrame,
+    jpegmulti-JpegScan as JpegScan,
+    jpegmulti-JpegBasic as JpegBasic,
+    jpegseg-SofComp as SofComp,
+    jpegseg-SosComp as SosComp
+from Rattle.uhdr.specs.JpegSeg use
+    kJpegPrefix, kJpegSoi, kJpegEoi, kJpegSof0, kJpegDqt, kJpegDht, kJpegSos,
+    rd8At, rd16At, takeAt, parseSof0At, parseSosAt
+
+-- ── Fill-byte skip ──────────────────────────────────────────────────────────
+
+abbrev pub jpegSkipFill : (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → ℕ
+jpegSkipFill zero bs pos = pos
+jpegSkipFill (suc fuel) bs pos =
+    cond (leb (length bs) pos) pos
+      (cond (eqb (rd8At bs pos) kJpegPrefix)
+        (jpegSkipFill fuel bs (pos + 1)) pos)
+
+-- ── DQT value readers and multi-table payload parser ───────────────────────
+
+abbrev pub dqtValues8From : (bs : List ℕ) → (off k rem : ℕ) → List ℕ
+dqtValues8From bs off k zero = []
+dqtValues8From bs off k (suc rem) =
+    rd8At bs (off + k) ∷ dqtValues8From bs off (k + 1) rem
+
+abbrev pub dqtValues16From : (bs : List ℕ) → (off k rem : ℕ) → List ℕ
+dqtValues16From bs off k zero = []
+dqtValues16From bs off k (suc rem) =
+    rd16At bs (off + 2 * k) ∷ dqtValues16From bs off (k + 1) rem
+
+-- Parse all tables in DQT payload `cursor..end`; each table consumes one
+-- info byte plus 64 values (65 bytes for 8-bit, 129 bytes for 16-bit).
+abbrev pub parseDqtInto :
+    (fuel : ℕ) → (bs : List ℕ) → (cursor end : ℕ) → Option (List DqtTable)
+parseDqtInto zero bs cursor end = none
+parseDqtInto (suc fuel) bs cursor end =
+    cond (eqb cursor end) (some [])
+    (let info = rd8At bs cursor in
+     let pq = info / 16 in
+     let tq = info % 16 in
+     cond (ltb 1 pq || ltb 3 tq) none
+     (let need = cond (eqb pq 0) 65 129 in
+      cond (ltb (end - cursor) need) none
+      (let values =
+         cond (eqb pq 0)
+           (dqtValues8From bs (cursor + 1) 0 64)
+           (dqtValues16From bs (cursor + 1) 0 64) in
+       let table : DqtTable = record { precision = pq; id = tq; values = values } in
+       elim (parseDqtInto fuel bs (cursor + need) end) [
+         | none ↦ none
+         | some rest ↦ some (table ∷ rest)
+       ])))
+
+-- ── DHT counts sum and multi-table payload parser ──────────────────────────
+
+abbrev pub dhtCountSumAt : (bs : List ℕ) → (off i rem : ℕ) → ℕ
+dhtCountSumAt bs off i zero = zero
+dhtCountSumAt bs off i (suc rem) =
+    rd8At bs (off + i) + dhtCountSumAt bs off (i + 1) rem
+
+-- Parse all tables in DHT payload `cursor..end`; each table consumes one
+-- info byte, 16 counts and sum(counts) symbols.
+abbrev pub parseDhtInto :
+    (fuel : ℕ) → (bs : List ℕ) → (cursor end : ℕ) → Option (List DhtTable)
+parseDhtInto zero bs cursor end = none
+parseDhtInto (suc fuel) bs cursor end =
+    cond (eqb cursor end) (some [])
+    (cond (not (leb 17 (end - cursor))) none
+    (let info = rd8At bs cursor in
+     let cls = info / 16 in
+     let id = info % 16 in
+     cond (not (leb cls 1) || not (leb id 3)) none
+     (let total = dhtCountSumAt bs (cursor + 1) 0 16 in
+      cond (eqb total 0 || ltb 256 total) none
+      (cond (not (leb (17 + total) (end - cursor))) none
+       (let table : DhtTable = record {
+          class = cls; id = id;
+          counts = takeAt bs (cursor + 1) 16;
+          symbols = takeAt bs (cursor + 17) total } in
+        elim (parseDhtInto fuel bs (cursor + 17 + total) end) [
+          | none ↦ none
+          | some rest ↦ some (table ∷ rest)
+        ])))))
+
+-- ── Entropy scan to EOI / next marker ──────────────────────────────────────
+
+-- `skipEntropyFrom fuel bs i` returns `(stop, has_eoi)`.  Data bytes and
+-- FF00 stuffed bytes advance; FF D0..D7 restart markers advance; FF FF fill
+-- advances one byte; FF D9 stops at `i` with true; any other FF marker stops
+-- at `i` with false; end of slice returns `(length bs, false)` (and fuel=0
+-- returns `(i, false)`).
+abbrev pub skipEntropyFrom : (fuel : ℕ) → (bs : List ℕ) → (i : ℕ) → ℕ × Bool
+skipEntropyFrom zero bs i = (i, false)
+skipEntropyFrom (suc fuel) bs i =
+    cond (not (ltb i (length bs))) (i, false)
+    (cond (not (eqb (rd8At bs i) 255))
+      (skipEntropyFrom fuel bs (i + 1))
+      (cond (not (ltb (i + 1) (length bs))) (length bs, false)
+       (let c = rd8At bs (i + 1) in
+        cond (eqb c 0) (skipEntropyFrom fuel bs (i + 2))
+        (cond (leb 0xD0 c && leb c 0xD7) (skipEntropyFrom fuel bs (i + 2))
+         (cond (eqb c 255) (skipEntropyFrom fuel bs (i + 1))
+          (cond (eqb c 217) (i, true) (i, false)))))))
+
+-- ── Per-marker step helpers ────────────────────────────────────────────────
+
+abbrev pub stepSos :
+    (bs : List ℕ) → (mstart : ℕ) → (dqt : List DqtTable) →
+    (frame : Option JpegFrame) → (dht : List DhtTable) → (dri : ℕ) →
+    Option JpegBasic
+stepSos bs mstart dqt frame dht dri =
+    elim (parseSosAt bs mstart) [
+      | none ↦ none
+      | some t ↦
+          let comps = t.0 in
+          let ss = t.1 in
+          let se = t.2 in
+          let ah = t.3 in
+          let al = t.4 in
+          let next = t.5 in
+          cond (leb next (length bs))
+          (elim frame [
+            | none ↦ none
+            | some fr ↦
+                cond (eqb (length comps) fr.num_comps &&
+                      eqb ss 0 && eqb se 63 && eqb ah 0 && eqb al 0)
+                  (let scan : JpegScan = record {
+                     num_comps = length comps; comps = comps;
+                     ss = ss; se = se; ah = ah; al = al } in
+                   let ent = skipEntropyFrom (length bs) bs next in
+                   some (record {
+                     dqt = dqt; frame = some fr; dht = dht; dri = dri;
+                     scan = some scan;
+                     entropy_start = next;
+                     entropy_end = ent.0;
+                     has_eoi = ent.1 }))
+                  none
+          ])
+          none
+    ]
+
+abbrev pub stepSof :
+    (bs : List ℕ) → (mstart : ℕ) → (hasFrame : Bool) →
+    Option (ℕ × JpegFrame)
+stepSof bs mstart hasFrame =
+    elim (parseSof0At bs mstart) [
+      | none ↦ none
+      | some t ↦
+          let precision = t.0 in
+          let height = t.1 in
+          let width = t.2 in
+          let comps = t.3 in
+          let next = t.4 in
+          cond (leb next (length bs))
+          (cond hasFrame none
+            (let ncomp = length comps in
+             cond (eqb ncomp 0 || ltb 4 ncomp) none
+              (let fr : JpegFrame = record {
+                 precision = precision; width = width; height = height;
+                 num_comps = ncomp; comps = comps } in
+               some (next, fr))))
+          none
+    ]
+
+abbrev pub stepDqt :
+    (bs : List ℕ) → (seg pay next : ℕ) → (dqt : List DqtTable) →
+    Option (ℕ × List DqtTable)
+stepDqt bs seg pay next dqt =
+    cond (not (ltb pay next)) none
+    (elim (parseDqtInto seg bs pay next) [
+      | none ↦ none
+      | some tabs ↦ some (next, dqt ++ tabs)
+    ])
+
+abbrev pub stepDht :
+    (bs : List ℕ) → (seg pay next : ℕ) → (dht : List DhtTable) →
+    Option (ℕ × List DhtTable)
+stepDht bs seg pay next dht =
+    cond (not (ltb pay next)) none
+    (elim (parseDhtInto seg bs pay next) [
+      | none ↦ none
+      | some tabs ↦ some (next, dht ++ tabs)
+    ])
+
+abbrev pub stepDri :
+    (bs : List ℕ) → (seg pay next : ℕ) → Option (ℕ × ℕ)
+stepDri bs seg pay next =
+    cond (eqb seg 4)
+      (cond (leb (pay + 2) (length bs)) (some (next, rd16At bs pay)) none)
+      none
+
+-- ── Marker walk with forward-passed accumulators ───────────────────────────
+
+abbrev pub scanMarkers :
+    (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) →
+    (dqt : List DqtTable) → (frame : Option JpegFrame) →
+    (dht : List DhtTable) → (dri : ℕ) → Option JpegBasic
+scanMarkers zero bs pos dqt frame dht dri = none
+scanMarkers (suc fuel) bs pos dqt frame dht dri =
+    cond (not (leb (pos + 2) (length bs))) none
+    (cond (not (eqb (rd8At bs pos) kJpegPrefix)) none
+      (let p1 = jpegSkipFill (length bs) bs pos in
+        cond (not (ltb p1 (length bs))) none
+        (cond (eqb p1 0) none
+          (let marker = rd8At bs p1 in
+            let p2 = p1 + 1 in
+            let mstart = p1 - 1 in
+            cond (eqb marker 1)
+              (scanMarkers fuel bs p2 dqt frame dht dri)
+              (cond (eqb marker 0) none
+                (cond (leb 0xD0 marker && leb marker 0xD9) none
+                  (cond (eqb marker kJpegSos)
+                    (stepSos bs mstart dqt frame dht dri)
+                    (cond (eqb marker kJpegSof0)
+                      (elim (stepSof bs mstart (elim frame [ | some _ ↦ true | none ↦ false ])) [
+                        | none ↦ none
+                        | some t ↦ scanMarkers fuel bs t.0 dqt (some t.1) dht dri
+                      ])
+                      (cond (leb 0xC1 marker && leb marker 0xCF && not (eqb marker kJpegDht)) none
+                        (cond (not (leb (p2 + 2) (length bs))) none
+                          (let seg = rd16At bs p2 in
+                            cond (ltb seg 2) none
+                            (cond (not (leb seg (length bs - p2))) none
+                              (let pay = p2 + 2 in
+                                let next = p2 + seg in
+                                cond (eqb marker kJpegDqt)
+                                  (elim (stepDqt bs seg pay next dqt) [
+                                    | none ↦ none
+                                    | some t ↦ scanMarkers fuel bs t.0 t.1 frame dht dri
+                                  ])
+                                  (cond (eqb marker kJpegDht)
+                                    (elim (stepDht bs seg pay next dht) [
+                                      | none ↦ none
+                                      | some t ↦ scanMarkers fuel bs t.0 dqt frame t.1 dri
+                                    ])
+                                    (cond (eqb marker 0xDD)
+                                      (elim (stepDri bs seg pay next) [
+                                        | none ↦ none
+                                        | some t ↦ scanMarkers fuel bs t.0 dqt frame dht t.1
+                                      ])
+                                      (scanMarkers fuel bs next dqt frame dht dri))))))))))))))))
+
+-- Whole-file parser: SOI (FF D8), then marker walk from offset 2.
+abbrev pub parseBasicJpeg : List ℕ → Option JpegBasic
+parseBasicJpeg bs =
+    cond (ltb (length bs) 2) none
+    (cond (not (eqb (rd8At bs 0) kJpegPrefix)) none
+     (cond (not (eqb (rd8At bs 1) kJpegSoi)) none
+      (scanMarkers (length bs) bs 2 [] none [] 0)))

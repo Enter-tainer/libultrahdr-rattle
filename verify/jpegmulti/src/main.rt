@@ -1,0 +1,177 @@
+//! Runtime verification of `parse_basic_jpeg` (src/jpegmulti.rt).
+//!
+//! Encodes an 8x8 grayscale gradient (q90) and an 8x8 RGBA gradient (q85)
+//! through the real libjpeg shim, parses the resulting baseline JPEG bytes
+//! with the pure-Rattle parser, checks frame/scan/tables/DRI/entropy bounds/
+//! EOI and component counts, and checks malformed/non-baseline inputs return
+//! None.  Exit 0 iff every check passes.
+
+#![dialect(Rust)]
+
+use uhdr::codecshim::{jpeg_encode_gray, jpeg_encode_rgba};
+use uhdr::jpegmulti::{JpegBasic, parse_basic_jpeg, skip_entropy_to_eoi};
+
+fn check_real(jpeg: &[u8], label: &str, want_comps: usize, want_dqt: usize) -> bool {
+    let out = match parse_basic_jpeg(jpeg) {
+        Some(v) => v,
+        None => {
+            println!("{}: parse returned None (len={})", label, jpeg.len());
+            return false;
+        }
+    };
+    let p = out.frame.as_ref();
+    let s = out.scan.as_ref();
+    let (fw, fh, fnc, fprec) = match p {
+        Some(f) => (f.width, f.height, f.num_comps, f.precision),
+        None => (0, 0, 0, 0),
+    };
+    let (snc, ss, se, ah, al) = match s {
+        Some(sc) => (sc.num_comps, sc.ss, sc.se, sc.ah, sc.al),
+        None => (0, 0, 0, 0, 0),
+    };
+    let mut dqt_ok = out.dqt.len() == want_dqt;
+    for t in out.dqt.iter() {
+        if t.values.len() != 64 {
+            dqt_ok = false;
+        }
+    }
+    let mut dht_ok = out.dht.len() >= 2;
+    for h in out.dht.iter() {
+        if h.counts.len() != 16 || h.symbols.len() == 0 {
+            dht_ok = false;
+        }
+    }
+    let (ent_end, has_eoi) = skip_entropy_to_eoi(jpeg, out.entropy_start);
+    let bounds_ok = out.entropy_start <= out.entropy_end
+        && out.entropy_end <= jpeg.len()
+        && out.entropy_end == ent_end
+        && out.has_eoi == has_eoi
+        && out.entropy_start < jpeg.len();
+    println!(
+        "{}: len={} frame={}x{}/{} comps prec={} scan_ns={} ss={} se={} ah={} al={} dqt={} dht={} dri={} entropy=[{},{}] eoi={} bounds_ok={} dqt_ok={} dht_ok={}",
+        label, jpeg.len(), fw, fh, fnc, fprec, snc, ss, se, ah, al,
+        out.dqt.len(), out.dht.len(), out.dri,
+        out.entropy_start, out.entropy_end, out.has_eoi,
+        bounds_ok, dqt_ok, dht_ok
+    );
+    let ok = fw == 8
+        && fh == 8
+        && fnc == want_comps
+        && fprec == 8
+        && snc == want_comps
+        && ss == 0
+        && se == 63
+        && ah == 0
+        && al == 0
+        && dqt_ok
+        && dht_ok
+        && out.dri == 0
+        && out.has_eoi
+        && bounds_ok;
+    // Spot-check component fields exposed by the frame/scan records.
+    if let (Some(f), Some(sc)) = (p, s) {
+        if f.comps.len() != want_comps || sc.comps.len() != want_comps {
+            println!("{}: component list length mismatch", label);
+            return false;
+        }
+        for (i, c) in f.comps.iter().enumerate() {
+            if c.id != (i as u8) + 1 || c.h == 0 || c.v == 0 || c.tq > 3 {
+                println!("{}: bad frame comp {} id={} h={} v={} tq={}", label, i, c.id, c.h, c.v, c.tq);
+                return false;
+            }
+        }
+    } else {
+        return false;
+    }
+    ok
+}
+
+fn main() -> u8 {
+    let mut g8 = [0u8; 64];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            g8[y * 8 + x] = (16 * (x + y)) as u8;
+        }
+    }
+    let mut buf_g = [0u8; 8192];
+    let mut len_g: usize = 0;
+    let code_g = jpeg_encode_gray(&g8, 8, 8, 90, &mut buf_g, &mut len_g);
+    if code_g != 0 || len_g < 4 || len_g > 8192 {
+        println!("gray encode failed code={} len={}", code_g, len_g);
+        return 1;
+    }
+    let gray_ok = check_real(&buf_g[..len_g], "libjpeg-gray8", 1, 1);
+
+    let mut rgba = [0u8; 256];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let i = (y * 8 + x) * 4;
+            rgba[i] = (x * 32) as u8;
+            rgba[i + 1] = (y * 32) as u8;
+            rgba[i + 2] = ((x + y) * 16) as u8;
+            rgba[i + 3] = 255;
+        }
+    }
+    let mut buf_c = [0u8; 8192];
+    let mut len_c: usize = 0;
+    let code_c = jpeg_encode_rgba(&rgba, 8, 8, 85, &mut buf_c, &mut len_c);
+    if code_c != 0 || len_c < 4 || len_c > 8192 {
+        println!("rgba encode failed code={} len={}", code_c, len_c);
+        return 1;
+    }
+    let rgba_ok = check_real(&buf_c[..len_c], "libjpeg-rgba8", 3, 2);
+
+    // Malformed / non-baseline inputs must return None.
+    let mut bad_ok = true;
+    let empty: &[u8] = &[];
+    if parse_basic_jpeg(empty).is_some() {
+        println!("bad: empty accepted");
+        bad_ok = false;
+    }
+    let garbage: &[u8] = &[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+    if parse_basic_jpeg(garbage).is_some() {
+        println!("bad: garbage accepted");
+        bad_ok = false;
+    }
+    let soi_only: &[u8] = &[0xFF, 0xD8];
+    if parse_basic_jpeg(soi_only).is_some() {
+        println!("bad: SOI-only accepted");
+        bad_ok = false;
+    }
+    let sof2: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xC2, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03,
+        0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9,
+    ];
+    if parse_basic_jpeg(sof2).is_some() {
+        println!("bad: progressive SOF2 accepted");
+        bad_ok = false;
+    }
+    if parse_basic_jpeg(&buf_g[..30.min(len_g)]).is_some() {
+        println!("bad: truncated gray header accepted");
+        bad_ok = false;
+    }
+    // Truncated entropy must not claim EOI.
+    if let Some(mini) = parse_basic_jpeg(&buf_g[..len_g - 2]) {
+        if mini.has_eoi {
+            println!("bad: truncated EOI still has_eoi");
+            bad_ok = false;
+        } else {
+            println!("bad: truncated EOI parsed with has_eoi=false");
+        }
+    }
+    // Also check the synthetic multi-table exit uses real parser output shape.
+    let synthetic: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0,
+    ];
+    if parse_basic_jpeg(synthetic).is_some() {
+        println!("bad: SOS without frame accepted");
+        bad_ok = false;
+    }
+
+    println!("gray_ok={} rgba_ok={} bad_ok={}", gray_ok, rgba_ok, bad_ok);
+    if gray_ok && rgba_ok && bad_ok {
+        0
+    } else {
+        1
+    }
+}

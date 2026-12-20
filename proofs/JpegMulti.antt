@@ -1,0 +1,250 @@
+-- Proofs and concrete vectors for the multi-table/multi-component baseline
+-- JPEG parser (specs/JpegMulti.antt, src/jpegmulti.rt).
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegMulti ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, true, false
+from std.Option use Option, some, none
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from std.Bool use cond
+from Prim.Native.Nat use ◌+◌, ◌-◌, suc
+from native.List use length, take, drop, get_or
+from Rattle.uhdr.specs.JpegSeg use rd8At, rd16At, parseSosAt, parseSof0At
+from Rattle.uhdr.specs.JpegMulti use
+    parseBasicJpeg, scanMarkers, skipEntropyFrom, stepSos, stepSof,
+    stepDqt, stepDht, stepDri, parseDqtInto, parseDhtInto,
+    jpegSkipFill, dqtValues8From, dqtValues16From, dhtCountSumAt
+from Rattle.uhdr.types use
+    jpegmulti-DqtTable as DqtTable, jpegmulti-DhtTable as DhtTable,
+    jpegmulti-JpegFrame as JpegFrame, jpegmulti-JpegScan as JpegScan,
+    jpegseg-SofComp as SofComp, jpegseg-SosComp as SosComp
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append-nil, append_assoc, replicate
+from Rattle.uhdr.crate.needs use
+    jpegmulti-scan_markers-returns-then-marker-eq218-goal,
+    jpegmulti-scan_markers-returns-else-handle_sof-goal
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
+
+pub jpegmulti-scan_markers-returns-then-marker-eq218 {𝓁} :
+    jpegmulti-scan_markers-returns-then-marker-eq218-goal {𝓁}
+unfolding scanMarkers
+jpegmulti-scan_markers-returns-then-marker-eq218 known =
+  let bytes = known.args.bytes.now in
+  let fuel = known.args.fuel in
+  let pos = known.args.pos in
+  let p1 = known.jpeg_skip_fill-p1.result in
+  let fs : fuel ≡ suc (fuel - 1) = omega only known.if-fuel-eq0.is in
+  let lp : known.len-2.result ≡ length bytes = known.len-2.ensures.value in
+  let bp : known.byte_at.result ≡ rd8At bytes pos = known.byte_at.ensures.value in
+  let bm : known.byte_at-marker.result ≡ rd8At bytes p1 =
+    known.byte_at-marker.ensures.value in
+  let mEq : rd8At bytes p1 ≡ 218 =
+    sym bm ∙ known.if-marker-eq218.is in
+  let pEq : p1 ≡ jpegSkipFill (length bytes) bytes pos =
+    known.jpeg_skip_fill-p1.ensures.value ∙
+      grind_qf only (lp) in
+  let hs : known.handle_sos.result ≡
+      stepSos bytes known.mstart.result
+        known.args.dqt known.args.frame known.args.dht known.args.dri =
+    known.handle_sos.ensures.value in
+  grind only (fs, lp, bp, bm, mEq, pEq, hs,
+    known.if-len-lt2.is, known.if-byte_at-ne255.is,
+    known.if-p1-len.is, known.if-p1-eq0.is,
+    known.p2.is, known.mstart.is,
+    known.if-marker-eq1.is, known.if-marker-eq0.is,
+    known.if-marker-eq218.is)
+
+pub jpegmulti-scan_markers-returns-else-handle_sof {𝓁} :
+    jpegmulti-scan_markers-returns-else-handle_sof-goal {𝓁}
+unfolding scanMarkers
+jpegmulti-scan_markers-returns-else-handle_sof known =
+  let bytes = known.args.bytes.now in
+  let fuel = known.args.fuel in
+  let pos = known.args.pos in
+  let p1 = known.jpeg_skip_fill-p1.result in
+  let fs : fuel ≡ suc (fuel - 1) = omega only known.if-fuel-eq0.is in
+  let lp : known.len-2.result ≡ length bytes = known.len-2.ensures.value in
+  let bp : known.byte_at.result ≡ rd8At bytes pos = known.byte_at.ensures.value in
+  let bm : known.byte_at-marker.result ≡ rd8At bytes p1 =
+    known.byte_at-marker.ensures.value in
+  let mEq : rd8At bytes p1 ≡ 192 =
+    sym bm ∙ known.if-marker-eq192.is in
+  let pEq : p1 ≡ jpegSkipFill (length bytes) bytes pos =
+    known.jpeg_skip_fill-p1.ensures.value ∙
+      grind_qf only (lp) in
+  let hs : known.handle_sof-next.result ≡
+      stepSof bytes known.mstart.result known.is_some.result =
+    known.handle_sof-next.ensures.value in
+  let noneEq : known.handle_sof-next.result ≡ none = known.in-None.is in
+  let soNone : stepSof bytes known.mstart.result known.is_some.result ≡ none =
+    sym hs ∙ noneEq in
+  let isEq : known.is_some.result ≡
+      elim known.args.frame [ | some _ ↦ true | none ↦ false ] =
+    known.is_some.ensures.value in
+  grind only (fs, lp, bp, bm, mEq, pEq, hs, noneEq, soNone, isEq,
+    known.if-len-lt2.is, known.if-byte_at-ne255.is,
+    known.if-p1-len.is, known.if-p1-eq0.is,
+    known.p2.is, known.mstart.is,
+    known.if-marker-eq1.is, known.if-marker-eq0.is,
+    known.if-marker-eq218.is, known.if-marker-eq192.is)
+
+
+-- ---- Entropy scan concrete vectors ---------------------------------------
+
+pub skipEntropy_stuffed_rst_eoi :
+    skipEntropyFrom 10 [ 1, 255, 0, 2, 255, 208, 3, 255, 217, 9 ] 0 ≡ (7, true)
+skipEntropy_stuffed_rst_eoi = refl
+
+pub skipEntropy_other_marker :
+    skipEntropyFrom 6 [ 1, 255, 0, 2, 255, 192 ] 0 ≡ (4, false)
+skipEntropy_other_marker = refl
+
+pub skipEntropy_trailing_ff :
+    skipEntropyFrom 2 [ 1, 255 ] 0 ≡ (2, false)
+skipEntropy_trailing_ff = refl
+
+pub skipEntropy_no_eoi_end :
+    skipEntropyFrom 4 [ 1, 255, 0, 2 ] 0 ≡ (4, false)
+skipEntropy_no_eoi_end = refl
+
+-- ---- Multi-table / multi-component synthetic fixture ---------------------
+
+-- SOI, COM skip, DQT with two tables (id 0 8-bit values 5, id 1 16-bit
+-- values 300 = [1,44]), DHT with two tables (DC 0 symbols 1,2; AC 1
+-- symbols 3,4), 3-component SOF0 (2x2/1x1/1x1 sampling, quant ids 0/1/1),
+-- DRI interval 2, 3-component baseline SOS, then entropy bytes with FF00
+-- stuffing and an RST0 marker before EOI.
+abbrev pub multiFixture : List ℕ
+multiFixture = [
+  255, 216, 255, 254, 0, 4, 104, 105, 255, 219, 0, 196, 0, 5, 5, 5,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 17, 1, 44,
+  1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44,
+  1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44,
+  1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44,
+  1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44,
+  1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44,
+  1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44,
+  1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44,
+  1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 1, 44, 255, 196,
+  0, 40, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 1, 2, 17, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 3, 4, 255, 192, 0, 17, 8, 0, 8, 0,
+  8, 3, 1, 34, 0, 2, 17, 1, 3, 17, 1, 255, 221, 0, 4, 0,
+  2, 255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0, 18,
+  255, 0, 52, 255, 208, 86, 255, 217
+]
+
+abbrev pub dhtCounts2 : List ℕ
+dhtCounts2 = [ 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub qTable0 : DqtTable
+qTable0 = record { precision = 0; id = 0; values = replicate 64 5 }
+
+abbrev pub qTable1 : DqtTable
+qTable1 = record { precision = 1; id = 1; values = replicate 64 300 }
+
+abbrev pub hTable0 : DhtTable
+hTable0 = record { class = 0; id = 0; counts = dhtCounts2; symbols = [ 1, 2 ] }
+
+abbrev pub hTable1 : DhtTable
+hTable1 = record { class = 1; id = 1; counts = dhtCounts2; symbols = [ 3, 4 ] }
+
+abbrev pub frame3 : JpegFrame
+frame3 = record {
+  precision = 8; width = 8; height = 8; num_comps = 3;
+  comps = [
+    record { id = 1; h = 2; v = 2; tq = 0 },
+    record { id = 2; h = 1; v = 1; tq = 1 },
+    record { id = 3; h = 1; v = 1; tq = 1 }
+  ]
+}
+
+abbrev pub scan3 : JpegScan
+scan3 = record {
+  num_comps = 3;
+  comps = [
+    record { cs = 1; td = 0; ta = 0 },
+    record { cs = 2; td = 1; ta = 1 },
+    record { cs = 3; td = 1; ta = 1 }
+  ];
+  ss = 0; se = 63; ah = 0; al = 0
+}
+
+pub multi_parse :
+    parseBasicJpeg multiFixture ≡
+      some (record {
+        dqt = [ qTable0, qTable1 ];
+        frame = some frame3;
+        dht = [ hTable0, hTable1 ];
+        dri = 2;
+        scan = some scan3;
+        entropy_start = 287;
+        entropy_end = 294;
+        has_eoi = true
+      })
+unfolding parseBasicJpeg scanMarkers stepSos stepSof stepDqt stepDht stepDri parseSosAt parseSof0At parseDqtInto parseDhtInto jpegSkipFill dqtValues8From dqtValues16From dhtCountSumAt skipEntropyFrom
+multi_parse = refl
+
+-- ---- Minimal 1-component fixture (no tables) and malformed inputs --------
+
+abbrev pub tinyFixture : List ℕ
+tinyFixture = [
+  255, 216, 255, 192, 0, 11, 8, 0, 1, 0, 1, 1, 1, 17, 0,
+  255, 218, 0, 8, 1, 1, 0, 0, 63, 0, 17, 255, 217
+]
+
+pub tiny_parse :
+    parseBasicJpeg tinyFixture ≡
+      some (record {
+        dqt = [];
+        frame = some (record {
+          precision = 8; width = 1; height = 1; num_comps = 1;
+          comps = [ record { id = 1; h = 1; v = 1; tq = 0 } ]
+        });
+        dht = [];
+        dri = 0;
+        scan = some (record {
+          num_comps = 1;
+          comps = [ record { cs = 1; td = 0; ta = 0 } ];
+          ss = 0; se = 63; ah = 0; al = 0
+        });
+        entropy_start = 25;
+        entropy_end = 26;
+        has_eoi = true
+      })
+tiny_parse = refl
+
+pub empty_none : parseBasicJpeg [] ≡ none
+empty_none = refl
+
+pub soi_only_none : parseBasicJpeg [ 255, 216 ] ≡ none
+soi_only_none = refl
+
+pub bad_soi_none : parseBasicJpeg [ 34, 216, 255, 217 ] ≡ none
+bad_soi_none = refl
+
+pub short_dqt_none : parseBasicJpeg [ 255, 216, 255, 219, 0, 1 ] ≡ none
+short_dqt_none = refl
+
+pub sos_no_frame_none :
+    parseBasicJpeg [ 255, 216, 255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0, 18, 255, 217 ] ≡ none
+sos_no_frame_none = refl
+
+pub sof2_rejected_none :
+    parseBasicJpeg [
+      255, 216, 255, 194, 0, 17, 8, 0, 8, 0, 8, 3,
+      1, 34, 0, 2, 17, 1, 3, 17, 1, 255, 217
+    ] ≡ none
+sof2_rejected_none = refl
+
+pub bad_dht_sum_none :
+    parseBasicJpeg [
+      255, 216, 255, 196, 0, 20, 0,
+      0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      1, 255, 217
+    ] ≡ none
+bad_dht_sum_none = refl
