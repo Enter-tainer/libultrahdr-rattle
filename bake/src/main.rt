@@ -7,7 +7,8 @@
 //!        [--base-q N] [--gm-q|--gainmap-q N] [--scale N]
 //!        [--multichannel[=true|false]|-m|--mc] [--target-peak NITS]
 //!   check FILE      (probe/parse + full pure decode verification helper)
-//!   motion ...      (recognised, deliberately not implemented)
+//!   motion [--photo|-p JPEG --video|-v MP4] [FILE FILE] [-o|--out FILE]
+//!          [--timestamp-us N]   (Motion Photo assembly; matches reference)
 //!
 //! Pipeline mapping onto our pure `uhdr` APIs:
 //!   1. probe_plan(HDR input) -> ranges + gain-map metadata (stage must be 0);
@@ -82,6 +83,7 @@ use uhdr::jpegbits::{build_huff_table, flush_bits, huff_encode_symbol, HuffTable
 use uhdr::jpegifdct::{fdct_islow, JIBlock};
 use uhdr::jpegseg::{SofComp, SosComp, std_lum_ac_bits, std_lum_ac_vals, std_lum_dc_bits, std_lum_dc_vals, std_lum_quant, write_app0_default, write_dht, write_dqt_zigzag, write_eoi, write_sof0, write_soi, write_sos, write_std_lum_dc_dht};
 use uhdr::jpeggrayenc::{build_qtable, dc_category, k_zigzag_nat, mcu_count, quantize_islow_fast};
+use uhdr::mpf::mpf_block_be;
 
 const SDR_WHITE_NITS: f32 = 203.0;
 const DEFAULT_TARGET_PEAK: f32 = 1600.0;
@@ -89,7 +91,7 @@ const DEFAULT_TARGET_PEAK: f32 = 1600.0;
 fn print_usage() -> () {
     println!("Usage: bake [OPTIONS] [FILE]...");
     println!("       bake <COMMAND>");
-    println!("Commands: bake (default), check FILE, motion (unimplemented)");
+    println!("Commands: bake (default), check FILE, motion (JPEG + MP4 Motion Photo)");
     println!("Options:");
     println!("  --hdr <FILE>         UltraHDR JPEG containing the HDR intent and gain map");
     println!("  -s, --sdr <FILE>     SDR base JPEG to embed into the UltraHDR output");
@@ -100,6 +102,12 @@ fn print_usage() -> () {
     println!("  -m, --multichannel[=true|false]  RGB 3-channel gain map (default true); false emits single-channel");
     println!("  --target-peak <NITS> Override target peak brightness (203..10000)");
     println!("  -h, --help           Print help");
+    println!("Motion options:");
+    println!("  -p, --photo <JPEG>   Still JPEG primary image");
+    println!("  -v, --video <MP4>    MP4 clip appended after the JPEG");
+    println!("  -o, --out <FILE>     Output path (default <photo-stem>-motion.<ext>)");
+    println!("  --timestamp-us <N>   Presentation timestamp us (default 0)");
+    println!("  Two positional FILE arguments auto-detect JPEG vs MP4 by type");
 }
 
 /// Default output path: same directory as SDR, stem + "-merge.jpg".
@@ -2341,9 +2349,1090 @@ fn check_file(path: &str) -> u8 {
     0
 }
 
-fn motion_unsupported() -> u8 {
-    println!("Error: the `motion` subcommand is not implemented in this pure-Rattle bake CLI (bake only)");
-    1
+// ---- Motion Photo assembly (reference ultrahdr-bake/src/motion.rs) ----
+//
+// JPEG container handling mirrors img_parts 0.4 `Jpeg::from_bytes` /
+// `encoder()`: SOI is implicit, the marker segments before SOS are kept in
+// order (fill 0xFF bytes before marker codes are skipped), the SOS segment
+// carries the rest of the original file as `entropy` (so EOI and any trailing
+// bytes are preserved verbatim), and each marker segment is re-emitted as
+// `FF marker BE16(2+contents) contents entropy`.  XMP APP1 segments are
+// removed (`take_existing_xmp`) and a Motion Photo XMP APP1 is inserted after
+// the leading APP0/APP1 segments (`upsert_xmp`).  Plain JPEG inputs get fresh
+// XMP; UltraHDR inputs merge the Motion Photo rdf:Description into the existing
+// XMP (dropping any old Container:Directory tag tree while keeping surrounding
+// text) and patch the MPF APP2 block with the measured primary length and
+// gain-map offset.
+
+#[derive(Drop)]
+struct JpegSegs {
+    markers: Vec<u8>,
+    contents: Vec<Vec<u8>>,
+    entropies: Vec<Vec<u8>>,
+}
+
+fn bytes_starts_with(bytes: &[u8], pat: &[u8]) -> bool {
+    if bytes.len() < pat.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < pat.len() {
+        if bytes[i] != pat[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn bytes_starts_at(bytes: &[u8], pos: usize, pat: &[u8]) -> bool {
+    if pos > bytes.len() {
+        return false;
+    }
+    bytes_starts_with(&bytes[pos..], pat)
+}
+
+fn slice_copy(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    out.extend_from_bytes(bytes);
+    out
+}
+
+fn jpeg_marker_has_length(marker: u8) -> bool {
+    // img_parts markers::has_length.
+    (marker >= 0xD0 && marker <= 0xD7)
+        || (marker >= 0xE0 && marker <= 0xEF)
+        || (marker >= 0xC0 && marker <= 0xCF)
+        || marker == 0xDA
+        || marker == 0xFE
+        || marker == 0xDB
+        || marker == 0xDD
+}
+
+fn jpeg_segs_push(segs: &mut JpegSegs, marker: u8, contents: &[u8], entropy: &[u8]) {
+    segs.markers.push(marker);
+    segs.contents.push(slice_copy(contents));
+    segs.entropies.push(slice_copy(entropy));
+}
+
+fn jpeg_segs_clone(segs: &JpegSegs) -> JpegSegs {
+    let mut out = JpegSegs {
+        markers: Vec::new(),
+        contents: Vec::new(),
+        entropies: Vec::new(),
+    };
+    let mut i: usize = 0;
+    let n = segs.markers.len();
+    while i < n {
+        out.markers.push(segs.markers[i]);
+        out.contents.push(slice_copy(&segs.contents[i]));
+        out.entropies.push(slice_copy(&segs.entropies[i]));
+        i = i + 1;
+    }
+    out
+}
+
+fn jpeg_parse(bytes: &[u8]) -> Option<JpegSegs> {
+    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut segs = JpegSegs {
+        markers: Vec::new(),
+        contents: Vec::new(),
+        entropies: Vec::new(),
+    };
+    let n = bytes.len();
+    let mut p: usize = 2;
+    let mut done = false;
+    while !done {
+        // Reference skips bytes until an 0xFF marker prefix.
+        let mut found_ff = false;
+        while p < n {
+            let b = bytes[p];
+            p = p + 1;
+            if b == 0xFF {
+                found_ff = true;
+                break;
+            }
+        }
+        if !found_ff {
+            return None;
+        }
+        // Skip repeated 0xFF fill bytes, take marker code.
+        let mut marker: u8 = 0;
+        let mut got_marker = false;
+        while !got_marker {
+            if p >= n {
+                return None;
+            }
+            let b = bytes[p];
+            p = p + 1;
+            if b != 0xFF {
+                marker = b;
+                got_marker = true;
+            }
+        }
+        if marker == 0xD9 {
+            done = true;
+        } else if !jpeg_marker_has_length(marker) {
+            let empty: [u8; 0] = [];
+            jpeg_segs_push(&mut segs, marker, &empty, &empty);
+        } else {
+            if p > n || n - p < 2 {
+                return None;
+            }
+            let len: usize = (bytes[p] as usize) * 256 + (bytes[p + 1] as usize);
+            p = p + 2;
+            if len < 2 {
+                return None;
+            }
+            let sz = len - 2;
+            if p > n || n - p < sz {
+                return None;
+            }
+            let contents = &bytes[p..p + sz];
+            p = p + sz;
+            if marker == 0xDA {
+                let entropy = &bytes[p..n];
+                jpeg_segs_push(&mut segs, marker, contents, entropy);
+                p = n;
+                done = true;
+            } else {
+                let empty: [u8; 0] = [];
+                jpeg_segs_push(&mut segs, marker, contents, &empty);
+            }
+        }
+    }
+    Some(segs)
+}
+
+fn jpeg_encode(segs: &JpegSegs) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(0xFF);
+    out.push(0xD8);
+    let n = segs.markers.len();
+    let mut i: usize = 0;
+    while i < n {
+        let marker = segs.markers[i];
+        let contents = &segs.contents[i];
+        let entropy = &segs.entropies[i];
+        out.push(0xFF);
+        out.push(marker);
+        let lf: usize = if jpeg_marker_has_length(marker) {
+            contents.len() + 2
+        } else {
+            contents.len()
+        };
+        out.push(((lf / 256) & 0xFF) as u8);
+        out.push((lf & 0xFF) as u8);
+        out.extend_from_bytes(contents);
+        out.extend_from_bytes(entropy);
+        i = i + 1;
+    }
+    out
+}
+
+fn jpeg_take_xmp(segs: &mut JpegSegs) -> Option<Vec<u8>> {
+    let n = segs.markers.len();
+    let mut nm: Vec<u8> = Vec::new();
+    let mut nc: Vec<Vec<u8>> = Vec::new();
+    let mut ne: Vec<Vec<u8>> = Vec::new();
+    let mut found: Option<Vec<u8>> = None;
+    let mut i: usize = 0;
+    while i < n {
+        let marker = segs.markers[i];
+        let contents = &segs.contents[i];
+        let is_xmp = marker == 0xE1
+            && contents.len() >= 29usize
+            && bytes_starts_with(contents, b"http://ns.adobe.com/xap/1.0/\x00");
+        if is_xmp {
+            if found.is_none() {
+                found = Some(slice_copy(&contents[29usize..]));
+            }
+        } else {
+            nm.push(marker);
+            nc.push(slice_copy(contents));
+            ne.push(slice_copy(&segs.entropies[i]));
+        }
+        i = i + 1;
+    }
+    segs.markers = nm;
+    segs.contents = nc;
+    segs.entropies = ne;
+    found
+}
+
+fn jpeg_upsert_xmp(segs: &mut JpegSegs, xmp_body: &[u8]) -> bool {
+    if xmp_body.len() > 65533 - 29usize {
+        return false;
+    }
+    let n = segs.markers.len();
+    let mut insert_at: usize = n;
+    let mut i: usize = 0;
+    while i < n {
+        let m = segs.markers[i];
+        if m != 0xE0 && m != 0xE1 {
+            insert_at = i;
+            break;
+        }
+        i = i + 1;
+    }
+    let mut payload: Vec<u8> =
+        Vec::with_capacity(29usize + xmp_body.len());
+    payload.extend_from_bytes(b"http://ns.adobe.com/xap/1.0/\x00");
+    payload.extend_from_bytes(xmp_body);
+
+    let mut nm: Vec<u8> = Vec::new();
+    let mut nc: Vec<Vec<u8>> = Vec::new();
+    let mut ne: Vec<Vec<u8>> = Vec::new();
+    let mut j: usize = 0;
+    while j <= n {
+        if j == insert_at {
+            nm.push(0xE1);
+            nc.push(slice_copy(&payload));
+            ne.push(Vec::new());
+        }
+        if j < n {
+            nm.push(segs.markers[j]);
+            nc.push(slice_copy(&segs.contents[j]));
+            ne.push(slice_copy(&segs.entropies[j]));
+        }
+        j = j + 1;
+    }
+    segs.markers = nm;
+    segs.contents = nc;
+    segs.entropies = ne;
+    true
+}
+
+// ---- MPF APP2 parse / rebuild ----
+
+fn mpf_rd16(b: &[u8], off: usize, be: bool) -> Option<u16> {
+    if off > b.len() || b.len() - off < 2 {
+        return None;
+    }
+    if be {
+        Some((b[off] as u16) * 256 + (b[off + 1] as u16))
+    } else {
+        Some((b[off + 1] as u16) * 256 + (b[off] as u16))
+    }
+}
+
+fn mpf_rd32(b: &[u8], off: usize, be: bool) -> Option<u32> {
+    if off > b.len() || b.len() - off < 4 {
+        return None;
+    }
+    if be {
+        Some(
+            (b[off] as u32) * 16777216
+                + (b[off + 1] as u32) * 65536
+                + (b[off + 2] as u32) * 256
+                + (b[off + 3] as u32),
+        )
+    } else {
+        Some(
+            (b[off + 3] as u32) * 16777216
+                + (b[off + 2] as u32) * 65536
+                + (b[off + 1] as u32) * 256
+                + (b[off] as u32),
+        )
+    }
+}
+
+/// Returns `(segment_index, primary_size, secondary_size)` for the first MPF
+/// APP2 segment, matching reference `find_mpf_segment` / `parse_mpf_payload`.
+fn find_mpf_segment(segs: &JpegSegs) -> Option<(usize, usize, usize)> {
+    let n = segs.markers.len();
+    let mut idx_opt: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < n {
+        if segs.markers[i] == 0xE2 && bytes_starts_with(&segs.contents[i], b"MPF\x00") {
+            idx_opt = Some(i);
+            break;
+        }
+        i = i + 1;
+    }
+    let idx = idx_opt?;
+    let payload = &segs.contents[idx];
+    if payload.len() < 12 {
+        return None;
+    }
+    let be = if payload[4] == 0x4D
+        && payload[5] == 0x4D
+        && payload[6] == 0x00
+        && payload[7] == 0x2A
+    {
+        true
+    } else if payload[4] == 0x49
+        && payload[5] == 0x49
+        && payload[6] == 0x2A
+        && payload[7] == 0x00
+    {
+        false
+    } else {
+        return None;
+    };
+    let ifd_off = mpf_rd32(payload, 8, be)? as usize;
+    if ifd_off > payload.len() {
+        return None;
+    }
+    let ifd_pos: usize = 4 + ifd_off;
+    let entry_count = mpf_rd16(payload, ifd_pos, be)? as usize;
+    let mut mp_entry_offset: Option<usize> = None;
+    let mut mp_entry_len: Option<usize> = None;
+    let mut num_images: Option<usize> = None;
+    let mut k: usize = 0;
+    while k < entry_count {
+        let base = ifd_pos + 2 + k * 12;
+        if base > payload.len() || payload.len() - base < 12 {
+            return None;
+        }
+        let tag = mpf_rd16(payload, base, be)?;
+        let typ = mpf_rd16(payload, base + 2, be)?;
+        let count = mpf_rd32(payload, base + 4, be)? as usize;
+        let val = mpf_rd32(payload, base + 8, be)? as usize;
+        if tag == 0xB001 {
+            num_images = Some(val);
+        } else if tag == 0xB002 {
+            if typ != 0x7 {
+                return None;
+            }
+            mp_entry_len = Some(count);
+            if count > 4 {
+                if val > payload.len() {
+                    return None;
+                }
+                if 4 + val > payload.len() {
+                    return None;
+                }
+                mp_entry_offset = Some(4 + val);
+            } else {
+                mp_entry_offset = Some(base + 8);
+            }
+        }
+        k = k + 1;
+    }
+    let entries = num_images?;
+    let entry_offset = mp_entry_offset?;
+    let entry_bytes_len = match mp_entry_len {
+        Some(v) => v,
+        None => entries * 16,
+    };
+    if entry_offset > payload.len() || payload.len() - entry_offset < entry_bytes_len {
+        return None;
+    }
+    if entries < 2 || entry_bytes_len < 32 {
+        return None;
+    }
+    if entry_offset > payload.len() || payload.len() - entry_offset < 32 {
+        return None;
+    }
+    let primary_size = mpf_rd32(payload, entry_offset + 4, be)? as usize;
+    let secondary_size = mpf_rd32(payload, entry_offset + 20, be)? as usize;
+    Some((idx, primary_size, secondary_size))
+}
+
+fn replace_mpf_segment(segs: &mut JpegSegs, index: usize, payload: &[u8]) -> bool {
+    if index >= segs.contents.len() {
+        return false;
+    }
+    segs.contents[index] = slice_copy(payload);
+    true
+}
+
+fn find_mpf_sig_offset(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == 0x4D
+            && bytes[i + 1] == 0x50
+            && bytes[i + 2] == 0x46
+            && bytes[i + 3] == 0x00
+        {
+            return Some(i);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+// ---- Motion Photo XMP ----
+
+fn motion_description(
+    primary_len: usize,
+    has_gm: bool,
+    gm_len: usize,
+    video_len: usize,
+    ts_us: u64,
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_bytes(
+        b"<rdf:Description xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\" xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\" GCamera:MotionPhoto=\"1\" GCamera:MotionPhotoVersion=\"1\" GCamera:MotionPhotoPresentationTimestampUs=\"",
+    );
+    let ts = format!("{}", ts_us).into_bytes();
+    out.extend_from_bytes(&ts);
+    out.extend_from_bytes(b"\"><Container:Directory><rdf:Seq>");
+    // Primary item.
+    out.extend_from_bytes(
+        b"<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"Primary\" Item:Length=\"",
+    );
+    let pl = format!("{}", primary_len).into_bytes();
+    out.extend_from_bytes(&pl);
+    out.extend_from_bytes(b"\" Item:Padding=\"0\"/></rdf:li>");
+    if has_gm {
+        out.extend_from_bytes(
+            b"<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"GainMap\" Item:Length=\"",
+        );
+        let gl = format!("{}", gm_len).into_bytes();
+        out.extend_from_bytes(&gl);
+        out.extend_from_bytes(b"\" Item:Padding=\"0\"/></rdf:li>");
+    }
+    out.extend_from_bytes(
+        b"<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"video/mp4\" Item:Semantic=\"MotionPhoto\" Item:Length=\"",
+    );
+    let vl = format!("{}", video_len).into_bytes();
+    out.extend_from_bytes(&vl);
+    out.extend_from_bytes(b"\" Item:Padding=\"0\"/></rdf:li>");
+    out.extend_from_bytes(b"</rdf:Seq></Container:Directory></rdf:Description>");
+    out
+}
+
+fn build_fresh_motion_xmp(
+    primary_len: usize,
+    has_gm: bool,
+    gm_len: usize,
+    video_len: usize,
+    ts_us: u64,
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_bytes(
+        b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+    );
+    let desc = motion_description(primary_len, has_gm, gm_len, video_len, ts_us);
+    out.extend_from_bytes(&desc);
+    out.extend_from_bytes(b"</rdf:RDF></x:xmpmeta>");
+    out
+}
+
+fn xml_tag_end(bytes: &[u8], start: usize) -> usize {
+    let n = bytes.len();
+    let mut p = start + 1;
+    let mut quote: u8 = 0;
+    while p < n {
+        let b = bytes[p];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return p;
+        }
+        p = p + 1;
+    }
+    n
+}
+
+fn xml_find_seq(bytes: &[u8], start: usize, pat: &[u8]) -> usize {
+    let n = bytes.len();
+    let m = pat.len();
+    let mut p = start;
+    while p + m <= n {
+        if bytes_starts_at(bytes, p, pat) {
+            return p;
+        }
+        p = p + 1;
+    }
+    n
+}
+
+/// Name bytes of a tag starting at `lt` (`<name ...>` or `</name>`).
+fn xml_tag_name_len(bytes: &[u8], lt: usize, gt: usize) -> usize {
+    let mut p = lt + 1;
+    if p < gt && bytes[p] == b'/' {
+        p = p + 1;
+    }
+    let start = p;
+    while p < gt {
+        let b = bytes[p];
+        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == b'/' || b == b'>' {
+            break;
+        }
+        p = p + 1;
+    }
+    p - start
+}
+
+/// Merge Motion Photo description into existing XMP: drop any
+/// `Container:Directory` element tags (keeping surrounding text exactly as
+/// quick_xml writes non-tag events), inject the new description before the
+/// first closing `rdf:RDF` tag.  Returns None when no `rdf:RDF` close exists.
+fn merge_motion_xmp(
+    existing: &[u8],
+    primary_len: usize,
+    has_gm: bool,
+    gm_len: usize,
+    video_len: usize,
+    ts_us: u64,
+) -> Option<Vec<u8>> {
+    let n = existing.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n + 600);
+    let mut i: usize = 0;
+    let mut dropping: usize = 0;
+    let mut injected = false;
+    while i < n {
+        if existing[i] == b'<' {
+            if bytes_starts_at(existing, i, b"<!--") {
+                let e = xml_find_seq(existing, i + 4, b"-->");
+                let end = if e < n { e + 3 } else { n };
+                out.extend_from_bytes(&existing[i..end]);
+                i = end;
+            } else if bytes_starts_at(existing, i, b"<?") {
+                let e = xml_find_seq(existing, i + 2, b"?>");
+                let end = if e < n { e + 2 } else { n };
+                out.extend_from_bytes(&existing[i..end]);
+                i = end;
+            } else if bytes_starts_at(existing, i, b"<![CDATA[") {
+                let e = xml_find_seq(existing, i + 9, b"]]>");
+                let end = if e < n { e + 3 } else { n };
+                out.extend_from_bytes(&existing[i..end]);
+                i = end;
+            } else {
+                let gt = xml_tag_end(existing, i);
+                if gt >= n {
+                    // Unterminated tag: keep remainder as text.
+                    out.extend_from_bytes(&existing[i..n]);
+                    i = n;
+                } else {
+                    let is_close = i + 1 < gt && existing[i + 1] == b'/';
+                    let is_empty = gt > i && existing[gt - 1] == b'/';
+                    let name_len = xml_tag_name_len(existing, i, gt);
+                    let name_start = if is_close { i + 2 } else { i + 1 };
+                    let name = &existing[name_start..name_start + name_len];
+                    let is_dir = name == b"Container:Directory";
+                    let is_rdf_end = is_close && name == b"rdf:RDF";
+                    if is_close {
+                        if dropping > 0 {
+                            dropping = dropping - 1;
+                        } else {
+                            if is_rdf_end && !injected {
+                                let desc = motion_description(
+                                    primary_len, has_gm, gm_len, video_len, ts_us,
+                                );
+                                out.extend_from_bytes(&desc);
+                                injected = true;
+                            }
+                            out.extend_from_bytes(&existing[i..gt + 1]);
+                        }
+                    } else if is_empty {
+                        if dropping == 0 {
+                            out.extend_from_bytes(&existing[i..gt + 1]);
+                        }
+                    } else {
+                        if dropping > 0 {
+                            dropping = dropping + 1;
+                        } else if is_dir {
+                            dropping = 1;
+                        } else {
+                            out.extend_from_bytes(&existing[i..gt + 1]);
+                        }
+                    }
+                    i = gt + 1;
+                }
+            }
+        } else {
+            // Text between tags (reference writes Text events even while
+            // dropping tags).
+            let mut j = i;
+            while j < n && existing[j] != b'<' {
+                j = j + 1;
+            }
+            out.extend_from_bytes(&existing[i..j]);
+            i = j;
+        }
+    }
+    if injected {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn build_motion_xmp(
+    has_existing: bool,
+    existing: &[u8],
+    primary_len: usize,
+    has_gm: bool,
+    gm_len: usize,
+    video_len: usize,
+    ts_us: u64,
+) -> Vec<u8> {
+    if has_existing {
+        match merge_motion_xmp(existing, primary_len, has_gm, gm_len, video_len, ts_us) {
+            Some(merged) => return merged,
+            None => {}
+        }
+    }
+    build_fresh_motion_xmp(primary_len, has_gm, gm_len, video_len, ts_us)
+}
+
+// ---- Builders ----
+
+fn build_plain_motion(
+    base: &JpegSegs,
+    has_existing: bool,
+    existing: &[u8],
+    video_len: usize,
+    ts_us: u64,
+) -> Option<(Vec<u8>, usize)> {
+    let mut encoded = jpeg_encode(base);
+    let mut round: usize = 0;
+    while round < 4 {
+        let primary_len = encoded.len();
+        let xmp = build_motion_xmp(
+            has_existing, existing, primary_len, false, 0, video_len, ts_us,
+        );
+        let mut working = jpeg_segs_clone(base);
+        if !jpeg_upsert_xmp(&mut working, &xmp) {
+            return None;
+        }
+        let new_encoded = jpeg_encode(&working);
+        if new_encoded.len() == primary_len {
+            encoded = new_encoded;
+            break;
+        }
+        encoded = new_encoded;
+        round = round + 1;
+    }
+    let len = encoded.len();
+    Some((encoded, len))
+}
+
+/// Returns `(primary_bytes, primary_len, gainmap_len)`.
+fn build_uhdr_motion(
+    base: &JpegSegs,
+    has_existing: bool,
+    existing: &[u8],
+    video_len: usize,
+    ts_us: u64,
+) -> Option<(Vec<u8>, usize, usize)> {
+    let (seg_idx, mpf_primary, mpf_secondary) = find_mpf_segment(base)?;
+    let _ = seg_idx;
+    let mut meta_primary = mpf_primary;
+    let gm_len = mpf_secondary;
+    let mut xmp = build_motion_xmp(
+        has_existing, existing, meta_primary, true, gm_len, video_len, ts_us,
+    );
+    let mut working = jpeg_segs_clone(base);
+    if !jpeg_upsert_xmp(&mut working, &xmp) {
+        return None;
+    }
+    let mut encoded = jpeg_encode(&working);
+    if encoded.len() < gm_len {
+        return None;
+    }
+    let mut primary_len = encoded.len() - gm_len;
+    if primary_len != meta_primary {
+        meta_primary = primary_len;
+        xmp = build_motion_xmp(
+            has_existing, existing, meta_primary, true, gm_len, video_len, ts_us,
+        );
+        working = jpeg_segs_clone(base);
+        if !jpeg_upsert_xmp(&mut working, &xmp) {
+            return None;
+        }
+        encoded = jpeg_encode(&working);
+        if encoded.len() < gm_len {
+            return None;
+        }
+        primary_len = encoded.len() - gm_len;
+        meta_primary = primary_len;
+    }
+    let sig = find_mpf_sig_offset(&encoded)?;
+    let tiff_base = sig + 4;
+    if meta_primary < tiff_base {
+        return None;
+    }
+    let gm_off = meta_primary - tiff_base;
+    let new_mpf = mpf_block_be(meta_primary as u32, gm_len as u32, gm_off as u32);
+    let mpf_cur = find_mpf_segment(&working)?;
+    let (mpf_idx, _, _) = mpf_cur;
+    if !replace_mpf_segment(&mut working, mpf_idx, &new_mpf) {
+        return None;
+    }
+    let primary_bytes = jpeg_encode(&working);
+    if primary_bytes.len() < gm_len {
+        return None;
+    }
+    let final_primary = primary_bytes.len() - gm_len;
+    Some((primary_bytes, final_primary, gm_len))
+}
+
+// ---- Motion CLI ----
+
+fn default_out_for_motion(photo_path: &str) -> String {
+    let bytes = photo_path.as_bytes();
+    let n = bytes.len();
+    let mut slash: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        if bytes[i] == b'/' || bytes[i] == b'\\' {
+            slash = i + 1;
+        }
+        i = i + 1;
+    }
+    let mut dot: usize = n;
+    let mut j: usize = slash;
+    while j < n {
+        if bytes[j] == b'.' {
+            dot = j;
+        }
+        j = j + 1;
+    }
+    let mut end: usize = n;
+    let mut has_ext = false;
+    if dot < n && dot > slash {
+        end = dot;
+        has_ext = true;
+    }
+    let mut out = String::new();
+    let mut k: usize = 0;
+    while k < end {
+        out.push(bytes[k] as char);
+        k = k + 1;
+    }
+    out.push_str("-motion.");
+    if has_ext {
+        let mut e: usize = dot + 1;
+        while e < n {
+            out.push(bytes[e] as char);
+            e = e + 1;
+        }
+    } else {
+        out.push_str("jpg");
+    }
+    out
+}
+
+fn parse_u64_text(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let d: u64 = (b - b'0') as u64;
+        if acc > 1844674407370955161u64 {
+            return None;
+        }
+        if acc == 1844674407370955161u64 && d > 5u64 {
+            return None;
+        }
+        acc = acc * 10 + d;
+        i = i + 1;
+    }
+    Some(acc)
+}
+
+/// 0 = JPEG, 1 = MP4, 2 = unrecognized, matching reference
+/// `detect_media_kind` (extension first, then magic bytes).
+fn detect_media_kind(path: &str) -> u8 {
+    let bytes = path.as_bytes();
+    let n = bytes.len();
+    let mut slash: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        if bytes[i] == b'/' || bytes[i] == b'\\' {
+            slash = i + 1;
+        }
+        i = i + 1;
+    }
+    let mut dot: usize = n;
+    let mut j: usize = slash;
+    while j < n {
+        if bytes[j] == b'.' {
+            dot = j;
+        }
+        j = j + 1;
+    }
+    if dot < n && dot > slash {
+        let ext = &bytes[dot + 1..n];
+        let mut lower: Vec<u8> = Vec::new();
+        let mut k: usize = 0;
+        while k < ext.len() {
+            let b = ext[k];
+            let lb = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+            lower.push(lb);
+            k = k + 1;
+        }
+        if (lower.len() == 3 && lower[0] == b'j' && lower[1] == b'p' && lower[2] == b'g')
+            || (lower.len() == 4
+                && lower[0] == b'j'
+                && lower[1] == b'p'
+                && lower[2] == b'e'
+                && lower[3] == b'g')
+        {
+            return 0;
+        }
+        if (lower.len() == 3 && lower[0] == b'm' && lower[1] == b'p' && lower[2] == b'4')
+            || (lower.len() == 3 && lower[0] == b'm' && lower[1] == b'4' && lower[2] == b'v')
+            || (lower.len() == 3 && lower[0] == b'm' && lower[1] == b'o' && lower[2] == b'v')
+            || (lower.len() == 2 && lower[0] == b'q' && lower[1] == b't')
+        {
+            return 1;
+        }
+    }
+    // Magic bytes for unknown extension.
+    let data = match std::fs::read(&path) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("Warning: could not read {} for type detection", path);
+            return 2;
+        }
+    };
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return 0;
+    }
+    if data.len() >= 8
+        && data[4] == b'f'
+        && data[5] == b't'
+        && data[6] == b'y'
+        && data[7] == b'p'
+    {
+        return 1;
+    }
+    2
+}
+
+fn motion_command(words: &[String]) -> u8 {
+    let mut photo_path: String = String::new();
+    let mut video_path: String = String::new();
+    let mut out_path: String = String::new();
+    let mut has_photo = false;
+    let mut has_video = false;
+    let mut has_out = false;
+    let mut ts_us: u64 = 0;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx: usize = 0;
+    let nwords = words.len();
+    while idx < nwords {
+        let word = &words[idx];
+        let s = word.as_str();
+        if s == "--photo" || s == "-p" {
+            if idx + 1 >= nwords {
+                println!("Error: --photo needs a FILE");
+                return 2;
+            }
+            photo_path = words[idx + 1].clone();
+            has_photo = true;
+            idx = idx + 2;
+        } else if s.starts_with("--photo=") {
+            photo_path = s[8..].to_string();
+            has_photo = true;
+            idx = idx + 1;
+        } else if s == "--video" || s == "-v" {
+            if idx + 1 >= nwords {
+                println!("Error: --video needs a FILE");
+                return 2;
+            }
+            video_path = words[idx + 1].clone();
+            has_video = true;
+            idx = idx + 2;
+        } else if s.starts_with("--video=") {
+            video_path = s[8..].to_string();
+            has_video = true;
+            idx = idx + 1;
+        } else if s == "--out" || s == "-o" {
+            if idx + 1 >= nwords {
+                println!("Error: --out needs a FILE");
+                return 2;
+            }
+            out_path = words[idx + 1].clone();
+            has_out = true;
+            idx = idx + 2;
+        } else if s.starts_with("--out=") {
+            out_path = s[6..].to_string();
+            has_out = true;
+            idx = idx + 1;
+        } else if s == "--timestamp-us" {
+            if idx + 1 >= nwords {
+                println!("Error: --timestamp-us needs a value");
+                return 2;
+            }
+            match parse_u64_text(words[idx + 1].as_str()) {
+                Some(v) => {
+                    ts_us = v;
+                }
+                None => {
+                    println!("Error: --timestamp-us must be an unsigned 64-bit integer");
+                    return 2;
+                }
+            }
+            idx = idx + 2;
+        } else if s.starts_with("--timestamp-us=") {
+            match parse_u64_text(&s[15..]) {
+                Some(v) => {
+                    ts_us = v;
+                }
+                None => {
+                    println!("Error: --timestamp-us must be an unsigned 64-bit integer");
+                    return 2;
+                }
+            }
+            idx = idx + 1;
+        } else if s == "--help" || s == "-h" {
+            print_usage();
+            return 0;
+        } else if s == "--" {
+            idx = idx + 1;
+            while idx < nwords {
+                positionals.push(words[idx].clone());
+                idx = idx + 1;
+            }
+        } else if s.starts_with("-") {
+            println!("Error: unknown option {}", s);
+            return 2;
+        } else {
+            positionals.push(word.clone());
+            idx = idx + 1;
+        }
+    }
+
+    if has_photo || has_video {
+        if positionals.len() > 0 {
+            println!("Error: Provide either two positional inputs for auto-detection or --photo/--video, not both");
+            return 1;
+        }
+        if !has_photo || !has_video {
+            println!("Error: Provide both --photo and --video together (or omit both to auto-detect)");
+            return 1;
+        }
+    } else {
+        if positionals.len() != 2 {
+            println!("Error: Provide --photo and --video, or two positional inputs for auto-detection");
+            return 1;
+        }
+        let ak = detect_media_kind(&positionals[0]);
+        if ak == 2 {
+            println!("Error: Unrecognized media type for {}", positionals[0]);
+            return 1;
+        }
+        let bk = detect_media_kind(&positionals[1]);
+        if bk == 2 {
+            println!("Error: Unrecognized media type for {}", positionals[1]);
+            return 1;
+        }
+        if ak == 0 && bk == 1 {
+            photo_path = positionals[0].clone();
+            video_path = positionals[1].clone();
+        } else if ak == 1 && bk == 0 {
+            photo_path = positionals[1].clone();
+            video_path = positionals[0].clone();
+        } else if ak == 0 && bk == 0 {
+            println!("Error: Both inputs look like JPEGs; please specify --video for the MP4 explicitly");
+            return 1;
+        } else {
+            println!("Error: Both inputs look like MP4s; please specify --photo for the JPEG explicitly");
+            return 1;
+        }
+        has_photo = true;
+        has_video = true;
+    }
+
+    if !has_out {
+        out_path = default_out_for_motion(&photo_path);
+    }
+
+    let photo_bytes = match std::fs::read(&photo_path) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("Error: Failed to read photo {}", photo_path);
+            return 1;
+        }
+    };
+    let video_bytes = match std::fs::read(&video_path) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("Error: Failed to read video {}", video_path);
+            return 1;
+        }
+    };
+
+    let mut base = match jpeg_parse(&photo_bytes) {
+        Some(v) => v,
+        None => {
+            println!("Error: Failed to parse JPEG {}", photo_path);
+            return 1;
+        }
+    };
+    let existing_opt = jpeg_take_xmp(&mut base);
+    let has_existing = existing_opt.is_some();
+    let existing: Vec<u8> = match existing_opt {
+        Some(v) => v,
+        None => Vec::new(),
+    };
+
+    let gainmap_present = is_ultrahdr(&photo_bytes);
+    let video_len = video_bytes.len();
+
+    if gainmap_present {
+        let built = build_uhdr_motion(
+            &base, has_existing, &existing, video_len, ts_us,
+        );
+        let Some((primary_bytes, primary_len, gm_len)) = built else {
+            println!("Error: failed to assemble UltraHDR Motion Photo (Malformed MPF or XMP)");
+            return 1;
+        };
+        let total_primary = primary_bytes.len();
+        let mut out: Vec<u8> = Vec::with_capacity(primary_bytes.len() + video_bytes.len());
+        out.extend_from_bytes(&primary_bytes);
+        out.extend_from_bytes(&video_bytes);
+        match std::fs::write(&out_path, &out) {
+            Ok(_) => {
+                println!(
+                    "Wrote Motion Photo {} (JPEG {} bytes, gain map {} bytes, video {} bytes, offset {})",
+                    out_path, total_primary, gm_len, video_len, total_primary
+                );
+                0
+            }
+            Err(_) => {
+                println!("Error: Failed to write {}", out_path);
+                1
+            }
+        }
+    } else {
+        let built = build_plain_motion(
+            &base, has_existing, &existing, video_len, ts_us,
+        );
+        let Some((primary_bytes, primary_len)) = built else {
+            println!("Error: failed to assemble Motion Photo (Malformed XMP or JPEG)");
+            return 1;
+        };
+        let mut out: Vec<u8> = Vec::with_capacity(primary_bytes.len() + video_bytes.len());
+        out.extend_from_bytes(&primary_bytes);
+        out.extend_from_bytes(&video_bytes);
+        match std::fs::write(&out_path, &out) {
+            Ok(_) => {
+                println!(
+                    "Wrote Motion Photo {} (JPEG {} bytes, video {} bytes, offset {})",
+                    out_path, primary_len, video_len, primary_len
+                );
+                0
+            }
+            Err(_) => {
+                println!("Error: Failed to write {}", out_path);
+                1
+            }
+        }
+    }
 }
 
 fn main() -> u8 {
@@ -2369,7 +3458,7 @@ fn main() -> u8 {
         return 0;
     }
     if first == "motion" {
-        return motion_unsupported();
+        return motion_command(&words[1..]);
     }
     let mut start: usize = 0;
     if first == "bake" {

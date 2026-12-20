@@ -16,7 +16,7 @@ New unproved (`proved = False`) Rattle packages; no `//:uhdr` sources/specs/proo
     (`-m`, `--mc`), `--target-peak` (default source metadata capacity max * 203, else 1600),
     `-h/--help`, `-V`.
   - `check FILE`: probe/parse + full pure decode verification helper (extra).
-  - `motion`: recognised, deliberately returns error 1 (not implemented; documented stretch).
+  - `motion`: originally a stub on `bakecli`; implemented on branch `bakemotion` (see §12).
   - Implementation mapping:
     1. `probe_plan(hdr_bytes)` requires stage 0 (MPF ranges + valid metadata);
        primary/gain-map dimensions via pure `parse_basic_jpeg`.
@@ -171,7 +171,7 @@ Output metadata on our 512 output: `max_content_boost=4.926, hdr_capacity_max=4.
 7704.689, cap_max 4.926`. Flag test `--scale 4 --base-q 90 --gm-q 90
 --multichannel=false --target-peak 1600` produced 203,802B, gain map 128x128,
 metadata `max_boost=7.882, cap_max=7.882`, check decode_ok=true; default out path
-`sdr-merge.jpg` tested; `motion` exits 1; invalid target peak exits 2.
+`sdr-merge.jpg` tested; `motion` (stub on this branch) exited 1; invalid target peak exits 2.
 
 ## 7. Parity caveats / known differences
 
@@ -196,7 +196,7 @@ metadata `max_boost=7.882, cap_max=7.882`, check decode_ok=true; default out pat
   and 1- or 3-component baseline gain maps. Malformed MPF/gain-map-missing
   UltraHDR files are rejected with a diagnostic (matches what the reference also
   rejects on the four provided files).
-- `motion` subcommand is unimplemented (documented stretch).
+- `motion` subcommand was a documented stretch on `bakecli`; implemented later in §12.
 - `--base-q/--gm-q/--scale` map to the pure codecs; `--scale` supports 1..128
   and must not exceed image dimensions; `--target-peak` enforces same
   `[203, 10000]` nits setter range as libultrahdr.
@@ -527,3 +527,121 @@ log2/store + pass2 affine + 3-component 4:4:4 JPEG entropy encode.
   approximate vs libm in last digits (target/size unaffected).
 - No core `//:uhdr` spec/proof changes; build `//bake:bake_cli` green; scalar
   hashes preserved.
+
+## 12. Motion subcommand implementation (branch `bakemotion`, base `679e1fc`)
+
+Owned files changed: `bake/src/main.rt`, this report.  No `//:uhdr`
+specs/proofs or library sources touched; `//bake:bake_cli` remains unproved
+(`proved = False`) and build is green.
+
+### 12.1 Reference `motion` semantics implemented
+
+Studied `ultrahdr-bake/src/{cli.rs,motion.rs,main.rs}` and the vendored
+`img_parts 0.4` crate (same version used by the reference):
+
+- CLI surface: `motion [-p|--photo JPEG -v|--video MP4] [FILE FILE]
+  [-o|--out FILE] [--timestamp-us US]`, plus `--opt=value` forms and `--`.
+  Positional pair auto-detects JPEG vs MP4 by extension (`jpg/jpeg` vs
+  `mp4/m4v/mov/qt`), falling back to magic bytes (`FF D8 FF` vs `ftyp` at
+  offset 4); reversed order swaps photo/video.  Missing/mismatched flags,
+  both-JPEG or both-MP4 inputs reproduce the reference error messages and
+  exit 1.  Default output is `<parent>/<photo-stem>-motion.<ext>` (extension
+  defaults to `jpg` when absent).
+- JPEG container mutation mirrors `img_parts::jpeg::Jpeg::from_bytes` /
+  `encoder()`: SOI implicit, pre-SOS marker segments retained in order (FF
+  fill bytes before marker codes skipped), SOS segment carries the whole
+  remaining file as entropy so EOI and any trailing bytes are preserved
+  verbatim, and encoding re-emits `FF marker BE16(2+contents) contents
+  entropy`.
+- `take_existing_xmp`: removes every APP1 segment starting with
+  `http://ns.adobe.com/xap/1.0/\0`, remembering the first body.
+  `upsert_xmp`: inserts a new APP1 XMP segment immediately before the first
+  segment whose marker is not APP0/APP1 (or at the end when all are).
+- Plain JPEG path: builds fresh one-line XMP with `rdf:Description`
+  GCamera/Container/Item namespaces, `GCamera:MotionPhoto="1"`,
+  `MotionPhotoVersion="1"`, `MotionPhotoPresentationTimestampUs` from
+  `--timestamp-us`, and `Container:Directory` items Primary (`image/jpeg`,
+  `Item:Length=primary_len`), MotionPhoto (`video/mp4`,
+  `Item:Length=video_len`).  Iterates up to 4 rebuilds until primary length
+  stabilizes after inserting the XMP, then appends the raw MP4 bytes.
+- UltraHDR path (triggered when the photo probes as stage-0 with gain-map
+  metadata): parses the MPF APP2 block (`MPF\0`, big/little-endian IFD,
+  number-of-images and MPEntry tags) for primary/secondary sizes.  Builds the
+  Motion Photo XMP with an extra GainMap `image/jpeg` item and initial
+  `Item:Length` from MPF, re-encodes once if XMP changed the measured primary
+  length, patches MPF using `mpf_block_be(primary_len, gainmap_len,
+  gainmap_offset)` where `gainmap_offset = primary_len - (MPF\0 position +
+  4)`, then recomputes `Item:Length` from final bytes.  Existing XMP is merged
+  by dropping `Container:Directory` tag subtrees while preserving all
+  surrounding text/other events, injecting the new motion `rdf:Description`
+  before the closing `rdf:RDF` (falls back to fresh XMP if no `rdf:RDF`).
+- Output message matches reference: `Wrote Motion Photo <out> (JPEG <primary
+  bytes> bytes[, gain map <n> bytes, ]video <v> bytes, offset <primary
+  bytes>)`, where for UltraHDR the JPEG/offset number is the total primary
+  bytes including the appended gain-map image.
+
+### 12.2 Fixtures used (scratch, not committed)
+
+`/home/mgt/.hermes/cache/scratch/motion_fx/clip.mp4`: 64x64, 0.2 s H.264 test
+clip generated with `ffmpeg` (2,235 bytes).  Photos: `bake_fixtures/sdr.jpg`
+(plain 512), `bake_fixtures/final_ours_512.jpg` (UltraHDR 512),
+`bake_fixtures/hdr_src.jpg` (UltraHDR synthetic), `bake-inputs/img1.jpg` (10MB
+plain with existing XMP), `bake-inputs/img2.jpg`/`img4.jpg` (malformed
+metadata-shell plain inputs), `bake_big/img1_sdr.jpg` (12.6MB plain),
+`bake_big/img1_hdr.uhdr.jpg` (14.7MB UltraHDR).
+
+### 12.3 Byte-identity verification
+
+Ran reference and pure-Rattle CLI on the same photo+clip and compared outputs
+with `cmp`; all were **byte-for-byte identical**:
+
+| case | ref/ours output bytes | result |
+|---|---:|---|
+| `sdr.jpg` plain 512 | 276,093 (JPEG 273,858 + video 2,235) | identical |
+| `final_ours_512.jpg` UltraHDR | 419,933 (JPEG 417,698 incl. gain map 159,169 + video 2,235) | identical |
+| `hdr_src.jpg` UltraHDR | 282,284 (JPEG 280,049 incl. gain map 5,511 + video 2,235) | identical |
+| `img1.jpg` plain with existing XMP | 9,698,829 (JPEG 9,696,594 + video 2,235) | identical |
+| `img2.jpg` / `img4.jpg` shells | 9,579,516 / 11,516,445 | identical |
+| `img1_sdr.jpg` 12.6MB plain | 12,568,279 | identical |
+| `img1_hdr.uhdr.jpg` 14.7MB UltraHDR | 14,683,451 (JPEG 14,681,216 incl. gm 286,273) | identical |
+
+Also verified: `--timestamp-us 123456` + swapped positional order identical;
+default output naming `pic-motion.jpg` identical; error cases (`--photo` alone,
+both JPEGs) exit 1 with matching messages; invalid `--timestamp-us -1` exits 2
+(our CLI parse convention).  Reparse check: feeding our UltraHDR motion photo
+to the reference `motion` succeeds and produces the same bytes as reference
+doing the same (`420,248` bytes).  Feeding a *plain* motion photo back to the
+reference `motion` fails with `Error: codec error: 329286` on both reference's
+own plain output and ours (trailing video confuses its gain-map probe); ours
+accepts its own plain output as a JPEG and appends again, a benign extra
+tolerance noted as a caveat.
+
+### 12.4 Benchmarks (pinned core 5, 5 interleaved rounds, min/median wall ms)
+
+| case (process wall incl. startup+IO) | ref min/med | ours min/med | ratio |
+|---|---:|---:|---:|
+| plain 512 | 5.7 / 7.2 | 3.6 / 4.0 | 0.56x |
+| UltraHDR 512 | 6.1 / 7.1 | 3.7 / 4.7 | 0.66x |
+| plain 10MB (`img1.jpg`) | 63.6 / 65.4 | 52.8 / 54.0 | 0.83x |
+| UltraHDR 14.7MB | 102.9 / 108.9 | 79.4 / 85.7 | 0.79x |
+
+Our implementation copies entropy buffers during parse/segment rebuilds, but
+still runs faster than the reference binary on all measured cases.
+
+### 12.5 Parity caveats / honest notes
+
+- `motion` helpers live entirely in unproved `bake/src/main.rt`; MPF rebuild
+  uses the proved `uhdr::mpf::mpf_block_be` writer, while JPEG segment scanning,
+  XML merging and CLI logic are unproved CLI code.  No new specs/proofs.
+- JPEG parser reproduces `img_parts` quirks (its `has_length` includes RST
+  markers; EOI before SOS is dropped rather than emitted; SOS entropy includes
+  trailing bytes); tested fixtures match byte-for-byte, unusual/truncated
+  streams could still diverge from reference error text.
+- XMP merge is a byte scanner that mirrors quick_xml event writing for
+  tags/text/comments/PI/CDATA; all tested existing-XMP inputs merge
+  byte-identically (including the preserved whitespace left by dropped
+  `Container:Directory` tags).
+- `--timestamp-us` uses manual u64 digit parsing with max bound; bad values
+  exit 2 like other local flag errors (clap also exits 2 on parse failure).
+- No output file is written on malformed input/errors; frames/video bytes are
+  appended raw with no MP4 validation (same as reference).
