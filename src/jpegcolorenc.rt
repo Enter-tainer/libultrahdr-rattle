@@ -74,10 +74,59 @@ use crate::jpegseg::{
 use crate::jpegbits::{ build_huff_table, HuffTable };
 use crate::jpegifdct::{ fdct_islow, quantize_islow_safe, JIBlock };
 use crate::jpeggrayenc::{
-  gray_get_or, empty_state, block_get_or_block, qtab_get_or, mcu_count,
-  build_qtable, huff_put, emit_value, ac_run_terms,
-  dc_category,
+  gray_get_or, block_get_or_block, qtab_get_or, mcu_count,
+  build_qtable, dc_category, zigzag_nat, value_bits,
 };
+use core::num::casts::FloatCast;
+use std::num::MaybeNan;
+
+const k_y_r_f: f32 = 0.299;
+const k_y_g_f: f32 = 0.587;
+const k_y_b_f: f32 = 0.114;
+const k_cb_r_f: f32 = -0.168736;
+const k_cb_g_f: f32 = -0.331264;
+const k_cb_b_f: f32 = 0.5;
+const k_cr_r_f: f32 = 0.5;
+const k_cr_g_f: f32 = -0.418688;
+const k_cr_b_f: f32 = -0.081312;
+const k_128_f: f32 = 128.0;
+const k_half_f: f32 = 0.5;
+
+/// Round a finite binary32 value to u8 with round-half-up via the saturating
+/// float cast.  For the RGB888 forward conversion all three channels are
+/// finite and in [-0.5, 256), so the saturating cast is identical to
+/// clamp-to-[0,255] + 0.5 + truncation (verified over all 2^24 RGB triples).
+#[total]
+#[inline(always)]
+fn round_u8_fast(x: MaybeNan<f32>) -> u8
+{
+    let r: u8 = FloatCast::cast(x + MaybeNan::<f32>::new(k_half_f));
+    r
+}
+
+/// RGB888 -> YCbCr using the exact JFIF binary32 chains of `jpegcolor` with
+/// one-round-half-up conversion (no redundant pre-clamp, since the saturating
+/// cast already clamps to 0..255 in the same order).
+#[total]
+#[inline(always)]
+fn rgb_to_ycbcr_fast(r: u8, g: u8, b: u8) -> (u8, u8, u8)
+{
+    let rf: MaybeNan<f32> = FloatCast::cast(r);
+    let gf: MaybeNan<f32> = FloatCast::cast(g);
+    let bf: MaybeNan<f32> = FloatCast::cast(b);
+    let yv = MaybeNan::<f32>::new(k_y_r_f) * rf
+        + MaybeNan::<f32>::new(k_y_g_f) * gf
+        + MaybeNan::<f32>::new(k_y_b_f) * bf;
+    let cbv = MaybeNan::<f32>::new(k_cb_r_f) * rf
+        + MaybeNan::<f32>::new(k_cb_g_f) * gf
+        + MaybeNan::<f32>::new(k_cb_b_f) * bf
+        + MaybeNan::<f32>::new(k_128_f);
+    let crv = MaybeNan::<f32>::new(k_cr_r_f) * rf
+        + MaybeNan::<f32>::new(k_cr_g_f) * gf
+        + MaybeNan::<f32>::new(k_cr_b_f) * bf
+        + MaybeNan::<f32>::new(k_128_f);
+    (round_u8_fast(yv), round_u8_fast(cbv), round_u8_fast(crv))
+}
 
 // ---- RGBA pixel sampling ---------------------------------------------------
 
@@ -117,6 +166,88 @@ fn sample_at_color(
 {
     let v: u8 = rgba_channel(rgba, width, height, comp, x, y);
     i64::from(v) - 128
+}
+
+/// Edge-replicated RGBA pixel at (x, y) converted once to all three YCbCr
+/// bytes.  The right/bottom edge sample repeats the last real column/row.
+#[total]
+#[inline(always)]
+fn pixel_ycbcr_at(
+    rgba: &[u8], width: usize, height: usize, x: usize, y: usize,
+) -> (u8, u8, u8)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+{
+    let sx: usize = if x < width { x } else { width - 1 };
+    let sy: usize = if y < height { y } else { height - 1 };
+    let base: usize = (sy * width + sx) * 4;
+    rgb_to_ycbcr_fast(rgba[base], rgba[base + 1], rgba[base + 2])
+}
+
+/// Interior fast path: blocks fully inside the image need no edge clamp.
+#[total]
+#[inline(always)]
+fn fill_blocks_color_interior(
+    rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
+    yb: &mut JIBlock, cbb: &mut JIBlock, crb: &mut JIBlock,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { x0 + 8 ≤ width × y0 + 8 ≤ height }
+{
+    let mut y: usize = 0;
+    while y < 8 {
+        let row_base: usize = ((y0 + y) * width + x0) * 4;
+        let idx_row: usize = y * 8;
+        let mut x: usize = 0;
+        while x < 8 {
+            let base: usize = row_base + x * 4;
+            let (yv, cbv, crv) = rgb_to_ycbcr_fast(
+                rgba[base], rgba[base + 1], rgba[base + 2],
+            );
+            yb[idx_row + x] = i64::from(yv) - 128;
+            cbb[idx_row + x] = i64::from(cbv) - 128;
+            crb[idx_row + x] = i64::from(crv) - 128;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+/// Fill 8x8 level-shifted Y/Cb/Cr sample blocks at pixel origin (x0, y0), in
+/// row-major order (`y*8 + x`), with edge replication.  Each sample pixel is
+/// converted RGB->YCbCr once and shared by all three component blocks.
+#[total]
+#[inline(always)]
+fn fill_blocks_color(
+    rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
+    yb: &mut JIBlock, cbb: &mut JIBlock, crb: &mut JIBlock,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+{
+    if let Some(xe) = x0.checked_add(8) {
+        if let Some(ye) = y0.checked_add(8) {
+            if xe <= width && ye <= height {
+                fill_blocks_color_interior(
+                    rgba, width, height, x0, y0, yb, cbb, crb,
+                );
+                return;
+            }
+        }
+    }
+    let mut i: usize = 0;
+    while i < 64 {
+        let x: usize = i % 8;
+        let y: usize = i / 8;
+        let (yv, cbv, crv) = pixel_ycbcr_at(
+            rgba, width, height, x0.wrapping_add(x), y0.wrapping_add(y),
+        );
+        yb[i] = i64::from(yv) - 128;
+        cbb[i] = i64::from(cbv) - 128;
+        crb[i] = i64::from(crv) - 128;
+        i = i + 1;
+    }
 }
 
 /// 8x8 level-shifted sample block for component `comp` in row-major order
@@ -310,6 +441,206 @@ fn mcu_count_420(n: usize) -> usize
 
 // ---- Entropy coding helpers ------------------------------------------------
 
+// Reciprocal multipliers for exact integer division by `8*q` on bounded
+// numerators: `k_quant_magic[q] = ceil(2^32 / (8*q))`.  For every q in 1..255
+// and every numerator n < 2,130,440 (actual FDCT outputs give n <= 9212),
+// `(n * k_quant_magic[q]) >> 32 == n / (8*q)` exactly.
+const k_quant_magic: [u32; 256] = [
+    0, 536870912, 268435456, 178956971, 134217728, 107374183, 89478486, 76695845,
+    67108864, 59652324, 53687092, 48806447, 44739243, 41297763, 38347923, 35791395,
+    33554432, 31580642, 29826162, 28256364, 26843546, 25565282, 24403224, 23342214,
+    22369622, 21474837, 20648882, 19884108, 19173962, 18512791, 17895698, 17318417,
+    16777216, 16268816, 15790321, 15339169, 14913081, 14510025, 14128182, 13765921,
+    13421773, 13094413, 12782641, 12485371, 12201612, 11930465, 11671107, 11422786,
+    11184811, 10956550, 10737419, 10526881, 10324441, 10129640, 9942054, 9761290,
+    9586981, 9418788, 9256396, 9099507, 8947849, 8801163, 8659209, 8521761,
+    8388608, 8259553, 8134408, 8012999, 7895161, 7780738, 7669585, 7561563,
+    7456541, 7354397, 7255013, 7158279, 7064091, 6972350, 6882961, 6795835,
+    6710887, 6628036, 6547207, 6468325, 6391321, 6316129, 6242686, 6170931,
+    6100806, 6032258, 5965233, 5899681, 5835554, 5772806, 5711393, 5651273,
+    5592406, 5534752, 5478275, 5422939, 5368710, 5315554, 5263441, 5212339,
+    5162221, 5113057, 5064820, 5017486, 4971027, 4925422, 4880645, 4836675,
+    4793491, 4751071, 4709394, 4668443, 4628198, 4588641, 4549754, 4511521,
+    4473925, 4436950, 4400582, 4364805, 4329605, 4294968, 4260881, 4227331,
+    4194304, 4161791, 4129777, 4098252, 4067204, 4036624, 4006500, 3976822,
+    3947581, 3918766, 3890369, 3862381, 3834793, 3807596, 3780782, 3754343,
+    3728271, 3702559, 3677199, 3652184, 3627507, 3603161, 3579140, 3555437,
+    3532046, 3508961, 3486175, 3463684, 3441481, 3419560, 3397918, 3376547,
+    3355444, 3334602, 3314018, 3293687, 3273604, 3253764, 3234163, 3214796,
+    3195661, 3176751, 3158065, 3139596, 3121343, 3103301, 3085466, 3067834,
+    3050403, 3033169, 3016129, 2999279, 2982617, 2966138, 2949841, 2933721,
+    2917777, 2902005, 2886403, 2870968, 2855697, 2840587, 2825637, 2810843,
+    2796203, 2781715, 2767376, 2753185, 2739138, 2725234, 2711470, 2697844,
+    2684355, 2671000, 2657777, 2644685, 2631721, 2618883, 2606170, 2593580,
+    2581111, 2568761, 2556529, 2544412, 2532410, 2520521, 2508743, 2497075,
+    2485514, 2474060, 2462711, 2451466, 2440323, 2429281, 2418338, 2407493,
+    2396746, 2386093, 2375536, 2365071, 2354697, 2344415, 2334222, 2324117,
+    2314099, 2304168, 2294321, 2284558, 2274877, 2265279, 2255761, 2246322,
+    2236963, 2227681, 2218475, 2209346, 2200291, 2191310, 2182403, 2173567,
+    2164803, 2156109, 2147484, 2138928, 2130441, 2122020, 2113666, 2105377,
+];
+
+/// Fast exact ISLOW forward quantization for bounded coefficients using the
+/// reciprocal table; out-of-range magnitudes fall back to `quantize_islow_safe`.
+#[total]
+#[inline(always)]
+fn quantize_islow_fast(coeff: i64, q: u8) -> i16
+{
+    let neg = coeff < 0;
+    let mag: i64 = if neg { coeff.wrapping_neg() } else { coeff };
+    if mag < 0 || mag > 200000i64 {
+        return quantize_islow_safe(coeff, q);
+    }
+    let q64: i64 = i64::from(q);
+    let half: i64 = q64 * 4;
+    let sum: u64 = (mag + half) as u64;
+    let m: u64 = k_quant_magic[q as usize] as u64;
+    let z: i64 = ((sum * m) >> 32) as i64;
+    let signed: i64 = if neg { -z } else { z };
+    if signed < -32768 {
+        -32768i16
+    } else if signed > 32767 {
+        32767i16
+    } else {
+        signed as i16
+    }
+}
+
+/// Direct quant-table read with an explicit in-bounds precondition.
+#[total]
+#[inline(always)]
+fn qtab_at(qtab: &[u8], i: usize) -> u8
+    requires { i + 1 ≤ length qtab.now }
+    ensures { result ≡ get_or qtab.now i 0 }
+{
+    qtab[i]
+}
+
+/// Fast bit-writer append: same output as `jpegbits::put_bits` (MSB-first
+/// top `n` bits, 0xFF followed by 0x00 stuffing, pending bits < 8) but packs
+/// whole bytes at once instead of one bit per loop iteration.
+#[total]
+#[inline(always)]
+fn put_bits_fast(
+    state: (Vec<u8>, u32, u32), bits: u64, n: u32,
+) -> (Vec<u8>, u32, u32)
+    requires { n ≤ 32 }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    if n == 0 {
+        return state;
+    }
+    let (b0, buf0, nb0) = state;
+    let mut bytes = b0;
+    let mask: u64 = 0xFFFFFFFFu64 >> (32 - n);
+    let mut comb: u64 = ((buf0 as u64) << n) | (bits & mask);
+    let mut total: u32 = nb0 + n;
+    while total >= 8 {
+        let shift: u32 = total - 8;
+        let byte: u8 = ((comb >> shift) & 0xFF) as u8;
+        bytes.push(byte);
+        if byte == 0xFF {
+            bytes.push(0);
+        }
+        total = total - 8;
+    }
+    let newbuf: u32 = if total == 0 {
+        0
+    } else {
+        (comb & ((1u64 << total) - 1)) as u32
+    };
+    (bytes, newbuf, total)
+}
+
+/// Append a Huffman symbol followed by the `cat` amplitude bits of `v` in one
+/// packed bit write when they fit in 32 bits (matching `huff_put` then
+/// `emit_value` bit-for-bit, including absent symbols and the 32-bit guards).
+#[total]
+#[inline(always)]
+fn put_symbol_bits_fast(
+    state: (Vec<u8>, u32, u32), table: &HuffTable, sym: u8, v: i32, cat: u32,
+) -> (Vec<u8>, u32, u32)
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length table.now.codes ≡ length table.now.symbols }
+    requires { length table.now.lens ≡ length table.now.symbols }
+    requires cat_ok { cat ≡ dcCategoryF v }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    let amp = value_bits(v, cat);
+    if let Some((code, len)) = crate::jpegbits::huff_encode_symbol(table, sym) {
+        let len32: u32 = len as u32;
+        if len32 <= 32 && cat <= 32 && len32 + cat <= 32 {
+            let n: u32 = len32 + cat;
+            let comb: u64 = ((code as u64) << cat) | (amp as u64);
+            put_bits_fast(state, comb, n)
+        } else if len32 <= 32 {
+            let st1 = put_bits_fast(state, code as u64, len32);
+            if cat <= 32 {
+                put_bits_fast(st1, amp as u64, cat)
+            } else {
+                st1
+            }
+        } else if cat <= 32 {
+            put_bits_fast(state, amp as u64, cat)
+        } else {
+            state
+        }
+    } else if cat <= 32 {
+        put_bits_fast(state, amp as u64, cat)
+    } else {
+        state
+    }
+}
+
+/// Iterative AC run-length entropy emission for one 8x8 block, matching
+/// `jpeggrayenc::ac_run_terms` (ZRL at 16 zeros, run/category symbol plus
+/// amplitude bits for nonzeros, trailing EOB; no EOB after a nonzero at 63).
+#[total]
+#[inline(always)]
+fn ac_run_terms_fast(
+    coeffs: &JIBlock,
+    qtab: &[u8],
+    table: &HuffTable,
+    state: (Vec<u8>, u32, u32),
+) -> (Vec<u8>, u32, u32)
+    requires { length coeffs.now ≡ 64 × length qtab.now ≡ 64 }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length table.now.codes ≡ length table.now.symbols }
+    requires { length table.now.lens ≡ length table.now.symbols }
+    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+{
+    let mut st = state;
+    let mut k: usize = 1;
+    let mut run: u32 = 0;
+    while k < 64 {
+        let nat: usize = zigzag_nat(k);
+        let q: u8 = qtab_at(qtab, k);
+        let coeff: i64 = block_get_or_block(coeffs, nat);
+        let qc: i16 = quantize_islow_fast(coeff, q);
+        let c32: i32 = qc as i32;
+        if c32 == 0 {
+            if run == 15 {
+                st = put_symbol_bits_fast(st, table, 0xF0, 0, 0);
+                run = 0;
+            } else {
+                run = run + 1;
+            }
+        } else {
+            let cat = dc_category(c32);
+            let sy: u32 = ((run << 4) | cat) & 0xFF;
+            let sym: u8 = sy as u8;
+            st = put_symbol_bits_fast(st, table, sym, c32, cat);
+            run = 0;
+        }
+        k = k + 1;
+    }
+    if run > 0 {
+        st = put_symbol_bits_fast(st, table, 0, 0, 0);
+    }
+    st
+}
+
 /// Encode one 8x8 block for component `comp` at pixel origin (x0, y0): FDCT,
 /// component quantization table, DC differential from `prev_dc` (per
 /// component predictor), AC run terms with the component AC table.
@@ -338,16 +669,39 @@ fn encode_block_comp(
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = sample_block_comp(rgba, width, height, comp, x0, y0);
-    let coeffs = fdct_islow(&blk);
-    let dc_q: i16 = quantize_islow_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
+    encode_block_blk(&blk, qtab, dc_table, ac_table, state, prev_dc)
+}
+
+/// Encode one 8x8 sample block (natural order, level-shifted samples):
+/// integer FDCT, component quantization, DC differential from `prev_dc`,
+/// and AC run terms with the component AC table.
+#[total]
+#[inline(always)]
+fn encode_block_blk(
+    blk: &JIBlock,
+    qtab: &[u8],
+    dc_table: &HuffTable,
+    ac_table: &HuffTable,
+    state: (Vec<u8>, u32, u32),
+    prev_dc: i32,
+) -> ((Vec<u8>, u32, u32), i32)
+    requires { length qtab.now ≡ 64 }
+    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
+    requires { length dc_table.now.codes ≡ length dc_table.now.symbols }
+    requires { length dc_table.now.lens ≡ length dc_table.now.symbols }
+    requires { length ac_table.now.codes ≡ length ac_table.now.symbols }
+    requires { length ac_table.now.lens ≡ length ac_table.now.symbols }
+    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+{
+    let coeffs = fdct_islow(blk);
+    let dc_q: i16 = quantize_islow_fast(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
     let dc32: i32 = dc_q as i32;
     let diff: i32 = dc32.wrapping_sub(prev_dc);
     let cat = dc_category(diff);
     let sy: u32 = cat & 0xFF;
     let sym: u8 = sy as u8;
-    let st1 = huff_put(state, dc_table, sym);
-    let st2 = emit_value(st1, diff, cat);
-    let st3 = ac_run_terms(1, 0, &coeffs, qtab, ac_table, st2);
+    let st2 = put_symbol_bits_fast(state, dc_table, sym, diff, cat);
+    let st3 = ac_run_terms_fast(&coeffs, qtab, ac_table, st2);
     (st3, dc32)
 }
 
@@ -379,17 +733,7 @@ fn encode_chroma_block_420(
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
     let blk = chroma_block_comp(rgba, width, height, comp, cx0, cy0);
-    let coeffs = fdct_islow(&blk);
-    let dc_q: i16 = quantize_islow_safe(block_get_or_block(&coeffs, 0), qtab_get_or(qtab, 0));
-    let dc32: i32 = dc_q as i32;
-    let diff: i32 = dc32.wrapping_sub(prev_dc);
-    let cat = dc_category(diff);
-    let sy: u32 = cat & 0xFF;
-    let sym: u8 = sy as u8;
-    let st1 = huff_put(state, dc_table, sym);
-    let st2 = emit_value(st1, diff, cat);
-    let st3 = ac_run_terms(1, 0, &coeffs, qtab, ac_table, st2);
-    (st3, dc32)
+    encode_block_blk(&blk, qtab, dc_table, ac_table, state, prev_dc)
 }
 
 /// Encode one 4:4:4 MCU (Y, Cb, Cr 8x8 blocks at the same pixel origin), with
@@ -427,14 +771,18 @@ fn encode_mcu_color(
     requires { length ac_chrom.now.lens ≡ length ac_chrom.now.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
-    let (st1, p1) = encode_block_comp(
-        x0, y0, rgba, width, height, 0, qlum, dc_lum, ac_lum, state, prev_y,
+    let mut yb: JIBlock = [0i64; 64];
+    let mut cbb: JIBlock = [0i64; 64];
+    let mut crb: JIBlock = [0i64; 64];
+    fill_blocks_color(rgba, width, height, x0, y0, &mut yb, &mut cbb, &mut crb);
+    let (st1, p1) = encode_block_blk(
+        &yb, qlum, dc_lum, ac_lum, state, prev_y,
     );
-    let (st2, p2) = encode_block_comp(
-        x0, y0, rgba, width, height, 1, qchrom, dc_chrom, ac_chrom, st1, prev_cb,
+    let (st2, p2) = encode_block_blk(
+        &cbb, qchrom, dc_chrom, ac_chrom, st1, prev_cb,
     );
-    let (st3, p3) = encode_block_comp(
-        x0, y0, rgba, width, height, 2, qchrom, dc_chrom, ac_chrom, st2, prev_cr,
+    let (st3, p3) = encode_block_blk(
+        &crb, qchrom, dc_chrom, ac_chrom, st2, prev_cr,
     );
     (st3, p1, p2, p3)
 }
@@ -848,14 +1196,14 @@ pub fn encode_color_jpeg(
     let cab = std_chrom_ac_bits();
     let cav = std_chrom_ac_vals();
     let ac_chrom = build_huff_table(cab, &cav);
-    let state = empty_state();
+    let state: (Vec<u8>, u32, u32) = (Vec::with_capacity(width * height), 0, 0);
     let mcu_y: usize = mcu_count(height);
     let (st1, _py, _pcb, _pcr) = scan_rows_color(
         mcu_y, 0, rgba, width, height, &qlum, &qchrom,
         &dc_lum, &ac_lum, &dc_chrom, &ac_chrom, state, 0, 0, 0,
     );
     let (ent, _bn, _rem) = crate::jpegbits::flush_bits(st1);
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(ent.len() + 1024);
     write_headers_color(&mut out, width, height, &qlum, &qchrom);
     out.extend_from_bytes(&ent);
     write_eoi(&mut out);
@@ -912,14 +1260,14 @@ pub fn encode_color_jpeg_420(
     let cab = std_chrom_ac_bits();
     let cav = std_chrom_ac_vals();
     let ac_chrom = build_huff_table(cab, &cav);
-    let state = empty_state();
+    let state: (Vec<u8>, u32, u32) = (Vec::with_capacity(width * height), 0, 0);
     let mcu_y: usize = mcu_count_420(height);
     let (st1, _py, _pcb, _pcr) = scan_rows_color_420(
         mcu_y, 0, rgba, width, height, &qlum, &qchrom,
         &dc_lum, &ac_lum, &dc_chrom, &ac_chrom, state, 0, 0, 0,
     );
     let (ent, _bn, _rem) = crate::jpegbits::flush_bits(st1);
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(ent.len() + 1024);
     write_headers_color_420(&mut out, width, height, &qlum, &qchrom);
     out.extend_from_bytes(&ent);
     write_eoi(&mut out);

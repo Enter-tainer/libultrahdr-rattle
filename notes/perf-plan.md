@@ -709,3 +709,71 @@ call and copies both out); pure decode components 32.104 ms vs E2E 32.193 ms
   the requested O3 whole-program build is reported; the dev target was removed
   from the committed harness.  `bazel build //:uhdr --jobs=1` was re-run green
   after the harness work, and no `src/`, `specs/` or `proofs/` files changed.
+
+## 11. Pure colour encoder overhead (branch `optcolorenc`)
+
+Status date: 2026-12-20, branch `optcolorenc`, base HEAD `f349952`.  Sources
+touched: `src/jpegcolorenc.rt` plus loop/reader proof entries in
+`proofs/Invariants.antt` and `proofs/JpegColorEnc.antt`.  `bazel build //:uhdr`
+(proved theorem/verdict), `//bench/purejpeg:purejpeg_perf` and
+`//verify/jpegcolorenc:jpegcolorenc_verify` are green; all 4:4:4 and 4:2:0
+fixture hashes in the verify driver are unchanged (`guards_ok=true`).
+
+Changes in `src/jpegcolorenc.rt`:
+- 4:4:4 sampling now converts each RGBA8888 pixel RGB->YCbCr once per block
+  (the three blocks share one 64-pixel pass) instead of one full conversion per
+  component per sample (`sample_block_comp` ran three full conversions per
+  pixel).  The arrays are filled in place via `fill_blocks_color` into three
+  reusable `JIBlock`s; full interior blocks use an unclamped nested row/column
+  fast path (`fill_blocks_color_interior`) with direct slice indexing from the
+  `length rgba = width*height*4` precondition.  The 4:2:0 path still uses the
+  existing sampling helpers.
+- Local `rgb_to_ycbcr_fast` keeps the exact JFIF binary32 operation chain and
+  constants but relies on the saturating u8 cast directly after `+0.5` (the
+  redundant pre-clamp to 0..255 is not needed for finite RGB values); an
+  exhaustive C check over all 2^24 RGB triples against the old clamp chain
+  gives 0 differences.
+- Quantization: local `quantize_islow_fast` replaces the per-coefficient
+  `quantize_islow_safe` division with a 256-entry reciprocal table
+  (`k_quant_magic[q] = ceil(2^32/(8q))`, exact for numerators < 2,130,440;
+  actual FDCT outputs imply numerator <= 9212) and falls back to the old
+  checked quantizer for `|coeff| > 200000`, keeping the i16 clamp.  An
+  exhaustive C check over `coeff=-20000..20000`, every `q=0..255` (plus edge
+  values incl. i64 ends) matches the old quantizer exactly.  `qtab_at` uses
+  direct slice indexing with an in-bounds lemma.
+- Entropy: `ac_run_terms_fast` is an iterative 64-position loop instead of
+  recursive `ac_run_terms`; `put_bits_fast` packs whole bytes in one u64
+  accumulation/loop instead of one bit per iteration; `put_symbol_bits_fast`
+  appends Huffman code + amplitude bits in one packed write when the combined
+  length <= 32 (same output as `huff_put` + `emit_value` including absent
+  symbols and the 32-bit guards).  Writer state invariant ensures are kept.
+- Output growth: entropy `Vec` is created with `Vec::with_capacity(width *
+  height)` and the final output `Vec` with `ent.len() + 1024`, removing
+  repeated reallocations; header/EOI assembly order is unchanged.
+
+Proofs: new loop invariants for `fill_blocks_color`, its interior helper,
+`put_bits_fast` and `ac_run_terms_fast` are in `proofs/Invariants.antt`; the
+`qtab_at` returns lemma and the `Vec::with_capacity` output-empty step update
+are in `proofs/JpegColorEnc.antt`.  Existing `rgba_channel` and top-level
+`ColorEncOut` ensures remain proved.  Honest formal gap: the new fast
+helpers carry totality/loop/writer-invariant contracts and are not
+spec-equality-linked to the old recursive `ac_run_terms`/`rgbToYcbcrF`/
+`quantISLOWF` specs (same shape as the optimized decoder fast paths); the
+byte-identical outputs are checked by the unchanged verify hashes and the
+exhaustive checks above.
+
+Measured with `bench/purejpeg` O3 whole-program, 512x512 q90, 21 interleaved
+rounds, `taskset -c 5` (2026-12-20; baseline `optcolorenc_bench_base` built
+from `f349952`, final from this branch; same host/load conditions):
+- `enc_color_pure` (4:4:4): baseline min 44.29 / median 45.41 ns/px ->
+  final min 16.17 / median ~16.6 ns/px (p25 16.45; one 43.6 outlier under
+  sibling load) = ~2.7x faster (median and min), ~2.8x vs baseline p25.
+- `enc_gray_pure` unchanged in both binaries (~7.0 min / ~7.5 median ns/px),
+  serving as the host-noise reference; `enc_color_pure` 4:2:0 was not in the
+  bench harness, only its verify hashes/guards were checked.
+- Breakdown after the changes (same harness, variant with AC loop skipped):
+  sampling + `fdct_islow` + DC entropy ~10.4 ns/px (~65%), AC quant/entropy
+  loop ~5.5 ns/px (~35%) at ~16 ns/px total (clean p25).  Remaining hotspots:
+  RGB->YCbCr binary32 conversion + 3 blocks/MCU FDCT (fdct_islow still ~95
+  ns/block = ~4.5 ns/px), the per-coefficient AC loop (`zigzag_nat`,
+  quantize, branches/huff), and 4:2:0 still re-converting per component.
