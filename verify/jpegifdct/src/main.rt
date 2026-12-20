@@ -17,7 +17,7 @@ use uhdr::codecshim::{
 use uhdr::jpegcolor::rgb_to_ycbcr;
 use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
 use uhdr::jpegdct::{fdct, JBlock};
-use uhdr::jpegifdct::{fdct_islow, JIBlock};
+use uhdr::jpegifdct::{fdct_islow, fdct_islow_fast, JIBlock};
 use uhdr::jpeggrayenc::encode_jpeg_gray_pure;
 
 const CAP: usize = 8192;
@@ -53,6 +53,34 @@ fn main() -> u8 {
         }
     }
     println!("IFDCT c_vector diff={}", cdiff);
+
+    // Fast i32x8 FDCT must equal exact fdct_islow on bounded blocks; outside
+    // [-128, 127] it runs the exact path and keeps each lane's low 32 bits.
+    let mut fast_diff: u32 = 0;
+    let mut seed: u64 = 0x123456789ABCDEFu64;
+    for trial in 0..4096usize {
+        let mut blk: JIBlock = [0i64; 64];
+        for j in 0..64usize {
+            seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+            blk[j] = (((seed >> 33) % 256) as i64) - 128;
+        }
+        if trial % 7 == 0 {
+            for j in 0..64usize { blk[j] = if (j + trial) % 2 == 0 { 127 } else { -128 }; }
+        }
+        let ex = fdct_islow(&blk);
+        let fa = fdct_islow_fast(&blk);
+        for j in 0..64usize {
+            if ex[j] != fa[j] as i64 { fast_diff += 1; }
+        }
+    }
+    let mut oor: JIBlock = [0i64; 64];
+    oor[3] = 1000000i64;
+    oor[17] = -500000i64;
+    let exo = fdct_islow(&oor);
+    let fao = fdct_islow_fast(&oor);
+    let mut oor_diff: u32 = 0;
+    for j in 0..64usize { if ((exo[j] as i32) as i64) != fao[j] as i64 { oor_diff += 1; } }
+    println!("IFDCT fast_diff={} oor_diff={}", fast_diff, oor_diff);
 
     // Compare integer FDCT with the binary32 separable FDCT over random blocks.
     let mut fb: JBlock = [0.0f32; 64];
@@ -208,7 +236,7 @@ fn main() -> u8 {
         dstat420, dims420.width, dims420.height, written420);
 
     let _ = z64([0i64; 64]);
-    if cdiff == 0 && gsame == pure_g.len() && csame == pure_c.len()
+    if cdiff == 0 && fast_diff == 0 && oor_diff == 0 && gsame == pure_g.len() && csame == pure_c.len()
         && gpdiff == 0 && cpdiff == 0
         && dstat == 0 && written as usize == npix
         && dstatr == 0 && writtenr as usize == npix * 4

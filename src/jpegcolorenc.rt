@@ -72,7 +72,7 @@ use crate::jpegseg::{
   write_sof0, write_sos,
 };
 use crate::jpegbits::{ build_huff_table, HuffTable };
-use crate::jpegifdct::{ fdct_islow, quantize_islow_safe, JIBlock };
+use crate::jpegifdct::{ fdct_islow_fast, quantize_islow_safe, JIBlock };
 use crate::jpeggrayenc::{
   gray_get_or, block_get_or_block, qtab_get_or, mcu_count,
   build_qtable, dc_category, zigzag_nat, value_bits,
@@ -857,36 +857,22 @@ fn build_nat_qtab(qtab: &[u8], out: &mut [u32; 192])
     }
 }
 
-/// Quantize an 8x8 coefficient block into natural order `out[n]` using a
+/// Quantize an 8x8 i32 coefficient block into natural order `out[n]` using a
 /// counted loop with contiguous table reads so the O3 vectorizer runs four
-/// coefficients at once.  Each lane caps the coefficient magnitude at
-/// 8*255*32768 (beyond that every quotient saturates to the i16 ends), uses
-/// the ceil(2^32/(8q)) reciprocal high product with a one-step `z*d > n`
-/// correction, and clamps to i16; this is exact for every i64 coefficient
-/// and q in 0..255, so the result is identical to `quantize_islow_fast`.
+/// coefficients at once.  The reciprocal ceil(2^32/(8q)) high product with
+/// the one-step `z*d > n` correction and i16 clamp is exact for every i32
+/// coefficient and q in 0..255; the color encoder feeds it the i32 output of
+/// `fdct_islow_fast` (legal 8-bit blocks have max |coef| <= 8192).
 #[total]
 #[inline(always)]
 fn quantize_block_fast(
-    coeffs: &JIBlock, qt: &[u32], out: &mut [i32; 64],
+    coeffs: &[i32; 64], qt: &[u32], out: &mut [i32; 64],
 )
-    requires { length coeffs.now ≡ 64 × length qt.now ≡ 192 }
+    requires { length qt.now ≡ 192 }
 {
-    let mut u: usize = 0;
-    while u < 64 {
-        let c: i64 = coeffs[u];
-        let cc: i64 = if c > 66846720i64 {
-            66846720i64
-        } else if c < -66846720i64 {
-            -66846720i64
-        } else {
-            c
-        };
-        out[u] = cc as i32;
-        u = u + 1;
-    }
     let mut i: usize = 0;
     while i < 64 {
-        let c: i32 = out[i];
+        let c: i32 = coeffs[i];
         let neg = c < 0i32;
         let mag_u: u32 = c.unsigned_abs();
         let sum: u32 = mag_u.wrapping_add(qt[i]);
@@ -1281,7 +1267,17 @@ fn ac_run_terms_bits(
     let mut acc: u64 = buf0 as u64;
     let mut nacc: u32 = nb0;
     let mut zmask: u64 = 0u64;
-    let mut i: usize = 0;
+    let v0: i32x8 = Simd::from_slice(&qcz[0..8]);
+    let nz0: u64 = v0.simd_ne(i32x8::splat(0i32)).to_bitmask();
+    let mut bits0: u8 = (nz0 as u8) & 0xFEu8;
+    while bits0 != 0u8 {
+        let bit: u32 = bits0.trailing_zeros();
+        bits0 = bits0 & (bits0 - 1u8);
+        let nat: usize = bit as usize;
+        let rank: u32 = k_zigzag_rank[nat] as u32;
+        zmask = zmask | (1u64 << rank);
+    }
+    let mut i: usize = 8;
     while i < 64 {
         let v: i32x8 = Simd::from_slice(&qcz[i..i + 8]);
         let nz: u64 = v.simd_ne(i32x8::splat(0i32)).to_bitmask();
@@ -1291,9 +1287,7 @@ fn ac_run_terms_bits(
             bits = bits & (bits - 1u8);
             let nat: usize = i + (bit as usize);
             let rank: u32 = k_zigzag_rank[nat] as u32;
-            if rank != 0u32 {
-                zmask = zmask | (1u64 << rank);
-            }
+            zmask = zmask | (1u64 << rank);
         }
         i = i + 8;
     }
@@ -1389,7 +1383,7 @@ fn encode_block_blk(
     requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
     ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
 {
-    let coeffs = fdct_islow(blk);
+    let coeffs = fdct_islow_fast(blk);
     let mut qcz: [i32; 64] = [0i32; 64];
     quantize_block_fast(&coeffs, qt, &mut qcz);
     let dc32: i32 = qcz[0];
