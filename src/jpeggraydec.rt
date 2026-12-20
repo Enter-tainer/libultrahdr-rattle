@@ -3,11 +3,12 @@
 //! Supports the ITU-T T.81 baseline sequential grayscale profile: SOF0
 //! precision 8, one component with 1x1 sampling and quantization table 0,
 //! 8-bit DQT table 0, DC (class 0, id 0) and AC (class 1, id 0) DHT tables,
-//! standard Huffman scan decode, dequantisation + JDCT_ISLOW integer IDCT
+//! standard Huffman scan decode, DRI restart intervals (RST0..RST7 marker
+//! resynchronisation with DC predictor reset), dequantisation + JDCT_ISLOW integer IDCT
 //! (`src/jpegislow.rt`, the y*8+x natural-order workspace orientation),
 //! inverse level shift and range clamp built into the IDCT range mask, raster
 //! cropping to the frame size.  Unsupported streams (multi-component, other SOF markers,
-//! DRI/restart markers, non-baseline scan parameters, APP-only or truncated
+//! non-baseline scan parameters, APP-only or truncated
 //! headers) return None.  All reads are bounds-guarded and every helper is
 //! total; malformed/truncated input returns None.
 
@@ -16,8 +17,9 @@ use crate::jpegseg::{
     parse_dht_at, parse_dqt_at, parse_sof0_at, parse_sos_at, zigzag_to_natural,
 };
 use crate::jpegbits::{
-    BitReader, FastBits, HuffTable, build_huff_table, fb_read_bits, get_bits_fast,
-    huff_decode_fb_fast, huff_decode_symbol_fast, reader_start,
+    BitReader, FastBits, HuffTable, build_huff_table, fb_read_bits, fb_restart,
+    get_bits_fast, huff_decode_fb_fast, huff_decode_symbol_fast, reader_start,
+    st_restart,
 };
 use crate::misc::{byte_at, rd16_be};
 
@@ -55,6 +57,7 @@ struct GrayScan {
     pub ac_pos: usize,
     pub has_sos: bool,
     pub entropy_pos: usize,
+    pub restart_interval: usize,
 }
 
 /// Empty initial scan state.
@@ -73,15 +76,16 @@ fn scan_init() -> GrayScan {
         ac_pos: 0,
         has_sos: false,
         entropy_pos: 0,
+        restart_interval: 0,
     }
 }
 
 // ---- Segment scan (SOI already consumed at pos=2) --------------------------
 
 /// Walk baseline markers from `pos` until SOS; fuel bounds the walk.
-/// Handles DQT (0xDB), DHT (0xC4), SOF0 (0xC0), SOS (0xDA), APPn/COM length
-/// skips; rejects DRI (0xDD), unsupported markers, EOI and duplicate/other
-/// standalone markers.  Every byte read is guarded.
+/// Handles DQT (0xDB), DHT (0xC4), SOF0 (0xC0), SOS (0xDA), DRI (0xDD restart
+/// interval), APPn/COM length skips; rejects unsupported markers, EOI and
+/// duplicate/other standalone markers.  Every byte read is guarded.
 #[total]
 fn scan_segments(
     fuel: usize,
@@ -216,9 +220,22 @@ fn scan_segments(
         };
         return scan_segments(fuel - 1, bytes, next, st1);
     }
-    // DRI (restart intervals) unsupported -> None.
+    // DRI: restart interval (exact length 4, two-byte interval).  A later
+    // DRI overrides an earlier one; zero disables restarts.
     if marker == 0xDD {
-        return None;
+        if bytes.len() - pos < 6 {
+            return None;
+        }
+        let l = rd16_be(bytes, pos + 2) as usize;
+        if l != 4 {
+            return None;
+        }
+        let interval = rd16_be(bytes, pos + 4) as usize;
+        let st1 = GrayScan {
+            restart_interval: interval,
+            ..st
+        };
+        return scan_segments(fuel - 1, bytes, pos + 6, st1);
     }
     // APPn and COM: skip by their big-endian segment length (includes the
     // two length bytes).
@@ -932,6 +949,7 @@ fn decode_blocks_fast(
     height: usize,
     num_mcu_x: usize,
     num_mcu_y: usize,
+    restart_interval: usize,
     out: &mut Vec<u8>,
 ) -> Option<bool>
     requires {
@@ -959,6 +977,12 @@ fn decode_blocks_fast(
     let mut bx_l: usize = bi % num_mcu_x;
     let mut by_l: usize = bi / num_mcu_x;
     let mut blk: [u8; 64] = [0u8; 64];
+    let mut rest_l: usize = if restart_interval == 0 {
+        1
+    } else {
+        restart_interval
+    };
+    let mut rst_num: u32 = 0;
     while rem_l > 0 {
         let Some((d, fb1)) = decode_block_fast(bytes, fb_l, dc_l, quant, dc, ac, &mut blk) else {
             return None;
@@ -976,9 +1000,27 @@ fn decode_blocks_fast(
         } else {
             bx_l = nbx;
         }
-        fb_l = fb1;
-        dc_l = d;
         rem_l = rem_l - 1;
+        let mut fb_next: FastBits = fb1;
+        let mut dc_next: i16 = d;
+        if restart_interval > 0 && rem_l > 0 {
+            rest_l = rest_l - 1;
+            if rest_l == 0 {
+                let Some(fbr) = fb_restart(bytes, fb1, rst_num) else {
+                    return None;
+                };
+                fb_next = fbr;
+                dc_next = 0;
+                rest_l = restart_interval;
+                if rst_num == 7 {
+                    rst_num = 0;
+                } else {
+                    rst_num = rst_num + 1;
+                }
+            }
+        }
+        fb_l = fb_next;
+        dc_l = dc_next;
     }
     Some(true)
 }
@@ -1010,6 +1052,7 @@ fn decode_blocks(
     height: usize,
     num_mcu_x: usize,
     num_mcu_y: usize,
+    restart_interval: usize,
     out: &mut Vec<u8>,
 ) -> Option<ScanEnd>
     requires {
@@ -1038,6 +1081,12 @@ fn decode_blocks(
     let mut bi_l: usize = bi;
     let mut st_l: BitReader = st;
     let mut dc_l: i16 = prev_dc;
+    let mut rest_l: usize = if restart_interval == 0 {
+        1
+    } else {
+        restart_interval
+    };
+    let mut rst_num: u32 = 0;
     while rem_l > 0 {
         if num_mcu_x == 0 {
             return None;
@@ -1052,9 +1101,27 @@ fn decode_blocks(
             return None;
         };
         bi_l = nbi;
-        st_l = blk.rest;
-        dc_l = blk.dc;
         rem_l = rem_l - 1;
+        let mut st_next: BitReader = blk.rest;
+        let mut dc_next: i16 = blk.dc;
+        if restart_interval > 0 && rem_l > 0 {
+            rest_l = rest_l - 1;
+            if rest_l == 0 {
+                let Some(rst) = st_restart(bytes, blk.rest, rst_num) else {
+                    return None;
+                };
+                st_next = rst;
+                dc_next = 0;
+                rest_l = restart_interval;
+                if rst_num == 7 {
+                    rst_num = 0;
+                } else {
+                    rst_num = rst_num + 1;
+                }
+            }
+        }
+        st_l = st_next;
+        dc_l = dc_next;
     }
     Some(ScanEnd { rest: st_l, dc: dc_l })
 }
@@ -1064,7 +1131,7 @@ fn decode_blocks(
 /// Decode a baseline sequential grayscale JPEG (whole file) with pure Rattle:
 /// segment parse, Huffman entropy scan, dequantisation, 8x8 IDCT, inverse
 /// level shift/clamp, and raster crop.  Returns None on malformed, truncated
-/// or unsupported input (multi-component, non-baseline SOF, DRI/restart,
+/// or unsupported input (multi-component, non-baseline SOF,
 /// bad scan parameters, missing tables, out-of-range coefficients).
 #[total]
 pub fn decode_jpeg_gray_pure(bytes: &[u8]) -> Option<GrayImage>
@@ -1149,6 +1216,7 @@ pub fn decode_jpeg_gray_pure(bytes: &[u8]) -> Option<GrayImage>
         height,
         num_mcu_x,
         num_mcu_y,
+        hd.restart_interval,
         &mut pixels,
     ) else {
         return None;

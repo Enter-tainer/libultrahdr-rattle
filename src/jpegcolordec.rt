@@ -7,8 +7,9 @@
 //! covers 4:4:4 (1x1/1x1/1x1), 4:2:2 (2x1/1x1/1x1), 4:2:0 (2x2/1x1/1x1) and
 //! 4:4:0 (1x2/1x1/1x1).  Multi DQT/DHT tables are selected by id from the
 //! baseline parser `src/jpegmulti.rt`; scan components must appear in SOF0
-//! component order.  8-bit DQT tables only, baseline Ss=0 Se=63 Ah=Al=0, no
-//! DRI/restart intervals (dri = 0), EOI required.  Anything else returns None.
+//! component order.  8-bit DQT tables only, baseline Ss=0 Se=63 Ah=Al=0, DRI
+//! restart interval with RST0..RST7 markers between MCU intervals (DC
+//! predictors reset per interval), EOI required.  Anything else returns None.
 //!
 //! Entropy decode: per interleaved MCU, each scan component contributes
 //! h_i*v_i 8x8 blocks (row-major within the MCU); each component keeps its own
@@ -30,8 +31,8 @@ use crate::jpegseg::{SofComp, zigzag_to_natural};
 use crate::jpegislow::{idct_islow_into, idct_islow};
 use core::simd::prelude::*;
 use crate::jpegbits::{
-    BitReader, FastBits, HuffTable, build_huff_table, fb_read_bits, get_bits_fast,
-    huff_decode_fb_fast, huff_decode_symbol_fast,
+    BitReader, FastBits, HuffTable, build_huff_table, fb_read_bits, fb_restart,
+    get_bits_fast, huff_decode_fb_fast, huff_decode_symbol_fast, st_restart,
 };
 
 ghost {
@@ -1228,6 +1229,7 @@ fn decode_mcus_fast(
     g2: CompGeom,
     nx: usize,
     nmy: usize,
+    restart_interval: usize,
     plane0: &mut Vec<u8>,
     plane1: &mut Vec<u8>,
     plane2: &mut Vec<u8>,
@@ -1274,6 +1276,12 @@ fn decode_mcus_fast(
     let mut dc0_l: i16 = dc0p;
     let mut dc1_l: i16 = dc1p;
     let mut dc2_l: i16 = dc2p;
+    let mut rest_l: usize = if restart_interval == 0 {
+        1
+    } else {
+        restart_interval
+    };
+    let mut rst_num: u32 = 0;
     while rem_l > 0 {
         if nx == 0 {
             return None;
@@ -1308,11 +1316,33 @@ fn decode_mcus_fast(
             return None;
         };
         mcu_l = nidx;
-        fb_l = fb3;
-        dc0_l = d0;
-        dc1_l = d1;
-        dc2_l = d2;
         rem_l = rem_l - 1;
+        let mut fb_next: FastBits = fb3;
+        let mut dc0_next: i16 = d0;
+        let mut dc1_next: i16 = d1;
+        let mut dc2_next: i16 = d2;
+        if restart_interval > 0 && rem_l > 0 {
+            rest_l = rest_l - 1;
+            if rest_l == 0 {
+                let Some(fbr) = fb_restart(bytes, fb3, rst_num) else {
+                    return None;
+                };
+                fb_next = fbr;
+                dc0_next = 0;
+                dc1_next = 0;
+                dc2_next = 0;
+                rest_l = restart_interval;
+                if rst_num == 7 {
+                    rst_num = 0;
+                } else {
+                    rst_num = rst_num + 1;
+                }
+            }
+        }
+        fb_l = fb_next;
+        dc0_l = dc0_next;
+        dc1_l = dc1_next;
+        dc2_l = dc2_next;
     }
     Some(fb_l)
 }
@@ -1346,6 +1376,7 @@ fn decode_mcus(
     g2: CompGeom,
     nx: usize,
     nmy: usize,
+    restart_interval: usize,
     plane0: &mut Vec<u8>,
     plane1: &mut Vec<u8>,
     plane2: &mut Vec<u8>,
@@ -1392,6 +1423,12 @@ fn decode_mcus(
     let mut dc0_l: i16 = dc0p;
     let mut dc1_l: i16 = dc1p;
     let mut dc2_l: i16 = dc2p;
+    let mut rest_l: usize = if restart_interval == 0 {
+        1
+    } else {
+        restart_interval
+    };
+    let mut rst_num: u32 = 0;
     while rem_l > 0 {
         if nx == 0 {
             return None;
@@ -1426,11 +1463,33 @@ fn decode_mcus(
             return None;
         };
         mcu_l = nidx;
-        st_l = st3;
-        dc0_l = d0;
-        dc1_l = d1;
-        dc2_l = d2;
         rem_l = rem_l - 1;
+        let mut st_next: BitReader = st3;
+        let mut dc0_next: i16 = d0;
+        let mut dc1_next: i16 = d1;
+        let mut dc2_next: i16 = d2;
+        if restart_interval > 0 && rem_l > 0 {
+            rest_l = rest_l - 1;
+            if rest_l == 0 {
+                let Some(rst) = st_restart(bytes, st3, rst_num) else {
+                    return None;
+                };
+                st_next = rst;
+                dc0_next = 0;
+                dc1_next = 0;
+                dc2_next = 0;
+                rest_l = restart_interval;
+                if rst_num == 7 {
+                    rst_num = 0;
+                } else {
+                    rst_num = rst_num + 1;
+                }
+            }
+        }
+        st_l = st_next;
+        dc0_l = dc0_next;
+        dc1_l = dc1_next;
+        dc2_l = dc2_next;
     }
     Some(st_l)
 }
@@ -2530,8 +2589,9 @@ fn make_geom(
 /// Decode a baseline sequential 3-component YCbCr JPEG (whole file) with pure
 /// Rattle into packed RGBA8888.  Returns None on malformed, truncated or
 /// unsupported input (non-baseline SOF markers, 1 or 4 components, precision
-/// other than 8, reordered scan components, DRI/restart streams, sampling
-/// factors outside the supported ratios, missing tables, bad entropy data).
+/// other than 8, reordered scan components, sampling factors outside the
+/// supported ratios, missing tables, bad entropy data, missing/wrong restart
+/// markers).
 #[total]
 pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
     ensures {
@@ -2546,9 +2606,6 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
         return None;
     };
     if !basic.has_eoi {
-        return None;
-    }
-    if basic.dri != 0 {
         return None;
     }
     let Some(fr) = basic.frame.as_ref() else {
@@ -2714,6 +2771,7 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
         g2,
         nmx,
         nmy,
+        basic.dri as usize,
         &mut plane0,
         &mut plane1,
         &mut plane2,
