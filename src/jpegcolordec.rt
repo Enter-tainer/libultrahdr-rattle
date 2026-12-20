@@ -62,6 +62,20 @@ pub struct ColorImage {
     pub pixels: Vec<u8>,
 }
 
+/// Decoded colour JPEG component planes in padded DCT-block storage.
+#[derive(Drop)]
+pub struct YccImage {
+    pub width: usize,
+    pub height: usize,
+    pub stride_y: usize,
+    pub stride_c: usize,
+    pub rh: usize,
+    pub rv: usize,
+    pub y: Vec<u8>,
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
+}
+
 /// Geometry of one component's padded plane and its chroma sampling ratios.
 #[derive(Clone, Copy)]
 struct CompGeom {
@@ -3708,4 +3722,228 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
         return None;
     }
     Some(ColorImage { width, height, pixels })
+}
+
+/// Decode a baseline sequential 3-component YCbCr JPEG into its padded component
+/// planes (no chroma upsampling, no YCbCr->RGB conversion).  Mirrors the
+/// libultrahdr decoder's `DECODE_TO_YCBCR_CS` path: component 0 is full
+/// resolution, components 1/2 are sampled at chroma ratios `rh`/`rv`, each
+/// plane has row stride `stride_y` (Y) or `stride_c` (Cb/Cr) over the decoded
+/// DCT block grid (logical pixels at `x + y*stride` within `width`/`height`,
+/// chroma at `x/rh + (y/rv)*stride_c`).  Returns None on malformed, truncated
+/// or unsupported input with the same validation as `decode_color_jpeg`.
+#[total]
+pub fn decode_color_jpeg_ycc(bytes: &[u8]) -> Option<YccImage> {
+    let Some(basic) = parse_basic_jpeg(bytes) else {
+        return None;
+    };
+    if !basic.has_eoi {
+        return None;
+    }
+    let Some(fr) = basic.frame.as_ref() else {
+        return None;
+    };
+    let Some(sc) = basic.scan.as_ref() else {
+        return None;
+    };
+    if fr.precision != 8 {
+        return None;
+    }
+    let width: usize = fr.width as usize;
+    let height: usize = fr.height as usize;
+    if width < 1 || width > 8192 || height < 1 || height > 8192 {
+        return None;
+    }
+    if fr.num_comps != 3 || fr.comps.len() != 3 {
+        return None;
+    }
+    if sc.num_comps != 3 || sc.comps.len() != 3 {
+        return None;
+    }
+    let c0 = fr.comps[0];
+    let c1 = fr.comps[1];
+    let c2 = fr.comps[2];
+    let s0 = sc.comps[0];
+    let s1 = sc.comps[1];
+    let s2 = sc.comps[2];
+    if c0.h < 1 || c0.h > 2 || c0.v < 1 || c0.v > 2 {
+        return None;
+    }
+    if c1.h < 1 || c1.h > 2 || c1.v < 1 || c1.v > 2 {
+        return None;
+    }
+    if c2.h < 1 || c2.h > 2 || c2.v < 1 || c2.v > 2 {
+        return None;
+    }
+    if c0.id == c1.id || c0.id == c2.id || c1.id == c2.id {
+        return None;
+    }
+    if s0.cs != c0.id || s1.cs != c1.id || s2.cs != c2.id {
+        return None;
+    }
+    let h0: usize = c0.h as usize;
+    let v0: usize = c0.v as usize;
+    let h1: usize = c1.h as usize;
+    let v1: usize = c1.v as usize;
+    let h2: usize = c2.h as usize;
+    let v2: usize = c2.v as usize;
+    let max_h: usize = if h0 >= h1 {
+        if h0 >= h2 { h0 } else { h2 }
+    } else {
+        if h1 >= h2 { h1 } else { h2 }
+    };
+    let max_v: usize = if v0 >= v1 {
+        if v0 >= v2 { v0 } else { v2 }
+    } else {
+        if v1 >= v2 { v1 } else { v2 }
+    };
+    if max_h == 0 || max_v == 0 || max_h > 2 || max_v > 2 {
+        return None;
+    }
+    if h0 != max_h || v0 != max_v {
+        return None;
+    }
+    if basic.entropy_start > bytes.len() {
+        return None;
+    }
+    let ndqt = basic.dqt.len();
+    let Some(q0) = select_dqt(&basic.dqt, c0.tq, 0, ndqt) else {
+        return None;
+    };
+    let Some(q1) = select_dqt(&basic.dqt, c1.tq, 0, ndqt) else {
+        return None;
+    };
+    let Some(q2) = select_dqt(&basic.dqt, c2.tq, 0, ndqt) else {
+        return None;
+    };
+    let ndht = basic.dht.len();
+    let Some(dc0) = select_dht(&basic.dht, 0, s0.td, 0, ndht) else {
+        return None;
+    };
+    let Some(ac0) = select_dht(&basic.dht, 1, s0.ta, 0, ndht) else {
+        return None;
+    };
+    let Some(dc1) = select_dht(&basic.dht, 0, s1.td, 0, ndht) else {
+        return None;
+    };
+    let Some(ac1) = select_dht(&basic.dht, 1, s1.ta, 0, ndht) else {
+        return None;
+    };
+    let Some(dc2) = select_dht(&basic.dht, 0, s2.td, 0, ndht) else {
+        return None;
+    };
+    let Some(ac2) = select_dht(&basic.dht, 1, s2.ta, 0, ndht) else {
+        return None;
+    };
+    let wac0: Vec<u16> = build_wide_lut(&ac0);
+    let wac1_buf: Vec<u16> = if s1.ta == s0.ta {
+        Vec::new()
+    } else {
+        build_wide_lut(&ac1)
+    };
+    let wac2_buf: Vec<u16> = if s2.ta == s0.ta || s2.ta == s1.ta {
+        Vec::new()
+    } else {
+        build_wide_lut(&ac2)
+    };
+    let wide1_slice: &[u16] = if s1.ta == s0.ta { &wac0 } else { &wac1_buf };
+    let wide2_slice: &[u16] = if s2.ta == s0.ta {
+        &wac0
+    } else if s2.ta == s1.ta {
+        if s1.ta == s0.ta { &wac0 } else { &wac1_buf }
+    } else {
+        &wac2_buf
+    };
+    let Some(mcu_w) = max_h.checked_mul(8) else {
+        return None;
+    };
+    let Some(mcu_h) = max_v.checked_mul(8) else {
+        return None;
+    };
+    if mcu_w == 0 || mcu_h == 0 {
+        return None;
+    }
+    let nmx = ceil_div(width, mcu_w);
+    let nmy = ceil_div(height, mcu_h);
+    if nmx == 0 || nmy == 0 {
+        return None;
+    }
+    let Some(total_mcus) = nmx.checked_mul(nmy) else {
+        return None;
+    };
+    let Some(g0) = make_geom(width, height, max_h, max_v, nmx, nmy, c0) else {
+        return None;
+    };
+    let Some(g1) = make_geom(width, height, max_h, max_v, nmx, nmy, c1) else {
+        return None;
+    };
+    let Some(g2) = make_geom(width, height, max_h, max_v, nmx, nmy, c2) else {
+        return None;
+    };
+    if g1.rh != g2.rh || g1.rv != g2.rv || g1.dw != g2.dw || g1.dh != g2.dh {
+        return None;
+    };
+    if g0.rh != 1 || g0.rv != 1 {
+        return None;
+    }
+    let Some(len0) = g0.pw.checked_mul(g0.ph) else {
+        return None;
+    };
+    let Some(len1) = g1.pw.checked_mul(g1.ph) else {
+        return None;
+    };
+    let Some(len2) = g2.pw.checked_mul(g2.ph) else {
+        return None;
+    };
+    let mut plane0: Vec<u8> = vec![0u8; len0];
+    let mut plane1: Vec<u8> = vec![0u8; len1];
+    let mut plane2: Vec<u8> = vec![0u8; len2];
+    let start_fb = FastBits {
+        pos: basic.entropy_start,
+        buf: 0,
+        nbits: 0,
+    };
+    let Some(_end) = decode_mcus_fast(
+        total_mcus,
+        0,
+        bytes,
+        start_fb,
+        0,
+        0,
+        0,
+        &q0,
+        &q1,
+        &q2,
+        &dc0,
+        &ac0,
+        &dc1,
+        &ac1,
+        &dc2,
+        &ac2,
+        &wac0,
+        wide1_slice,
+        wide2_slice,
+        g0,
+        g1,
+        g2,
+        nmx,
+        nmy,
+        basic.dri as usize,
+        &mut plane0,
+        &mut plane1,
+        &mut plane2,
+    ) else {
+        return None;
+    };
+    Some(YccImage {
+        width,
+        height,
+        stride_y: g0.pw,
+        stride_c: g1.pw,
+        rh: g1.rh,
+        rv: g1.rv,
+        y: plane0,
+        cb: plane1,
+        cr: plane2,
+    })
 }

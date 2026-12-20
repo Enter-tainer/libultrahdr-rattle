@@ -645,3 +645,113 @@ still runs faster than the reference binary on all measured cases.
   exit 2 like other local flag errors (clap also exits 2 on parse failure).
 - No output file is written on malformed input/errors; frames/video bytes are
   appended raw with no MP4 validation (same as reference).
+## 11. Reference decode precision + ICC/JFIF/COM parity (branch `bakefloat`, base `679e1fc`)
+
+### 11.1 What the reference actually decodes
+
+Inspected vendored libultrahdr v2.0.2 `jpegdecoderhelper.cpp`, `jpegr.cpp`,
+`gainmapmath.cpp`, `icc.cpp`:
+
+- `decodeJPEGR` decodes the HDR primary with `DECODE_TO_YCBCR_CS`
+  (`raw_data_out`, JDCT_ISLOW, no chroma upsampling).  `getYuv420Pixel` (and
+  `444/422`) uses nearest chroma at `(x/2, y/2)` and normalizes with
+  `byte * (1/255.0f)` / `(byte-128)*(1/255.0f)`.
+- `applyGainMap` converts with float `p3YuvToRgb`, `srgbInvOetfLUT` (1024-entry
+  10-bit grid), `GainLUT` (1024 entries, full weight), then for PQ output
+  `rgb_hdr * 203/10000`, `clampPixelFloat`, `pqOetfLUT` (65536-entry grid) and
+  `colorToRgba1010102` (10-bit quant).  `ShepardsIDW` uses edge-aware weight
+  tables (`mWeightsNR/NB/C`) for integer map scale, float IDW otherwise.
+- Encoder API-3 decodes the compressed SDR base with the default
+  `DECODE_TO_YCBCR_CS` too (not RGB888).  `generateGainMap` samples the base
+  with `sampleYuv420` (block-average `scale x scale` nearest-chroma Y/Cb/Cr at
+  map resolution), `p3YuvToRgb` (forced P3/601 path because `sdr_is_601`),
+  `srgbInvOetfLUT`, `*203`; HDR samples the decoded RGBA1010102 (average PQ
+  gamma over the block), `pqInvOetfLUT` (4096-entry 12-bit grid), `*10000`,
+  `hdr_cg -> sdr_cg` gamut matrix and negative clip.  Observed extrema then
+  drive `computeGain` (1e-7 offsets, dark clamp 2.3) and BestQuality two-pass.
+- Our previous SDR/HDR path decoded to 8-bit integer RGBA with fancy chroma
+  upsampling, which shuffled dark gains (hence 512 max log2 6.71 vs 12.91).
+
+### 11.2 Implemented changes
+
+- `src/jpegcolordec.rt`: new proved-total (no ensures, shares validation/entropy
+  helpers) `decode_color_jpeg_ycc` + `YccImage`, returning padded Y/Cb/Cr
+  planes (`stride_y/stride_c`, `rh/rv`); existing `decode_color_jpeg` untouched.
+  `//:uhdr` proof/build green (no new axioms/spec changes).
+- `bake/src/main.rt`: multichannel path now uses the reference decode chain:
+  YCbCr planes -> P3 float -> 10-bit sRGB grid -> GainLUT -> PQ 16-bit grid ->
+  10-bit quant (`render_hdr_pq_gamma_f32`); SDR planes -> `sampleYuv420` ->
+  P3 float -> sRGB grid; PQ inverse 12-bit grid -> gamut -> nits in
+  `prepare_two_pass_multi_f`; edge-aware ShepardsIDW weights, exact float IDW
+  for fractional scale.  Fast s=1 paths use precomputed P3/YUV tables, norm
+  byte tables, `pq_from_q` tables and inline GainLUT/gamut factors (all
+  optimization steps verified byte-identical to the first parity build).
+- ICC synthesis: exact reference `writeIccProfile(SRGB, DisplayP3)` 614-byte
+  APP2 payload embedded; inserted after JFIF when the base has no ICC
+  (byte-identical to reference ICC segment); existing ICC (gallery) preserved.
+- Secondary RGB gainmap: reference 72-byte COM segment
+  `Source: google libuhdr v2.0.2, Coder: libjpeg v62, Attrib: GainMap Image`
+  inserted after JFIF (byte-identical to reference COM).  JFIF was already
+  present on both.
+- Removed obsolete unused CLI helpers: `build_srgb_lin_lut`, `gain_byte_from`,
+  `gain_byte_channel`, `prepare_one_pass_fast_multi`,
+  `prepare_two_pass_fast_multi`, `build_apply_table_f32`, `compute_gain_nits`.
+
+### 11.3 Sizes / metadata / validity (final)
+
+| pair | ours bytes | ref bytes | ours/ref | primary ours/ref | secondary ours/ref | XMP GainMapMin/Max ours | ref |
+|---|---:|---:|---:|---:|---:|---|---|
+| 512 synthetic | 823,365 | 822,840 | 1.00064x | 274,737 / 274,737 | 548,628 / 548,103 | 1.2848711 / 12.91152 | 1.28487 / 12.9115 |
+| 30MP derived | 46,803,066 | 45,931,682 | 1.01897x | 12,566,923 / 12,566,923 | 34,236,143 / 33,364,759 | -14.3 / 11.210349 | -14.3 / 11.2103 |
+| real gallery | 60,606,443 | 59,442,582 | 1.01958x | 9,684,366 / 9,684,366 | 50,922,077 / 49,758,216 | -14.3 / 4.64898 | -14.3 / 4.64898 |
+
+Metadata now matches reference to XMP `%g`-6 rounding on all three (gallery
+identical).  Primary base bytes are identical to reference except the primary
+XMP `Item:Length` digits (secondary length differs); ICC/COM/JFIF payloads are
+byte-identical.  Secondary XMP wrapper is 11 bytes longer (proved float
+renderer emits extra digits vs C++ `%g`-6).
+
+`bake_cli check` on all outputs: `probe_stage=0`, `decode_ok=true`; checksums:
+512 `117,868,215`; 30MP `11,325,748,577`; gallery `8,678,294,406`.
+Flags `--scale 4 --base-q 90 --gm-q 90 --target-peak 1600`: multichannel
+293,111 B, check `max_boost=28.966, cap_max=7.882`, checksum 93,543,059,
+`decode_ok=true`.  Reference rebake of final 512/30MP/gallery exits 0
+(920,295 B / 60,880,760 B / 70,667,199 B).  Positional auto-detect multichannel
+output hash equals explicit (`702c6fad...`).
+
+Multichannel hashes: 512
+`702c6fad852a3d894761ac0064c0824070bd27f641a6326cd038c28ebb6957e8`;
+30MP `ba9ba154be74baaedfc3b27d68d3ce585b16fef890b79378c138317e54bcf4a1`;
+gallery `f714cde76d33e0b3e22f0053b8a46eede12f1e93bc46ed624c4eda2b7bbb93f3`.
+Scalar path hashes unchanged: 512 `006997c6...` (417,277 B), flags
+`c3801090...` (203,802 B), 30MP `78ea38e5...` (31,322,149 B).
+
+### 11.4 Benchmarks (pinned core 5, interleaved; load avg 17-18)
+
+| case | ours min / med ms | ref min / med ms | ref/ours med (min) |
+|---|---:|---:|---:|
+| 512 synthetic, 15 rounds | 97.22 / 98.93 | 115.03 / 116.28 | **1.175x** (1.183x) |
+| 30MP derived, 5 rounds | 3729.84 / 4460.86 | 6719.38 / 8269.20 | **1.854x** (1.802x) |
+| real gallery, 3 rounds | 4285.07 / 4286.92 | 5547.12 / 5856.76 | **1.366x** (1.295x) |
+
+Still faster than reference on all cases (the higher 512 overhead reflects the
+float P3/PQ/LUT decode chain + exact map parity vs the previous simpler map).
+Single-run unpinned 30MP ~4.1s under load.
+
+### 11.5 Remaining gaps
+
+- Our pure q100 4:4:4 RGB gain-map JPEG encoder is larger than libjpeg-turbo
+  at identical map bytes: encoding our dumped 30MP RGB map with PIL/libjpeg
+  q100 s=0 yields 33,363,867 B (vs reference blob 33,364,084 B including COM),
+  while our pure encoder yields 34,235,458 B (+2.6%); 512 excess +504 B.  This
+  accounts for the ~1.9% total size overshoot on 30MP/gallery (primary equal;
+  raw map agrees with reference to metadata/extrema and near-identical
+  compressed size under libjpeg).  Likely fast-FDCT/coefficient rounding at
+  q100 (q90 4:4:4 parity is the proved/verified case).
+- Secondary/primary XMP uses the proved float renderer (more digits than `%g`-6
+  => +11 B secondary packet; values agree within `%g`-6 rounding).
+- `decode_color_jpeg_ycc` is proved-total with no new ensures/spec; exactness
+  is on existing decoder helpers/proofs (no core specs/proofs changed).
+- Scalar `--multichannel=false` keeps the old 8-bit integer path (hash parity),
+  as required.
+
