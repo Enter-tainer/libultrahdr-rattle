@@ -56,7 +56,7 @@ ghost {
         SrgbWordOut, GainGeomOut, GainRowGeomArgs, GainRowOut, GainRowPreOut,
         XGeomOut, XTableOut, XTableAppendOut,
         GainPreMetaOut, GainFactorArgs,
-        BlockCanonOut, BlockBilinearOut, BlockGainFactorOut,
+        BlockCanonOut, BlockBilinearOut, BlockGainPowfOut, BlockGainFactorOut,
         BlockApplyFactorOut, BlockClampLinearOut, BlockQuantScaleOut,
         BlockRowOut, BlockGamutOut, BlockApplyQuantOut, BlockClampQuantOut, BlockWordsOut,
         RowTapsOut, BlockXGeomOut, BlockPixelWordOut
@@ -301,8 +301,17 @@ fn bilinear8(
     let one_minus_fy = one - fyv;
     let out_l = top * one_minus_fy;
     let out_r = bottom * fyv;
-    let out = out_l + out_r;
-    canon8(out)
+    out_l + out_r
+}
+
+/// Eight lane power results `g^gamma_inv` in one vector call (kept out of
+/// line so the gamma == 1 block path has no power code).
+#[total]
+#[inline(never)]
+fn gain_powf8(g: f32x8, gamma_inv: f32) -> f32x8
+    ensures { BlockGainPowfOut g gamma_inv result }
+{
+    g.powf(f32x8::splat(gamma_inv))
 }
 
 /// Eight gain factors at once (gamma inverse power when gamma != 1, log2
@@ -319,7 +328,7 @@ fn gain_factor8(
     }
 {
     let p: f32x8 = if gamma != 1.0 {
-        g.powf(f32x8::splat(gamma_inv))
+        gain_powf8(g, gamma_inv)
     } else {
         g
     };
@@ -432,54 +441,57 @@ fn gamut_convert8(
             (floats result.0) (floats result.1) (floats result.2)
     }
 {
-    if src_cg == 0 {
-        if dst_cg == 0 {
-            (r, g, b)
-        } else if dst_cg == 1 {
-            (
-                row8(k_bt709_to_p3.m0, k_bt709_to_p3.m1, k_bt709_to_p3.m2, r, g, b),
-                row8(k_bt709_to_p3.m3, k_bt709_to_p3.m4, k_bt709_to_p3.m5, r, g, b),
-                row8(k_bt709_to_p3.m6, k_bt709_to_p3.m7, k_bt709_to_p3.m8, r, g, b),
-            )
-        } else {
-            (
-                row8(k_bt709_to_bt2100.m0, k_bt709_to_bt2100.m1, k_bt709_to_bt2100.m2, r, g, b),
-                row8(k_bt709_to_bt2100.m3, k_bt709_to_bt2100.m4, k_bt709_to_bt2100.m5, r, g, b),
-                row8(k_bt709_to_bt2100.m6, k_bt709_to_bt2100.m7, k_bt709_to_bt2100.m8, r, g, b),
-            )
-        }
-    } else if src_cg == 1 {
-        if dst_cg == 0 {
-            (
-                row8(k_p3_to_bt709.m0, k_p3_to_bt709.m1, k_p3_to_bt709.m2, r, g, b),
-                row8(k_p3_to_bt709.m3, k_p3_to_bt709.m4, k_p3_to_bt709.m5, r, g, b),
-                row8(k_p3_to_bt709.m6, k_p3_to_bt709.m7, k_p3_to_bt709.m8, r, g, b),
-            )
-        } else if dst_cg == 1 {
-            (r, g, b)
-        } else {
-            (
-                row8(k_p3_to_bt2100.m0, k_p3_to_bt2100.m1, k_p3_to_bt2100.m2, r, g, b),
-                row8(k_p3_to_bt2100.m3, k_p3_to_bt2100.m4, k_p3_to_bt2100.m5, r, g, b),
-                row8(k_p3_to_bt2100.m6, k_p3_to_bt2100.m7, k_p3_to_bt2100.m8, r, g, b),
-            )
-        }
+    if src_cg == dst_cg {
+        (r, g, b)
     } else {
-        if dst_cg == 0 {
-            (
-                row8(k_bt2100_to_bt709.m0, k_bt2100_to_bt709.m1, k_bt2100_to_bt709.m2, r, g, b),
-                row8(k_bt2100_to_bt709.m3, k_bt2100_to_bt709.m4, k_bt2100_to_bt709.m5, r, g, b),
-                row8(k_bt2100_to_bt709.m6, k_bt2100_to_bt709.m7, k_bt2100_to_bt709.m8, r, g, b),
-            )
-        } else if dst_cg == 1 {
-            (
-                row8(k_bt2100_to_p3.m0, k_bt2100_to_p3.m1, k_bt2100_to_p3.m2, r, g, b),
-                row8(k_bt2100_to_p3.m3, k_bt2100_to_p3.m4, k_bt2100_to_p3.m5, r, g, b),
-                row8(k_bt2100_to_p3.m6, k_bt2100_to_p3.m7, k_bt2100_to_p3.m8, r, g, b),
-            )
+        let (m0, m1, m2, m3, m4, m5, m6, m7, m8) = if src_cg == 0 {
+            if dst_cg == 1 {
+                (
+                    k_bt709_to_p3.m0, k_bt709_to_p3.m1, k_bt709_to_p3.m2,
+                    k_bt709_to_p3.m3, k_bt709_to_p3.m4, k_bt709_to_p3.m5,
+                    k_bt709_to_p3.m6, k_bt709_to_p3.m7, k_bt709_to_p3.m8,
+                )
+            } else {
+                (
+                    k_bt709_to_bt2100.m0, k_bt709_to_bt2100.m1, k_bt709_to_bt2100.m2,
+                    k_bt709_to_bt2100.m3, k_bt709_to_bt2100.m4, k_bt709_to_bt2100.m5,
+                    k_bt709_to_bt2100.m6, k_bt709_to_bt2100.m7, k_bt709_to_bt2100.m8,
+                )
+            }
+        } else if src_cg == 1 {
+            if dst_cg == 0 {
+                (
+                    k_p3_to_bt709.m0, k_p3_to_bt709.m1, k_p3_to_bt709.m2,
+                    k_p3_to_bt709.m3, k_p3_to_bt709.m4, k_p3_to_bt709.m5,
+                    k_p3_to_bt709.m6, k_p3_to_bt709.m7, k_p3_to_bt709.m8,
+                )
+            } else {
+                (
+                    k_p3_to_bt2100.m0, k_p3_to_bt2100.m1, k_p3_to_bt2100.m2,
+                    k_p3_to_bt2100.m3, k_p3_to_bt2100.m4, k_p3_to_bt2100.m5,
+                    k_p3_to_bt2100.m6, k_p3_to_bt2100.m7, k_p3_to_bt2100.m8,
+                )
+            }
         } else {
-            (r, g, b)
-        }
+            if dst_cg == 0 {
+                (
+                    k_bt2100_to_bt709.m0, k_bt2100_to_bt709.m1, k_bt2100_to_bt709.m2,
+                    k_bt2100_to_bt709.m3, k_bt2100_to_bt709.m4, k_bt2100_to_bt709.m5,
+                    k_bt2100_to_bt709.m6, k_bt2100_to_bt709.m7, k_bt2100_to_bt709.m8,
+                )
+            } else {
+                (
+                    k_bt2100_to_p3.m0, k_bt2100_to_p3.m1, k_bt2100_to_p3.m2,
+                    k_bt2100_to_p3.m3, k_bt2100_to_p3.m4, k_bt2100_to_p3.m5,
+                    k_bt2100_to_p3.m6, k_bt2100_to_p3.m7, k_bt2100_to_p3.m8,
+                )
+            }
+        };
+        (
+            row8(m0, m1, m2, r, g, b),
+            row8(m3, m4, m5, r, g, b),
+            row8(m6, m7, m8, r, g, b),
+        )
     }
 }
 
@@ -586,10 +598,12 @@ fn cast_words8(qr: f32x8, qg: f32x8, qb: f32x8) -> [u32; 8]
 fn push_le32(out: &mut Vec<u8>, w: u32)
     ensures { out.new ≡ out.old ++ le32BytesF w }
 {
-    out.push((w & 0xFF) as u8);
-    out.push(((w >> 8) & 0xFF) as u8);
-    out.push(((w >> 16) & 0xFF) as u8);
-    out.push(((w >> 24) & 0xFF) as u8);
+    let b0 = (w & 0xFF) as u8;
+    let b1 = ((w >> 8) & 0xFF) as u8;
+    let b2 = ((w >> 16) & 0xFF) as u8;
+    let b3 = ((w >> 24) & 0xFF) as u8;
+    let bytes: [u8; 4] = [b0, b1, b2, b3];
+    out.extend_from_bytes(&bytes[0..4]);
 }
 
 // ---- Linear output on the identity gamut path -------------------------------
@@ -1322,6 +1336,81 @@ fn apply_block8(
 
 // ---- Precomputed row builder: x = x0 .. x0 + rem - 1 -----------------------
 
+/// Append the `rem` (1..7) tail pixels of a row with `width >= 8` using one
+/// 8-lane block at `width - 8` and emitting only its last `rem` words.
+/// The earlier lanes of that block are computed on real in-bounds pixels and
+/// discarded, so every kept lane has the exact scalar per-lane semantics.
+#[total]
+fn apply_row_tail(
+    rem: usize, x: usize, y: usize,
+    base: &[u8], gm: &[u8],
+    width: usize, height: usize, gm_w: usize, gm_h: usize,
+    meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
+    pre: &GainPre, geom: &GainGeom, row: &GainRowGeom,
+    xt0: &[usize], xt1: &[usize], xtf: &[f32],
+    lut: &[f32], nlut: &[f32],
+    out: &mut Vec<u8>,
+) -> ()
+    requires { 0 < width }
+    requires { 0 < height }
+    requires { 0 < gm_w }
+    requires { 0 < gm_h }
+    requires { width < 4294967296 }
+    requires { height < 4294967296 }
+    requires { gm_w < 4294967296 }
+    requires { gm_h < 4294967296 }
+    requires { 8 ≤ width }
+    requires { 0 < rem }
+    requires { rem < 8 }
+    requires row_span { x + rem ≡ width }
+    requires { length xt0.now ≡ width }
+    requires { length xt1.now ≡ width }
+    requires { length xtf.now ≡ width }
+    requires xtable_ok {
+        XTableOut gm_w geom.now.sx geom.now.max_xf 0 width
+            xt0.now xt1.now xtf.now
+    }
+    requires { y < height }
+    requires { gm_w * gm_h < 18446744073709551616 }
+    requires gm_cover { gm_w * gm_h ≤ length gm.now }
+    requires { (y * width + x) * 4 + rem * 4 ≤ length base.now }
+    requires { src_cg < 3 }
+    requires { dst_cg < 3 }
+    requires { 256 ≤ length lut.now }
+    requires { 256 ≤ length nlut.now }
+    requires gain_pre {
+        GainPreMetaOut meta.now weight
+            pre.now.gamma pre.now.min_b pre.now.max_b
+            pre.now.off_sdr pre.now.off_hdr pre.now.weight
+            pre.now.log_min pre.now.log_max pre.now.gamma_inv
+    }
+    requires geom_ok {
+        GainGeomOut width height gm_w gm_h
+            geom.now.sx geom.now.sy geom.now.max_xf geom.now.max_yf
+    }
+    requires row_ok {
+        GainRowPreOut y gm_w gm_h geom.now.sy geom.now.max_yf
+            row.now.y0 row.now.y1 row.now.fy row.now.base0 row.now.base1
+    }
+    requires srgb_lut { SrgbLutOut 0 256 lut.now }
+    requires norm_lut { NormLutOut 0 256 nlut.now }
+    ensures {
+        ApplyRowAppendOut base.now gm.now width height gm_w gm_h y x rem
+            meta.now src_cg dst_cg weight out.old out.new
+    }
+    ensures { length out.new ≡ length out.old + rem * 4 }
+{
+    let xb = width - 8;
+    let mut mid: Vec<u8> = Vec::with_capacity(32);
+    apply_block8(
+        xb, y, base, gm, width, height, gm_w, gm_h,
+        meta, src_cg, dst_cg, weight, pre, geom, row,
+        xt0, xt1, xtf, lut, nlut, &mut mid,
+    );
+    let skip = (8 - rem) * 4;
+    out.extend_from_bytes(&mid[skip..32]);
+}
+
 /// Append `rem` output pixels of row `y` using precomputed per-image state.
 #[total]
 fn apply_row_pre(
@@ -1390,6 +1479,11 @@ fn apply_row_pre(
         );
         apply_row_pre(
             rem - 8, x + 8, y, base, gm, width, height, gm_w, gm_h,
+            meta, src_cg, dst_cg, weight, pre, geom, row, xt0, xt1, xtf, lut, nlut, out,
+        );
+    } else if width >= 8 {
+        apply_row_tail(
+            rem, x, y, base, gm, width, height, gm_w, gm_h,
             meta, src_cg, dst_cg, weight, pre, geom, row, xt0, xt1, xtf, lut, nlut, out,
         );
     } else {
