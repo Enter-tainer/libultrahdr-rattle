@@ -1,0 +1,41 @@
+-- Final encode-stage glue: `EncodeStage` float metadata -> fraction metadata
+-- (`metaFracOf`) -> fraction validity guard (`fracChecked`) -> gain-map size
+-- guard (`< 2^40`) -> full XMP+ISO JPEGR assembly (`AssembleBothOut`).
+--
+-- Mirrors `src/encfinalize.rt::finalize_encode`: descriptor validation
+-- (`metaDescriptorOk`), rationalisation (None on failure), fraction validity
+-- (`fracChecked` implies `MetaValid` and not backward), and the gain-map size
+-- bound required by `assemble_jpegr`.  Any failed guard yields `none`; on
+-- success the result is exactly the `AssembleBothOut` JPEGR stream (which may
+-- itself be `none` when XMP preconditions `use_base_cg` / identical channels
+-- fail).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌^◌, ◌<◌
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌++◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from Rattle.uhdr.types use GainMapMetaReal
+from Rattle.uhdr.specs.ApiValid use metaDescriptorOk
+from Rattle.uhdr.specs.FracValid use fracChecked
+from Rattle.uhdr.specs.MetaFrac use metaFracOf
+from Rattle.uhdr.specs.EncAsm use AssembleBothOut
+
+-- Whole finalization relation: guards in source order, then the assembled
+-- JPEGR relation tied to the rationalised fraction descriptor.
+abbrev pub finalizeOut :
+    (primary gainmap : List ℕ) → (m : GainMapMetaReal) → Option (List ℕ) → Type 0
+finalizeOut primary gainmap m result =
+    elim (metaFracOf m) [
+      | none ↦ result ≡ none
+      | some f ↦
+          cond (metaDescriptorOk m)
+            (cond (fracChecked f)
+              (cond (ltb (length gainmap) (2 ^ 40))
+                (AssembleBothOut primary gainmap m f result)
+                (result ≡ none))
+              (result ≡ none))
+            (result ≡ none)
+    ]

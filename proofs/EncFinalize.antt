@@ -1,0 +1,310 @@
+-- Proofs and concrete vectors for the final encode-stage glue
+-- (specs/EncFinalize.antt, src/encfinalize.rt): metadata rationalisation,
+-- fraction validity, size guard and full XMP+ISO JPEGR assembly.
+
+from RattleGenerated.Prelude use ThisTarget
+mod EncFinalize ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, cond, ◌&&◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, inr
+from RattleIntegers.Integer use ℤ, pos, negsuc, ◌*ℤ◌, ◌≤ℤ◌, ◌<ℤ◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use not
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use length
+from std.Option use Option, some, none
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from Rattle.uhdr.types use GainMapMetaReal, MetaFrac, ChanFrac, HeadFrac
+from Rattle.uhdr.specs.MetaFrac use metaFracOf
+from Rattle.uhdr.specs.FracValid use fracChecked
+from Rattle.uhdr.specs.ApiValid use metaDescriptorOk
+from Rattle.uhdr.specs.EncAsm use encAsmBoth, AssembleBothOut, channelsIdentical
+from Rattle.uhdr.specs.EncFinalize use finalizeOut
+from Rattle.uhdr.specs.Markerext use findMarkerPrefix
+from Rattle.uhdr.specs.Container use
+    kMarkerApp1, kMarkerApp2, kXmpNamespace, kMpfSignature
+from Rattle.uhdr.specs.Extract use jpegrRanges
+from Rattle.uhdr.types use extract-ImageRanges as ImageRanges
+from Rattle.uhdr.crate.proofs.EncAsm use tinyPrimary, tinyGm
+from Rattle.uhdr.crate.proofs.ApplyFull use oneF, zeroF, one_meets32, round_one32, elemLog2_one_zero
+from Rattle.core.specs.Numbers.Elementary use
+    Near32, Gives as ElemGives, log2 as elemLog2, logarithm
+from Rattle.core.specs.Numbers.Elementary.Functions use
+    log2 as funcLog2, ln_2, ln_2-pos
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Powers use log2-mul
+from RattleFloats.Rounds use RoundsWithin, bit, round_rat
+from RattleFloats.Value use val
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use inv, rat, 𝟘, 𝟙, OrderedField, ◌*◌ as mulR
+from reals.Field.FieldLaws use mul-inv, mul-one, mul_assoc
+from reals.Rational.Rat use ℚ, nat, computes, ◌//◌
+
+-- ---- Concrete metadata and fraction descriptor -----------------------------
+
+-- 2.0f (0x40000000), the larger content-boost / capacity value in the vector.
+abbrev pub twoF : Float
+twoF = of_bits binary32 1073741824
+
+-- All channels identical: boost 1.0/1.0, gamma 1.0, offsets 0.0, capacity
+-- [1.0, 2.0] (valid: max == min, min > 0, gamma > 0, capMax > capMin).
+abbrev pub finalMeta : GainMapMetaReal
+finalMeta = record {
+    max_content_boost = (oneF, oneF, oneF);
+    min_content_boost = (oneF, oneF, oneF);
+    gamma = (oneF, oneF, oneF);
+    offset_sdr = (zeroF, zeroF, zeroF);
+    offset_hdr = (zeroF, zeroF, zeroF);
+    hdr_capacity_max = twoF;
+    hdr_capacity_min = oneF;
+    use_base_cg = true
+}
+
+abbrev pub chanFinal : ChanFrac
+chanFinal = record {
+    min_n = pos 0;
+    min_d = 1;
+    max_n = pos 0;
+    max_d = 1;
+    gamma_n = 1;
+    gamma_d = 1;
+    base_off_n = pos 0;
+    base_off_d = 1;
+    alt_off_n = pos 0;
+    alt_off_d = 1
+}
+
+abbrev pub fracFinal : MetaFrac
+fracFinal = record {
+    c0 = chanFinal;
+    c1 = chanFinal;
+    c2 = chanFinal;
+    hr = record { base_n = 0; base_d = 1; alt_n = 1; alt_d = 1 };
+    backward = false;
+    use_base_cg = true
+}
+
+pub final_meta_valid : metaDescriptorOk finalMeta ≡ true
+final_meta_valid = refl
+
+pub final_metaFrac : metaFracOf finalMeta ≡ some fracFinal
+unfolding Rattle.core.specs.Numbers.Elementary.Models.Log.log2 Rattle.core.specs.Numbers.Elementary.Models.Log.normal_log2 Rattle.core.specs.Numbers.Elementary.Models.Log.reciprocal Rattle.core.specs.Numbers.Elementary.Models.Log.binary_logarithm
+final_metaFrac = refl
+
+pub final_frac_checked : fracChecked fracFinal ≡ true
+final_frac_checked = refl
+
+-- ---- Transcendental witness for log2(2.0f) = 1 -----------------------------
+
+pub test_val_two : val twoF ≡ nat 2
+unfolding val computes twoF
+test_val_two = refl
+
+pub funcLog2_two : funcLog2 (nat 2) ≡ (𝟙 {R = ℝ})
+funcLog2_two =
+  let x = funcLog2 (nat 2) in
+  let l = ln_2 in
+  let i = inv l (inr ln_2-pos) in
+  let h : mulR x l ≡ l = log2-mul (nat 2) in
+  let h2 : mulR l i ≡ 𝟙 = mul-inv l (inr ln_2-pos) in
+  sym (mul-one x)
+    ∙ ap (λ z. mulR x z) (sym h2)
+    ∙ sym (mul_assoc x l i)
+    ∙ ap (λ z. mulR z i) h
+    ∙ h2
+
+pub elemLog2_two_one : Near32 (elemLog2 twoF) oneF
+unfolding Near32 ElemGives elemLog2 logarithm val twoF computes
+elemLog2_two_one =
+  let v : val twoF ≡ nat 2 = test_val_two in
+  let y1 : funcLog2 (val twoF) ≡ (𝟙 {R = ℝ}) =
+    ap funcLog2 v ∙ funcLog2_two in
+  subst (λ y. RoundsWithin binary32 52 y oneF) (sym y1) one_meets32
+
+-- ---- Concrete full XMP+ISO assembly vector --------------------------------
+
+abbrev pub tinyFinalized : List ℕ
+tinyFinalized = [
+    255, 216, 255, 225, 3, 184, 104, 116, 116, 112, 58, 47, 47, 110, 115, 46,
+    97, 100, 111, 98, 101, 46, 99, 111, 109, 47, 120, 97, 112, 47, 49, 46,
+    48, 47, 0, 60, 120, 58, 120, 109, 112, 109, 101, 116, 97, 10, 32, 32,
+    120, 109, 108, 110, 115, 58, 120, 61, 34, 97, 100, 111, 98, 101, 58, 110,
+    115, 58, 109, 101, 116, 97, 47, 34, 10, 32, 32, 120, 58, 120, 109, 112,
+    116, 107, 61, 34, 65, 100, 111, 98, 101, 32, 88, 77, 80, 32, 67, 111,
+    114, 101, 32, 53, 46, 49, 46, 50, 34, 62, 10, 32, 32, 60, 114, 100,
+    102, 58, 82, 68, 70, 10, 32, 32, 32, 32, 120, 109, 108, 110, 115, 58,
+    114, 100, 102, 61, 34, 104, 116, 116, 112, 58, 47, 47, 119, 119, 119, 46,
+    119, 51, 46, 111, 114, 103, 47, 49, 57, 57, 57, 47, 48, 50, 47, 50,
+    50, 45, 114, 100, 102, 45, 115, 121, 110, 116, 97, 120, 45, 110, 115, 35,
+    34, 62, 10, 32, 32, 32, 32, 60, 114, 100, 102, 58, 68, 101, 115, 99,
+    114, 105, 112, 116, 105, 111, 110, 10, 32, 32, 32, 32, 32, 32, 120, 109,
+    108, 110, 115, 58, 67, 111, 110, 116, 97, 105, 110, 101, 114, 61, 34, 104,
+    116, 116, 112, 58, 47, 47, 110, 115, 46, 103, 111, 111, 103, 108, 101, 46,
+    99, 111, 109, 47, 112, 104, 111, 116, 111, 115, 47, 49, 46, 48, 47, 99,
+    111, 110, 116, 97, 105, 110, 101, 114, 47, 34, 10, 32, 32, 32, 32, 32,
+    32, 120, 109, 108, 110, 115, 58, 73, 116, 101, 109, 61, 34, 104, 116, 116,
+    112, 58, 47, 47, 110, 115, 46, 103, 111, 111, 103, 108, 101, 46, 99, 111,
+    109, 47, 112, 104, 111, 116, 111, 115, 47, 49, 46, 48, 47, 99, 111, 110,
+    116, 97, 105, 110, 101, 114, 47, 105, 116, 101, 109, 47, 34, 10, 32, 32,
+    32, 32, 32, 32, 120, 109, 108, 110, 115, 58, 104, 100, 114, 103, 109, 61,
+    34, 104, 116, 116, 112, 58, 47, 47, 110, 115, 46, 97, 100, 111, 98, 101,
+    46, 99, 111, 109, 47, 104, 100, 114, 45, 103, 97, 105, 110, 45, 109, 97,
+    112, 47, 49, 46, 48, 47, 34, 10, 32, 32, 32, 32, 32, 32, 104, 100,
+    114, 103, 109, 58, 86, 101, 114, 115, 105, 111, 110, 61, 34, 49, 46, 48,
+    34, 62, 10, 32, 32, 32, 32, 32, 32, 60, 67, 111, 110, 116, 97, 105,
+    110, 101, 114, 58, 68, 105, 114, 101, 99, 116, 111, 114, 121, 62, 10, 32,
+    32, 32, 32, 32, 32, 32, 32, 60, 114, 100, 102, 58, 83, 101, 113, 62,
+    10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 114, 100, 102, 58,
+    108, 105, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 114,
+    100, 102, 58, 112, 97, 114, 115, 101, 84, 121, 112, 101, 61, 34, 82, 101,
+    115, 111, 117, 114, 99, 101, 34, 62, 10, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 60, 67, 111, 110, 116, 97, 105, 110, 101, 114, 58,
+    73, 116, 101, 109, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 73, 116, 101, 109, 58, 83, 101, 109, 97, 110, 116, 105, 99,
+    61, 34, 80, 114, 105, 109, 97, 114, 121, 34, 10, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 73, 116, 101, 109, 58, 77, 105,
+    109, 101, 61, 34, 105, 109, 97, 103, 101, 47, 106, 112, 101, 103, 34, 47,
+    62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 47, 114, 100,
+    102, 58, 108, 105, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    60, 114, 100, 102, 58, 108, 105, 10, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 114, 100, 102, 58, 112, 97, 114, 115, 101, 84, 121, 112,
+    101, 61, 34, 82, 101, 115, 111, 117, 114, 99, 101, 34, 62, 10, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 60, 67, 111, 110, 116, 97,
+    105, 110, 101, 114, 58, 73, 116, 101, 109, 10, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 73, 116, 101, 109, 58, 83, 101, 109,
+    97, 110, 116, 105, 99, 61, 34, 71, 97, 105, 110, 77, 97, 112, 34, 10,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 73, 116,
+    101, 109, 58, 77, 105, 109, 101, 61, 34, 105, 109, 97, 103, 101, 47, 106,
+    112, 101, 103, 34, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 73, 116, 101, 109, 58, 76, 101, 110, 103, 116, 104, 61, 34,
+    54, 53, 53, 34, 47, 62, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 60, 47, 114, 100, 102, 58, 108, 105, 62, 10, 32, 32, 32, 32, 32,
+    32, 32, 32, 60, 47, 114, 100, 102, 58, 83, 101, 113, 62, 10, 32, 32,
+    32, 32, 32, 32, 60, 47, 67, 111, 110, 116, 97, 105, 110, 101, 114, 58,
+    68, 105, 114, 101, 99, 116, 111, 114, 121, 62, 10, 32, 32, 32, 32, 60,
+    47, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110,
+    62, 10, 32, 32, 60, 47, 114, 100, 102, 58, 82, 68, 70, 62, 10, 60,
+    47, 120, 58, 120, 109, 112, 109, 101, 116, 97, 62, 10, 255, 226, 0, 34,
+    117, 114, 110, 58, 105, 115, 111, 58, 115, 116, 100, 58, 105, 115, 111, 58,
+    116, 115, 58, 50, 49, 52, 57, 54, 58, 45, 49, 0, 0, 0, 0, 0,
+    255, 226, 0, 88, 77, 80, 70, 0, 77, 77, 0, 42, 0, 0, 0, 8,
+    0, 3, 176, 0, 0, 7, 0, 0, 0, 4, 48, 49, 48, 48, 176, 1,
+    0, 4, 0, 0, 0, 1, 0, 0, 0, 2, 176, 2, 0, 7, 0, 0,
+    0, 32, 0, 0, 0, 50, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0,
+    4, 62, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 143, 0, 0, 0, 86, 0, 0, 0, 0, 255, 218, 255, 217, 255, 216,
+    255, 225, 2, 44, 104, 116, 116, 112, 58, 47, 47, 110, 115, 46, 97, 100,
+    111, 98, 101, 46, 99, 111, 109, 47, 120, 97, 112, 47, 49, 46, 48, 47,
+    0, 60, 120, 58, 120, 109, 112, 109, 101, 116, 97, 10, 32, 32, 120, 109,
+    108, 110, 115, 58, 120, 61, 34, 97, 100, 111, 98, 101, 58, 110, 115, 58,
+    109, 101, 116, 97, 47, 34, 10, 32, 32, 120, 58, 120, 109, 112, 116, 107,
+    61, 34, 65, 100, 111, 98, 101, 32, 88, 77, 80, 32, 67, 111, 114, 101,
+    32, 53, 46, 49, 46, 50, 34, 62, 10, 32, 32, 60, 114, 100, 102, 58,
+    82, 68, 70, 10, 32, 32, 32, 32, 120, 109, 108, 110, 115, 58, 114, 100,
+    102, 61, 34, 104, 116, 116, 112, 58, 47, 47, 119, 119, 119, 46, 119, 51,
+    46, 111, 114, 103, 47, 49, 57, 57, 57, 47, 48, 50, 47, 50, 50, 45,
+    114, 100, 102, 45, 115, 121, 110, 116, 97, 120, 45, 110, 115, 35, 34, 62,
+    10, 32, 32, 32, 32, 60, 114, 100, 102, 58, 68, 101, 115, 99, 114, 105,
+    112, 116, 105, 111, 110, 10, 32, 32, 32, 32, 32, 32, 114, 100, 102, 58,
+    97, 98, 111, 117, 116, 61, 34, 34, 10, 32, 32, 32, 32, 32, 32, 120,
+    109, 108, 110, 115, 58, 104, 100, 114, 103, 109, 61, 34, 104, 116, 116, 112,
+    58, 47, 47, 110, 115, 46, 97, 100, 111, 98, 101, 46, 99, 111, 109, 47,
+    104, 100, 114, 45, 103, 97, 105, 110, 45, 109, 97, 112, 47, 49, 46, 48,
+    47, 34, 10, 32, 32, 32, 32, 32, 32, 104, 100, 114, 103, 109, 58, 86,
+    101, 114, 115, 105, 111, 110, 61, 34, 49, 46, 48, 34, 10, 32, 32, 32,
+    32, 32, 32, 104, 100, 114, 103, 109, 58, 71, 97, 105, 110, 77, 97, 112,
+    77, 105, 110, 61, 34, 48, 34, 10, 32, 32, 32, 32, 32, 32, 104, 100,
+    114, 103, 109, 58, 71, 97, 105, 110, 77, 97, 112, 77, 97, 120, 61, 34,
+    48, 34, 10, 32, 32, 32, 32, 32, 32, 104, 100, 114, 103, 109, 58, 71,
+    97, 109, 109, 97, 61, 34, 49, 34, 10, 32, 32, 32, 32, 32, 32, 104,
+    100, 114, 103, 109, 58, 79, 102, 102, 115, 101, 116, 83, 68, 82, 61, 34,
+    48, 34, 10, 32, 32, 32, 32, 32, 32, 104, 100, 114, 103, 109, 58, 79,
+    102, 102, 115, 101, 116, 72, 68, 82, 61, 34, 48, 34, 10, 32, 32, 32,
+    32, 32, 32, 104, 100, 114, 103, 109, 58, 72, 68, 82, 67, 97, 112, 97,
+    99, 105, 116, 121, 77, 105, 110, 61, 34, 48, 34, 10, 32, 32, 32, 32,
+    32, 32, 104, 100, 114, 103, 109, 58, 72, 68, 82, 67, 97, 112, 97, 99,
+    105, 116, 121, 77, 97, 120, 61, 34, 49, 34, 10, 32, 32, 32, 32, 32,
+    32, 104, 100, 114, 103, 109, 58, 66, 97, 115, 101, 82, 101, 110, 100, 105,
+    116, 105, 111, 110, 73, 115, 72, 68, 82, 61, 34, 70, 97, 108, 115, 101,
+    34, 47, 62, 10, 32, 32, 60, 47, 114, 100, 102, 58, 82, 68, 70, 62,
+    10, 60, 47, 120, 58, 120, 109, 112, 109, 101, 116, 97, 62, 10, 255, 226,
+    0, 91, 117, 114, 110, 58, 105, 115, 111, 58, 115, 116, 100, 58, 105, 115,
+    111, 58, 116, 115, 58, 50, 49, 52, 57, 54, 58, 45, 49, 0, 0, 0,
+    0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 255, 217
+]
+
+pub encAsmBoth_tiny : encAsmBoth tinyPrimary tinyGm finalMeta fracFinal
+    zeroF zeroF zeroF oneF ≡ some tinyFinalized
+unfolding Rattle.core.specs.Numbers.FloatDigits.text Rattle.core.specs.Numbers.FloatDigits.shortest Rattle.core.specs.Numbers.FloatDigits.first_place
+encAsmBoth_tiny = refl
+
+pub finalize_channels : channelsIdentical finalMeta ≡ true
+finalize_channels = refl
+
+pub finalize_tiny_some : finalizeOut tinyPrimary tinyGm finalMeta (some tinyFinalized)
+finalize_tiny_some =
+  rw (final_metaFrac, sym encAsmBoth_tiny)
+    (zeroF, zeroF, zeroF, oneF, elemLog2_one_zero, elemLog2_one_zero,
+     elemLog2_one_zero, elemLog2_two_one, refl)
+
+-- ---- None cases ------------------------------------------------------------
+
+-- Gain-map without SOS in the primary position: assembly rejects (none) even
+-- with valid metadata and a valid fraction descriptor.
+pub encAsmBoth_no_sos : encAsmBoth tinyGm tinyGm finalMeta fracFinal
+    zeroF zeroF zeroF oneF ≡ none
+unfolding Rattle.core.specs.Numbers.FloatDigits.text Rattle.core.specs.Numbers.FloatDigits.shortest Rattle.core.specs.Numbers.FloatDigits.first_place
+encAsmBoth_no_sos = refl
+
+pub finalize_tiny_no_sos : finalizeOut tinyGm tinyGm finalMeta none
+finalize_tiny_no_sos =
+  rw (final_metaFrac, encAsmBoth_no_sos)
+    (zeroF, zeroF, zeroF, oneF, elemLog2_one_zero, elemLog2_one_zero,
+     elemLog2_one_zero, elemLog2_two_one, refl)
+
+-- Invalid descriptor (max boost 1.0 < min boost 2.0): guard rejects (none).
+abbrev pub badMeta : GainMapMetaReal
+badMeta = record {
+    max_content_boost = (oneF, oneF, oneF);
+    min_content_boost = (twoF, twoF, twoF);
+    gamma = (oneF, oneF, oneF);
+    offset_sdr = (zeroF, zeroF, zeroF);
+    offset_hdr = (zeroF, zeroF, zeroF);
+    hdr_capacity_max = twoF;
+    hdr_capacity_min = oneF;
+    use_base_cg = true
+}
+
+pub bad_meta_invalid : metaDescriptorOk badMeta ≡ false
+bad_meta_invalid = refl
+
+pub finalize_tiny_bad_meta : finalizeOut tinyPrimary tinyGm badMeta none
+unfolding Rattle.core.specs.Numbers.Elementary.Models.Log.log2 Rattle.core.specs.Numbers.Elementary.Models.Log.normal_log2 Rattle.core.specs.Numbers.Elementary.Models.Log.reciprocal Rattle.core.specs.Numbers.Elementary.Models.Log.binary_logarithm
+finalize_tiny_bad_meta = refl
+
+-- ---- Marker / MPF range checks on the assembled bytes ----------------------
+
+pub final_xmp_prefix :
+    findMarkerPrefix tinyFinalized kMarkerApp1 kXmpNamespace ≡ some (6, 950)
+final_xmp_prefix = refl
+
+pub final_mpf_prefix :
+    findMarkerPrefix tinyFinalized kMarkerApp2 kMpfSignature ≡ some (996, 86)
+final_mpf_prefix = refl
+
+abbrev pub finalRanges : ImageRanges
+finalRanges = record {
+  primary_begin = 0;
+  primary_size = 1086;
+  secondary_begin = 1086;
+  secondary_size = 655
+}
+
+pub final_ranges :
+    jpegrRanges tinyFinalized 1741 992 1082 ≡ some finalRanges
+final_ranges = refl
