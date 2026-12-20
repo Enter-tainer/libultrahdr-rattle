@@ -19,24 +19,36 @@
 //!      PQ RGBA1010102 decode path and avoids the pure PQ OETF per-pixel cost
 //!      (the bake CLI immediately re-linearizes for the encoder anyway).
 //!   3. decode_color_jpeg(SDR JPEG) -> RGBA8888 sRGB pixels for the primary
-//!      JPEG; the gain-map stage maps these sRGB bytes through a 256-entry
-//!      f32 LUT equal to nlut[srgb_inv_oetf_quant(b)] directly, avoiding a
-//!      4-byte-per-pixel linearized copy.
-//!   4. bake-local one-pass gain-map stage: same binary32 arithmetic and
-//!      metadata (`meta_one_pass` + validate_meta_real) as `prepare_encode`
-//!      with realtime=true, gamma=1, offsets 0, luminance; uses pre-weighted
-//!      luma tables, an adaptive exact bit-bucket table for the encodeGain
-//!      log2->u8 mapping at normal target peaks, and skips powf(.,1.0).
-//!      Byte-identical output to `gen_gainmap_rgba8888` is verified against
-//!      fixture hashes (512 and 30MP, plus flag/target-peak variants).
+//!      JPEG; both gain-map paths map sRGB bytes through a 256-entry f32 LUT
+//!      equal to nlut[srgb_inv_oetf_quant(b)] directly, avoiding a linearized
+//!      copy.
+//!   4. gain-map generation (one-pass realtime metadata from `meta_one_pass` +
+//!      validate_meta_real, gamma=1, offsets 0):
+//!      * `--multichannel=true` (default) emits interleaved RGB gain-map bytes
+//!        (3 per map pixel) using per-channel encodeGain with the same
+//!        one-pass channel metadata.  The proved pure library function is
+//!        `gen_gainmap_rgba8888_multi`; the CLI uses the bake-local fast mirror
+//!        `prepare_one_pass_fast_multi` (adaptive exact bit-bucket table,
+//!        no linearized SDR copy), verified byte-identical to the core by
+//!        full-output hashes (512 default, scale 4 flags, target-peak 3000,
+//!        30MP derived, real gallery);
+//!      * `--multichannel=false` keeps the bake-local scalar fast path
+//!        `prepare_one_pass_fast` (pre-weighted luma tables, adaptive exact
+//!        bit-bucket encodeGain log2->u8 table, skips powf(.,1.0)),
+//!        byte-identical to `gen_gainmap_rgba8888` on fixture hashes and
+//!        preserving all pre-multichannel scalar fixture hashes.
 //!   5. encode_color_jpeg_420(sdr gamma pixels, base-q) -> primary blob;
-//!      bake-local fast encode_jpeg_gray_fast (iterative accumulator writer,
-//!      bit-identical to encode_jpeg_gray_pure) -> scalar gain-map blob;
+//!      RGB multichannel gain maps are encoded as 3-component 4:4:4 JPEG
+//!      (`encode_color_jpeg`, matching the reference RGB888 gain-map layout)
+//!      and single-channel maps via bake-local `encode_jpeg_gray_fast`
+//!      (bit-identical to `encode_jpeg_gray_pure`);
 //!      finalize_encode(primary, gainmap, stage) -> full XMP+ISO JPEGR bytes.
 //!
 //! Honest scope/parity differences versus the reference CLI:
-//!   * single-channel scalar gain map only; --multichannel=true (reference
-//!     default) is accepted but falls back to single-channel with a note.
+//!   * multichannel gain map now defaults to RGB 3-channel 4:4:4 JPEG; the
+//!     metadata is the one-pass identical-channel form (XMP requires
+//!     identical channels, ISO flags bit7 stays clear as in the reference
+//!     XMP+BestQuality merged-channel output).
 //!   * one-pass realtime metadata (fixed range max boost = target_peak/203)
 //!     instead of the reference BestQuality two-pass observed-extrema scan,
 //!     because prepare_encode takes precomputed extrema and does not scan.
@@ -48,6 +60,9 @@
 //!     and the output does not synthesize an ICC profile;
 //!   * no EXIF/XMP preservation from inputs (the pure primary encoder emits a
 //!     baseline JPEG without metadata; finalize_encode adds MPF/XMP/ISO);
+//!   * RGB gain-map JPEG omits the reference's JFIF/COM markers (pure
+//!     color encoder emits SOI/DQT/SOF/DHT/SOS/EOI only) but decodes as a
+//!     valid 3-component 4:4:4 baseline JPEG;
 //!   * pure SDR/HDR decoders support baseline DRI/restart-interval JPEGs
 //!     (RST0..RST7 between MCU intervals with DC predictor reset); malformed
 //!     MPF/gain-map-missing "UltraHDR" inputs are diagnosed with an error.
@@ -65,7 +80,7 @@ use uhdr::genmeta::meta_one_pass;
 use uhdr::gainlut::{apply_gain_lut_color, apply_gain_lut_scalar, build_gain_lut, get_gain_factor, GainLut};
 use uhdr::jpegcolordec::decode_color_jpeg;
 use uhdr::jpeggraydec::decode_jpeg_gray_pure;
-use uhdr::jpegcolorenc::encode_color_jpeg_420;
+use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
 use uhdr::jpegmulti::parse_basic_jpeg;
 use uhdr::pixwr::quant_u8;
 use uhdr::transfer::srgb_inv_oetf;
@@ -89,7 +104,7 @@ fn print_usage() -> () {
     println!("  --base-q <1-100>     JPEG quality for the SDR base image (default 95)");
     println!("  --gm-q, --gainmap-q <1-100>  JPEG quality for the gain map (default 100)");
     println!("  --scale <N>          Gain map scale factor (default 1)");
-    println!("  -m, --multichannel[=true|false]  Accepted; pure encoder emits single-channel");
+    println!("  -m, --multichannel[=true|false]  RGB 3-channel gain map (default true); false emits single-channel");
     println!("  --target-peak <NITS> Override target peak brightness (203..10000)");
     println!("  -h, --help           Print help");
 }
@@ -430,6 +445,234 @@ fn prepare_one_pass_fast(
                 ((((gain.log2() - log_min) / span) * 255.0) as u8)
             };
             out.push(byte);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    Some(EncodeStage { meta, map_bytes: out })
+}
+
+/// Inline exact encodeGain byte mapping (gamma=1.0): bucket table lookup when
+/// the adaptive exact table is available, otherwise the direct f32 log2 chain.
+#[inline(always)]
+fn gain_byte_from(
+    gain: f32, tab_ok: bool, tab_shift: u32, tab_base: u32,
+    tab: &[u8], cut: &[u32], log_min: f32, span: f32,
+) -> u8 {
+    if tab_ok {
+        let gb: u32 = gain.to_bits();
+        let idx: usize = ((gb >> tab_shift) - tab_base) as usize;
+        if gb >= cut[idx] {
+            tab[idx] + 1
+        } else {
+            tab[idx]
+        }
+    } else {
+        ((((gain.log2() - log_min) / span) * 255.0) as u8)
+    }
+}
+
+/// Per-channel gain byte for a sampled SDR/HDR channel value pair: nits
+/// `sdr * 203.0f`, `hdr * target`, clamped ratio, then exact encodeGain byte
+/// (gamma=1.0).  Matches the proved `gen_gainmap_rgba8888_multi` per-channel
+/// arithmetic on finite normalized samples.
+#[inline(always)]
+fn gain_byte_channel(
+    sv: f32, hv: f32, target: f32, min_b: f32, max_b: f32,
+    tab_ok: bool, tab_shift: u32, tab_base: u32,
+    tab: &[u8], cut: &[u32], log_min: f32, span: f32,
+) -> u8 {
+    let sdr_y: f32 = sv * 203.0;
+    let hdr_y: f32 = hv * target;
+    let mut gain: f32 = 1.0;
+    if sdr_y > 0.0 {
+        gain = hdr_y / sdr_y;
+    }
+    if gain < min_b {
+        gain = min_b;
+    }
+    if gain > max_b {
+        gain = max_b;
+    }
+    gain_byte_from(gain, tab_ok, tab_shift, tab_base, tab, cut, log_min, span)
+}
+
+/// Fast bake-local equivalent of `gen_gainmap_rgba8888_multi` for the one-pass
+/// realtime/gamma=1 stage over raw sRGB SDR bytes (mapped through
+/// `sdr_f == nlut[srgb_lut[b]]`) + linear HDR RGBA bytes.  Produces interleaved
+/// R,G,B map bytes (length 3*(w/s)*(h/s)); avoids building the linearized SDR
+/// copy and uses the same exact encodeGain bit-bucket table as the scalar fast
+/// path.  Byte-identical output to the proved core function is verified by
+/// full-output hashes on all fixtures (512, 30MP, real gallery).
+fn prepare_one_pass_fast_multi(
+    sdr_pixels: &[u8], hdr_rgba: &[u8],
+    width: usize, height: usize, s: usize,
+    target: f32,
+    sdr_f: &[f32], norm_f: &[f32],
+) -> Option<EncodeStage> {
+    if s == 0 || s > width || s > height {
+        return None;
+    }
+    if s >= 4096 || s * s >= 16777216 {
+        return None;
+    }
+    if width >= 1073741824 || height >= 1073741824 {
+        return None;
+    }
+    let need = width * height * 4;
+    if need >= 4294967296 {
+        return None;
+    }
+    if sdr_pixels.len() < need || hdr_rgba.len() < need {
+        return None;
+    }
+    let meta = meta_one_pass(target, target, 1.0, true);
+    if validate_meta_real(&meta) != 0 {
+        return None;
+    }
+    let min_b = meta.min_content_boost.0;
+    let max_b = meta.max_content_boost.0;
+    let log_min = min_b.log2();
+    let log_max = max_b.log2();
+    let span = log_max - log_min;
+    let mut tab: Vec<u8> = Vec::new();
+    let mut cut: Vec<u32> = Vec::new();
+    let mut tab_shift: u32 = 0;
+    let mut tab_base: u32 = 0;
+    let mut tab_ok: bool = false;
+    if span > 0.0 && min_b > 0.0 && max_b >= min_b {
+        let limit = span * 7600.0;
+        let mut sh: u32 = 0;
+        while sh < 24 && ((1u32 << (sh + 1)) as f32) <= limit {
+            sh = sh + 1;
+        }
+        let bmin: u32 = min_b.to_bits();
+        let bmax: u32 = max_b.to_bits();
+        let base_b: u32 = bmin >> sh;
+        let top_b: u32 = bmax >> sh;
+        let nb: usize = (top_b - base_b) as usize + 1;
+        let mut ok: bool = true;
+        let mut bi: usize = 0;
+        while bi < nb {
+            let b: u32 = base_b + (bi as u32);
+            let lo_bits: u32 = if b == base_b { bmin } else { b << sh };
+            let hi_bits: u32 = if b == top_b { bmax } else { ((b + 1) << sh) - 1 };
+            let lo_g: f32 = f32::from_bits(lo_bits);
+            let hi_g: f32 = f32::from_bits(hi_bits);
+            let lo_byte: u8 = (((lo_g.log2() - log_min) / span) * 255.0) as u8;
+            let hi_byte: u8 = (((hi_g.log2() - log_min) / span) * 255.0) as u8;
+            if hi_byte > lo_byte + 1 {
+                ok = false;
+                break;
+            }
+            tab.push(lo_byte);
+            if hi_byte == lo_byte + 1 {
+                let mut l: u32 = lo_bits;
+                let mut h: u32 = hi_bits;
+                while l + 1 < h {
+                    let mid: u32 = l + (h - l) / 2;
+                    let mg: f32 = f32::from_bits(mid);
+                    let mb: u8 = (((mg.log2() - log_min) / span) * 255.0) as u8;
+                    if mb >= hi_byte {
+                        h = mid;
+                    } else {
+                        l = mid;
+                    }
+                }
+                cut.push(h);
+            } else {
+                cut.push(0xFFFFFFFFu32);
+            }
+            bi = bi + 1;
+        }
+        if ok {
+            tab_shift = sh;
+            tab_base = base_b;
+            tab_ok = true;
+        }
+    }
+    let mw = width / s;
+    let mh = height / s;
+    let mut out: Vec<u8> = Vec::with_capacity(mw * mh * 3);
+    if s == 1 {
+        let mut y: usize = 0;
+        while y < mh {
+            let row = y * width;
+            let mut x: usize = 0;
+            while x < mw {
+                let off = (row + x) * 4;
+                let sr = gain_byte_channel(
+                    sdr_f[sdr_pixels[off] as usize], norm_f[hdr_rgba[off] as usize],
+                    target, min_b, max_b, tab_ok, tab_shift, tab_base,
+                    &tab, &cut, log_min, span,
+                );
+                let sg = gain_byte_channel(
+                    sdr_f[sdr_pixels[off + 1] as usize], norm_f[hdr_rgba[off + 1] as usize],
+                    target, min_b, max_b, tab_ok, tab_shift, tab_base,
+                    &tab, &cut, log_min, span,
+                );
+                let sb = gain_byte_channel(
+                    sdr_f[sdr_pixels[off + 2] as usize], norm_f[hdr_rgba[off + 2] as usize],
+                    target, min_b, max_b, tab_ok, tab_shift, tab_base,
+                    &tab, &cut, log_min, span,
+                );
+                out.push(sr);
+                out.push(sg);
+                out.push(sb);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        return Some(EncodeStage { meta, map_bytes: out });
+    }
+    let k_block: f32 = (s * s) as f32;
+    let mut y: usize = 0;
+    while y < mh {
+        let mut x: usize = 0;
+        while x < mw {
+            let mut sr: f32 = 0.0;
+            let mut sg: f32 = 0.0;
+            let mut sb: f32 = 0.0;
+            let mut hr: f32 = 0.0;
+            let mut hg: f32 = 0.0;
+            let mut hb: f32 = 0.0;
+            let mut dy: usize = 0;
+            while dy < s {
+                let base_off = ((y * s + dy) * width + x * s) * 4;
+                let mut dx: usize = 0;
+                while dx < s {
+                    let off = base_off + dx * 4;
+                    sr = sr + sdr_f[sdr_pixels[off] as usize];
+                    sg = sg + sdr_f[sdr_pixels[off + 1] as usize];
+                    sb = sb + sdr_f[sdr_pixels[off + 2] as usize];
+                    hr = hr + norm_f[hdr_rgba[off] as usize];
+                    hg = hg + norm_f[hdr_rgba[off + 1] as usize];
+                    hb = hb + norm_f[hdr_rgba[off + 2] as usize];
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            sr = sr / k_block;
+            sg = sg / k_block;
+            sb = sb / k_block;
+            hr = hr / k_block;
+            hg = hg / k_block;
+            hb = hb / k_block;
+            let br = gain_byte_channel(
+                sr, hr, target, min_b, max_b, tab_ok, tab_shift, tab_base,
+                &tab, &cut, log_min, span,
+            );
+            let bg = gain_byte_channel(
+                sg, hg, target, min_b, max_b, tab_ok, tab_shift, tab_base,
+                &tab, &cut, log_min, span,
+            );
+            let bb = gain_byte_channel(
+                sb, hb, target, min_b, max_b, tab_ok, tab_shift, tab_base,
+                &tab, &cut, log_min, span,
+            );
+            out.push(br);
+            out.push(bg);
+            out.push(bb);
             x = x + 1;
         }
         y = y + 1;
@@ -1603,13 +1846,6 @@ fn main() -> u8 {
     }
     println!("SDR input: {} ({}x{})", sdr_path, width, height);
 
-    if multichannel {
-        println!("note: pure pipeline emits a single-channel (luminance) gain map; --multichannel=true falls back to single-channel");
-    }
-
-    // Gain-map generation samples the sRGB->linear-u8 result recorded in
-    // `srgb_lut`; map sRGB bytes straight through a 256-entry f32 table equal
-    // to `nlut[srgb_lut[b]]` instead of materialising a linearized RGBA copy.
     let srgb_lut = build_srgb_lut();
     let sdr_f_lut = build_srgb_norm_lut(&srgb_lut);
     let norm_f_lut = build_norm_f32_lut();
@@ -1619,9 +1855,13 @@ fn main() -> u8 {
         return 1;
     }
 
-    // One-pass (realtime) metadata + scalar map generation; gamma=1.0.
-    let stage = if scale > 0 {
-        match prepare_one_pass_fast(
+    // One-pass (realtime) metadata + gain-map generation; gamma=1.0.
+    // Multichannel (reference default) uses the bake-local fast mirror of the
+    // proved pure `gen_gainmap_rgba8888_multi` (3 bytes/pixel RGB interleave),
+    // whose full outputs are hash-verified byte-identical to the core function;
+    // single-channel keeps `prepare_one_pass_fast`.
+    let stage = if multichannel {
+        match prepare_one_pass_fast_multi(
             &sdr_img.pixels, &hdr_lin, width, height, scale, target,
             &sdr_f_lut, &norm_f_lut,
         ) {
@@ -1632,8 +1872,16 @@ fn main() -> u8 {
             }
         }
     } else {
-        println!("Error: prepare_encode returned None (guard or metadata validation failure)");
-        return 1;
+        match prepare_one_pass_fast(
+            &sdr_img.pixels, &hdr_lin, width, height, scale, target,
+            &sdr_f_lut, &norm_f_lut,
+        ) {
+            Some(st) => st,
+            None => {
+                println!("Error: prepare_encode returned None (guard or metadata validation failure)");
+                return 1;
+            }
+        }
     };
 
     // Primary JPEG from the SDR gamma pixels (not the linearized gain-map copy).
@@ -1645,9 +1893,38 @@ fn main() -> u8 {
     let mw: usize = width / scale;
     let mh: usize = height / scale;
     let gm_qv: u32 = gm_q;
-    let Some(gainmap) = encode_jpeg_gray_fast(&stage.map_bytes, mw, mh, gm_qv) else {
-        println!("Error: pure gain-map JPEG encode failed (gm-q {})", gm_qv);
-        return 1;
+    let gainmap = if multichannel {
+        let np = mw * mh;
+        if stage.map_bytes.len() != np * 3 {
+            println!("Error: multichannel gain map has unexpected byte count {}", stage.map_bytes.len());
+            return 1;
+        }
+        let mut rgba: Vec<u8> = Vec::with_capacity(np * 4);
+        let mut gi: usize = 0;
+        while gi < np {
+            let off = gi * 3;
+            rgba.push(stage.map_bytes[off]);
+            rgba.push(stage.map_bytes[off + 1]);
+            rgba.push(stage.map_bytes[off + 2]);
+            rgba.push(255);
+            gi = gi + 1;
+        }
+        // Reference encodes RGB888 gain maps as 3-component 4:4:4 JPEG.
+        match encode_color_jpeg(&rgba, mw, mh, gm_qv) {
+            Some(gm) => gm,
+            None => {
+                println!("Error: pure RGB gain-map JPEG encode failed (gm-q {})", gm_qv);
+                return 1;
+            }
+        }
+    } else {
+        match encode_jpeg_gray_fast(&stage.map_bytes, mw, mh, gm_qv) {
+            Some(gm) => gm,
+            None => {
+                println!("Error: pure gain-map JPEG encode failed (gm-q {})", gm_qv);
+                return 1;
+            }
+        }
     };
     let Some(out_bytes) = finalize_encode(&primary, &gainmap, &stage) else {
         println!("Error: finalize_encode returned None (metadata fraction/rationalisation or assembly guard)");
@@ -1657,9 +1934,10 @@ fn main() -> u8 {
     match std::fs::write(&out_path, &out_bytes) {
         Ok(_) => {
             println!(
-                "Wrote {} ({} bytes, base_q={} gm_q={} scale={} gainmap={}x{} primary={} gainmap_blob={} map_bytes={})",
+                "Wrote {} ({} bytes, base_q={} gm_q={} scale={} gainmap={}x{} primary={} gainmap_blob={} map_bytes={} channels={})",
                 out_path, out_bytes.len(), base_qv, gm_qv, scale, mw, mh,
-                primary.len(), gainmap.len(), stage.map_bytes.len()
+                primary.len(), gainmap.len(), stage.map_bytes.len(),
+                if multichannel { 3 } else { 1 }
             );
             0
         }
