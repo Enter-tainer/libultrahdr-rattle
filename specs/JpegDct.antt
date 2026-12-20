@@ -1,0 +1,177 @@
+-- Float-operation-level (deterministic IEEE binary32) view of the 8x8
+-- baseline JPEG FDCT/IDCT (ITU-T T.81 Annex A, A.3 and A.4).
+--
+-- Analytic formulas over the reals:
+--   FDCT F(u,v) = 1/4 * C(u) * C(v) * sum_x sum_y f(x,y)
+--                   * cos((2x+1)u*pi/16) * cos((2y+1)v*pi/16)
+--   IDCT f(x,y) = 1/4 * sum_u sum_v C(u) * C(v) * F(u,v)
+--                   * cos((2x+1)u*pi/16) * cos((2y+1)v*pi/16)
+-- with C(0) = 1/sqrt(2), C(u) = 1 otherwise.  The block is row-major:
+-- index `y*8+x` is sample f(x,y); index `u*8+v` is coefficient F(u,v).
+--
+-- This spec is the concrete operation chain the Rattle code evaluates: the
+-- cosine table and C/scaling tables hold exact binary32 bit patterns
+-- (`of_bits binary32`); each 8-term sum is left-associated starting from +0.0
+-- (`sumAccF 8`), matching the code's explicit add chain and left-to-right
+-- order.  `fdctTmpCellF`/`idctTmpCellF` are the first passes, and
+-- `fdctColCellF`/`idctOutCellF` the second passes.  The tables are separate
+-- from the analytic real constants because binary32 cos and scale values are
+-- rounded once and then reused; the f32 chain is exact w.r.t. these tables,
+-- while its distance from the real formula is ordinary binary32 rounding.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌/◌, ◌%◌
+from std.List use List, [], ◌∷◌
+from native.List use get_or
+from std.Path use ◌≡◌
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use add, mul
+
+-- ---- Exact binary32 constants ---------------------------------------------
+
+abbrev pub kZeroF : Float
+kZeroF = of_bits binary32 0
+
+abbrev pub kQuarterF : Float
+kQuarterF = of_bits binary32 1048576000 -- 0.25f
+
+abbrev pub kCosF : List Float
+kCosF =
+  [
+    of_bits binary32 1065353216, of_bits binary32 1065353216, of_bits binary32 1065353216,
+    of_bits binary32 1065353216, of_bits binary32 1065353216, of_bits binary32 1065353216,
+    of_bits binary32 1065353216, of_bits binary32 1065353216, of_bits binary32 1065030846,
+    of_bits binary32 1062525745, of_bits binary32 1057896922, of_bits binary32 1044891074,
+    of_bits binary32 3192374722, of_bits binary32 3205380570, of_bits binary32 3210009393,
+    of_bits binary32 3212514494, of_bits binary32 1064076126, of_bits binary32 1053028117,
+    of_bits binary32 3200511765, of_bits binary32 3211559774, of_bits binary32 3211559774,
+    of_bits binary32 3200511765, of_bits binary32 1053028117, of_bits binary32 1064076126,
+    of_bits binary32 1062525745, of_bits binary32 3192374722, of_bits binary32 3212514494,
+    of_bits binary32 3205380570, of_bits binary32 1057896922, of_bits binary32 1065030846,
+    of_bits binary32 1044891074, of_bits binary32 3210009393, of_bits binary32 1060439283,
+    of_bits binary32 3207922931, of_bits binary32 3207922931, of_bits binary32 1060439283,
+    of_bits binary32 1060439283, of_bits binary32 3207922931, of_bits binary32 3207922931,
+    of_bits binary32 1060439283, of_bits binary32 1057896922, of_bits binary32 3212514494,
+    of_bits binary32 1044891074, of_bits binary32 1062525745, of_bits binary32 3210009393,
+    of_bits binary32 3192374722, of_bits binary32 1065030846, of_bits binary32 3205380570,
+    of_bits binary32 1053028117, of_bits binary32 3211559774, of_bits binary32 1064076126,
+    of_bits binary32 3200511765, of_bits binary32 3200511765, of_bits binary32 1064076126,
+    of_bits binary32 3211559774, of_bits binary32 1053028117, of_bits binary32 1044891074,
+    of_bits binary32 3205380570, of_bits binary32 1062525745, of_bits binary32 3212514494,
+    of_bits binary32 1065030846, of_bits binary32 3210009393, of_bits binary32 1057896922,
+    of_bits binary32 3192374722
+  ]
+
+abbrev pub kCF : List Float
+kCF =
+  [
+    of_bits binary32 1060439283, of_bits binary32 1065353216, of_bits binary32 1065353216,
+    of_bits binary32 1065353216, of_bits binary32 1065353216, of_bits binary32 1065353216,
+    of_bits binary32 1065353216, of_bits binary32 1065353216
+  ]
+
+abbrev pub kScaleF : List Float
+kScaleF =
+  [
+    of_bits binary32 1040187391, of_bits binary32 1043662067, of_bits binary32 1043662067,
+    of_bits binary32 1043662067, of_bits binary32 1043662067, of_bits binary32 1043662067,
+    of_bits binary32 1043662067, of_bits binary32 1043662067, of_bits binary32 1043662067,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1043662067, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1043662067, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1043662067,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1043662067, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1043662067, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1043662067,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000
+  ]
+
+abbrev pub kIdctScaleF : List Float
+kIdctScaleF =
+  [
+    of_bits binary32 1043662067, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000, of_bits binary32 1048576000,
+    of_bits binary32 1048576000, of_bits binary32 1048576000
+  ]
+
+-- ---- List helpers ----------------------------------------------------------
+
+-- Element of a list by index; out-of-range reads default to +0.0.  Every block
+-- and table below has length 64 or 8, so the code only reads indices in range.
+abbrev pub atF : List Float → ℕ → Float
+atF l i = get_or l i kZeroF
+
+-- Left-associated accumulation of an 8-term sequence starting at +0.0:
+-- `sumAccF 8 f = add (+0.0, f 0) ...` in increasing index order.
+abbrev pub sumAccF : ℕ → (ℕ → Float) → Float
+sumAccF zero f = kZeroF
+sumAccF (suc n) f = add binary32 (sumAccF n f) (f n)
+
+-- Build a list of length n whose i-th element is f i.
+abbrev pub buildF : (ℕ → Float) → ℕ → List Float
+buildF f zero = []
+buildF f (suc n) = f zero ∷ buildF (λ i. f (suc i)) n
+
+-- ---- FDCT (separable, two passes) -----------------------------------------
+
+-- First pass, rows: tmp[u,y] = sum_x f(x,y) * cos(u,x).
+abbrev pub fdctTmpCellF : List Float → ℕ → ℕ → Float
+fdctTmpCellF blk u y =
+    sumAccF 8 (λ x.
+      mul binary32 (atF blk (8 * y + x)) (atF kCosF (8 * u + x)))
+
+-- Temporary row-pass table, row-major [u*8+y].
+abbrev pub fdctTmpListF : List Float → List Float
+fdctTmpListF blk =
+    buildF (λ i. fdctTmpCellF blk (i / 8) (i % 8)) 64
+
+-- Second pass, columns: F(u,v) = scale(u,v) * sum_y tmp[u,y] * cos(v,y),
+-- with scale(u,v) the precomputed exact binary32 0.25*C(u)*C(v).
+abbrev pub fdctColCellF : List Float → ℕ → ℕ → Float
+fdctColCellF tmp u v =
+    mul binary32 (atF kScaleF (8 * u + v))
+      (sumAccF 8 (λ y.
+        mul binary32 (atF tmp (8 * u + y)) (atF kCosF (8 * v + y))))
+
+abbrev pub fdctF : List Float → List Float
+fdctF blk =
+    let tmp = fdctTmpListF blk in
+    buildF (λ i. fdctColCellF tmp (i / 8) (i % 8)) 64
+
+-- ---- IDCT (separable, two passes) -----------------------------------------
+
+-- First pass, columns: tmp[u,y] = sum_v (F(u,v) * C(v)) * cos(v,y).
+abbrev pub idctTmpCellF : List Float → ℕ → ℕ → Float
+idctTmpCellF blk u y =
+    sumAccF 8 (λ v.
+      mul binary32
+        (mul binary32 (atF blk (8 * u + v)) (atF kCF v))
+        (atF kCosF (8 * v + y)))
+
+abbrev pub idctTmpListF : List Float → List Float
+idctTmpListF blk =
+    buildF (λ i. idctTmpCellF blk (i / 8) (i % 8)) 64
+
+-- Second pass, rows: f(x,y) = sum_u (tmp[u,y] * cos(u,x)) * (0.25*C(u)).
+abbrev pub idctOutCellF : List Float → ℕ → ℕ → Float
+idctOutCellF tmp y x =
+    sumAccF 8 (λ u.
+      mul binary32
+        (mul binary32 (atF tmp (8 * u + y)) (atF kCosF (8 * u + x)))
+        (atF kIdctScaleF u))
+
+abbrev pub idctF : List Float → List Float
+idctF blk =
+    let tmp = idctTmpListF blk in
+    buildF (λ i. idctOutCellF tmp (i / 8) (i % 8)) 64

@@ -1,0 +1,91 @@
+//! Runtime observation for the 8x8 JPEG FDCT/IDCT in src/jpegdct.rt.
+//! Unproved Rust-dialect driver: runs IDCT(FDCT(block)) on deterministic
+//! LCG-generated blocks and prints the maximum absolute reconstruction error,
+//! plus the two analytic constant vectors.  Exit 0 iff the observations stay
+//! within the documented lossy tolerance (max abs error < 1e-3).
+
+#![dialect(Rust)]
+
+use uhdr::jpegdct::{fdct, idct};
+
+struct Rng {
+    s: u32,
+}
+
+impl Rng {
+    fn new(seed: u32) -> Rng {
+        Rng { s: seed }
+    }
+    fn next(&mut self) -> u32 {
+        self.s = self.s.wrapping_mul(1664525).wrapping_add(1013904223);
+        self.s
+    }
+}
+
+fn main() -> u8 {
+    let mut r = Rng::new(0x4A504547);
+    let mut max_abs: f32 = 0.0;
+    let mut max_bits: u32 = 0;
+    let mut max_trial: usize = 0;
+    let mut worst: [f32; 64] = [0.0; 64];
+
+    for trial in 0..256usize {
+        let mut blk = [0.0f32; 64];
+        for i in 0..64usize {
+            blk[i] = (r.next() % 256) as f32;
+        }
+        let c = fdct(&blk);
+        let rt = idct(&c);
+        let mut me: f32 = 0.0;
+        for i in 0..64usize {
+            let d = (rt[i] - blk[i]).abs();
+            if d > me {
+                me = d;
+            }
+        }
+        if me > max_abs {
+            max_abs = me;
+            max_bits = me.to_bits();
+            max_trial = trial;
+            worst = blk;
+        }
+    }
+
+    let wf = fdct(&worst);
+    let wrt = idct(&wf);
+
+    // FDCT of constant 128: DC and max AC residue.
+    let mut k = [128.0f32; 64];
+    let kf = fdct(&k);
+    let mut ac_max: f32 = 0.0;
+    for i in 1..64usize {
+        let d = kf[i].abs();
+        if d > ac_max {
+            ac_max = d;
+        }
+    }
+    let krt = idct(&kf);
+
+    // IDCT of a DC-only 128 frequency block.
+    let mut dc = [0.0f32; 64];
+    dc[0] = 128.0;
+    let dc_out = idct(&dc);
+
+    println!("JPEGDCT trials=256 max_abs_bits={} max_abs={} trial={}",
+        max_bits, max_abs, max_trial);
+    println!("JPEGDCT worst_first8 {} {} {} {} {} {} {} {}",
+        wrt[0].to_bits(), wrt[1].to_bits(), wrt[2].to_bits(), wrt[3].to_bits(),
+        wrt[4].to_bits(), wrt[5].to_bits(), wrt[6].to_bits(), wrt[7].to_bits());
+    println!("JPEGDCT const128_dc_bits={} dc_value={} ac_max_bits={} ac_max={}",
+        kf[0].to_bits(), kf[0], ac_max.to_bits(), ac_max);
+    println!("JPEGDCT const128_roundtrip_first_bits={} value={}",
+        krt[0].to_bits(), krt[0]);
+    println!("JPEGDCT dc128_out_first_bits={} value={}",
+        dc_out[0].to_bits(), dc_out[0]);
+
+    if max_abs < 0.001 {
+        0
+    } else {
+        1
+    }
+}
