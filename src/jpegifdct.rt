@@ -350,15 +350,14 @@ fn fwd_kernel_v(
     )
 }
 
-/// Cold fallback for `fdct_islow_fast` on out-of-range samples: run the exact
-/// 64-bit path and keep each lane's low 32 bits (legal 8-bit blocks never
-/// reach this path).
+/// Cold fallback for `fdct_islow_fast_into` on out-of-range samples: run the
+/// exact 64-bit path and keep each lane's low 32 bits in `out` (legal 8-bit
+/// blocks never reach this path).
 #[total]
 #[inline(never)]
-fn fdct_islow_slow_i32(block: &JIBlock) -> [i32; 64]
+fn fdct_islow_slow_into(block: &JIBlock, out: &mut [i32; 64])
 {
     let c = fdct_islow(block);
-    let mut out: [i32; 64] = [0i32; 64];
     let v0: i32x8 = Simd::from_slice(&c[0..8]).cast::<i32>();
     let v1: i32x8 = Simd::from_slice(&c[8..16]).cast::<i32>();
     let v2: i32x8 = Simd::from_slice(&c[16..24]).cast::<i32>();
@@ -375,17 +374,18 @@ fn fdct_islow_slow_i32(block: &JIBlock) -> [i32; 64]
     v5.copy_to_slice(&mut out[40..48]);
     v6.copy_to_slice(&mut out[48..56]);
     v7.copy_to_slice(&mut out[56..64]);
-    out
 }
 
 /// Fast ISLOW FDCT for blocks whose samples all lie in [-128, 127]: the
 /// integer butterfly runs in 8-lane i32x8 arithmetic (values bounded so no
 /// i32 wrap occurs) with two 8x8 transposes around the row/column passes.
 /// Blocks outside that range take the exact 64-bit `fdct_islow` path (their
-/// low 32 bits are returned; legal encoder blocks are inside the range).
+/// low 32 bits are stored in `out`; legal encoder blocks are inside the
+/// range). Writes directly to caller-provided `out` so no result-array copy
+/// is needed in the encoder block loop.
 #[total]
 #[inline(never)]
-pub fn fdct_islow_fast(block: &JIBlock) -> [i32; 64]
+pub fn fdct_islow_fast_into(block: &JIBlock, out: &mut [i32; 64])
 {
     let bias = i64x8::splat(128i64);
     let mask = i64x8::splat(-256i64);
@@ -415,7 +415,8 @@ pub fn fdct_islow_fast(block: &JIBlock) -> [i32; 64]
     bad = bad | ((t7 + bias) & mask);
     let r7: i32x8 = t7.cast::<i32>();
     if bad.simd_ne(i64x8::splat(0i64)).any() {
-        return fdct_islow_slow_i32(block);
+        fdct_islow_slow_into(block, out);
+        return;
     }
     let r = [r0, r1, r2, r3, r4, r5, r6, r7];
     let cols = transpose8_i32(r);
@@ -452,7 +453,6 @@ pub fn fdct_islow_fast(block: &JIBlock) -> [i32; 64]
     let c5: i32x8 = (kc.5 + d16384) >> sh15;
     let c6: i32x8 = (kc.6 + d16384) >> sh15;
     let c7: i32x8 = (kc.7 + d16384) >> sh15;
-    let mut out: [i32; 64] = [0i32; 64];
     c0.copy_to_slice(&mut out[0..8]);
     c1.copy_to_slice(&mut out[8..16]);
     c2.copy_to_slice(&mut out[16..24]);
@@ -461,6 +461,16 @@ pub fn fdct_islow_fast(block: &JIBlock) -> [i32; 64]
     c5.copy_to_slice(&mut out[40..48]);
     c6.copy_to_slice(&mut out[48..56]);
     c7.copy_to_slice(&mut out[56..64]);
+}
+
+/// Array-returning wrapper kept for the public verification entry: allocate
+/// `out`, run `fdct_islow_fast_into`, return the array.
+#[total]
+#[inline(always)]
+pub fn fdct_islow_fast(block: &JIBlock) -> [i32; 64]
+{
+    let mut out: [i32; 64] = [0i32; 64];
+    fdct_islow_fast_into(block, &mut out);
     out
 }
 
