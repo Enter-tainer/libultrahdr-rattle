@@ -2,11 +2,13 @@ from RattleGenerated.Prelude use ThisTarget, ◌⊎◌, eqb
 mod ImApply ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, length, ◌+◌, false, true, cond
-from Prim.Native.Nat use zero, suc, min, ◌+◌ as ◌+ℕ◌, ◌*◌, ◌-◌, ◌≤◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use zero, suc, min, ◌+◌ as ◌+ℕ◌, ◌*◌, ◌-◌, ◌≤◌, ◌<◌, ◌^◌, ◌%◌, ◌/◌
 from RattleIeee.Float use Float, Format, binary32, fin, inf, nan, is_nan, canonicalize, canonical_nan, neg, low, emax, prec, up, down
 from RattleIeee.Compare use eq as f32eq, lt as f32lt, ne as f32ne
-from RattleIntegers.Integer use pos
+from RattleIntegers.Integer use pos, neg_ℤ, negative, positive_part, negative_part, negsuc, modulo
+from RattleIntegers.Proofs.Integer use positive_part-neg
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.core.specs.Numbers.Bits use little_endian
 from RattleFloats.Value use val
 from reals.Rational.Rat use ℚ, 𝟘 as ℚ𝟘, 𝟙 as ℚ𝟙, computes
 from Rattle.core.specs.Numbers.Elementary use Near32, Gives as ElemGives, log2 as elemLog2, exp2 as elemExp2, powf as elemPowf, logarithm, growing, Outcome, a_nan
@@ -42,7 +44,8 @@ from Rattle.uhdr.specs.GainOut use outputLinearPreF, outputRgba8888F, canonColor
 from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F
 from Rattle.uhdr.specs.TransferF use SrgbInvOetfColorOut, SrgbInvOetfOut, srgbInvLinearF
 from Rattle.uhdr.specs.ImApply use baseColorAtF, sampleGainF, le32BytesF, ApplyPixelWordOut, ApplyRowOut, ApplyRowAppendOut, ApplyMapOut, ApplyMapAppendOut, GainPreMetaOut
-from native.Nat use zero-add, zero-mul as nat-zero-mul, add_assoc
+from native.Nat use zero-add, zero-mul as nat-zero-mul, add_assoc, mod-eq_of_lt, div-div-eq-div-mul
+from native.Bits use bit_and-two-pow-sub-one
 from native.Nat use min-le_right, mul-le-mul_right, mul_comm, add-mul, suc-mul, add_comm, eq-zero-or-pos, not-suc-le-zero
 from std.List use append-nil, append_assoc
 from std.Path use refl, sym, ap, ap₂, subst, fun_ext, ◌∙◌
@@ -63,7 +66,8 @@ from Rattle.core.specs.Numbers.Bits use to_f32
 from RattleOwnership.Slice.Masks use select_lanes
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_elements
 from native.List use get_or-map_of_lt, replicate, get_or_irrel
-from Rattle.core.specs.Numbers.Simd use floats, zip_with3, bools, map as simd_map
+from Prim.Native.Nat use bit_or, bit_and
+from Rattle.core.specs.Numbers.Simd use floats, zip_with3, bools, map as simd_map, u8 as laneU8, u32 as laneU32, unsigned as laneUnsigned, HasBytes
 from RattleTypes.Slice.Masks use get_or-select_lanes, get_or-zip_with, length-select_lanes
 from Rattle.core.specs.Lemmas.Numbers.Simd use lanes, get_or-select_lanes as sel_at, get_or-zip_with as zip_at, zip_with-flip, get_or-zip_with3, length-bools, map-replicate
 from std.List use map, zip_with
@@ -81,7 +85,7 @@ from Rattle.uhdr.specs.ImApply use
     SrgbLutOut, SrgbLutAppendOut, NormLutOut, NormLutAppendOut,
     XGeomOut, XTableOut, XTableAppendOut, GainGeomOut, GainRowOut, GainRowPreOut, SrgbWordOut, RowTapsOut, BlockXGeomOut, BlockPixelWordOut,
     BlockBilinearVertOut, bilinearVertF, HRowValF, HRowSegOut, HRowAppendOut, HTableAppendOut, HTableOut
-from native.List use get_elem?, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-map, length-zip_with, length-replicate, get_or-map_same, get_or-replicate, length, drop, take, drop_left, length-append, take_of_length-le, take-append-drop, length-drop, get_or-take, get_or-drop, drop-take, get_or-append, get_or-append_right
+from native.List use get_elem?, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-map, length-zip_with, length-replicate, get_or-map_same, get_or-replicate, length, drop, take, drop_left, length-append, take_of_length-le, take-append-drop, length-drop, get_or-take, get_or-drop, drop-take, drop-drop, get_or-append, get_or-append_right
 from std.Option use some, none, some-injective
 from Rattle.uhdr.crate.proofs.XmpParse use bool_true_false
 from Rattle.uhdr.crate.needs use
@@ -104,6 +108,7 @@ from Rattle.uhdr.crate.needs use
     imapply-apply_quant8-returns-goal,
     imapply-clamp_quant8-returns-goal,
     imapply-cast_words8-returns-goal,
+    imapply-push_words8-returns-goal,
     imapply-clamp_linear8-returns-goal,
     imapply-clamp_linear8-returns-clause-unnamed-2-goal,
     imapply-quant_scale8-returns-goal,
@@ -819,10 +824,10 @@ imapply-apply_row_tail-returns known =
   let xbEq : xb ≡ args.width - 8 = known.xb.is in
   let mid0 = known.with_capacity-mid.result in
   let mid0Eq : mid0 ≡ [] = known.with_capacity-mid.ensures.value in
-  let mid = known.borrow-apply_block8.new in
+  let mid = known.borrow-apply_block8_ht.new in
   let blockApp : ApplyRowAppendOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
       args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight mid0 mid =
-      known.apply_block8.ensures.value in
+      known.apply_block8_ht.ensures.value in
   let blockApp0 : ApplyRowAppendOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
       args.y xb 8 args.meta.now args.src_cg args.dst_cg args.weight [] mid =
       subst (λ o. ApplyRowAppendOut args.base.now args.gm.now args.width args.height args.gm_w args.gm_h
@@ -845,7 +850,7 @@ imapply-apply_row_tail-returns known =
         args.y z args.rem args.meta.now args.src_cg args.dst_cg args.weight q) eqPos prowQ in
   let extEq : args.out.new ≡ args.out.old ++ known.index.result.now =
       known.extend_from_bytes.ensures.value in
-  let lenEq0 : length mid ≡ length mid0 + 32 = known.apply_block8.ensures.unnamed-2 in
+  let lenEq0 : length mid ≡ length mid0 + 32 = known.apply_block8_ht.ensures.unnamed-2 in
   let lenMid0 : length mid0 ≡ 0 = ap length mid0Eq ∙ refl in
   let lenEq : length mid ≡ 32 = lenEq0 ∙ ap (λ z. z + 32) lenMid0 in
   let lenR8 : length row8 ≡ 8 * 4 =
@@ -2515,6 +2520,12 @@ imapply-quant_scale8-returns known =
 pub gsOne_eq_gfOne : gsOneF ≡ gfOneF
 unfolding gsOneF gfOneF
 gsOne_eq_gfOne = refl
+
+pub bilinearVertF_canon : (top bottom fy : Float)
+    → forget_nan_bits (bilinearVertF top bottom fy) ≡ bilinearVertF top bottom fy
+unfolding bilinearVertF
+bilinearVertF_canon top bottom fy =
+    add_canon (mul binary32 top (sub binary32 gsOneF fy)) (mul binary32 bottom fy)
 
 pub sub_canon : (x y : Float) → forget_nan_bits (sub binary32 x y) ≡ sub binary32 x y
 unfolding sub
@@ -4272,378 +4283,464 @@ unsigned_ignore_nan bits (nan _ _ _) = refl
 unsigned_ignore_nan bits (inf _) = refl
 unsigned_ignore_nan bits (fin _ _ _) = refl
 
+-- ---- Vector integer pack lane lemmas -------------------------------------
+
+pub float_as_unsigned8_lt : (x : Float) → float_as_unsigned 8 x < 2 ^ 8
+unfolding float_as_unsigned to_signed positive_part neg_ℤ negative negative_part
+float_as_unsigned8_lt (nan _ _ _) = omega only
+float_as_unsigned8_lt (inf true) = omega only
+float_as_unsigned8_lt (inf false) = omega only
+float_as_unsigned8_lt (fin true m e) =
+    let n : ℕ = min (m * up e / down e) (2 ^ 8) in
+    let fz : float_as_unsigned 8 (fin true m e) ≡ 0 =
+        positive_part-neg (pos n) in
+    subst (λ z. z < 2 ^ 8) (sym fz) (omega only)
+float_as_unsigned8_lt (fin false m e) = omega only (min-le_right (m * up e / down e) (2 ^ 8 - 1))
+
+pub simd_map_float_nat_at :
+    (f : Float → ℕ) (a : List Float) (r : List ℕ) (i : ℕ) (d : Float)
+    → i < 8 → length a ≡ 8
+    → r ≡ simd_map f a
+    → get_or r i 0 ≡ f (get_or a i d)
+simd_map_float_nat_at f a r i d hi la is =
+    ap (λ l. get_or l i 0) is
+    ∙ get_or-map_of_lt a d 0 i f (omega only (la, hi))
+
+pub simd_map_nat_at :
+    (f : ℕ → ℕ) (a r : List ℕ) (i : ℕ)
+    → i < 8 → length a ≡ 8
+    → r ≡ simd_map f a
+    → get_or r i 0 ≡ f (get_or a i 0)
+simd_map_nat_at f a r i hi la is =
+    ap (λ l. get_or l i 0) is
+    ∙ get_or-map_of_lt a 0 0 i f (omega only (la, hi))
+
+pub simd_zip_nat_at :
+    (f : ℕ → ℕ → ℕ) (a b r : List ℕ) (i : ℕ)
+    → i < 8 → length a ≡ 8 → length b ≡ 8
+    → r ≡ zip_with f a b
+    → get_or r i 0 ≡ f (get_or a i 0) (get_or b i 0)
+simd_zip_nat_at f a b r i hi la lb is =
+    ap (λ l. get_or l i 0) is
+    ∙ get_or-zip_with f a b i 0 0 0 (omega only (la, hi)) (omega only (lb, hi))
+
+pub splat_nat_at :
+    (v : ℕ) (r : List ℕ) (i : ℕ)
+    → i < 8 → r ≡ replicate 8 v
+    → get_or r i 0 ≡ v
+splat_nat_at v r i hi is =
+    ap (λ l. get_or l i 0) is ∙ get_or-replicate v 0 8 hi
+
+pub modulo_pos_lt : (x m : ℕ) → x < m → modulo (pos x) m ≡ x
+unfolding modulo
+modulo_pos_lt x m h = mod-eq_of_lt h
+
+pub widen_u8_u32_at :
+    (a r : List ℕ) (i : ℕ)
+    → i < 8 → length a ≡ 8
+    → get_or a i 0 < 2 ^ 32
+    → r ≡ simd_map (λ x. modulo (pos x) (2 ^ 32)) a
+    → get_or r i 0 ≡ get_or a i 0
+widen_u8_u32_at a r i hi la bound is =
+    simd_map_nat_at (λ x. modulo (pos x) (2 ^ 32)) a r i hi la is
+    ∙ modulo_pos_lt (get_or a i 0) (2 ^ 32) bound
+
+pub u32_shl_def : (x y : ℕ) → laneU32.shl x y ≡ x * 2 ^ (y % 32) % 2 ^ 32
+unfolding laneU32 laneUnsigned
+u32_shl_def x y = refl
+
+pub u32_or_def : (x y : ℕ) → laneU32.or x y ≡ bit_or x y
+unfolding laneU32 laneUnsigned
+u32_or_def x y = refl
+
+pub u32_shl_at :
+    (a b r : List ℕ) (i : ℕ)
+    → i < 8 → length a ≡ 8 → length b ≡ 8
+    → r ≡ zip_with laneU32.shl a b
+    → get_or r i 0 ≡ (get_or a i 0) * 2 ^ ((get_or b i 0) % 32) % 2 ^ 32
+u32_shl_at a b r i hi la lb is =
+    simd_zip_nat_at laneU32.shl a b r i hi la lb is
+    ∙ u32_shl_def (get_or a i 0) (get_or b i 0)
+
+pub u32_or_at :
+    (a b r : List ℕ) (i : ℕ)
+    → i < 8 → length a ≡ 8 → length b ≡ 8
+    → r ≡ zip_with laneU32.or a b
+    → get_or r i 0 ≡ bit_or (get_or a i 0) (get_or b i 0)
+u32_or_at a b r i hi la lb is =
+    simd_zip_nat_at laneU32.or a b r i hi la lb is
+    ∙ u32_or_def (get_or a i 0) (get_or b i 0)
+
+pub pack8888F_def :
+    (r g b : ℕ) → pack8888F r g b ≡
+      bit_or
+        (bit_or
+          (bit_or r ((g * 2 ^ 8) % 2 ^ 32))
+          ((b * 2 ^ 16) % 2 ^ 32))
+        ((255 * 2 ^ 24) % 2 ^ 32)
+unfolding pack8888F
+pack8888F_def r g b = refl
+
+pub mod8_32 : (8 % 32) ≡ 8
+mod8_32 = omega only
+
+pub mod16_32 : (16 % 32) ≡ 16
+mod16_32 = omega only
+
+pub alpha_8888 : 4278190080 ≡ (255 * 2 ^ 24) % 2 ^ 32
+alpha_8888 = omega only
+
+-- ---- Packed little-endian bytes -------------------------------------------
+
+pub le32_little_eq : (w : ℕ) → little_endian 4 w ≡ le32BytesF w
+unfolding little_endian le32BytesF
+le32_little_eq w =
+  let p8 : 2 ^ 8 ≡ 256 = omega only in
+  let p16 : 2 ^ 16 ≡ 65536 = omega only in
+  let p24 : 2 ^ 24 ≡ 16777216 = omega only in
+  let m8 : 2 ^ 8 - 1 ≡ 255 = omega only in
+  let b8 : (z : ℕ) → bit_and z (2 ^ 8 - 1) ≡ z % 2 ^ 8 =
+      λ z. bit_and-two-pow-sub-one 8 z in
+  let e0 : bit_and w 255 ≡ w % 256 = grind only (b8 w, m8, p8) in
+  let e1 : bit_and (w / 2 ^ 8) 255 ≡ (w / 256) % 256 =
+      grind only (b8 (w / 2 ^ 8), m8, p8) in
+  let d2 : (w / 256) / 256 ≡ w / 65536 =
+      div-div-eq-div-mul w 256 256 ∙ grind only in
+  let e2 : bit_and (w / 2 ^ 16) 255 ≡ ((w / 256) / 256) % 256 =
+      grind only (b8 (w / 2 ^ 16), m8, p16, d2) in
+  let d3 : ((w / 256) / 256) / 256 ≡ w / 16777216 =
+      ap (λ z. z / 256) d2 ∙ div-div-eq-div-mul w 65536 256 ∙ grind only in
+  let e3 : bit_and (w / 2 ^ 24) 255 ≡ (((w / 256) / 256) / 256) % 256 =
+      grind only (b8 (w / 2 ^ 24), m8, p24, d3) in
+  grind only (e0, e1, e2, e3)
+
+abbrev pub splice : List (List ℕ) → List ℕ
+splice [] = []
+splice (c ∷ cs) = c ++ splice cs
+
+pub splice_chain :
+    (b0 b1 b2 b3 b4 b5 b6 b7 : List ℕ) →
+      splice (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ []) ≡
+        (((((((b0 ++ b1) ++ b2) ++ b3) ++ b4) ++ b5) ++ b6) ++ b7)
+unfolding splice
+splice_chain b0 b1 b2 b3 b4 b5 b6 b7 = simp (splice, append_assoc, append-nil) refl
+
+pub chunks_splice : (bytes : List ℕ) (chunks : List (List ℕ))
+    → (length bytes ≡ 4 * length chunks)
+    → ((q : ℕ) → q < length chunks → take 4 (drop (4 * q) bytes) ≡ get_or chunks q [])
+    → bytes ≡ splice chunks
+unfolding splice length
+chunks_splice bytes [] heq hyp =
+    let h0 : length bytes ≡ 0 = heq ∙ grind only in
+    let t : take (length bytes) bytes ≡ bytes =
+        take_of_length-le bytes (omega only) in
+    sym t ∙ ap (λ z. take z bytes) h0 ∙ refl
+chunks_splice bytes (c ∷ cs) heq hyp =
+    let h4 : take 4 (drop (4 * 0) bytes) ≡ c = hyp 0 (omega only) in
+    let t4 : take 4 bytes ≡ c = grind only (h4) in
+    let restLen : length (drop 4 bytes) ≡ 4 * length cs =
+        length-drop 4 bytes ∙ omega only (heq) in
+    let restProp :
+        (q : ℕ) → q < length cs →
+          take 4 (drop (4 * q) (drop 4 bytes)) ≡ get_or cs q [] =
+        λ q hq.
+          let dd : drop (4 * q) (drop 4 bytes) ≡ drop (4 + 4 * q) bytes =
+              drop-drop (4 * q) 4 bytes in
+          let e4 : 4 + 4 * q ≡ 4 * suc q = omega only in
+          let dd2 : drop (4 * q) (drop 4 bytes) ≡ drop (4 * suc q) bytes =
+              dd ∙ ap (λ z. drop z bytes) e4 in
+          let hy : take 4 (drop (4 * suc q) bytes) ≡ get_or (c ∷ cs) (suc q) [] =
+              hyp (suc q) (omega only (hq)) in
+          ap (λ z. take 4 z) dd2 ∙ hy ∙ refl in
+    let rec : drop 4 bytes ≡ splice cs =
+        chunks_splice (drop 4 bytes) cs restLen restProp in
+    let split : take 4 bytes ++ drop 4 bytes ≡ bytes = take-append-drop 4 bytes in
+    let comb : take 4 bytes ++ drop 4 bytes ≡ c ++ splice cs =
+        ap₂ (λ a b. a ++ b) t4 rec in
+    sym split ∙ comb
+
+pub imapply-push_words8-returns {𝓁} : imapply-push_words8-returns-goal {𝓁}
+unfolding splice
+imapply-push_words8-returns known =
+  let args = known.args in
+  let words = known.from_array-words.result in
+  let bytes = known.to_le_bytes-bytes.result in
+  let arr = known.to_array-arr.result in
+  let wEq : words ≡ (args.w0 ∷ args.w1 ∷ args.w2 ∷ args.w3 ∷ args.w4 ∷ args.w5 ∷ args.w6 ∷ args.w7 ∷ []) =
+      known.from_array-words.ensures.value in
+  let arrEq : arr ≡ bytes = known.to_array-arr.ensures.value in
+  let lWords : length words ≡ 8 = known.from_array-words.range-length in
+  let lBytes : length bytes ≡ 32 = known.to_le_bytes-bytes.range-length in
+  let lArr : length arr ≡ 32 = known.to_array-arr.range-length in
+  let hb : HasBytes 4 8 words bytes = known.to_le_bytes-bytes.ensures.value in
+  let chunks : List (List ℕ) = map le32BytesF words in
+  let lChunks : length chunks ≡ 8 = length-map words le32BytesF ∙ lWords in
+  let lenEq : length arr ≡ 4 * length chunks = lArr ∙ grind only (lChunks) in
+  let prop :
+      (q : ℕ) → q < length chunks →
+        take 4 (drop (4 * q) arr) ≡ get_or chunks q [] =
+      λ q hq.
+        let hq8 : q < 8 = omega only (hq, lChunks) in
+        let toB : take 4 (drop (4 * q) arr) ≡ take 4 (drop (4 * q) bytes) =
+            ap (λ l. take 4 (drop (4 * q) l)) arrEq in
+        let hasAt : take 4 (drop (4 * q) bytes) ≡ little_endian 4 (get_or words q 0) =
+            hb q hq8 in
+        let litEq : little_endian 4 (get_or words q 0) ≡ le32BytesF (get_or words q 0) =
+            le32_little_eq (get_or words q 0) in
+        let mapAt : get_or chunks q [] ≡ le32BytesF (get_or words q 0) =
+            get_or-map_of_lt words 0 [] q le32BytesF (omega only (lWords, hq8)) in
+        toB ∙ hasAt ∙ litEq ∙ sym mapAt in
+  let arrSplice : arr ≡ splice chunks =
+      chunks_splice arr chunks lenEq prop in
+  let chunksEq : chunks ≡
+      (le32BytesF args.w0 ∷ le32BytesF args.w1 ∷ le32BytesF args.w2 ∷ le32BytesF args.w3 ∷
+        le32BytesF args.w4 ∷ le32BytesF args.w5 ∷ le32BytesF args.w6 ∷ le32BytesF args.w7 ∷ []) =
+      ap (λ l. map le32BytesF l) wEq in
+  let chain : splice
+      (le32BytesF args.w0 ∷ le32BytesF args.w1 ∷ le32BytesF args.w2 ∷ le32BytesF args.w3 ∷
+        le32BytesF args.w4 ∷ le32BytesF args.w5 ∷ le32BytesF args.w6 ∷ le32BytesF args.w7 ∷ []) ≡
+      le32BytesF args.w0 ++ le32BytesF args.w1 ++ le32BytesF args.w2 ++ le32BytesF args.w3
+      ++ le32BytesF args.w4 ++ le32BytesF args.w5 ++ le32BytesF args.w6 ++ le32BytesF args.w7 =
+      splice_chain
+        (le32BytesF args.w0) (le32BytesF args.w1) (le32BytesF args.w2) (le32BytesF args.w3)
+        (le32BytesF args.w4) (le32BytesF args.w5) (le32BytesF args.w6) (le32BytesF args.w7) in
+  let arrGoal : arr ≡
+      le32BytesF args.w0 ++ le32BytesF args.w1 ++ le32BytesF args.w2 ++ le32BytesF args.w3
+      ++ le32BytesF args.w4 ++ le32BytesF args.w5 ++ le32BytesF args.w6 ++ le32BytesF args.w7 =
+      arrSplice ∙ ap (λ cs. splice cs) chunksEq ∙ chain in
+  let outEq : args.out.new ≡ args.out.old ++ arr = known.extend_from_bytes.ensures.value in
+  simp (append_assoc) (outEq ∙ ap (λ l. args.out.old ++ l) arrGoal)
+
 pub imapply-cast_words8-returns {𝓁} : imapply-cast_words8-returns-goal {𝓁}
 unfolding BlockWordsOut floats
 imapply-cast_words8-returns known =
   let args = known.args in
-  let w0 = known.pack_rgba8888.result in
-  let w1 = known.pack_rgba8888-2.result in
-  let w2 = known.pack_rgba8888-3.result in
-  let w3 = known.pack_rgba8888-4.result in
-  let w4 = known.pack_rgba8888-5.result in
-  let w5 = known.pack_rgba8888-6.result in
-  let w6 = known.pack_rgba8888-7.result in
-  let w7 = known.pack_rgba8888-8.result in
   let lqr : length args.qr ≡ 8 = known.ranges.qr-length in
   let lqg : length args.qg ≡ 8 = known.ranges.qg-length in
   let lqb : length args.qb ≡ 8 = known.ranges.qb-length in
-  let lra : length known.to_array-qra.result ≡ 8 = known.to_array-qra.range-length in
-  let lga : length known.to_array-qga.result ≡ 8 = known.to_array-qga.range-length in
-  let lba : length known.to_array-qba.result ≡ 8 = known.to_array-qba.range-length in
+  let lwa : length known.to_array-wa.result ≡ 8 = known.to_array-wa.range-length in
+  let r8Eq : known.cast-r8.result ≡ simd_map (float_as_unsigned 8) args.qr =
+      known.cast-r8.ensures.value in
+  let g8Eq : known.cast-g8.result ≡ simd_map (float_as_unsigned 8) args.qg =
+      known.cast-g8.ensures.value in
+  let b8Eq : known.cast-b8.result ≡ simd_map (float_as_unsigned 8) args.qb =
+      known.cast-b8.ensures.value in
+  let rwEq : known.cast-rw.result ≡ simd_map (λ x. modulo (pos x) (2 ^ 32)) known.cast-r8.result =
+      known.cast-rw.ensures.value in
+  let gwEq : known.cast-gw.result ≡ simd_map (λ x. modulo (pos x) (2 ^ 32)) known.cast-g8.result =
+      known.cast-gw.ensures.value in
+  let bwEq : known.cast-bw.result ≡ simd_map (λ x. modulo (pos x) (2 ^ 32)) known.cast-b8.result =
+      known.cast-bw.ensures.value in
+  let lr8 : length known.cast-r8.result ≡ 8 =
+      ap length r8Eq ∙ length-map args.qr (float_as_unsigned 8) ∙ lqr in
+  let lg8 : length known.cast-g8.result ≡ 8 =
+      ap length g8Eq ∙ length-map args.qg (float_as_unsigned 8) ∙ lqg in
+  let lb8 : length known.cast-b8.result ≡ 8 =
+      ap length b8Eq ∙ length-map args.qb (float_as_unsigned 8) ∙ lqb in
+  let lrw : length known.cast-rw.result ≡ 8 =
+      ap length rwEq ∙ length-map known.cast-r8.result (λ x. modulo (pos x) (2 ^ 32)) ∙ lr8 in
+  let lgw : length known.cast-gw.result ≡ 8 =
+      ap length gwEq ∙ length-map known.cast-g8.result (λ x. modulo (pos x) (2 ^ 32)) ∙ lg8 in
+  let lbw : length known.cast-bw.result ≡ 8 =
+      ap length bwEq ∙ length-map known.cast-b8.result (λ x. modulo (pos x) (2 ^ 32)) ∙ lb8 in
+  let s8Eq : known.splat-s8.result ≡ replicate 8 8 = known.splat-s8.ensures.value in
+  let s16Eq : known.splat-s16.result ≡ replicate 8 16 = known.splat-s16.ensures.value in
+  let saEq : known.splat-sa.result ≡ replicate 8 4278190080 = known.splat-sa.ensures.value in
+  let ls8 : length known.splat-s8.result ≡ 8 = ap length s8Eq ∙ length-replicate 8 8 in
+  let ls16 : length known.splat-s16.result ≡ 8 = ap length s16Eq ∙ length-replicate 8 16 in
+  let lsa : length known.splat-sa.result ≡ 8 = ap length saEq ∙ length-replicate 8 4278190080 in
+  let gshEq : known.shl-gsh.result ≡ zip_with laneU32.shl known.cast-gw.result known.splat-s8.result =
+      known.shl-gsh.ensures.value in
+  let bshEq : known.shl-bsh.result ≡ zip_with laneU32.shl known.cast-bw.result known.splat-s16.result =
+      known.shl-bsh.ensures.value in
+  let rgEq : known.bitor-rg.result ≡ zip_with laneU32.or known.cast-rw.result known.shl-gsh.result =
+      known.bitor-rg.ensures.value in
+  let rgbEq : known.bitor-rgb.result ≡ zip_with laneU32.or known.bitor-rg.result known.shl-bsh.result =
+      known.bitor-rgb.ensures.value in
+  let wvEq : known.bitor-wv.result ≡ zip_with laneU32.or known.bitor-rgb.result known.splat-sa.result =
+      known.bitor-wv.ensures.value in
+  let lgsh : length known.shl-gsh.result ≡ 8 =
+      ap length gshEq ∙ length-zip_with laneU32.shl known.cast-gw.result known.splat-s8.result
+      ∙ grind only (lgw, ls8) in
+  let lbsh : length known.shl-bsh.result ≡ 8 =
+      ap length bshEq ∙ length-zip_with laneU32.shl known.cast-bw.result known.splat-s16.result
+      ∙ grind only (lbw, ls16) in
+  let lrg : length known.bitor-rg.result ≡ 8 =
+      ap length rgEq ∙ length-zip_with laneU32.or known.cast-rw.result known.shl-gsh.result
+      ∙ grind only (lrw, lgsh) in
+  let lrgb : length known.bitor-rgb.result ≡ 8 =
+      ap length rgbEq ∙ length-zip_with laneU32.or known.bitor-rg.result known.shl-bsh.result
+      ∙ grind only (lrg, lbsh) in
+  let lwv : length known.bitor-wv.result ≡ 8 =
+      ap length wvEq ∙ length-zip_with laneU32.or known.bitor-rgb.result known.splat-sa.result
+      ∙ grind only (lrgb, lsa) in
+  let laneW :
+      (i : ℕ) → i < 8 →
+        get_or known.bitor-wv.result i 0 ≡
+          pack8888F
+            (float_as_unsigned 8 (get_or (floats args.qr) i gsZeroF))
+            (float_as_unsigned 8 (get_or (floats args.qg) i gsZeroF))
+            (float_as_unsigned 8 (get_or (floats args.qb) i gsZeroF)) =
+      λ i hi.
+        let rA = float_as_unsigned 8 (get_or (floats args.qr) i gsZeroF) in
+        let gA = float_as_unsigned 8 (get_or (floats args.qg) i gsZeroF) in
+        let bA = float_as_unsigned 8 (get_or (floats args.qb) i gsZeroF) in
+        let r8L : get_or known.cast-r8.result i 0 ≡ float_as_unsigned 8 (get_or args.qr i gsZeroF) =
+            simd_map_float_nat_at (float_as_unsigned 8) args.qr known.cast-r8.result i gsZeroF hi lqr r8Eq in
+        let g8L : get_or known.cast-g8.result i 0 ≡ float_as_unsigned 8 (get_or args.qg i gsZeroF) =
+            simd_map_float_nat_at (float_as_unsigned 8) args.qg known.cast-g8.result i gsZeroF hi lqg g8Eq in
+        let b8L : get_or known.cast-b8.result i 0 ≡ float_as_unsigned 8 (get_or args.qb i gsZeroF) =
+            simd_map_float_nat_at (float_as_unsigned 8) args.qb known.cast-b8.result i gsZeroF hi lqb b8Eq in
+        let boundR : get_or known.cast-r8.result i 0 < 2 ^ 32 =
+            subst (λ z. z < 2 ^ 32) (sym r8L)
+              (omega only (float_as_unsigned8_lt (get_or args.qr i gsZeroF))) in
+        let boundG : get_or known.cast-g8.result i 0 < 2 ^ 32 =
+            subst (λ z. z < 2 ^ 32) (sym g8L)
+              (omega only (float_as_unsigned8_lt (get_or args.qg i gsZeroF))) in
+        let boundB : get_or known.cast-b8.result i 0 < 2 ^ 32 =
+            subst (λ z. z < 2 ^ 32) (sym b8L)
+              (omega only (float_as_unsigned8_lt (get_or args.qb i gsZeroF))) in
+        let rwL : get_or known.cast-rw.result i 0 ≡ get_or known.cast-r8.result i 0 =
+            widen_u8_u32_at known.cast-r8.result known.cast-rw.result i hi lr8 boundR rwEq in
+        let gwL : get_or known.cast-gw.result i 0 ≡ get_or known.cast-g8.result i 0 =
+            widen_u8_u32_at known.cast-g8.result known.cast-gw.result i hi lg8 boundG gwEq in
+        let bwL : get_or known.cast-bw.result i 0 ≡ get_or known.cast-b8.result i 0 =
+            widen_u8_u32_at known.cast-b8.result known.cast-bw.result i hi lb8 boundB bwEq in
+        let mapSameR : get_or (floats args.qr) i gsZeroF ≡ forget_nan_bits (get_or args.qr i gsZeroF) =
+            get_or-map_same args.qr gsZeroF i forget_nan_bits (omega only (lqr, hi)) in
+        let mapSameG : get_or (floats args.qg) i gsZeroF ≡ forget_nan_bits (get_or args.qg i gsZeroF) =
+            get_or-map_same args.qg gsZeroF i forget_nan_bits (omega only (lqg, hi)) in
+        let mapSameB : get_or (floats args.qb) i gsZeroF ≡ forget_nan_bits (get_or args.qb i gsZeroF) =
+            get_or-map_same args.qb gsZeroF i forget_nan_bits (omega only (lqb, hi)) in
+        let rCan : get_or known.cast-rw.result i 0 ≡ rA =
+            rwL ∙ r8L ∙ unsigned_ignore_nan 8 (get_or args.qr i gsZeroF)
+            ∙ ap (λ z. float_as_unsigned 8 z) (sym mapSameR) in
+        let gCan : get_or known.cast-gw.result i 0 ≡ gA =
+            gwL ∙ g8L ∙ unsigned_ignore_nan 8 (get_or args.qg i gsZeroF)
+            ∙ ap (λ z. float_as_unsigned 8 z) (sym mapSameG) in
+        let bCan : get_or known.cast-bw.result i 0 ≡ bA =
+            bwL ∙ b8L ∙ unsigned_ignore_nan 8 (get_or args.qb i gsZeroF)
+            ∙ ap (λ z. float_as_unsigned 8 z) (sym mapSameB) in
+        let s8L : get_or known.splat-s8.result i 0 ≡ 8 =
+            splat_nat_at 8 known.splat-s8.result i hi s8Eq in
+        let s16L : get_or known.splat-s16.result i 0 ≡ 16 =
+            splat_nat_at 16 known.splat-s16.result i hi s16Eq in
+        let saL : get_or known.splat-sa.result i 0 ≡ 4278190080 =
+            splat_nat_at 4278190080 known.splat-sa.result i hi saEq in
+        let gshL0 : get_or known.shl-gsh.result i 0 ≡
+            (get_or known.cast-gw.result i 0) * 2 ^ (get_or known.splat-s8.result i 0 % 32) % 2 ^ 32 =
+            u32_shl_at known.cast-gw.result known.splat-s8.result known.shl-gsh.result i hi lgw ls8 gshEq in
+        let bshL0 : get_or known.shl-bsh.result i 0 ≡
+            (get_or known.cast-bw.result i 0) * 2 ^ (get_or known.splat-s16.result i 0 % 32) % 2 ^ 32 =
+            u32_shl_at known.cast-bw.result known.splat-s16.result known.shl-bsh.result i hi lbw ls16 bshEq in
+        let e8 : get_or known.splat-s8.result i 0 % 32 ≡ 8 =
+            ap (λ z. z % 32) s8L ∙ mod8_32 in
+        let e16 : get_or known.splat-s16.result i 0 % 32 ≡ 16 =
+            ap (λ z. z % 32) s16L ∙ mod16_32 in
+        let gshL : get_or known.shl-gsh.result i 0 ≡
+            (get_or known.cast-gw.result i 0) * 2 ^ 8 % 2 ^ 32 =
+            gshL0 ∙ ap (λ k. (get_or known.cast-gw.result i 0) * 2 ^ k % 2 ^ 32) e8 in
+        let bshL : get_or known.shl-bsh.result i 0 ≡
+            (get_or known.cast-bw.result i 0) * 2 ^ 16 % 2 ^ 32 =
+            bshL0 ∙ ap (λ k. (get_or known.cast-bw.result i 0) * 2 ^ k % 2 ^ 32) e16 in
+        let gshCan : get_or known.shl-gsh.result i 0 ≡ gA * 2 ^ 8 % 2 ^ 32 =
+            gshL ∙ ap (λ z. z * 2 ^ 8 % 2 ^ 32) gCan in
+        let bshCan : get_or known.shl-bsh.result i 0 ≡ bA * 2 ^ 16 % 2 ^ 32 =
+            bshL ∙ ap (λ z. z * 2 ^ 16 % 2 ^ 32) bCan in
+        let rgL : get_or known.bitor-rg.result i 0 ≡
+            bit_or (get_or known.cast-rw.result i 0) (get_or known.shl-gsh.result i 0) =
+            u32_or_at known.cast-rw.result known.shl-gsh.result known.bitor-rg.result i hi lrw lgsh rgEq in
+        let rgCan : get_or known.bitor-rg.result i 0 ≡ bit_or rA (gA * 2 ^ 8 % 2 ^ 32) =
+            rgL ∙ ap₂ bit_or rCan gshCan in
+        let rgbL : get_or known.bitor-rgb.result i 0 ≡
+            bit_or (get_or known.bitor-rg.result i 0) (get_or known.shl-bsh.result i 0) =
+            u32_or_at known.bitor-rg.result known.shl-bsh.result known.bitor-rgb.result i hi lrg lbsh rgbEq in
+        let rgbCan : get_or known.bitor-rgb.result i 0 ≡
+            bit_or (bit_or rA (gA * 2 ^ 8 % 2 ^ 32)) (bA * 2 ^ 16 % 2 ^ 32) =
+            rgbL ∙ ap₂ bit_or rgCan bshCan in
+        let wvL0 : get_or known.bitor-wv.result i 0 ≡
+            bit_or (get_or known.bitor-rgb.result i 0) (get_or known.splat-sa.result i 0) =
+            u32_or_at known.bitor-rgb.result known.splat-sa.result known.bitor-wv.result i hi lrgb lsa wvEq in
+        let saCan : get_or known.splat-sa.result i 0 ≡ (255 * 2 ^ 24) % 2 ^ 32 =
+            saL ∙ alpha_8888 in
+        let wvCan : get_or known.bitor-wv.result i 0 ≡
+            bit_or
+              (bit_or
+                (bit_or rA (gA * 2 ^ 8 % 2 ^ 32))
+                (bA * 2 ^ 16 % 2 ^ 32))
+              ((255 * 2 ^ 24) % 2 ^ 32) =
+            wvL0 ∙ ap₂ bit_or rgbCan saCan in
+        wvCan ∙ sym (pack8888F_def rA gA bA) in
+  let w0 = known.element-wa.value in
+  let w1 = known.element-wa-2.value in
+  let w2 = known.element-wa-3.value in
+  let w3 = known.element-wa-4.value in
+  let w4 = known.element-wa-5.value in
+  let w5 = known.element-wa-6.value in
+  let w6 = known.element-wa-7.value in
+  let w7 = known.element-wa-8.value in
+  let e0 : w0 ≡ get_or known.bitor-wv.result 0 0 =
+      let gq : get_elem? known.to_array-wa.result 0 ≡ some (get_or known.to_array-wa.result 0 0) =
+          get_elem?-eq-get_or known.to_array-wa.result 0 (omega only (lwa)) in
+      let sq : some w0 ≡ some (get_or known.to_array-wa.result 0 0) =
+          sym known.element-wa.is ∙ gq in
+      some-injective w0 (get_or known.to_array-wa.result 0 0) sq
+      ∙ ap (λ l. get_or l 0 0) known.to_array-wa.ensures.value in
+  let e1 : w1 ≡ get_or known.bitor-wv.result 1 0 =
+      let gq : get_elem? known.to_array-wa.result 1 ≡ some (get_or known.to_array-wa.result 1 0) =
+          get_elem?-eq-get_or known.to_array-wa.result 0 (omega only (lwa)) in
+      let sq : some w1 ≡ some (get_or known.to_array-wa.result 1 0) =
+          sym known.element-wa-2.is ∙ gq in
+      some-injective w1 (get_or known.to_array-wa.result 1 0) sq
+      ∙ ap (λ l. get_or l 1 0) known.to_array-wa.ensures.value in
+  let e2 : w2 ≡ get_or known.bitor-wv.result 2 0 =
+      let gq : get_elem? known.to_array-wa.result 2 ≡ some (get_or known.to_array-wa.result 2 0) =
+          get_elem?-eq-get_or known.to_array-wa.result 0 (omega only (lwa)) in
+      let sq : some w2 ≡ some (get_or known.to_array-wa.result 2 0) =
+          sym known.element-wa-3.is ∙ gq in
+      some-injective w2 (get_or known.to_array-wa.result 2 0) sq
+      ∙ ap (λ l. get_or l 2 0) known.to_array-wa.ensures.value in
+  let e3 : w3 ≡ get_or known.bitor-wv.result 3 0 =
+      let gq : get_elem? known.to_array-wa.result 3 ≡ some (get_or known.to_array-wa.result 3 0) =
+          get_elem?-eq-get_or known.to_array-wa.result 0 (omega only (lwa)) in
+      let sq : some w3 ≡ some (get_or known.to_array-wa.result 3 0) =
+          sym known.element-wa-4.is ∙ gq in
+      some-injective w3 (get_or known.to_array-wa.result 3 0) sq
+      ∙ ap (λ l. get_or l 3 0) known.to_array-wa.ensures.value in
+  let e4 : w4 ≡ get_or known.bitor-wv.result 4 0 =
+      let gq : get_elem? known.to_array-wa.result 4 ≡ some (get_or known.to_array-wa.result 4 0) =
+          get_elem?-eq-get_or known.to_array-wa.result 0 (omega only (lwa)) in
+      let sq : some w4 ≡ some (get_or known.to_array-wa.result 4 0) =
+          sym known.element-wa-5.is ∙ gq in
+      some-injective w4 (get_or known.to_array-wa.result 4 0) sq
+      ∙ ap (λ l. get_or l 4 0) known.to_array-wa.ensures.value in
+  let e5 : w5 ≡ get_or known.bitor-wv.result 5 0 =
+      let gq : get_elem? known.to_array-wa.result 5 ≡ some (get_or known.to_array-wa.result 5 0) =
+          get_elem?-eq-get_or known.to_array-wa.result 0 (omega only (lwa)) in
+      let sq : some w5 ≡ some (get_or known.to_array-wa.result 5 0) =
+          sym known.element-wa-6.is ∙ gq in
+      some-injective w5 (get_or known.to_array-wa.result 5 0) sq
+      ∙ ap (λ l. get_or l 5 0) known.to_array-wa.ensures.value in
+  let e6 : w6 ≡ get_or known.bitor-wv.result 6 0 =
+      let gq : get_elem? known.to_array-wa.result 6 ≡ some (get_or known.to_array-wa.result 6 0) =
+          get_elem?-eq-get_or known.to_array-wa.result 0 (omega only (lwa)) in
+      let sq : some w6 ≡ some (get_or known.to_array-wa.result 6 0) =
+          sym known.element-wa-7.is ∙ gq in
+      some-injective w6 (get_or known.to_array-wa.result 6 0) sq
+      ∙ ap (λ l. get_or l 6 0) known.to_array-wa.ensures.value in
+  let e7 : w7 ≡ get_or known.bitor-wv.result 7 0 =
+      let gq : get_elem? known.to_array-wa.result 7 ≡ some (get_or known.to_array-wa.result 7 0) =
+          get_elem?-eq-get_or known.to_array-wa.result 0 (omega only (lwa)) in
+      let sq : some w7 ≡ some (get_or known.to_array-wa.result 7 0) =
+          sym known.element-wa-8.is ∙ gq in
+      some-injective w7 (get_or known.to_array-wa.result 7 0) sq
+      ∙ ap (λ l. get_or l 7 0) known.to_array-wa.ensures.value in
+  (w0, w1, w2, w3, w4, w5, w6, w7, refl,
+   e0 ∙ laneW 0 (omega only), e1 ∙ laneW 1 (omega only),
+   e2 ∙ laneW 2 (omega only), e3 ∙ laneW 3 (omega only),
+   e4 ∙ laneW 4 (omega only), e5 ∙ laneW 5 (omega only),
+   e6 ∙ laneW 6 (omega only), e7 ∙ laneW 7 (omega only))
 
-  let elemEqR0 : known.element-qra.value ≡ get_or args.qr 0 gsZeroF =
-      let gEq : get_elem? known.to_array-qra.result 0 ≡ some (get_or known.to_array-qra.result 0 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qra.result gsZeroF (omega only (lra)) in
-      let someEq : some known.element-qra.value ≡ some (get_or known.to_array-qra.result 0 gsZeroF) =
-          sym known.element-qra.is ∙ gEq in
-      let valEq : known.element-qra.value ≡ get_or known.to_array-qra.result 0 gsZeroF =
-          some-injective known.element-qra.value (get_or known.to_array-qra.result 0 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 0 gsZeroF) known.to_array-qra.ensures.value in
-  let mapSameR0 : get_or (floats args.qr) 0 gsZeroF ≡ forget_nan_bits (get_or args.qr 0 gsZeroF) =
-      get_or-map_same args.qr gsZeroF 0 forget_nan_bits (omega only (lqr)) in
-  let elemForgetR0 : forget_nan_bits known.element-qra.value ≡ get_or (floats args.qr) 0 gsZeroF =
-      ap forget_nan_bits elemEqR0 ∙ sym mapSameR0 in
-  let castEqR0 : known.cast-cr0.result ≡ float_as_unsigned 8 (get_or (floats args.qr) 0 gsZeroF) =
-      known.cast-cr0.ensures.value ∙ unsigned_ignore_nan 8 known.element-qra.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetR0 in
-  let elemEqG0 : known.element-qga.value ≡ get_or args.qg 0 gsZeroF =
-      let gEq : get_elem? known.to_array-qga.result 0 ≡ some (get_or known.to_array-qga.result 0 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qga.result gsZeroF (omega only (lga)) in
-      let someEq : some known.element-qga.value ≡ some (get_or known.to_array-qga.result 0 gsZeroF) =
-          sym known.element-qga.is ∙ gEq in
-      let valEq : known.element-qga.value ≡ get_or known.to_array-qga.result 0 gsZeroF =
-          some-injective known.element-qga.value (get_or known.to_array-qga.result 0 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 0 gsZeroF) known.to_array-qga.ensures.value in
-  let mapSameG0 : get_or (floats args.qg) 0 gsZeroF ≡ forget_nan_bits (get_or args.qg 0 gsZeroF) =
-      get_or-map_same args.qg gsZeroF 0 forget_nan_bits (omega only (lqg)) in
-  let elemForgetG0 : forget_nan_bits known.element-qga.value ≡ get_or (floats args.qg) 0 gsZeroF =
-      ap forget_nan_bits elemEqG0 ∙ sym mapSameG0 in
-  let castEqG0 : known.cast-cg0.result ≡ float_as_unsigned 8 (get_or (floats args.qg) 0 gsZeroF) =
-      known.cast-cg0.ensures.value ∙ unsigned_ignore_nan 8 known.element-qga.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetG0 in
-  let elemEqB0 : known.element-qba.value ≡ get_or args.qb 0 gsZeroF =
-      let gEq : get_elem? known.to_array-qba.result 0 ≡ some (get_or known.to_array-qba.result 0 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qba.result gsZeroF (omega only (lba)) in
-      let someEq : some known.element-qba.value ≡ some (get_or known.to_array-qba.result 0 gsZeroF) =
-          sym known.element-qba.is ∙ gEq in
-      let valEq : known.element-qba.value ≡ get_or known.to_array-qba.result 0 gsZeroF =
-          some-injective known.element-qba.value (get_or known.to_array-qba.result 0 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 0 gsZeroF) known.to_array-qba.ensures.value in
-  let mapSameB0 : get_or (floats args.qb) 0 gsZeroF ≡ forget_nan_bits (get_or args.qb 0 gsZeroF) =
-      get_or-map_same args.qb gsZeroF 0 forget_nan_bits (omega only (lqb)) in
-  let elemForgetB0 : forget_nan_bits known.element-qba.value ≡ get_or (floats args.qb) 0 gsZeroF =
-      ap forget_nan_bits elemEqB0 ∙ sym mapSameB0 in
-  let castEqB0 : known.cast-cb0.result ≡ float_as_unsigned 8 (get_or (floats args.qb) 0 gsZeroF) =
-      known.cast-cb0.ensures.value ∙ unsigned_ignore_nan 8 known.element-qba.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetB0 in
-  let eq0 : w0 ≡ pack8888F (float_as_unsigned 8 (get_or (floats args.qr) 0 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qg) 0 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qb) 0 gsZeroF)) =
-      known.pack_rgba8888.ensures.value ∙ grind only (castEqR0, castEqG0, castEqB0) in
-  let elemEqR1 : known.element-qra-2.value ≡ get_or args.qr 1 gsZeroF =
-      let gEq : get_elem? known.to_array-qra.result 1 ≡ some (get_or known.to_array-qra.result 1 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qra.result gsZeroF (omega only (lra)) in
-      let someEq : some known.element-qra-2.value ≡ some (get_or known.to_array-qra.result 1 gsZeroF) =
-          sym known.element-qra-2.is ∙ gEq in
-      let valEq : known.element-qra-2.value ≡ get_or known.to_array-qra.result 1 gsZeroF =
-          some-injective known.element-qra-2.value (get_or known.to_array-qra.result 1 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 1 gsZeroF) known.to_array-qra.ensures.value in
-  let mapSameR1 : get_or (floats args.qr) 1 gsZeroF ≡ forget_nan_bits (get_or args.qr 1 gsZeroF) =
-      get_or-map_same args.qr gsZeroF 1 forget_nan_bits (omega only (lqr)) in
-  let elemForgetR1 : forget_nan_bits known.element-qra-2.value ≡ get_or (floats args.qr) 1 gsZeroF =
-      ap forget_nan_bits elemEqR1 ∙ sym mapSameR1 in
-  let castEqR1 : known.cast-cr1.result ≡ float_as_unsigned 8 (get_or (floats args.qr) 1 gsZeroF) =
-      known.cast-cr1.ensures.value ∙ unsigned_ignore_nan 8 known.element-qra-2.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetR1 in
-  let elemEqG1 : known.element-qga-2.value ≡ get_or args.qg 1 gsZeroF =
-      let gEq : get_elem? known.to_array-qga.result 1 ≡ some (get_or known.to_array-qga.result 1 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qga.result gsZeroF (omega only (lga)) in
-      let someEq : some known.element-qga-2.value ≡ some (get_or known.to_array-qga.result 1 gsZeroF) =
-          sym known.element-qga-2.is ∙ gEq in
-      let valEq : known.element-qga-2.value ≡ get_or known.to_array-qga.result 1 gsZeroF =
-          some-injective known.element-qga-2.value (get_or known.to_array-qga.result 1 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 1 gsZeroF) known.to_array-qga.ensures.value in
-  let mapSameG1 : get_or (floats args.qg) 1 gsZeroF ≡ forget_nan_bits (get_or args.qg 1 gsZeroF) =
-      get_or-map_same args.qg gsZeroF 1 forget_nan_bits (omega only (lqg)) in
-  let elemForgetG1 : forget_nan_bits known.element-qga-2.value ≡ get_or (floats args.qg) 1 gsZeroF =
-      ap forget_nan_bits elemEqG1 ∙ sym mapSameG1 in
-  let castEqG1 : known.cast-cg1.result ≡ float_as_unsigned 8 (get_or (floats args.qg) 1 gsZeroF) =
-      known.cast-cg1.ensures.value ∙ unsigned_ignore_nan 8 known.element-qga-2.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetG1 in
-  let elemEqB1 : known.element-qba-2.value ≡ get_or args.qb 1 gsZeroF =
-      let gEq : get_elem? known.to_array-qba.result 1 ≡ some (get_or known.to_array-qba.result 1 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qba.result gsZeroF (omega only (lba)) in
-      let someEq : some known.element-qba-2.value ≡ some (get_or known.to_array-qba.result 1 gsZeroF) =
-          sym known.element-qba-2.is ∙ gEq in
-      let valEq : known.element-qba-2.value ≡ get_or known.to_array-qba.result 1 gsZeroF =
-          some-injective known.element-qba-2.value (get_or known.to_array-qba.result 1 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 1 gsZeroF) known.to_array-qba.ensures.value in
-  let mapSameB1 : get_or (floats args.qb) 1 gsZeroF ≡ forget_nan_bits (get_or args.qb 1 gsZeroF) =
-      get_or-map_same args.qb gsZeroF 1 forget_nan_bits (omega only (lqb)) in
-  let elemForgetB1 : forget_nan_bits known.element-qba-2.value ≡ get_or (floats args.qb) 1 gsZeroF =
-      ap forget_nan_bits elemEqB1 ∙ sym mapSameB1 in
-  let castEqB1 : known.cast-cb1.result ≡ float_as_unsigned 8 (get_or (floats args.qb) 1 gsZeroF) =
-      known.cast-cb1.ensures.value ∙ unsigned_ignore_nan 8 known.element-qba-2.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetB1 in
-  let eq1 : w1 ≡ pack8888F (float_as_unsigned 8 (get_or (floats args.qr) 1 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qg) 1 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qb) 1 gsZeroF)) =
-      known.pack_rgba8888-2.ensures.value ∙ grind only (castEqR1, castEqG1, castEqB1) in
-  let elemEqR2 : known.element-qra-3.value ≡ get_or args.qr 2 gsZeroF =
-      let gEq : get_elem? known.to_array-qra.result 2 ≡ some (get_or known.to_array-qra.result 2 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qra.result gsZeroF (omega only (lra)) in
-      let someEq : some known.element-qra-3.value ≡ some (get_or known.to_array-qra.result 2 gsZeroF) =
-          sym known.element-qra-3.is ∙ gEq in
-      let valEq : known.element-qra-3.value ≡ get_or known.to_array-qra.result 2 gsZeroF =
-          some-injective known.element-qra-3.value (get_or known.to_array-qra.result 2 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 2 gsZeroF) known.to_array-qra.ensures.value in
-  let mapSameR2 : get_or (floats args.qr) 2 gsZeroF ≡ forget_nan_bits (get_or args.qr 2 gsZeroF) =
-      get_or-map_same args.qr gsZeroF 2 forget_nan_bits (omega only (lqr)) in
-  let elemForgetR2 : forget_nan_bits known.element-qra-3.value ≡ get_or (floats args.qr) 2 gsZeroF =
-      ap forget_nan_bits elemEqR2 ∙ sym mapSameR2 in
-  let castEqR2 : known.cast-cr2.result ≡ float_as_unsigned 8 (get_or (floats args.qr) 2 gsZeroF) =
-      known.cast-cr2.ensures.value ∙ unsigned_ignore_nan 8 known.element-qra-3.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetR2 in
-  let elemEqG2 : known.element-qga-3.value ≡ get_or args.qg 2 gsZeroF =
-      let gEq : get_elem? known.to_array-qga.result 2 ≡ some (get_or known.to_array-qga.result 2 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qga.result gsZeroF (omega only (lga)) in
-      let someEq : some known.element-qga-3.value ≡ some (get_or known.to_array-qga.result 2 gsZeroF) =
-          sym known.element-qga-3.is ∙ gEq in
-      let valEq : known.element-qga-3.value ≡ get_or known.to_array-qga.result 2 gsZeroF =
-          some-injective known.element-qga-3.value (get_or known.to_array-qga.result 2 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 2 gsZeroF) known.to_array-qga.ensures.value in
-  let mapSameG2 : get_or (floats args.qg) 2 gsZeroF ≡ forget_nan_bits (get_or args.qg 2 gsZeroF) =
-      get_or-map_same args.qg gsZeroF 2 forget_nan_bits (omega only (lqg)) in
-  let elemForgetG2 : forget_nan_bits known.element-qga-3.value ≡ get_or (floats args.qg) 2 gsZeroF =
-      ap forget_nan_bits elemEqG2 ∙ sym mapSameG2 in
-  let castEqG2 : known.cast-cg2.result ≡ float_as_unsigned 8 (get_or (floats args.qg) 2 gsZeroF) =
-      known.cast-cg2.ensures.value ∙ unsigned_ignore_nan 8 known.element-qga-3.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetG2 in
-  let elemEqB2 : known.element-qba-3.value ≡ get_or args.qb 2 gsZeroF =
-      let gEq : get_elem? known.to_array-qba.result 2 ≡ some (get_or known.to_array-qba.result 2 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qba.result gsZeroF (omega only (lba)) in
-      let someEq : some known.element-qba-3.value ≡ some (get_or known.to_array-qba.result 2 gsZeroF) =
-          sym known.element-qba-3.is ∙ gEq in
-      let valEq : known.element-qba-3.value ≡ get_or known.to_array-qba.result 2 gsZeroF =
-          some-injective known.element-qba-3.value (get_or known.to_array-qba.result 2 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 2 gsZeroF) known.to_array-qba.ensures.value in
-  let mapSameB2 : get_or (floats args.qb) 2 gsZeroF ≡ forget_nan_bits (get_or args.qb 2 gsZeroF) =
-      get_or-map_same args.qb gsZeroF 2 forget_nan_bits (omega only (lqb)) in
-  let elemForgetB2 : forget_nan_bits known.element-qba-3.value ≡ get_or (floats args.qb) 2 gsZeroF =
-      ap forget_nan_bits elemEqB2 ∙ sym mapSameB2 in
-  let castEqB2 : known.cast-cb2.result ≡ float_as_unsigned 8 (get_or (floats args.qb) 2 gsZeroF) =
-      known.cast-cb2.ensures.value ∙ unsigned_ignore_nan 8 known.element-qba-3.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetB2 in
-  let eq2 : w2 ≡ pack8888F (float_as_unsigned 8 (get_or (floats args.qr) 2 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qg) 2 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qb) 2 gsZeroF)) =
-      known.pack_rgba8888-3.ensures.value ∙ grind only (castEqR2, castEqG2, castEqB2) in
-  let elemEqR3 : known.element-qra-4.value ≡ get_or args.qr 3 gsZeroF =
-      let gEq : get_elem? known.to_array-qra.result 3 ≡ some (get_or known.to_array-qra.result 3 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qra.result gsZeroF (omega only (lra)) in
-      let someEq : some known.element-qra-4.value ≡ some (get_or known.to_array-qra.result 3 gsZeroF) =
-          sym known.element-qra-4.is ∙ gEq in
-      let valEq : known.element-qra-4.value ≡ get_or known.to_array-qra.result 3 gsZeroF =
-          some-injective known.element-qra-4.value (get_or known.to_array-qra.result 3 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 3 gsZeroF) known.to_array-qra.ensures.value in
-  let mapSameR3 : get_or (floats args.qr) 3 gsZeroF ≡ forget_nan_bits (get_or args.qr 3 gsZeroF) =
-      get_or-map_same args.qr gsZeroF 3 forget_nan_bits (omega only (lqr)) in
-  let elemForgetR3 : forget_nan_bits known.element-qra-4.value ≡ get_or (floats args.qr) 3 gsZeroF =
-      ap forget_nan_bits elemEqR3 ∙ sym mapSameR3 in
-  let castEqR3 : known.cast-cr3.result ≡ float_as_unsigned 8 (get_or (floats args.qr) 3 gsZeroF) =
-      known.cast-cr3.ensures.value ∙ unsigned_ignore_nan 8 known.element-qra-4.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetR3 in
-  let elemEqG3 : known.element-qga-4.value ≡ get_or args.qg 3 gsZeroF =
-      let gEq : get_elem? known.to_array-qga.result 3 ≡ some (get_or known.to_array-qga.result 3 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qga.result gsZeroF (omega only (lga)) in
-      let someEq : some known.element-qga-4.value ≡ some (get_or known.to_array-qga.result 3 gsZeroF) =
-          sym known.element-qga-4.is ∙ gEq in
-      let valEq : known.element-qga-4.value ≡ get_or known.to_array-qga.result 3 gsZeroF =
-          some-injective known.element-qga-4.value (get_or known.to_array-qga.result 3 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 3 gsZeroF) known.to_array-qga.ensures.value in
-  let mapSameG3 : get_or (floats args.qg) 3 gsZeroF ≡ forget_nan_bits (get_or args.qg 3 gsZeroF) =
-      get_or-map_same args.qg gsZeroF 3 forget_nan_bits (omega only (lqg)) in
-  let elemForgetG3 : forget_nan_bits known.element-qga-4.value ≡ get_or (floats args.qg) 3 gsZeroF =
-      ap forget_nan_bits elemEqG3 ∙ sym mapSameG3 in
-  let castEqG3 : known.cast-cg3.result ≡ float_as_unsigned 8 (get_or (floats args.qg) 3 gsZeroF) =
-      known.cast-cg3.ensures.value ∙ unsigned_ignore_nan 8 known.element-qga-4.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetG3 in
-  let elemEqB3 : known.element-qba-4.value ≡ get_or args.qb 3 gsZeroF =
-      let gEq : get_elem? known.to_array-qba.result 3 ≡ some (get_or known.to_array-qba.result 3 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qba.result gsZeroF (omega only (lba)) in
-      let someEq : some known.element-qba-4.value ≡ some (get_or known.to_array-qba.result 3 gsZeroF) =
-          sym known.element-qba-4.is ∙ gEq in
-      let valEq : known.element-qba-4.value ≡ get_or known.to_array-qba.result 3 gsZeroF =
-          some-injective known.element-qba-4.value (get_or known.to_array-qba.result 3 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 3 gsZeroF) known.to_array-qba.ensures.value in
-  let mapSameB3 : get_or (floats args.qb) 3 gsZeroF ≡ forget_nan_bits (get_or args.qb 3 gsZeroF) =
-      get_or-map_same args.qb gsZeroF 3 forget_nan_bits (omega only (lqb)) in
-  let elemForgetB3 : forget_nan_bits known.element-qba-4.value ≡ get_or (floats args.qb) 3 gsZeroF =
-      ap forget_nan_bits elemEqB3 ∙ sym mapSameB3 in
-  let castEqB3 : known.cast-cb3.result ≡ float_as_unsigned 8 (get_or (floats args.qb) 3 gsZeroF) =
-      known.cast-cb3.ensures.value ∙ unsigned_ignore_nan 8 known.element-qba-4.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetB3 in
-  let eq3 : w3 ≡ pack8888F (float_as_unsigned 8 (get_or (floats args.qr) 3 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qg) 3 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qb) 3 gsZeroF)) =
-      known.pack_rgba8888-4.ensures.value ∙ grind only (castEqR3, castEqG3, castEqB3) in
-  let elemEqR4 : known.element-qra-5.value ≡ get_or args.qr 4 gsZeroF =
-      let gEq : get_elem? known.to_array-qra.result 4 ≡ some (get_or known.to_array-qra.result 4 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qra.result gsZeroF (omega only (lra)) in
-      let someEq : some known.element-qra-5.value ≡ some (get_or known.to_array-qra.result 4 gsZeroF) =
-          sym known.element-qra-5.is ∙ gEq in
-      let valEq : known.element-qra-5.value ≡ get_or known.to_array-qra.result 4 gsZeroF =
-          some-injective known.element-qra-5.value (get_or known.to_array-qra.result 4 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 4 gsZeroF) known.to_array-qra.ensures.value in
-  let mapSameR4 : get_or (floats args.qr) 4 gsZeroF ≡ forget_nan_bits (get_or args.qr 4 gsZeroF) =
-      get_or-map_same args.qr gsZeroF 4 forget_nan_bits (omega only (lqr)) in
-  let elemForgetR4 : forget_nan_bits known.element-qra-5.value ≡ get_or (floats args.qr) 4 gsZeroF =
-      ap forget_nan_bits elemEqR4 ∙ sym mapSameR4 in
-  let castEqR4 : known.cast-cr4.result ≡ float_as_unsigned 8 (get_or (floats args.qr) 4 gsZeroF) =
-      known.cast-cr4.ensures.value ∙ unsigned_ignore_nan 8 known.element-qra-5.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetR4 in
-  let elemEqG4 : known.element-qga-5.value ≡ get_or args.qg 4 gsZeroF =
-      let gEq : get_elem? known.to_array-qga.result 4 ≡ some (get_or known.to_array-qga.result 4 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qga.result gsZeroF (omega only (lga)) in
-      let someEq : some known.element-qga-5.value ≡ some (get_or known.to_array-qga.result 4 gsZeroF) =
-          sym known.element-qga-5.is ∙ gEq in
-      let valEq : known.element-qga-5.value ≡ get_or known.to_array-qga.result 4 gsZeroF =
-          some-injective known.element-qga-5.value (get_or known.to_array-qga.result 4 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 4 gsZeroF) known.to_array-qga.ensures.value in
-  let mapSameG4 : get_or (floats args.qg) 4 gsZeroF ≡ forget_nan_bits (get_or args.qg 4 gsZeroF) =
-      get_or-map_same args.qg gsZeroF 4 forget_nan_bits (omega only (lqg)) in
-  let elemForgetG4 : forget_nan_bits known.element-qga-5.value ≡ get_or (floats args.qg) 4 gsZeroF =
-      ap forget_nan_bits elemEqG4 ∙ sym mapSameG4 in
-  let castEqG4 : known.cast-cg4.result ≡ float_as_unsigned 8 (get_or (floats args.qg) 4 gsZeroF) =
-      known.cast-cg4.ensures.value ∙ unsigned_ignore_nan 8 known.element-qga-5.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetG4 in
-  let elemEqB4 : known.element-qba-5.value ≡ get_or args.qb 4 gsZeroF =
-      let gEq : get_elem? known.to_array-qba.result 4 ≡ some (get_or known.to_array-qba.result 4 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qba.result gsZeroF (omega only (lba)) in
-      let someEq : some known.element-qba-5.value ≡ some (get_or known.to_array-qba.result 4 gsZeroF) =
-          sym known.element-qba-5.is ∙ gEq in
-      let valEq : known.element-qba-5.value ≡ get_or known.to_array-qba.result 4 gsZeroF =
-          some-injective known.element-qba-5.value (get_or known.to_array-qba.result 4 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 4 gsZeroF) known.to_array-qba.ensures.value in
-  let mapSameB4 : get_or (floats args.qb) 4 gsZeroF ≡ forget_nan_bits (get_or args.qb 4 gsZeroF) =
-      get_or-map_same args.qb gsZeroF 4 forget_nan_bits (omega only (lqb)) in
-  let elemForgetB4 : forget_nan_bits known.element-qba-5.value ≡ get_or (floats args.qb) 4 gsZeroF =
-      ap forget_nan_bits elemEqB4 ∙ sym mapSameB4 in
-  let castEqB4 : known.cast-cb4.result ≡ float_as_unsigned 8 (get_or (floats args.qb) 4 gsZeroF) =
-      known.cast-cb4.ensures.value ∙ unsigned_ignore_nan 8 known.element-qba-5.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetB4 in
-  let eq4 : w4 ≡ pack8888F (float_as_unsigned 8 (get_or (floats args.qr) 4 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qg) 4 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qb) 4 gsZeroF)) =
-      known.pack_rgba8888-5.ensures.value ∙ grind only (castEqR4, castEqG4, castEqB4) in
-  let elemEqR5 : known.element-qra-6.value ≡ get_or args.qr 5 gsZeroF =
-      let gEq : get_elem? known.to_array-qra.result 5 ≡ some (get_or known.to_array-qra.result 5 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qra.result gsZeroF (omega only (lra)) in
-      let someEq : some known.element-qra-6.value ≡ some (get_or known.to_array-qra.result 5 gsZeroF) =
-          sym known.element-qra-6.is ∙ gEq in
-      let valEq : known.element-qra-6.value ≡ get_or known.to_array-qra.result 5 gsZeroF =
-          some-injective known.element-qra-6.value (get_or known.to_array-qra.result 5 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 5 gsZeroF) known.to_array-qra.ensures.value in
-  let mapSameR5 : get_or (floats args.qr) 5 gsZeroF ≡ forget_nan_bits (get_or args.qr 5 gsZeroF) =
-      get_or-map_same args.qr gsZeroF 5 forget_nan_bits (omega only (lqr)) in
-  let elemForgetR5 : forget_nan_bits known.element-qra-6.value ≡ get_or (floats args.qr) 5 gsZeroF =
-      ap forget_nan_bits elemEqR5 ∙ sym mapSameR5 in
-  let castEqR5 : known.cast-cr5.result ≡ float_as_unsigned 8 (get_or (floats args.qr) 5 gsZeroF) =
-      known.cast-cr5.ensures.value ∙ unsigned_ignore_nan 8 known.element-qra-6.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetR5 in
-  let elemEqG5 : known.element-qga-6.value ≡ get_or args.qg 5 gsZeroF =
-      let gEq : get_elem? known.to_array-qga.result 5 ≡ some (get_or known.to_array-qga.result 5 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qga.result gsZeroF (omega only (lga)) in
-      let someEq : some known.element-qga-6.value ≡ some (get_or known.to_array-qga.result 5 gsZeroF) =
-          sym known.element-qga-6.is ∙ gEq in
-      let valEq : known.element-qga-6.value ≡ get_or known.to_array-qga.result 5 gsZeroF =
-          some-injective known.element-qga-6.value (get_or known.to_array-qga.result 5 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 5 gsZeroF) known.to_array-qga.ensures.value in
-  let mapSameG5 : get_or (floats args.qg) 5 gsZeroF ≡ forget_nan_bits (get_or args.qg 5 gsZeroF) =
-      get_or-map_same args.qg gsZeroF 5 forget_nan_bits (omega only (lqg)) in
-  let elemForgetG5 : forget_nan_bits known.element-qga-6.value ≡ get_or (floats args.qg) 5 gsZeroF =
-      ap forget_nan_bits elemEqG5 ∙ sym mapSameG5 in
-  let castEqG5 : known.cast-cg5.result ≡ float_as_unsigned 8 (get_or (floats args.qg) 5 gsZeroF) =
-      known.cast-cg5.ensures.value ∙ unsigned_ignore_nan 8 known.element-qga-6.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetG5 in
-  let elemEqB5 : known.element-qba-6.value ≡ get_or args.qb 5 gsZeroF =
-      let gEq : get_elem? known.to_array-qba.result 5 ≡ some (get_or known.to_array-qba.result 5 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qba.result gsZeroF (omega only (lba)) in
-      let someEq : some known.element-qba-6.value ≡ some (get_or known.to_array-qba.result 5 gsZeroF) =
-          sym known.element-qba-6.is ∙ gEq in
-      let valEq : known.element-qba-6.value ≡ get_or known.to_array-qba.result 5 gsZeroF =
-          some-injective known.element-qba-6.value (get_or known.to_array-qba.result 5 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 5 gsZeroF) known.to_array-qba.ensures.value in
-  let mapSameB5 : get_or (floats args.qb) 5 gsZeroF ≡ forget_nan_bits (get_or args.qb 5 gsZeroF) =
-      get_or-map_same args.qb gsZeroF 5 forget_nan_bits (omega only (lqb)) in
-  let elemForgetB5 : forget_nan_bits known.element-qba-6.value ≡ get_or (floats args.qb) 5 gsZeroF =
-      ap forget_nan_bits elemEqB5 ∙ sym mapSameB5 in
-  let castEqB5 : known.cast-cb5.result ≡ float_as_unsigned 8 (get_or (floats args.qb) 5 gsZeroF) =
-      known.cast-cb5.ensures.value ∙ unsigned_ignore_nan 8 known.element-qba-6.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetB5 in
-  let eq5 : w5 ≡ pack8888F (float_as_unsigned 8 (get_or (floats args.qr) 5 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qg) 5 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qb) 5 gsZeroF)) =
-      known.pack_rgba8888-6.ensures.value ∙ grind only (castEqR5, castEqG5, castEqB5) in
-  let elemEqR6 : known.element-qra-7.value ≡ get_or args.qr 6 gsZeroF =
-      let gEq : get_elem? known.to_array-qra.result 6 ≡ some (get_or known.to_array-qra.result 6 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qra.result gsZeroF (omega only (lra)) in
-      let someEq : some known.element-qra-7.value ≡ some (get_or known.to_array-qra.result 6 gsZeroF) =
-          sym known.element-qra-7.is ∙ gEq in
-      let valEq : known.element-qra-7.value ≡ get_or known.to_array-qra.result 6 gsZeroF =
-          some-injective known.element-qra-7.value (get_or known.to_array-qra.result 6 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 6 gsZeroF) known.to_array-qra.ensures.value in
-  let mapSameR6 : get_or (floats args.qr) 6 gsZeroF ≡ forget_nan_bits (get_or args.qr 6 gsZeroF) =
-      get_or-map_same args.qr gsZeroF 6 forget_nan_bits (omega only (lqr)) in
-  let elemForgetR6 : forget_nan_bits known.element-qra-7.value ≡ get_or (floats args.qr) 6 gsZeroF =
-      ap forget_nan_bits elemEqR6 ∙ sym mapSameR6 in
-  let castEqR6 : known.cast-cr6.result ≡ float_as_unsigned 8 (get_or (floats args.qr) 6 gsZeroF) =
-      known.cast-cr6.ensures.value ∙ unsigned_ignore_nan 8 known.element-qra-7.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetR6 in
-  let elemEqG6 : known.element-qga-7.value ≡ get_or args.qg 6 gsZeroF =
-      let gEq : get_elem? known.to_array-qga.result 6 ≡ some (get_or known.to_array-qga.result 6 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qga.result gsZeroF (omega only (lga)) in
-      let someEq : some known.element-qga-7.value ≡ some (get_or known.to_array-qga.result 6 gsZeroF) =
-          sym known.element-qga-7.is ∙ gEq in
-      let valEq : known.element-qga-7.value ≡ get_or known.to_array-qga.result 6 gsZeroF =
-          some-injective known.element-qga-7.value (get_or known.to_array-qga.result 6 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 6 gsZeroF) known.to_array-qga.ensures.value in
-  let mapSameG6 : get_or (floats args.qg) 6 gsZeroF ≡ forget_nan_bits (get_or args.qg 6 gsZeroF) =
-      get_or-map_same args.qg gsZeroF 6 forget_nan_bits (omega only (lqg)) in
-  let elemForgetG6 : forget_nan_bits known.element-qga-7.value ≡ get_or (floats args.qg) 6 gsZeroF =
-      ap forget_nan_bits elemEqG6 ∙ sym mapSameG6 in
-  let castEqG6 : known.cast-cg6.result ≡ float_as_unsigned 8 (get_or (floats args.qg) 6 gsZeroF) =
-      known.cast-cg6.ensures.value ∙ unsigned_ignore_nan 8 known.element-qga-7.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetG6 in
-  let elemEqB6 : known.element-qba-7.value ≡ get_or args.qb 6 gsZeroF =
-      let gEq : get_elem? known.to_array-qba.result 6 ≡ some (get_or known.to_array-qba.result 6 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qba.result gsZeroF (omega only (lba)) in
-      let someEq : some known.element-qba-7.value ≡ some (get_or known.to_array-qba.result 6 gsZeroF) =
-          sym known.element-qba-7.is ∙ gEq in
-      let valEq : known.element-qba-7.value ≡ get_or known.to_array-qba.result 6 gsZeroF =
-          some-injective known.element-qba-7.value (get_or known.to_array-qba.result 6 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 6 gsZeroF) known.to_array-qba.ensures.value in
-  let mapSameB6 : get_or (floats args.qb) 6 gsZeroF ≡ forget_nan_bits (get_or args.qb 6 gsZeroF) =
-      get_or-map_same args.qb gsZeroF 6 forget_nan_bits (omega only (lqb)) in
-  let elemForgetB6 : forget_nan_bits known.element-qba-7.value ≡ get_or (floats args.qb) 6 gsZeroF =
-      ap forget_nan_bits elemEqB6 ∙ sym mapSameB6 in
-  let castEqB6 : known.cast-cb6.result ≡ float_as_unsigned 8 (get_or (floats args.qb) 6 gsZeroF) =
-      known.cast-cb6.ensures.value ∙ unsigned_ignore_nan 8 known.element-qba-7.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetB6 in
-  let eq6 : w6 ≡ pack8888F (float_as_unsigned 8 (get_or (floats args.qr) 6 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qg) 6 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qb) 6 gsZeroF)) =
-      known.pack_rgba8888-7.ensures.value ∙ grind only (castEqR6, castEqG6, castEqB6) in
-  let elemEqR7 : known.element-qra-8.value ≡ get_or args.qr 7 gsZeroF =
-      let gEq : get_elem? known.to_array-qra.result 7 ≡ some (get_or known.to_array-qra.result 7 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qra.result gsZeroF (omega only (lra)) in
-      let someEq : some known.element-qra-8.value ≡ some (get_or known.to_array-qra.result 7 gsZeroF) =
-          sym known.element-qra-8.is ∙ gEq in
-      let valEq : known.element-qra-8.value ≡ get_or known.to_array-qra.result 7 gsZeroF =
-          some-injective known.element-qra-8.value (get_or known.to_array-qra.result 7 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 7 gsZeroF) known.to_array-qra.ensures.value in
-  let mapSameR7 : get_or (floats args.qr) 7 gsZeroF ≡ forget_nan_bits (get_or args.qr 7 gsZeroF) =
-      get_or-map_same args.qr gsZeroF 7 forget_nan_bits (omega only (lqr)) in
-  let elemForgetR7 : forget_nan_bits known.element-qra-8.value ≡ get_or (floats args.qr) 7 gsZeroF =
-      ap forget_nan_bits elemEqR7 ∙ sym mapSameR7 in
-  let castEqR7 : known.cast-cr7.result ≡ float_as_unsigned 8 (get_or (floats args.qr) 7 gsZeroF) =
-      known.cast-cr7.ensures.value ∙ unsigned_ignore_nan 8 known.element-qra-8.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetR7 in
-  let elemEqG7 : known.element-qga-8.value ≡ get_or args.qg 7 gsZeroF =
-      let gEq : get_elem? known.to_array-qga.result 7 ≡ some (get_or known.to_array-qga.result 7 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qga.result gsZeroF (omega only (lga)) in
-      let someEq : some known.element-qga-8.value ≡ some (get_or known.to_array-qga.result 7 gsZeroF) =
-          sym known.element-qga-8.is ∙ gEq in
-      let valEq : known.element-qga-8.value ≡ get_or known.to_array-qga.result 7 gsZeroF =
-          some-injective known.element-qga-8.value (get_or known.to_array-qga.result 7 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 7 gsZeroF) known.to_array-qga.ensures.value in
-  let mapSameG7 : get_or (floats args.qg) 7 gsZeroF ≡ forget_nan_bits (get_or args.qg 7 gsZeroF) =
-      get_or-map_same args.qg gsZeroF 7 forget_nan_bits (omega only (lqg)) in
-  let elemForgetG7 : forget_nan_bits known.element-qga-8.value ≡ get_or (floats args.qg) 7 gsZeroF =
-      ap forget_nan_bits elemEqG7 ∙ sym mapSameG7 in
-  let castEqG7 : known.cast-cg7.result ≡ float_as_unsigned 8 (get_or (floats args.qg) 7 gsZeroF) =
-      known.cast-cg7.ensures.value ∙ unsigned_ignore_nan 8 known.element-qga-8.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetG7 in
-  let elemEqB7 : known.element-qba-8.value ≡ get_or args.qb 7 gsZeroF =
-      let gEq : get_elem? known.to_array-qba.result 7 ≡ some (get_or known.to_array-qba.result 7 gsZeroF) =
-          get_elem?-eq-get_or known.to_array-qba.result gsZeroF (omega only (lba)) in
-      let someEq : some known.element-qba-8.value ≡ some (get_or known.to_array-qba.result 7 gsZeroF) =
-          sym known.element-qba-8.is ∙ gEq in
-      let valEq : known.element-qba-8.value ≡ get_or known.to_array-qba.result 7 gsZeroF =
-          some-injective known.element-qba-8.value (get_or known.to_array-qba.result 7 gsZeroF) someEq in
-      valEq ∙ ap (λ l. get_or l 7 gsZeroF) known.to_array-qba.ensures.value in
-  let mapSameB7 : get_or (floats args.qb) 7 gsZeroF ≡ forget_nan_bits (get_or args.qb 7 gsZeroF) =
-      get_or-map_same args.qb gsZeroF 7 forget_nan_bits (omega only (lqb)) in
-  let elemForgetB7 : forget_nan_bits known.element-qba-8.value ≡ get_or (floats args.qb) 7 gsZeroF =
-      ap forget_nan_bits elemEqB7 ∙ sym mapSameB7 in
-  let castEqB7 : known.cast-cb7.result ≡ float_as_unsigned 8 (get_or (floats args.qb) 7 gsZeroF) =
-      known.cast-cb7.ensures.value ∙ unsigned_ignore_nan 8 known.element-qba-8.value ∙ ap (λ z. float_as_unsigned 8 z) elemForgetB7 in
-  let eq7 : w7 ≡ pack8888F (float_as_unsigned 8 (get_or (floats args.qr) 7 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qg) 7 gsZeroF)) (float_as_unsigned 8 (get_or (floats args.qb) 7 gsZeroF)) =
-      known.pack_rgba8888-8.ensures.value ∙ grind only (castEqR7, castEqG7, castEqB7) in
-  (w0, w1, w2, w3, w4, w5, w6, w7, refl, eq0, eq1, eq2, eq3, eq4, eq5, eq6, eq7)
 
 pub imapply-apply_block8-returns {𝓁} : imapply-apply_block8-returns-goal {𝓁}
 unfolding ApplyRowAppendOut ApplyRowOut ApplyPixelWordOut
