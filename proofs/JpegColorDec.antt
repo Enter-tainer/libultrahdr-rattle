@@ -16,8 +16,8 @@ from std.Option use some, none, Option
 from std.Logic use inl, inr
 from native.List use get_or, get_elem?, get_elem?-eq-get_or
 from native.Bool use ltb, ltb-eq-true_iff, ltb-eq-false_iff
-from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow
-from native.Nat use mod-eq_of_lt, pow-suc
+from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-le_left
+from native.Nat use mod-eq_of_lt, pow-suc, pow-add, div-lt_iff_lt-mul
 from Rattle.uhdr.specs.JpegGrayDec use extendF, sumFromIdx
 from Rattle.uhdr.specs.JpegBits use sumCounts
 from Rattle.uhdr.specs.JpegIslow use sub64, mul64
@@ -33,6 +33,10 @@ from Rattle.uhdr.crate.needs use
     jpegcolordec-extend_signed-overflow_sub-mag_u-then-value-half-goal,
     jpegcolordec-extend_signed-cast-mag-goal,
     jpegcolordec-extend_signed-returns-goal,
+    jpegcolordec-extend_signed_nz-cast-a32-goal,
+    jpegcolordec-extend_signed_nz-cast-result-goal,
+    jpegcolordec-read_ext_fb_nz-extend_signed_nz-diff-requires-clause-value_lim-goal,
+    jpegcolordec-read_ext_fb_nz-extend_signed_nz-diff-requires-clause-value_bits-goal,
     jpegcolordec-fill_gcb_lut-returns-goal,
     jpegcolordec-fill_gcr_lut-returns-goal,
     jpegcolordec-r_term_at-returns-goal,
@@ -466,3 +470,118 @@ jpegcolordec-gcr_term_at-returns known =
       known.element-lut.value h g hk in
   let z : 0 + known.args.idx ≡ known.args.idx = omega in
   r ∙ ap gCrZ z
+
+-- ---- Goal answers: branchless sign extension ------------------------------
+
+pub jpegcolordec-extend_signed_nz-cast-a32 {𝓁} :
+    jpegcolordec-extend_signed_nz-cast-a32-goal {𝓁}
+jpegcolordec-extend_signed_nz-cast-a32 known =
+  let pmod = pow_lt32_mod known.args.size known.requires.size_lim in
+  let pospow : 0 < 2 ^ known.args.size = two-pow-pos known.args.size in
+  let prem : 1 ≤ (1 * 2 ^ known.args.size) % (2 ^ 32) =
+    subst (λ z. 1 ≤ z) (sym pmod) pospow in
+  let full_eq : known.wrapping_sub-full.result ≡ 2 ^ known.args.size - 1 =
+    known.wrapping_sub-full.ensures.exact prem ∙ ap (λ z. z - 1) pmod in
+  let p15 : 2 ^ known.args.size ≤ 2 ^ 15 =
+    two-pow-le-two-pow known.args.size 15 (omega only known.requires.size_lim) in
+  let p15c : 2 ^ known.args.size ≤ 32768 =
+    subst (λ z. 2 ^ known.args.size ≤ z) refl p15 in
+  let full_le : known.wrapping_sub-full.result ≤ 32767 =
+    omega only (full_eq, p15c) in
+  let adj_le_full : known.adj.result ≤ known.wrapping_sub-full.result =
+    subst (λ z. z ≤ known.wrapping_sub-full.result) (sym known.adj.is)
+      (bit_and-le_left known.wrapping_sub-full.result known.wrapping_sub-smask.result) in
+  let adj_le : known.adj.result ≤ 32767 = omega only (adj_le_full, full_le) in
+  omega only (adj_le, known.adj.range)
+
+pub jpegcolordec-extend_signed_nz-cast-result {𝓁} :
+    jpegcolordec-extend_signed_nz-cast-result-goal {𝓁}
+jpegcolordec-extend_signed_nz-cast-result known =
+  let pmod = pow_lt32_mod known.args.size known.requires.size_lim in
+  let pospow : 0 < 2 ^ known.args.size = two-pow-pos known.args.size in
+  let prem : 1 ≤ (1 * 2 ^ known.args.size) % (2 ^ 32) =
+    subst (λ z. 1 ≤ z) (sym pmod) pospow in
+  let full_eq : known.wrapping_sub-full.result ≡ 2 ^ known.args.size - 1 =
+    known.wrapping_sub-full.ensures.exact prem ∙ ap (λ z. z - 1) pmod in
+  let p15 : 2 ^ known.args.size ≤ 2 ^ 15 =
+    two-pow-le-two-pow known.args.size 15 (omega only known.requires.size_lim) in
+  let p15c : 2 ^ known.args.size ≤ 32768 =
+    subst (λ z. 2 ^ known.args.size ≤ z) refl p15 in
+  let full_le : known.wrapping_sub-full.result ≤ 32767 =
+    omega only (full_eq, p15c) in
+  let adj_le_full : known.adj.result ≤ known.wrapping_sub-full.result =
+    subst (λ z. z ≤ known.wrapping_sub-full.result) (sym known.adj.is)
+      (bit_and-le_left known.wrapping_sub-full.result known.wrapping_sub-smask.result) in
+  let adj_le : known.adj.result ≤ 32767 = omega only (adj_le_full, full_le) in
+  grind only (adj_le, known.v32.is, known.a32.is, known.requires.value_lim)
+
+pub jpegcolordec-read_ext_fb_nz-extend_signed_nz-diff-requires-clause-value_bits {𝓁} :
+    jpegcolordec-read_ext_fb_nz-extend_signed_nz-diff-requires-clause-value_bits-goal {𝓁}
+jpegcolordec-read_ext_fb_nz-extend_signed_nz-diff-requires-clause-value_bits known =
+  elim known.if-nbits-size.branch [
+    | inl way ↦
+        let size = known.args.size in
+        let sh = way.sh.result in
+        let hlt : size ≤ known.args.fb.nbits = way.if-nbits-size.is in
+        let sEq : sh ≡ known.args.fb.nbits - size = way.sh.is in
+        let nbitsEq : known.args.fb.nbits ≡ size + sh =
+          omega only (sEq, hlt) in
+        let hspow : 2 ^ known.args.fb.nbits ≡ 2 ^ size * 2 ^ sh =
+          ap (λ k. 2 ^ k) nbitsEq ∙ pow-add 2 size sh in
+        let hbuf : known.args.fb.buf < 2 ^ known.args.fb.nbits =
+          known.requires.fb_buf in
+        let hbufMul : known.args.fb.buf < 2 ^ size * 2 ^ sh =
+          subst (λ z. known.args.fb.buf < z) hspow hbuf in
+        let hkpos : 0 < 2 ^ sh = two-pow-pos sh in
+        let hdiv : known.args.fb.buf / 2 ^ sh < 2 ^ size =
+          (div-lt_iff_lt-mul hkpos).1 hbufMul in
+        let hval0 : way.val.result < 2 ^ size =
+          subst (λ z. z < 2 ^ size) (sym way.val.is) hdiv in
+        let hval : known.if-nbits-size.val < 2 ^ size =
+          subst (λ z. z < 2 ^ size) (sym way.val-is) hval0 in
+        omega only hval
+    | inr way ↦
+        let hval0 : way.in-Some.field-0.0 < 2 ^ known.args.size =
+          grind only (way.in-Some.is, way.fb_read_bits-v.ensures.value) in
+        let hval : known.if-nbits-size.val < 2 ^ known.args.size =
+          subst (λ z. z < 2 ^ known.args.size) (sym way.val-is) hval0 in
+        omega only hval
+  ]
+
+pub jpegcolordec-read_ext_fb_nz-extend_signed_nz-diff-requires-clause-value_lim {𝓁} :
+    jpegcolordec-read_ext_fb_nz-extend_signed_nz-diff-requires-clause-value_lim-goal {𝓁}
+jpegcolordec-read_ext_fb_nz-extend_signed_nz-diff-requires-clause-value_lim known =
+  let size = known.args.size in
+  let szlim = known.requires.size_lim in
+  let p15 : 2 ^ size ≤ 2 ^ 15 =
+    two-pow-le-two-pow size 15 (omega only szlim) in
+  let p15c : 2 ^ size ≤ 32768 =
+    subst (λ z. 2 ^ size ≤ z) refl p15 in
+  elim known.if-nbits-size.branch [
+    | inl way ↦
+        let sh = way.sh.result in
+        let hlt : size ≤ known.args.fb.nbits = way.if-nbits-size.is in
+        let sEq : sh ≡ known.args.fb.nbits - size = way.sh.is in
+        let nbitsEq : known.args.fb.nbits ≡ size + sh =
+          omega only (sEq, hlt) in
+        let hspow : 2 ^ known.args.fb.nbits ≡ 2 ^ size * 2 ^ sh =
+          ap (λ k. 2 ^ k) nbitsEq ∙ pow-add 2 size sh in
+        let hbuf : known.args.fb.buf < 2 ^ known.args.fb.nbits =
+          known.requires.fb_buf in
+        let hbufMul : known.args.fb.buf < 2 ^ size * 2 ^ sh =
+          subst (λ z. known.args.fb.buf < z) hspow hbuf in
+        let hkpos : 0 < 2 ^ sh = two-pow-pos sh in
+        let hdiv : known.args.fb.buf / 2 ^ sh < 2 ^ size =
+          (div-lt_iff_lt-mul hkpos).1 hbufMul in
+        let hval0 : way.val.result < 2 ^ size =
+          subst (λ z. z < 2 ^ size) (sym way.val.is) hdiv in
+        let hval : known.if-nbits-size.val < 2 ^ size =
+          subst (λ z. z < 2 ^ size) (sym way.val-is) hval0 in
+        omega only (hval, p15c)
+    | inr way ↦
+        let hval0 : way.in-Some.field-0.0 < 2 ^ known.args.size =
+          grind only (way.in-Some.is, way.fb_read_bits-v.ensures.value) in
+        let hval : known.if-nbits-size.val < 2 ^ known.args.size =
+          subst (λ z. z < 2 ^ known.args.size) (sym way.val-is) hval0 in
+        omega only (hval, p15c)
+  ]
