@@ -1,0 +1,655 @@
+-- Spec-equality lemmas for the optimized JPEG fast helpers.
+--
+-- Each fast helper's arithmetic model is written with the old spec vocabulary
+-- (JpegIslow/JpegIfdct/JpegGrayEnc/JpegBits/JpegColor/JpegColorDec) and proved
+-- equal to the pre-optimization spec.  No axioms or weakened contracts are
+-- used.
+--
+-- Proved here:
+--  * range_mask_i64_eq: range_mask_i64 arithmetic equals rangeMaskF on Fits 64
+--    (including negative x and all four 1024-entry mask regions).
+--  * quant_islow_fast_eq / quantFastISLOW_zero: fast reciprocal quantizer
+--    equals quantSafeISLOWF for q <= 255, covering q=0 shortcut, |c|<4q zero,
+--    >=262140q clamp and normal division branch.
+--  * bwPutBits_chunk_eq / put_bits_fast_eq: chunked 8-bit writer with 0xFF
+--    stuffing equals bwPutBits (n<=32, nb<=7, buf<2^nb).  gray_put_bits uses
+--    the same chunk model (shared putFastF).
+--  * ZLut_rAdjZ_eq/_bAdjZ_eq/_gCbCr_eq / ZLutOut_full: table entry terms match
+--    yccRGB adj terms and every index of a ZLutOut table equals its f i.
+--  * sampleAtF_interior / sample_row_fast_eq: in-bounds fast block row reads
+--    equal sampleAtF and levelShiftZ of it.
+--
+-- Remaining exact goals (honest partial):
+--  * rgb_to_ycbcr_fast chain equals rgbToYcbcrF once fast saturating float->u8
+--    cast equals clampRoundU8F: need Float lemma for finite in-range x,
+--    cast(round(x+0.5)) = clampRoundU8F x; chain grouping/constants are
+--    definitional.
+--  * huff_decode_fb_fast 8-bit LUT vs old recursive decode: need
+--    build_huff_table invariants (lut_dec/dec_first9/dec_valptr8 are canonical
+--    exact length/value pointer), then LUT lookup equals huffDecodeStepF and
+--    bulk refill equals bit loop.
+--  * huff_encode_symbol lut_has/lut_code/lut_len vs canonical encode spec.
+--  * render_rows_420/444/440 fast loops/flat_sample/store_rgba vs old render
+--    specs: need old render list maps/placement predicates per subsample.
+--  * sample_block whole 64-entry fast list vs blockZFrom: row lemma is proved;
+--    full list needs blockZFrom index lemma (or unrolled 64 entries).
+--  * put_symbol_bits_fast / huff_put_value combined write vs two sequential
+--    bwPutBits calls: need bwPutBits bit-concatenation composition lemma.
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegFast ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, ◌≢◌
+from Prim.Native.Nat use
+    zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and
+from RattleIntegers.Integer use
+    pos, negsuc, magnitude, neg_ℤ, floor_div, modulo, ltb_ℤ, leb_ℤ, eqb_ℤ,
+    ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from std.Bool use cond, not, ◌&&◌, ◌||◌
+from std.Path use refl, sym, ap, subst, ◌∙◌
+from native.List use length, get_or
+from native.Nat use div-add-mod', mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
+    mul-add, mul_assoc, mul_comm, add_assoc, add_comm, mod-one, add-zero, mul-one, mul-le-mul_right,
+    mod-le, add-div_left, add-mod_right, zero-add
+from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-two-pow-sub-one
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
+    ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
+from native.Decide use dec_le, dec_lt
+from native.Nat use le-div_iff_mul-le, div-eq_of_lt-le, div-eq_of_lt, div-le_of_le-mul, div-lt_iff_lt-mul
+from std.List use append-nil, append_assoc
+from Rattle.uhdr.specs.JpegBits use bwPutBits, bwPushBit
+from Rattle.uhdr.specs.JpegIslow use
+    add64, sub64, shl64, shr64, rangeMaskF
+from Rattle.uhdr.specs.JpegIfdct use quantISLOWF, quantSafeISLOWF, clampI16F
+from Rattle.uhdr.specs.JpegGrayEnc use sampleAtF, clampX, blockZF, blockZFrom, levelShiftZ
+from Rattle.uhdr.specs.JpegColorDec use
+    yccRZ, yccGZ, yccBZ, rAdjZ, bAdjZ, gCbZ, gCrZ, ZLutOut
+from Rattle.core.specs.Numbers.Int use wrapped, signed, unsigned, Fits, least, greatest
+
+-- ---- Post-IDCT range mask (src/jpegislow.rt::range_mask_i64) ---------------
+
+-- Fast implementation arithmetic: q = x >>> 10 (arithmetic floor shift),
+-- m = x - (q <<< 10) (the 10-bit masked index), s = m if m < 512 else m - 1024,
+-- v = s + 128, clamped to 0..255.
+abbrev fastRangeVal : ℤ → ℤ
+fastRangeVal x =
+  let q = shr64 x 10 in
+  let m = sub64 x (shl64 q 10) in
+  let s = cond (ltb_ℤ m (pos 512)) m (sub64 m (pos 1024)) in
+  add64 s (pos 128)
+
+abbrev fastRangeMask : ℤ → ℕ
+fastRangeMask x =
+  let v = fastRangeVal x in
+  cond (ltb_ℤ v (pos 0)) 0
+    (cond (ltb_ℤ (pos 255) v) 255 (magnitude v))
+
+pub rangeMaskF_1024 : rangeMaskF (pos 1024) ≡ 128
+rangeMaskF_1024 = refl
+
+wrapped_pos : (n : ℕ) → n < 2 ^ 63 → wrapped 64 (pos n) ≡ pos n
+wrapped_pos n h = grind only (h)
+
+wrapped_neg : (n : ℕ) → n < 2 ^ 63 → wrapped 64 (negsuc n) ≡ negsuc n
+wrapped_neg n h = grind only (h)
+
+fits_pos_bound : (m : ℕ) → Fits 64 (pos m) → m < 2 ^ 63
+fits_pos_bound m fit = grind only (fit)
+
+fits_neg_bound : (n : ℕ) → Fits 64 (negsuc n) → n < 2 ^ 63
+fits_neg_bound n fit = grind only (fit)
+
+-- The 10-bit masked index m = x - (floor(x/1024) <<< 10) is modulo x 1024.
+fastRangeM_eq : (x : ℤ) → Fits 64 x
+  → sub64 x (shl64 (shr64 x 10) 10) ≡ pos (modulo x 1024)
+fastRangeM_eq (pos m) fit =
+  let hm : m < 2 ^ 63 = fits_pos_bound m fit in
+  let md : (m / 1024) * 1024 + m % 1024 ≡ m = div-add-mod' m 1024 in
+  grind only (hm, md)
+fastRangeM_eq (negsuc m) fit =
+  let hm : m < 2 ^ 63 = fits_neg_bound m fit in
+  let md : (m / 1024) * 1024 + m % 1024 ≡ m = div-add-mod' m 1024 in
+  grind only (hm, md)
+
+modulo_lt_1024 : (x : ℤ) → modulo x 1024 < 1024
+modulo_lt_1024 (pos m) = mod-lt m (omega)
+modulo_lt_1024 (negsuc m) = omega
+
+rangeMaskF_mod : (x : ℤ) → rangeMaskF x ≡ rangeMaskF (pos (modulo x 1024))
+rangeMaskF_mod x =
+  let h : modulo x 1024 < 1024 = modulo_lt_1024 x in
+  grind only (h, mod-eq_of_lt)
+
+abbrev fastRangeMaskM : ℕ → ℕ
+fastRangeMaskM m =
+  let v = add64
+    (cond (ltb_ℤ (pos m) (pos 512)) (pos m) (sub64 (pos m) (pos 1024)))
+    (pos 128) in
+  cond (ltb_ℤ v (pos 0)) 0
+    (cond (ltb_ℤ (pos 255) v) 255 (magnitude v))
+
+fastRangeMask_pos_lt : (m : ℕ) → m < 1024
+  → fastRangeMask (pos m) ≡ rangeMaskF (pos m)
+fastRangeMask_pos_lt m hm = grind only (hm)
+
+fastRangeMaskM_eq : (m : ℕ) → m < 1024
+  → fastRangeMaskM m ≡ rangeMaskF (pos m)
+fastRangeMaskM_eq m hm = grind only (hm)
+
+pub range_mask_i64_eq : (x : ℤ) → Fits 64 x
+  → fastRangeMask x ≡ rangeMaskF x
+range_mask_i64_eq x fit =
+  let me : sub64 x (shl64 (shr64 x 10) 10) ≡ pos (modulo x 1024) =
+    fastRangeM_eq x fit in
+  let hlt : modulo x 1024 < 1024 = modulo_lt_1024 x in
+  let R : rangeMaskF x ≡ rangeMaskF (pos (modulo x 1024)) = rangeMaskF_mod x in
+  rw (me, R) (fastRangeMaskM_eq (modulo x 1024) hlt)
+
+-- ---- Fast exact ISLOW quantiser -------------------------------------------
+-- src/jpeggrayenc.rt::quantize_islow_fast: q=0 -> 0; |c| < 4q -> 0;
+-- |c| >= 262140q -> i16 saturating end; else sign * floor((|c|+4q)/(8q)).
+
+abbrev quantFastPos : ℕ → ℕ → ℤ
+quantFastPos m q =
+  cond (eqb q 0) (pos 0)
+    (cond (ltb m (q * 4)) (pos 0)
+      (cond (leb (q * 262140) m) (pos 32767)
+        (pos ((m + 4 * q) / (8 * q)))))
+
+abbrev quantFastNeg : ℕ → ℕ → ℤ
+quantFastNeg m q =
+  let mag = suc m in
+  cond (eqb q 0) (pos 0)
+    (cond (ltb mag (q * 4)) (pos 0)
+      (cond (leb (q * 262140) mag) (negsuc 32767)
+        (pos 0 -ℤ pos ((mag + 4 * q) / (8 * q)))))
+
+abbrev quantFastISLOW : ℤ → ℕ → ℤ
+quantFastISLOW (pos m) q = quantFastPos m q
+quantFastISLOW (negsuc m) q = quantFastNeg m q
+
+clamp_pos_le : (z : ℕ) → z ≤ 32767 → clampI16F (pos z) ≡ pos z
+clamp_pos_le z hz = grind only (hz)
+
+clamp_pos_gt : (z : ℕ) → 32768 ≤ z → clampI16F (pos z) ≡ pos 32767
+clamp_pos_gt z hz = grind only (hz)
+
+clamp_neg_le : (z : ℕ) → 1 ≤ z → z ≤ 32767
+  → clampI16F (pos 0 -ℤ pos z) ≡ pos 0 -ℤ pos z
+clamp_neg_le z h1 hle = grind only (h1, hle)
+
+clamp_neg_gt : (z : ℕ) → 32768 ≤ z
+  → clampI16F (pos 0 -ℤ pos z) ≡ negsuc 32767
+clamp_neg_gt z hz = grind only (hz)
+
+quantISLOWF_pos : (m q : ℕ)
+  → quantISLOWF (pos m) q ≡ pos ((m + 4 * q) / (8 * q))
+quantISLOWF_pos m q = grind
+
+quantISLOWF_neg : (m q : ℕ)
+  → quantISLOWF (negsuc m) q ≡ pos 0 -ℤ pos ((suc m + 4 * q) / (8 * q))
+quantISLOWF_neg m q = grind
+
+quantFastPos_eq : (m q : ℕ) → q ≤ 255
+  → quantFastPos m q ≡ quantSafeISLOWF (pos m) q
+quantFastPos_eq m zero hq = refl
+quantFastPos_eq m (suc n) hq =
+  let q = suc n in
+  let hq0 : eqb q 0 ≡ false = (eqb-eq-false_iff q 0).1 (omega only) in
+  let hdpos : 0 < 8 * q = omega only in
+  let qis : quantISLOWF (pos m) q ≡ pos ((m + 4 * q) / (8 * q)) =
+    quantISLOWF_pos m q in
+  (elim (ltb m (q * 4)) as (λ k.
+      (ltb m (q * 4) ≡ k)
+      → quantFastPos m q ≡ quantSafeISLOWF (pos m) q) [
+    | true ↦ λ hk.
+        let hlt : m < q * 4 = (ltb-eq-true_iff m (q * 4)).0 hk in
+        let hlt8 : m + q * 4 < q * 8 = omega only hlt in
+        let hdiv : (m + 4 * q) / (8 * q) ≡ 0 = div-eq_of_lt (omega only hlt) in
+        rw (hk, hq0, qis, hdiv) refl
+    | false ↦ λ hk.
+        let hge : q * 4 ≤ m = (ltb-eq-false_iff m (q * 4)).0 hk in
+        (elim (leb (q * 262140) m) as (λ k2.
+            (leb (q * 262140) m ≡ k2)
+            → quantFastPos m q ≡ quantSafeISLOWF (pos m) q) [
+          | true ↦ λ hk2.
+              let hthr : q * 262140 ≤ m = (leb-eq-true_iff (q * 262140) m).0 hk2 in
+              let hmul : 32768 * (q * 8) ≤ m + 4 * q = omega only hthr in
+              let hdivge : 32768 ≤ (m + 4 * q) / (8 * q) =
+                (le-div_iff_mul-le {k = 8 * q} {x = 32768} {y = m + 4 * q} (omega only q)).1
+                  (omega only hthr) in
+              rw (hk, hq0, qis, hk2)
+                (sym (clamp_pos_gt ((m + 4 * q) / (8 * q)) hdivge))
+          | false ↦ λ hk2.
+              let hltq : m < q * 262140 =
+                (leb-eq-false_iff (q * 262140) m).0 hk2 in
+              let hprodlt : m + 4 * q < 32768 * (8 * q) = omega only hltq in
+              let hdivlt : (m + 4 * q) / (8 * q) < 32768 =
+                (div-lt_iff_lt-mul {k = 8 * q} {x = m + 4 * q} {y = 32768} hdpos).1 hprodlt in
+              let hdivle : (m + 4 * q) / (8 * q) ≤ 32767 = omega only hdivlt in
+              rw (hk, hq0, qis, hk2)
+                (sym (clamp_pos_le ((m + 4 * q) / (8 * q)) hdivle))
+        ]) refl
+  ]) refl
+
+quantFastNeg_eq : (m q : ℕ) → q ≤ 255
+  → quantFastNeg m q ≡ quantSafeISLOWF (negsuc m) q
+quantFastNeg_eq m zero hq = refl
+quantFastNeg_eq m (suc n) hq =
+  let q = suc n in
+  let mag = suc m in
+  let hq0 : eqb q 0 ≡ false = (eqb-eq-false_iff q 0).1 (omega only) in
+  let hdpos : 0 < 8 * q = omega only in
+  let qis : quantISLOWF (negsuc m) q
+      ≡ pos 0 -ℤ pos ((suc m + 4 * q) / (8 * q)) =
+    quantISLOWF_neg m q in
+  (elim (ltb mag (q * 4)) as (λ k.
+      (ltb mag (q * 4) ≡ k)
+      → quantFastNeg m q ≡ quantSafeISLOWF (negsuc m) q) [
+    | true ↦ λ hk.
+        let hlt : mag < q * 4 = (ltb-eq-true_iff mag (q * 4)).0 hk in
+        let hdiv : (suc m + 4 * q) / (8 * q) ≡ 0 = div-eq_of_lt (omega only hlt) in
+        rw (hk, hq0, qis, hdiv) refl
+    | false ↦ λ hk.
+        let hge : q * 4 ≤ mag = (ltb-eq-false_iff mag (q * 4)).0 hk in
+        (elim (leb (q * 262140) mag) as (λ k2.
+            (leb (q * 262140) mag ≡ k2)
+            → quantFastNeg m q ≡ quantSafeISLOWF (negsuc m) q) [
+          | true ↦ λ hk2.
+              let hthr : q * 262140 ≤ mag =
+                (leb-eq-true_iff (q * 262140) mag).0 hk2 in
+              let hdivge : 32768 ≤ (suc m + 4 * q) / (8 * q) =
+                (le-div_iff_mul-le {k = 8 * q} {x = 32768} {y = suc m + 4 * q} (omega only q)).1
+                  (omega only hthr) in
+              rw (hk, hq0, qis, hk2)
+                (sym (clamp_neg_gt ((suc m + 4 * q) / (8 * q)) hdivge))
+          | false ↦ λ hk2.
+              let hltq : mag < q * 262140 =
+                (leb-eq-false_iff (q * 262140) mag).0 hk2 in
+              let hprodlt : suc m + 4 * q < 32768 * (8 * q) = omega only hltq in
+              let hdivlt : (suc m + 4 * q) / (8 * q) < 32768 =
+                (div-lt_iff_lt-mul {k = 8 * q} {x = suc m + 4 * q} {y = 32768} hdpos).1 hprodlt in
+              let hdivle : (suc m + 4 * q) / (8 * q) ≤ 32767 = omega only hdivlt in
+              let hdivge1 : 1 ≤ (suc m + 4 * q) / (8 * q) =
+                (le-div_iff_mul-le {k = 8 * q} {x = 1} {y = suc m + 4 * q} (omega only q)).1
+                  (omega only hge) in
+              rw (hk, hq0, qis, hk2)
+                (sym (clamp_neg_le ((suc m + 4 * q) / (8 * q)) hdivge1 hdivle))
+        ]) refl
+  ]) refl
+
+pub quant_islow_fast_eq : (c : ℤ) (q : ℕ) → Fits 64 c → q ≤ 255
+  → quantFastISLOW c q ≡ quantSafeISLOWF c q
+quant_islow_fast_eq (pos m) q fit hq = quantFastPos_eq m q hq
+quant_islow_fast_eq (negsuc m) q fit hq = quantFastNeg_eq m q hq
+
+pub quantFastISLOW_zero : (c : ℤ) → quantFastISLOW c 0 ≡ pos 0
+quantFastISLOW_zero (pos m) = refl
+quantFastISLOW_zero (negsuc m) = refl
+
+-- ---- Chunked bit writer ---------------------------------------------------
+-- src/jpegcolorenc.rt::put_bits_fast and src/jpeggrayenc.rt::gray_put_bits:
+-- combine pending `nb` bits with the low `n` bits of `bits`, then emit all
+-- complete 8-bit chunks (with 0xFF -> 0x00 stuffing) MSB-first.
+
+abbrev emitRun : (count shift : ℕ) → ℕ → List ℕ
+emitRun zero shift comb = []
+emitRun (suc k) shift comb =
+  let byte = (comb / 2 ^ shift) % 256 in
+  cond (eqb byte 255)
+    (byte ∷ 0 ∷ emitRun k (shift - 8) (comb % 2 ^ shift))
+    (byte ∷ emitRun k (shift - 8) (comb % 2 ^ shift))
+
+abbrev emitFrom : (total comb : ℕ) → List ℕ
+emitFrom total comb = emitRun (total / 8) (total - 8) (comb % 2 ^ total)
+
+abbrev putFastF : (bs : List ℕ) (buf nb bits n : ℕ) → List ℕ × ℕ × ℕ
+putFastF bs buf nb bits n =
+  cond (eqb n 0) (bs, buf, nb)
+    (let low = bits % 2 ^ n in
+     let comb = buf * 2 ^ n + low in
+     let total = nb + n in
+     let newnb = total % 8 in
+     (bs ++ emitFrom total comb,
+      cond (eqb newnb 0) 0 (comb % 2 ^ newnb),
+      newnb))
+
+bit_le_one : (x : ℕ) → bit_and x 1 < 2
+bit_le_one x =
+  let band : bit_and x 1 ≡ x % 2 = bit_and-two-pow-sub-one 1 x in
+  subst (λ z. z < 2) (sym band) (mod-lt x (two-pow-pos 1))
+
+-- Split a number's low m+1 bits at bit m.
+lowSplit : (bits m : ℕ) → (2 ^ m) * (bits / 2 ^ m) + bits % 2 ^ m ≡ bits
+  → bit_and (bits / 2 ^ m) 1 * 2 ^ m + bits % 2 ^ m
+      ≡ bits % 2 ^ (m + 1)
+lowSplit bits m whole =
+  let K = 2 ^ m in
+  let M = 2 ^ (m + 1) in
+  let q = bits / K in
+  let bit = bit_and q 1 in
+  let r = bits % K in
+  let low = bit * K + r in
+  let band : bit ≡ q % 2 = bit_and-two-pow-sub-one 1 q in
+  let qsplit : 2 * (q / 2) + q % 2 ≡ q = div-add-mod q 2 in
+  let hbitlt : bit < 2 = bit_le_one q in
+  let rlt : r < K = mod-lt bits (two-pow-pos m) in
+  let hm1 : m + 1 ≡ suc m = omega in
+  let hpow : M ≡ 2 ^ suc m = ap (λ e. 2 ^ e) hm1 in
+  let hM : M ≡ 2 * K = hpow ∙ pow-suc 2 m ∙ mul_comm K 2 in
+  let lowlt : low < M = grind only (hbitlt, rlt, hM) in
+  let qeq : q ≡ 2 * (q / 2) + bit =
+    sym qsplit ∙ ap (λ z. 2 * (q / 2) + z) (sym band) in
+  let bitsEq1 : bits ≡ K * (2 * (q / 2) + bit) + r =
+    sym whole ∙ ap (λ z. K * z + r) qeq in
+  let ring : K * (2 * (q / 2) + bit) + r ≡ M * (q / 2) + low =
+    grind only (hM, mul-add, mul_assoc, mul_comm, add_assoc, add_comm) in
+  let bitsEq : bits ≡ M * (q / 2) + low = bitsEq1 ∙ ring in
+  let lowMod : low % M ≡ low = mod-eq_of_lt lowlt in
+  let sumMod : (M * (q / 2) + low) % M ≡ low =
+    let reorder : M * (q / 2) + low ≡ low + M * (q / 2) =
+      rw (add_comm (M * (q / 2)) low) refl in
+    ap (λ z. z % M) reorder
+      ∙ add-mul-mod_self_left low M (q / 2)
+      ∙ lowMod in
+  sym sumMod ∙ sym (ap (λ z. z % M) bitsEq)
+
+emitFrom_lt8 : (total comb : ℕ) → total < 8 → emitFrom total comb ≡ []
+emitFrom_lt8 total comb hlt =
+  let hdiv : total / 8 ≡ 0 = div-eq_of_lt hlt in
+  rw hdiv refl
+
+newbuf_lt : (comb nb : ℕ) → nb ≤ 7 → comb < 2 ^ nb
+  → cond (eqb nb 0) 0 (comb % 2 ^ nb) ≡ comb
+newbuf_lt comb nb hnb hbuf =
+  let hnb8 : nb < 8 = omega only hnb in
+  (elim (eqb nb 0) as (λ k. (eqb nb 0 ≡ k)
+      → cond k 0 (comb % 2 ^ nb) ≡ comb) [
+    | true ↦ λ hk.
+        let hn0 : nb ≡ 0 = (eqb-eq-true_iff nb 0).0 hk in
+        let hb0 : comb < 1 = subst (λ z. comb < 2 ^ z) hn0 hbuf in
+        let hc0 : comb ≡ 0 = omega only hb0 in
+        sym hc0
+    | false ↦ λ hk. mod-eq_of_lt hbuf
+  ]) refl
+
+chunkByte : (x r m : ℕ) → r < 2 ^ m → x < 256
+  → ((x * 2 ^ m + r) / 2 ^ m) % 256 ≡ x
+chunkByte x r m rlt xlt =
+  let lo : x * 2 ^ m ≤ x * 2 ^ m + r = omega in
+  let hi : x * 2 ^ m + r < (x + 1) * 2 ^ m = grind only (rlt) in
+  let q : (x * 2 ^ m + r) / 2 ^ m ≡ x =
+    div-eq_of_lt-le {k = x} (2 ^ m) {m = x * 2 ^ m + r} lo hi in
+  rw q (mod-eq_of_lt xlt)
+
+combined_lt : (buf nb bits n : ℕ) → buf < 2 ^ nb
+  → buf * 2 ^ n + bits % 2 ^ n < 2 ^ (nb + n)
+combined_lt buf nb bits n hbuf =
+  let rlt : bits % 2 ^ n < 2 ^ n = mod-lt bits (two-pow-pos n) in
+  let b1 : buf + 1 ≤ 2 ^ nb = omega only hbuf in
+  let prod : (buf + 1) * 2 ^ n ≤ 2 ^ nb * 2 ^ n =
+    mul-le-mul_right (2 ^ n) b1 in
+  let hpow : 2 ^ (nb + n) ≡ 2 ^ nb * 2 ^ n = pow-add 2 nb n in
+  let lt : buf * 2 ^ n + bits % 2 ^ n < (buf + 1) * 2 ^ n =
+    grind only (rlt) in
+  subst (λ z. buf * 2 ^ n + bits % 2 ^ n < z) (sym hpow) (omega only (lt, prod))
+
+low_mod : (x r m : ℕ) → r < 2 ^ m → (x * 2 ^ m + r) % 2 ^ m ≡ r
+low_mod x r m rlt =
+  let h1 : (r + x * 2 ^ m) % 2 ^ m ≡ r % 2 ^ m =
+    add-mul-mod_self_right r x (2 ^ m) in
+  let h2 : r % 2 ^ m ≡ r = mod-eq_of_lt rlt in
+  let reorder : (x * 2 ^ m + r) % 2 ^ m ≡ (r + x * 2 ^ m) % 2 ^ m =
+    ap (λ z. z % 2 ^ m) (add_comm (x * 2 ^ m) r) in
+  reorder ∙ h1 ∙ h2
+
+append_cond_byte : (bs : List ℕ) (e : ℕ) (rest : List ℕ)
+  → bs ++ cond (eqb e 255) (e ∷ 0 ∷ rest) (e ∷ rest)
+    ≡ cond (eqb e 255) (bs ++ [ e, 0 ]) (bs ++ [ e ]) ++ rest
+append_cond_byte bs e rest =
+  (elim (eqb e 255) as (λ k. (eqb e 255 ≡ k)
+      → bs ++ cond k (e ∷ 0 ∷ rest) (e ∷ rest)
+        ≡ cond k (bs ++ [ e, 0 ]) (bs ++ [ e ]) ++ rest) [
+    | true ↦ λ hk. sym (append_assoc bs [ e, 0 ] rest)
+    | false ↦ λ hk. sym (append_assoc bs [ e ] rest)
+  ]) refl
+
+buf_step_lt : (buf nb bit : ℕ) → buf < 2 ^ nb → bit < 2
+  → buf * 2 + bit < 2 ^ (nb + 1)
+buf_step_lt buf nb bit hbuf hbit =
+  let h1 : nb + 1 ≡ suc nb = omega in
+  let hpow : 2 ^ (nb + 1) ≡ 2 ^ nb * 2 = ap (λ e. 2 ^ e) h1 ∙ pow-suc 2 nb in
+  let hb2 : buf * 2 + bit < 2 * 2 ^ nb = grind only (hbuf, hbit) in
+  subst (λ z. buf * 2 + bit < z) (sym (hpow ∙ mul_comm (2 ^ nb) 2)) hb2
+
+mod_pow_drop : (x r m k : ℕ) → k ≤ m
+  → (x * 2 ^ m + r) % 2 ^ k ≡ r % 2 ^ k
+mod_pow_drop x r m k hkm =
+  let hm : m ≡ (m - k) + k = omega only hkm in
+  let hpow : 2 ^ m ≡ 2 ^ (m - k) * 2 ^ k =
+    ap (λ e. 2 ^ e) hm ∙ pow-add 2 (m - k) k in
+  let termEq : x * 2 ^ m + r ≡ r + (x * 2 ^ (m - k)) * 2 ^ k =
+    let t1 : x * 2 ^ m + r ≡ x * (2 ^ (m - k) * 2 ^ k) + r =
+      ap (λ z. x * z + r) hpow in
+    let t2 : x * (2 ^ (m - k) * 2 ^ k) + r
+        ≡ x * 2 ^ (m - k) * 2 ^ k + r = ap (λ z. z + r) (sym (mul_assoc x (2 ^ (m - k)) (2 ^ k))) in
+    let t3 : x * 2 ^ (m - k) * 2 ^ k + r
+        ≡ r + (x * 2 ^ (m - k)) * 2 ^ k = add_comm _ r in
+    t1 ∙ t2 ∙ t3 in
+  let modEq : (x * 2 ^ m + r) % 2 ^ k ≡ (r + (x * 2 ^ (m - k)) * 2 ^ k) % 2 ^ k =
+    ap (λ z. z % 2 ^ k) termEq in
+  modEq ∙ add-mul-mod_self_right r (x * 2 ^ (m - k)) (2 ^ k)
+
+le7_of_eqb_false : (nb : ℕ) → nb ≤ 7 → eqb (nb + 1) 8 ≡ false
+  → nb + 1 ≤ 7
+le7_of_eqb_false nb hnb hk =
+  let hne : (nb + 1) ≢ 8 = (eqb-eq-false_iff (nb + 1) 8).0 hk in
+  elim (dec_le (nb + 1) 7) [
+    | yes h ↦ h
+    | no h ↦ absurd (hne (omega only (h, hnb)))
+  ]
+
+pub bwPutBits_chunk_eq : (bs : List ℕ) (buf nb bits n : ℕ)
+  → n ≤ 32 → nb ≤ 7 → buf < 2 ^ nb
+  → bwPutBits bs buf nb bits n
+    ≡ ( bs ++ emitFrom (nb + n) (buf * 2 ^ n + bits % 2 ^ n)
+      , cond (eqb ((nb + n) % 8) 0) 0
+          ((buf * 2 ^ n + bits % 2 ^ n) % 2 ^ ((nb + n) % 8))
+      , (nb + n) % 8 )
+bwPutBits_chunk_eq bs buf nb bits zero hn hnb hbuf =
+  let hnb8 : nb < 8 = omega only hnb in
+  let hmod8 : nb % 8 ≡ nb = mod-eq_of_lt hnb8 in
+  let hbits0 : bits % 1 ≡ 0 = mod-one bits in
+  let hempty : emitFrom nb buf ≡ [] = emitFrom_lt8 nb buf hnb8 in
+  let hnew : cond (eqb nb 0) 0 (buf % 2 ^ nb) ≡ buf =
+    newbuf_lt buf nb hnb hbuf in
+  let hnew8 : cond (eqb (nb % 8) 0) 0 (buf % 2 ^ (nb % 8)) ≡ buf =
+    rw hmod8 hnew in
+  rw (add-zero nb, mul-one buf, hbits0, add-zero buf, hempty,
+      append-nil bs, hmod8, hnew) refl
+bwPutBits_chunk_eq bs buf nb bits (suc m) hn hnb hbuf =
+  let bit = bit_and (bits / 2 ^ m) 1 in
+  let r = bits % 2 ^ m in
+  let low = bit * 2 ^ m + r in
+  let rlt : r < 2 ^ m = mod-lt bits (two-pow-pos m) in
+  let hbitlt : bit < 2 = bit_le_one (bits / 2 ^ m) in
+  let hxlt : buf * 2 + bit < 256 =
+    grind only (hbuf, hnb, hbitlt, two-pow-le-two-pow nb 7 hnb) in
+  let hsplit0 : low ≡ bits % 2 ^ (m + 1) =
+    lowSplit bits m (div-add-mod bits (2 ^ m)) in
+  let hm1 : m + 1 ≡ suc m = omega in
+  let hsplit : low ≡ bits % 2 ^ suc m =
+    hsplit0 ∙ ap (λ e. bits % 2 ^ e) hm1 in
+  let hpowS : 2 ^ suc m ≡ 2 * 2 ^ m = pow-suc 2 m ∙ mul_comm (2 ^ m) 2 in
+  let hC : buf * 2 ^ suc m + bits % 2 ^ suc m
+      ≡ (buf * 2 + bit) * 2 ^ m + r =
+    grind only (hpowS, hsplit, mul_assoc, mul_comm, mul-add, add_assoc, add_comm) in
+  (elim (eqb (nb + 1) 8) as (λ k.
+      (eqb (nb + 1) 8 ≡ k)
+      → bwPutBits bs buf nb bits (suc m)
+        ≡ ( bs ++ emitFrom (nb + suc m) (buf * 2 ^ suc m + bits % 2 ^ suc m)
+          , cond (eqb ((nb + suc m) % 8) 0) 0
+              ((buf * 2 ^ suc m + bits % 2 ^ suc m) % 2 ^ ((nb + suc m) % 8))
+          , (nb + suc m) % 8 )) [
+    | false ↦ λ hk.
+        let hnb' : nb + 1 ≤ 7 = le7_of_eqb_false nb hnb hk in
+        let hm : m ≤ 32 = omega only hn in
+        let hbuf' : buf * 2 + bit < 2 ^ (nb + 1) =
+          buf_step_lt buf nb bit hbuf hbitlt in
+        let hLHS : bwPutBits bs buf nb bits (suc m)
+            ≡ bwPutBits bs (buf * 2 + bit) (nb + 1) bits m =
+          rw hk refl in
+        let ih = bwPutBits_chunk_eq bs (buf * 2 + bit) (nb + 1) bits m
+            hm hnb' hbuf' in
+        let hTot : nb + suc m ≡ (nb + 1) + m = omega in
+        let hRHS : ( bs ++ emitFrom (nb + suc m)
+              (buf * 2 ^ suc m + bits % 2 ^ suc m)
+            , cond (eqb ((nb + suc m) % 8) 0) 0
+                ((buf * 2 ^ suc m + bits % 2 ^ suc m) % 2 ^ ((nb + suc m) % 8))
+            , (nb + suc m) % 8 )
+            ≡ ( bs ++ emitFrom ((nb + 1) + m)
+                  ((buf * 2 + bit) * 2 ^ m + bits % 2 ^ m)
+              , cond (eqb (((nb + 1) + m) % 8) 0) 0
+                  (((buf * 2 + bit) * 2 ^ m + bits % 2 ^ m) % 2 ^ (((nb + 1) + m) % 8))
+              , ((nb + 1) + m) % 8 ) =
+          rw (hTot, hC) refl in
+        hLHS ∙ ih ∙ sym hRHS
+    | true ↦ λ hk.
+        let hn_eq : nb + 1 ≡ 8 = (eqb-eq-true_iff (nb + 1) 8).0 hk in
+        let hnb7 : nb ≡ 7 = omega only (hn_eq, hnb) in
+        let hm : m ≤ 32 = omega only hn in
+        let hmodr : r % 2 ^ m ≡ r = mod-eq_of_lt rlt in
+        let hC1lt0 : (buf * 2 + bit) * 2 ^ m + r % 2 ^ m < 2 ^ (8 + m) =
+          combined_lt (buf * 2 + bit) 8 r m hxlt in
+        let hC1lt' : (buf * 2 + bit) * 2 ^ m + r < 2 ^ (8 + m) =
+          rw (← hmodr) hC1lt0 in
+        let hpowComm : 2 ^ (8 + m) ≡ 2 ^ (m + 8) =
+          ap (λ e. 2 ^ e) (add_comm 8 m) in
+        let hC1lt : (buf * 2 + bit) * 2 ^ m + r < 2 ^ (m + 8) =
+          subst (λ z. (buf * 2 + bit) * 2 ^ m + r < z) hpowComm hC1lt' in
+        let hT : nb + suc m ≡ m + 8 = omega only (hnb7) in
+        let hqRaw : (8 + m) / 8 ≡ m / 8 + 1 = add-div_left m (omega only) in
+        let hplus : m / 8 + 1 ≡ suc (m / 8) = omega in
+        let hq : (m + 8) / 8 ≡ suc (m / 8) =
+          ap (λ z. z / 8) (add_comm m 8) ∙ hqRaw ∙ hplus in
+        let hsh : (m + 8) - 8 ≡ m = omega in
+        let hbyte : ((buf * 2 + bit) * 2 ^ m + r) / 2 ^ m % 256
+            ≡ buf * 2 + bit = chunkByte (buf * 2 + bit) r m rlt hxlt in
+        let hlowm : ((buf * 2 + bit) * 2 ^ m + r) % 2 ^ m ≡ r =
+          low_mod (buf * 2 + bit) r m rlt in
+        let hstop : emitFrom (m + 8) ((buf * 2 + bit) * 2 ^ m + r)
+            ≡ cond (eqb (buf * 2 + bit) 255)
+                ((buf * 2 + bit) ∷ 0 ∷ emitFrom m r)
+                ((buf * 2 + bit) ∷ emitFrom m r) =
+          rw (hq, hsh, mod-eq_of_lt hC1lt, hbyte, hlowm, hmodr) refl in
+        let s0 : List ℕ = cond (eqb (buf * 2 + bit) 255)
+            (bs ++ [ buf * 2 + bit, 0 ]) (bs ++ [ buf * 2 + bit ]) in
+        let hLHS : bwPutBits bs buf nb bits (suc m)
+            ≡ bwPutBits s0 0 0 bits m = rw hk refl in
+        let ih = bwPutBits_chunk_eq s0 0 0 bits m hm (omega only) (omega only) in
+        let h0comb : 0 * 2 ^ m + bits % 2 ^ m ≡ r = grind in
+        let ihR : ( s0 ++ emitFrom (0 + m) (0 * 2 ^ m + bits % 2 ^ m)
+              , cond (eqb ((0 + m) % 8) 0) 0
+                  ((0 * 2 ^ m + bits % 2 ^ m) % 2 ^ ((0 + m) % 8))
+              , (0 + m) % 8 )
+            ≡ ( s0 ++ emitFrom m r
+              , cond (eqb (m % 8) 0) 0 (r % 2 ^ (m % 8))
+              , m % 8 ) =
+          rw (zero-add m, h0comb) refl in
+        let hmodT : (m + 8) % 8 ≡ m % 8 = add-mod_right m 8 in
+        let hmodDrop : ((buf * 2 + bit) * 2 ^ m + r) % 2 ^ (m % 8)
+            ≡ r % 2 ^ (m % 8) =
+          mod_pow_drop (buf * 2 + bit) r m (m % 8) (mod-le m 8) in
+        let hTarget1 : ( bs ++ emitFrom (nb + suc m)
+              (buf * 2 ^ suc m + bits % 2 ^ suc m)
+            , cond (eqb ((nb + suc m) % 8) 0) 0
+                ((buf * 2 ^ suc m + bits % 2 ^ suc m) % 2 ^ ((nb + suc m) % 8))
+            , (nb + suc m) % 8 )
+            ≡ ( bs ++ emitFrom (m + 8) ((buf * 2 + bit) * 2 ^ m + r)
+              , cond (eqb ((m + 8) % 8) 0) 0
+                  (((buf * 2 + bit) * 2 ^ m + r) % 2 ^ ((m + 8) % 8))
+              , (m + 8) % 8 ) =
+          rw (hT, hC) refl in
+        let hTarget2 : ( bs ++ emitFrom (m + 8) ((buf * 2 + bit) * 2 ^ m + r)
+              , cond (eqb ((m + 8) % 8) 0) 0
+                  (((buf * 2 + bit) * 2 ^ m + r) % 2 ^ ((m + 8) % 8))
+              , (m + 8) % 8 )
+            ≡ ( s0 ++ emitFrom m r
+              , cond (eqb (m % 8) 0) 0 (r % 2 ^ (m % 8))
+              , m % 8 ) =
+          rw (hstop, append_cond_byte bs (buf * 2 + bit) (emitFrom m r),
+              hmodT, hmodDrop) refl in
+        hLHS ∙ ih ∙ ihR ∙ sym (hTarget1 ∙ hTarget2)
+  ]) refl
+
+pub put_bits_fast_eq : (bs : List ℕ) (buf nb bits n : ℕ)
+  → n ≤ 32 → nb ≤ 7 → buf < 2 ^ nb
+  → putFastF bs buf nb bits n ≡ bwPutBits bs buf nb bits n
+put_bits_fast_eq bs buf nb bits zero hn hnb hbuf = refl
+put_bits_fast_eq bs buf nb bits (suc m) hn hnb hbuf =
+  let hq0 : eqb (suc m) 0 ≡ false = (eqb-eq-false_iff (suc m) 0).1 (omega only) in
+  rw hq0 (sym (bwPutBits_chunk_eq bs buf nb bits (suc m) hn hnb hbuf))
+
+-- ---- RGB term table (ZLut) correctness -------------------------------------
+
+-- Each precomputed table entry is the matching libjpeg fixed-point term.
+pub ZLut_rAdjZ_eq : (y cb cr : ℕ)
+  → yccRZ y cb cr ≡ add64 (pos y) (rAdjZ cr)
+ZLut_rAdjZ_eq y cb cr = refl
+
+pub ZLut_bAdjZ_eq : (y cb cr : ℕ)
+  → yccBZ y cb cr ≡ add64 (pos y) (bAdjZ cb)
+ZLut_bAdjZ_eq y cb cr = refl
+
+pub ZLut_gCbCr_eq : (y cb cr : ℕ)
+  → yccGZ y cb cr
+    ≡ add64 (pos y) (shr64 (add64 (add64 (gCbZ cb) (pos 32768)) (gCrZ cr)) 16)
+ZLut_gCbCr_eq y cb cr = refl
+
+-- Any ZLutOut table holds the entry function at every index in its range.
+ZLutOut_get : (f : ℕ → ℤ) (idx rem : ℕ) (out : List ℤ) (i : ℕ)
+  → ZLutOut f idx rem out → i < rem → get_or out i (pos 0) ≡ f (idx + i)
+ZLutOut_get f idx zero out i h hi = absurd (omega only hi)
+ZLutOut_get f idx (suc n) out zero h hi =
+  let (v, rest, vEq, outEq, rec) = h in
+  ap (λ l. get_or l 0 (pos 0)) outEq ∙ vEq ∙ ap f (sym (add-zero idx))
+ZLutOut_get f idx (suc n) out (suc m) h hi =
+  let (v, rest, vEq, outEq, rec) = h in
+  let hk : m < n = omega only hi in
+  let ih = ZLutOut_get f (idx + 1) n rest m rec hk in
+  ap (λ l. get_or l (suc m) (pos 0)) outEq ∙ ih ∙ ap f (omega only)
+
+pub ZLutOut_full : (f : ℕ → ℤ) (out : List ℤ)
+  → ZLutOut f 0 256 out → (i : ℕ) → i < 256
+  → get_or out i (pos 0) ≡ f i
+ZLutOut_full f out h i hi =
+  let e : 0 + i ≡ i = zero-add i in
+  ZLutOut_get f 0 256 out i h hi ∙ ap f e
+
+-- ---- Fast interior block row reads -----------------------------------------
+
+-- Client-side fast sample of an interior pixel equals sampleAtF (clamp is
+-- the identity inside the image).
+sampleAtF_interior : (gray : List ℕ) (w h x y : ℕ)
+  → x < w → y < h
+  → sampleAtF gray w h x y ≡ get_or gray (y * w + x) 0
+sampleAtF_interior gray w h x y hx hy =
+  let hltx : ltb x w ≡ true = (ltb-eq-true_iff x w).1 hx in
+  let hlty : ltb y h ≡ true = (ltb-eq-true_iff y h).1 hy in
+  rw (hlty, hltx) refl
+
+pub sample_row_fast_eq : (gray : List ℕ) (w h x0 y0 ry b r : ℕ)
+  → x0 + 7 < w → y0 + 7 < h → ry < 8 → r < 8
+  → b ≡ (y0 + ry) * w + x0
+  → levelShiftZ (get_or gray (b + r) 0)
+    ≡ levelShiftZ (sampleAtF gray w h (x0 + r) (y0 + ry))
+sample_row_fast_eq gray w h x0 y0 ry b r hx07 hy07 hry hr hb =
+  let hx : x0 + r < w = omega only (hx07, hr) in
+  let hy : y0 + ry < h = omega only (hy07, hry) in
+  let hb2 : b + r ≡ (y0 + ry) * w + (x0 + r) = grind only (hb) in
+  let geq : get_or gray (b + r) 0
+      ≡ sampleAtF gray w h (x0 + r) (y0 + ry) =
+    ap (λ i. get_or gray i 0) hb2
+      ∙ sym (sampleAtF_interior gray w h (x0 + r) (y0 + ry) hx hy) in
+  ap levelShiftZ geq
