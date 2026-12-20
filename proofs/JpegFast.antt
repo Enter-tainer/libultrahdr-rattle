@@ -84,14 +84,27 @@
 --    guards) gives at every prefix p the first canonical match entry or zero:
 --    `fillDecLutM_get` + `scanFillV_canon_eq` + `build_huff_decode_lut_eq`,
 --    and `build_huff_lut_model_len` keeps the table length 256.
+--  * widthBits_append / drop_eq_cons / entropyBits_* / fbStep_state:
+--    the wider `FastBits` byte-list model.  `widthBits` is the MSB-first
+--    pending-bit list; `widthBits_append` splits a two-byte buffer into its
+--    high/low bit blocks; `entropyBits` concatenates unstuffed entropy bytes
+--    (0xFF 0x00 data stuffing, marker/end stop).  `fbStep` mirrors the
+--    runtime refill loop including the bulk second-byte load; its branch
+--    stepping lemmas (`fbStep_stuffed`, `fbStep_data_done/end/b2ff/two`,
+--    stop branches) and `fbStepState_tail` / `fbStepState_bounds` prove every
+--    refill step preserves the concatenated stream tail and the
+--    pos/nbits/buf bounds (buf < 2^nbits, nbits <= 32).  `fbFillM_tail` and
+--    `fbFillM_bounds` lift both invariants through the recursive loop model
+--    with fuel.
 --
 -- Remaining exact goals (honest partial):
 --  * huff_decode_fb_fast runtime loop vs old recursive decode: the decode-LUT
---    contents and dec_first9/dec_valptr8 canonical state are now proved, but
---    the wider `FastBits` lookahead/refill (`fb_fill_up_to`/`fb_read_bits`
---    buffering with 32-bit pending bits) versus the 8-bit `BitReader` bit loop
---    (`huffDecodeFrom` / `readBit`) and the runtime `huff_decode_fb_fast`
---    control/fallback return path are not yet modelled/equal.
+--    contents, dec_first9/dec_valptr8 canonical state, and the refill stream
+--    tail/bounds model above are proved; still open are `fb_read_bits` /
+--    `fb_read_bit` value equivalence to the first bits of `fbTail`, the
+--    "tail length >= want implies filled nbits >= want" sufficiency lemma,
+--    and the runtime `huff_decode_fb_fast` control/short-LUT/long-fallback
+--    return path equality with `huffDecodeFrom` / `readBit`.
 --  * fill_blocks_color_420 fast quadrant fill vs old per-component block spec
 --    (#94).  The structural part (quadrant origins and chroma-cell offsets,
 --    box average `(b00+b01+b10+b11+2)/4` and level shift) is model-level;
@@ -122,7 +135,10 @@ from Rattle.uhdr.crate.proofs.JpegBits use
 from std.Path use refl, sym, ap, subst, ◌∙◌
 from native.List use length, get_or, get_or-eq_default, set, replicate, get_or-set_same, get_or-set-ne,
     length-set, length-replicate, get_or-append, get_or-append_right, take-append-drop, take, drop, take_of_length-le, take-add, get_or-replicate
-from native.Nat use le_trans, add-suc, div-add-mod', mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
+from native.List use
+    drop-eq-get_or-cons, drop_of_length-le, length-drop, get_or-drop, ext_get_or,
+    length-append, length-take, replicate-append-replicate
+from native.Nat use le_trans, add-suc, suc-add, div-add-mod', mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
     mul-add, add-mul, mul_assoc, mul_comm, add_assoc, add_comm, one-mul, mod-one, add-zero, mul-one, mul-le-mul_right, mul-le-mul_left,
     mod-le, add-div_left, add-mod_right, zero-add, le_refl, sub-zero, add-sub_of_le, sub-add-eq
 from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-two-pow-sub-one, lt-log2_self
@@ -5748,3 +5764,844 @@ build_huff_decode_lut_eq counts syms n hlen hsumN hn256 hsym p hp =
   hget ∙ ap (λ z. scanFillV (buildCodeList counts 0 n)
         (buildLensList counts 0 n) syms p z 0 n) hdef
     ∙ hcanon
+
+-- ---- Wider FastBits refill stream model ----------------------------------
+
+-- MSB-first list of the low `n` bits of `x` (unused high bits are ignored).
+abbrev widthBits : (n x : ℕ) → List ℕ
+widthBits zero x = []
+widthBits (suc n) x =
+  bit_and (x / 2 ^ n) 1 ∷ widthBits n (x % 2 ^ n)
+
+widthBits_len : (n x : ℕ) → length (widthBits n x) ≡ n
+widthBits_len zero x = refl
+widthBits_len (suc n) x = ap suc (widthBits_len n (x % 2 ^ n))
+
+widthBits_elem_lt : (n x i : ℕ) → i < n
+  → get_or (widthBits n x) i 0 < 2
+widthBits_elem_lt zero x i h = absurd (omega only h)
+widthBits_elem_lt (suc n) x zero h = bit_le_one (x / 2 ^ n)
+widthBits_elem_lt (suc n) x (suc i) h =
+  widthBits_elem_lt n (x % 2 ^ n) i (omega only h)
+
+widthBits_append : (a b x y : ℕ)
+  → x < 2 ^ a → y < 2 ^ b
+  → widthBits (a + b) (x * 2 ^ b + y)
+    ≡ widthBits a x ++ widthBits b y
+widthBits_append zero b x y hx hy =
+  let hx0 : x ≡ 0 = omega only hx in
+  let hx0b : x * 2 ^ b ≡ 0 = rw hx0 (zero-mul (2 ^ b)) in
+  let h0b : 0 + b ≡ b = zero-add b in
+  let hsun : x * 2 ^ b + y ≡ y = rw (hx0b, zero-add y) refl in
+  rw (h0b, hsun) refl
+widthBits_append (suc a) b x y hx hy =
+  let hsa : suc a + b ≡ suc (a + b) = suc-add a b in
+  let hpow : 2 ^ (a + b) ≡ 2 ^ a * 2 ^ b = pow-add 2 a b in
+  let P = 2 ^ (a + b) in
+  let q = x / 2 ^ a in
+  let r = x % 2 ^ a in
+  let hpowpos : 0 < 2 ^ a = two-pow-pos a in
+  let hdm : q * 2 ^ a + r ≡ x = div-add-mod' x (2 ^ a) in
+  let hrlt : r < 2 ^ a = mod-lt x hpowpos in
+  let hx2 : x < 2 ^ a * 2 = subst (λ z. x < z) (pow-suc 2 a) hx in
+  let hx3 : x < 2 * 2 ^ a = subst (λ z. x < z) (mul_comm (2 ^ a) 2) hx2 in
+  let hqlt : q < 2 = (div-lt_iff_lt-mul hpowpos).1 hx3 in
+  let hrp1 : r + 1 ≤ 2 ^ a = omega only hrlt in
+  let hmul : (r + 1) * 2 ^ b ≤ 2 ^ a * 2 ^ b =
+    mul-le-mul_right (2 ^ b) hrp1 in
+  let hwsmall : r * 2 ^ b + y < r * 2 ^ b + 2 ^ b =
+    omega only hy in
+  let hmuleq : (r + 1) * 2 ^ b ≡ r * 2 ^ b + 2 ^ b =
+    add-mul r 1 (2 ^ b) ∙ ap (λ z. r * 2 ^ b + z) (one-mul (2 ^ b)) in
+  let step1 : r * 2 ^ b + y < (r + 1) * 2 ^ b =
+    subst (λ z. r * 2 ^ b + y < z) (sym hmuleq) hwsmall in
+  let step2 : r * 2 ^ b + y < 2 ^ a * 2 ^ b =
+    omega only (step1, hmul) in
+  let hwlt : r * 2 ^ b + y < P =
+    subst (λ z. r * 2 ^ b + y < z) (sym hpow) step2 in
+  let h1 : x * 2 ^ b ≡ (q * 2 ^ a + r) * 2 ^ b =
+    ap (λ z. z * 2 ^ b) (sym hdm) in
+  let h2 : (q * 2 ^ a + r) * 2 ^ b
+      ≡ q * (2 ^ a * 2 ^ b) + r * 2 ^ b =
+    add-mul (q * 2 ^ a) r (2 ^ b)
+      ∙ ap (λ z. z + r * 2 ^ b) (mul_assoc q (2 ^ a) (2 ^ b)) in
+  let h3 : q * (2 ^ a * 2 ^ b) + r * 2 ^ b
+      ≡ q * P + r * 2 ^ b =
+    ap (λ z. q * z + r * 2 ^ b) (sym hpow) in
+  let h12 : x * 2 ^ b ≡ q * P + r * 2 ^ b = h1 ∙ h2 ∙ h3 in
+  let hz : x * 2 ^ b + y ≡ q * P + (r * 2 ^ b + y) =
+    ap (λ z. z + y) h12 ∙ add_assoc (q * P) (r * 2 ^ b) y in
+  let hlo : q * P ≤ x * 2 ^ b + y =
+    subst (λ z. q * P ≤ z) (sym hz) (omega) in
+  let hhi : x * 2 ^ b + y < (q + 1) * P =
+    let hqp : (q + 1) * P ≡ q * P + P =
+      add-mul q 1 P ∙ ap (λ z. q * P + z) (one-mul P) in
+    let hw : q * P + (r * 2 ^ b + y) < q * P + P =
+      omega only hwlt in
+    let h1' : x * 2 ^ b + y < q * P + P = subst (λ z. z < q * P + P) (sym hz) hw in
+    subst (λ z. x * 2 ^ b + y < z) (sym hqp) h1' in
+  let hdiv : (x * 2 ^ b + y) / P ≡ q =
+    div-eq_of_lt-le {k = q} P {m = x * 2 ^ b + y} hlo hhi in
+  let hbits : bit_and ((x * 2 ^ b + y) / 2 ^ (a + b)) 1
+      ≡ bit_and q 1 =
+    ap (λ z. bit_and z 1) hdiv in
+  let hmod1 : (x * 2 ^ b + y) % P ≡ (r * 2 ^ b + y + q * P) % P =
+    let hz' : x * 2 ^ b + y ≡ (r * 2 ^ b + y) + q * P =
+        hz ∙ add_comm (q * P) (r * 2 ^ b + y) in
+    ap (λ z. z % P) hz' in
+  let hmod2 : ((r * 2 ^ b + y) + q * P) % P ≡ (r * 2 ^ b + y) % P =
+    add-mul-mod_self_right (r * 2 ^ b + y) q P in
+  let hmod3 : (r * 2 ^ b + y) % P ≡ r * 2 ^ b + y =
+    mod-eq_of_lt hwlt in
+  let hmod : (x * 2 ^ b + y) % P ≡ r * 2 ^ b + y =
+    hmod1 ∙ hmod2 ∙ hmod3 in
+  let htail1 : widthBits (a + b) ((x * 2 ^ b + y) % 2 ^ (a + b))
+      ≡ widthBits (a + b) (r * 2 ^ b + y) =
+    ap (λ z. widthBits (a + b) z) hmod in
+  let htail2 : widthBits (a + b) (r * 2 ^ b + y)
+      ≡ widthBits a r ++ widthBits b y =
+    widthBits_append a b r y hrlt hy in
+  let hLhead : widthBits (suc (a + b)) (x * 2 ^ b + y)
+      ≡ bit_and q 1 ∷ widthBits (a + b) ((x * 2 ^ b + y) % 2 ^ (a + b)) =
+    ap (λ z. z ∷ widthBits (a + b) ((x * 2 ^ b + y) % 2 ^ (a + b))) hbits in
+  let hLtail : bit_and q 1 ∷ widthBits (a + b) ((x * 2 ^ b + y) % 2 ^ (a + b))
+      ≡ bit_and q 1 ∷ (widthBits a r ++ widthBits b y) =
+    ap (λ l. bit_and q 1 ∷ l) (htail1 ∙ htail2) in
+  let hLfull : widthBits (suc (a + b)) (x * 2 ^ b + y)
+      ≡ bit_and q 1 ∷ (widthBits a r ++ widthBits b y) =
+    hLhead ∙ hLtail in
+  let hLeft : widthBits (suc a + b) (x * 2 ^ b + y)
+      ≡ widthBits (suc (a + b)) (x * 2 ^ b + y) =
+    ap (λ z. widthBits z (x * 2 ^ b + y)) hsa in
+  let hRred : widthBits (suc a) x ++ widthBits b y
+      ≡ bit_and q 1 ∷ (widthBits a r ++ widthBits b y) = refl in
+  hLeft ∙ hLfull ∙ sym hRred
+
+-- Concatenated unstuffed entropy bits of a byte suffix, ending at a marker or
+-- truncated 0xFF (both contribute no bits), skipping the 0x00 after 0xFF.
+abbrev entropyBits : List ℕ → List ℕ
+entropyBits [] = []
+entropyBits [ x ] = cond (eqb x 255) [] (widthBits 8 x)
+entropyBits (x ∷ y ∷ rest) =
+  cond (eqb x 255)
+    (cond (eqb y 0) (widthBits 8 255 ++ entropyBits rest) [])
+    (widthBits 8 x ++ entropyBits (y ∷ rest))
+
+mod _ where
+  unfolding entropyBits
+  entropyBits_single_ff : entropyBits [ 255 ] ≡ []
+  entropyBits_single_ff = refl
+
+  entropyBits_single_data : (b : ℕ) → b ≢ 255
+    → entropyBits [ b ] ≡ widthBits 8 b
+  entropyBits_single_data b hne =
+    let hneB : eqb b 255 ≡ false = (eqb-eq-false_iff b 255).1 hne in
+    rw hneB refl
+
+  entropyBits_data_cons : (b y : ℕ) (rest : List ℕ) → b ≢ 255
+    → entropyBits (b ∷ y ∷ rest)
+      ≡ widthBits 8 b ++ entropyBits (y ∷ rest)
+  entropyBits_data_cons b y rest hne =
+    let hneB : eqb b 255 ≡ false = (eqb-eq-false_iff b 255).1 hne in
+    rw hneB refl
+
+  entropyBits_ff_zero : (y : ℕ) (rest : List ℕ) → y ≡ 0
+    → entropyBits (255 ∷ y ∷ rest)
+      ≡ widthBits 8 255 ++ entropyBits rest
+  entropyBits_ff_zero y rest hy =
+    let h0 : eqb y 0 ≡ true = (eqb-eq-true_iff y 0).1 hy in
+    rw h0 refl
+
+  entropyBits_ff_nonzero : (y : ℕ) (rest : List ℕ) → y ≢ 0
+    → entropyBits (255 ∷ y ∷ rest) ≡ []
+  entropyBits_ff_nonzero y rest hy =
+    let hyne : eqb y 0 ≡ false = (eqb-eq-false_iff y 0).1 hy in
+    rw hyne refl
+
+drop_eq_cons : (bs : List ℕ) (i d : ℕ) → i < length bs
+  → drop i bs ≡ get_or bs i d ∷ drop (i + 1) bs
+drop_eq_cons bs i d hi =
+  let h = drop-eq-get_or-cons bs i d hi in
+  let hs : suc i ≡ i + 1 = omega in
+  subst (λ z. drop i bs ≡ get_or bs i d ∷ drop z bs) hs h
+
+entropyBits_drop_data : (bs : List ℕ) (ip b : ℕ)
+  → ip < length bs → b ≡ get_or bs ip 0 → b ≢ 255
+  → entropyBits (drop ip bs)
+    ≡ widthBits 8 b ++ entropyBits (drop (ip + 1) bs)
+entropyBits_drop_data bs ip b hpos hb hne =
+  let hd0 : drop ip bs ≡ get_or bs ip 0 ∷ drop (ip + 1) bs =
+    drop_eq_cons bs ip 0 hpos in
+  let hdrop : drop ip bs ≡ b ∷ drop (ip + 1) bs =
+    subst (λ x. drop ip bs ≡ x ∷ drop (ip + 1) bs) (sym hb) hd0 in
+  elim (dec_le (length bs) (ip + 1)) [
+    | yes hend ↦
+        let hnil : drop (ip + 1) bs ≡ [] =
+          drop_of_length-le bs hend in
+        let hdropZ : drop ip bs ≡ [ b ] =
+          hdrop ∙ ap (λ l. b ∷ l) hnil in
+        let hE : entropyBits (drop ip bs) ≡ widthBits 8 b =
+          ap entropyBits hdropZ ∙ entropyBits_single_data b hne in
+        let hnilE : entropyBits (drop (ip + 1) bs) ≡ [] =
+          ap entropyBits hnil in
+        let hR : widthBits 8 b ++ entropyBits (drop (ip + 1) bs)
+            ≡ widthBits 8 b =
+          ap (λ l. widthBits 8 b ++ l) hnilE ∙ append-nil (widthBits 8 b) in
+        hE ∙ sym hR
+    | no hnle ↦
+        let hp1 : ip + 1 < length bs = omega only hnle in
+        let hd1 : drop (ip + 1) bs
+            ≡ get_or bs (ip + 1) 0 ∷ drop ((ip + 1) + 1) bs =
+          drop_eq_cons bs (ip + 1) 0 hp1 in
+        let hL1 = ap entropyBits hdrop in
+        let hL2 = ap (λ l. entropyBits (b ∷ l)) hd1 in
+        let hL3 : entropyBits (b ∷ (get_or bs (ip + 1) 0
+              ∷ drop ((ip + 1) + 1) bs))
+            ≡ widthBits 8 b ++ entropyBits (get_or bs (ip + 1) 0
+              ∷ drop ((ip + 1) + 1) bs) =
+          entropyBits_data_cons b (get_or bs (ip + 1) 0)
+            (drop ((ip + 1) + 1) bs) hne in
+        let hR : widthBits 8 b ++ entropyBits (drop (ip + 1) bs)
+            ≡ widthBits 8 b ++ entropyBits (get_or bs (ip + 1) 0
+              ∷ drop ((ip + 1) + 1) bs) =
+          ap (λ l. widthBits 8 b ++ entropyBits l) hd1 in
+        hL1 ∙ hL2 ∙ hL3 ∙ sym hR
+  ]
+
+entropyBits_ff_end : (bs : List ℕ) (ip b : ℕ)
+  → ip < length bs → b ≡ get_or bs ip 0 → b ≡ 255
+  → length bs ≤ ip + 1
+  → entropyBits (drop ip bs) ≡ []
+entropyBits_ff_end bs ip b hpos hb h255 hend =
+  let hd0 : drop ip bs ≡ get_or bs ip 0 ∷ drop (ip + 1) bs =
+    drop_eq_cons bs ip 0 hpos in
+  let hg255 : get_or bs ip 0 ≡ 255 = sym hb ∙ h255 in
+  let hdrop : drop ip bs ≡ 255 ∷ drop (ip + 1) bs =
+    subst (λ x. drop ip bs ≡ x ∷ drop (ip + 1) bs) hg255 hd0 in
+  let hnil : drop (ip + 1) bs ≡ [] =
+    drop_of_length-le bs hend in
+  let hdropZ : drop ip bs ≡ [ 255 ] =
+    hdrop ∙ ap (λ l. 255 ∷ l) hnil in
+  let hdef : entropyBits [ 255 ] ≡ [] = entropyBits_single_ff in
+  ap entropyBits hdropZ ∙ hdef
+
+entropyBits_ff_stuff : (bs : List ℕ) (ip : ℕ)
+  → ip + 1 < length bs
+  → get_or bs ip 0 ≡ 255
+  → get_or bs (ip + 1) 0 ≡ 0
+  → entropyBits (drop ip bs)
+    ≡ widthBits 8 255 ++ entropyBits (drop (ip + 2) bs)
+entropyBits_ff_stuff bs ip hp1 hb hnext =
+  let hpos : ip < length bs = omega only hp1 in
+  let hd0 : drop ip bs ≡ get_or bs ip 0 ∷ drop (ip + 1) bs =
+    drop_eq_cons bs ip 0 hpos in
+  let hdrop : drop ip bs ≡ 255 ∷ drop (ip + 1) bs =
+    subst (λ x. drop ip bs ≡ x ∷ drop (ip + 1) bs) hb hd0 in
+  let hd1 : drop (ip + 1) bs
+      ≡ get_or bs (ip + 1) 0 ∷ drop ((ip + 1) + 1) bs =
+    drop_eq_cons bs (ip + 1) 0 hp1 in
+  let hs : (ip + 1) + 1 ≡ ip + 2 = omega in
+  let hd1b : drop (ip + 1) bs
+      ≡ get_or bs (ip + 1) 0 ∷ drop (ip + 2) bs =
+    subst (λ z. drop (ip + 1) bs ≡ get_or bs (ip + 1) 0 ∷ drop z bs)
+      hs hd1 in
+  let hL1 = ap entropyBits hdrop in
+  let hL2 = ap (λ l. entropyBits (255 ∷ l)) hd1b in
+  let hL3 : entropyBits (255 ∷ (get_or bs (ip + 1) 0
+        ∷ drop (ip + 2) bs))
+      ≡ widthBits 8 255 ++ entropyBits (drop (ip + 2) bs) =
+    entropyBits_ff_zero (get_or bs (ip + 1) 0) (drop (ip + 2) bs) hnext in
+  hL1 ∙ hL2 ∙ hL3
+
+entropyBits_ff_marker : (bs : List ℕ) (ip : ℕ)
+  → ip + 1 < length bs
+  → get_or bs ip 0 ≡ 255
+  → get_or bs (ip + 1) 0 ≢ 0
+  → entropyBits (drop ip bs) ≡ []
+entropyBits_ff_marker bs ip hp1 hb hnext =
+  let hpos : ip < length bs = omega only hp1 in
+  let hd0 : drop ip bs ≡ get_or bs ip 0 ∷ drop (ip + 1) bs =
+    drop_eq_cons bs ip 0 hpos in
+  let hdrop : drop ip bs ≡ 255 ∷ drop (ip + 1) bs =
+    subst (λ x. drop ip bs ≡ x ∷ drop (ip + 1) bs) hb hd0 in
+  let hd1 : drop (ip + 1) bs
+      ≡ get_or bs (ip + 1) 0 ∷ drop ((ip + 1) + 1) bs =
+    drop_eq_cons bs (ip + 1) 0 hp1 in
+  let hs : (ip + 1) + 1 ≡ ip + 2 = omega in
+  let hd1b : drop (ip + 1) bs
+      ≡ get_or bs (ip + 1) 0 ∷ drop (ip + 2) bs =
+    subst (λ z. drop (ip + 1) bs ≡ get_or bs (ip + 1) 0 ∷ drop z bs)
+      hs hd1 in
+  let hL1 = ap entropyBits hdrop in
+  let hL2 = ap (λ l. entropyBits (255 ∷ l)) hd1b in
+  let hL3 : entropyBits (255 ∷ (get_or bs (ip + 1) 0
+        ∷ drop (ip + 2) bs)) ≡ [] =
+    entropyBits_ff_nonzero (get_or bs (ip + 1) 0) (drop (ip + 2) bs) hnext in
+  hL1 ∙ hL2 ∙ hL3
+
+entropyBits_drop_stop : (bs : List ℕ) (ip b : ℕ)
+  → length bs ≤ ip → entropyBits (drop ip bs) ≡ []
+entropyBits_drop_stop bs ip b h =
+  let hnil : drop ip bs ≡ [] = drop_of_length-le bs h in
+  ap entropyBits hnil
+
+-- One appended data byte preserves the concatenated stream tail.
+fbPushData_tail : (bs : List ℕ) (ip buf nbits b : ℕ)
+  → ip < length bs → b ≡ get_or bs ip 0 → b < 256 → b ≢ 255
+  → buf < 2 ^ nbits
+  → widthBits (nbits + 8) (buf * 256 + b) ++ entropyBits (drop (ip + 1) bs)
+    ≡ widthBits nbits buf ++ entropyBits (drop ip bs)
+fbPushData_tail bs ip buf nbits b hpos hb hb256 hne hbuf =
+  let h28 : 2 ^ 8 ≡ 256 = omega in
+  let hb8 : b < 2 ^ 8 = subst (λ z. b < z) (sym h28) hb256 in
+  let hab0 : widthBits (nbits + 8) (buf * 2 ^ 8 + b)
+      ≡ widthBits nbits buf ++ widthBits 8 b =
+    widthBits_append nbits 8 buf b hbuf hb8 in
+  let hab : widthBits (nbits + 8) (buf * 256 + b)
+      ≡ widthBits nbits buf ++ widthBits 8 b =
+    rw h28 hab0 in
+  let hdr : entropyBits (drop ip bs)
+      ≡ widthBits 8 b ++ entropyBits (drop (ip + 1) bs) =
+    entropyBits_drop_data bs ip b hpos hb hne in
+  let hL : widthBits (nbits + 8) (buf * 256 + b)
+        ++ entropyBits (drop (ip + 1) bs)
+      ≡ (widthBits nbits buf ++ widthBits 8 b)
+        ++ entropyBits (drop (ip + 1) bs) =
+    ap (λ l. l ++ entropyBits (drop (ip + 1) bs)) hab in
+  let hR : widthBits nbits buf ++ entropyBits (drop ip bs)
+      ≡ widthBits nbits buf
+        ++ (widthBits 8 b ++ entropyBits (drop (ip + 1) bs)) =
+    ap (λ l. widthBits nbits buf ++ l) hdr in
+  let hassoc : (widthBits nbits buf ++ widthBits 8 b)
+        ++ entropyBits (drop (ip + 1) bs)
+      ≡ widthBits nbits buf
+        ++ (widthBits 8 b ++ entropyBits (drop (ip + 1) bs)) =
+    append_assoc (widthBits nbits buf) (widthBits 8 b)
+      (entropyBits (drop (ip + 1) bs)) in
+  hL ∙ hassoc ∙ sym hR
+
+-- A stuffed 0xFF data byte (ip+1 is the skipped 0x00) preserves the tail.
+fbPushFF_tail : (bs : List ℕ) (ip buf nbits : ℕ)
+  → ip + 1 < length bs
+  → get_or bs ip 0 ≡ 255 → get_or bs (ip + 1) 0 ≡ 0
+  → buf < 2 ^ nbits
+  → widthBits (nbits + 8) (buf * 256 + 255)
+      ++ entropyBits (drop (ip + 2) bs)
+    ≡ widthBits nbits buf ++ entropyBits (drop ip bs)
+fbPushFF_tail bs ip buf nbits hp1 hb hnext hbuf =
+  let h28 : 2 ^ 8 ≡ 256 = omega in
+  let hff8 : 255 < 2 ^ 8 = omega in
+  let hab0 : widthBits (nbits + 8) (buf * 2 ^ 8 + 255)
+      ≡ widthBits nbits buf ++ widthBits 8 255 =
+    widthBits_append nbits 8 buf 255 hbuf hff8 in
+  let hab : widthBits (nbits + 8) (buf * 256 + 255)
+      ≡ widthBits nbits buf ++ widthBits 8 255 =
+    rw h28 hab0 in
+  let hpos : ip < length bs = omega only hp1 in
+  let hdr : entropyBits (drop ip bs)
+      ≡ widthBits 8 255 ++ entropyBits (drop (ip + 2) bs) =
+    entropyBits_ff_stuff bs ip hp1 hb hnext in
+  let hL : widthBits (nbits + 8) (buf * 256 + 255)
+        ++ entropyBits (drop (ip + 2) bs)
+      ≡ (widthBits nbits buf ++ widthBits 8 255)
+        ++ entropyBits (drop (ip + 2) bs) =
+    ap (λ l. l ++ entropyBits (drop (ip + 2) bs)) hab in
+  let hR : widthBits nbits buf ++ entropyBits (drop ip bs)
+      ≡ widthBits nbits buf
+        ++ (widthBits 8 255 ++ entropyBits (drop (ip + 2) bs)) =
+    ap (λ l. widthBits nbits buf ++ l) hdr in
+  let hassoc : (widthBits nbits buf ++ widthBits 8 255)
+        ++ entropyBits (drop (ip + 2) bs)
+      ≡ widthBits nbits buf
+        ++ (widthBits 8 255 ++ entropyBits (drop (ip + 2) bs)) =
+    append_assoc (widthBits nbits buf) (widthBits 8 255)
+      (entropyBits (drop (ip + 2) bs)) in
+  hL ∙ hassoc ∙ sym hR
+
+pushByte_bound : (buf nbits b : ℕ)
+  → buf < 2 ^ nbits → b < 256
+  → buf * 256 + b < 2 ^ (nbits + 8)
+pushByte_bound buf nbits b hbuf hb =
+  let h256 : 2 ^ 8 ≡ 256 = omega in
+  let hpow : 2 ^ (nbits + 8) ≡ 2 ^ nbits * 256 =
+    pow-add 2 nbits 8 ∙ ap (λ z. 2 ^ nbits * z) h256 in
+  let hbp1 : buf + 1 ≤ 2 ^ nbits = omega only hbuf in
+  let hmul : (buf + 1) * 256 ≤ 2 ^ nbits * 256 =
+    mul-le-mul_right 256 hbp1 in
+  let heq : (buf + 1) * 256 ≡ buf * 256 + 256 =
+    add-mul buf 1 256 ∙ ap (λ z. buf * 256 + z) (one-mul 256) in
+  let hsmall : buf * 256 + b < buf * 256 + 256 =
+    omega only hb in
+  let h1 : buf * 256 + b < (buf + 1) * 256 =
+    subst (λ z. buf * 256 + b < z) (sym heq) hsmall in
+  let h2 : buf * 256 + b < 2 ^ nbits * 256 =
+    omega only (h1, hmul) in
+  subst (λ z. buf * 256 + b < z) (sym hpow) h2
+
+abbrev FBState : Type 0
+FBState = (ℕ × ℕ) × ℕ
+
+abbrev fbStep : (bs : List ℕ) (ip buf nbits want : ℕ) → Option FBState
+fbStep bs ip buf nbits want =
+  cond (ltb nbits want)
+    (cond (leb (length bs) ip) none
+      (let b = get_or bs ip 0 in
+       cond (eqb b 255)
+         (cond (leb (length bs) (ip + 1)) none
+           (let nxt = get_or bs (ip + 1) 0 in
+            cond (eqb nxt 0)
+              (some (((ip + 2, buf * 256 + 255), nbits + 8)))
+              none))
+         (let buf1 = buf * 256 + b in
+          let nb1 = nbits + 8 in
+          let pos1 = ip + 1 in
+          cond (ltb nb1 want)
+            (cond (ltb pos1 (length bs))
+              (let b2 = get_or bs pos1 0 in
+               cond (eqb b2 255)
+                 (some (((pos1, buf1), nb1)))
+                 (some (((pos1 + 1, buf1 * 256 + b2), nb1 + 8))))
+              (some (((pos1, buf1), nb1))))
+            (some (((pos1, buf1), nb1))))))
+    none
+
+mod _ where
+  unfolding fbStep
+  fbStep_stop_nbits : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → want ≤ nbits → fbStep bs ip buf nbits want ≡ none
+  fbStep_stop_nbits bs ip buf nbits want hge =
+    let h : ltb nbits want ≡ false = (ltb-eq-false_iff nbits want).1 hge in
+    rw h refl
+
+  fbStep_stop_end : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → nbits < want → length bs ≤ ip
+    → fbStep bs ip buf nbits want ≡ none
+  fbStep_stop_end bs ip buf nbits want hlt hend =
+    let h1 : ltb nbits want ≡ true = (ltb-eq-true_iff nbits want).1 hlt in
+    let h2 : leb (length bs) ip ≡ true =
+      (leb-eq-true_iff (length bs) ip).1 hend in
+    rw (h1, h2) refl
+
+  fbStep_stop_ffend : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → nbits < want → ip < length bs
+    → get_or bs ip 0 ≡ 255 → length bs ≤ ip + 1
+    → fbStep bs ip buf nbits want ≡ none
+  fbStep_stop_ffend bs ip buf nbits want hlt hpos hb hend =
+    let h1 : ltb nbits want ≡ true = (ltb-eq-true_iff nbits want).1 hlt in
+    let h2 : leb (length bs) ip ≡ false =
+      (leb-eq-false_iff (length bs) ip).1 hpos in
+    let hb' : eqb (get_or bs ip 0) 255 ≡ true =
+      (eqb-eq-true_iff (get_or bs ip 0) 255).1 hb in
+    let h4 : leb (length bs) (ip + 1) ≡ true =
+      (leb-eq-true_iff (length bs) (ip + 1)).1 hend in
+    rw (h1, h2, hb', h4) refl
+
+  fbStep_stop_marker : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → nbits < want → ip < length bs
+    → get_or bs ip 0 ≡ 255 → ip + 1 < length bs
+    → get_or bs (ip + 1) 0 ≢ 0
+    → fbStep bs ip buf nbits want ≡ none
+  fbStep_stop_marker bs ip buf nbits want hlt hpos hb hp1 hnext =
+    let h1 : ltb nbits want ≡ true = (ltb-eq-true_iff nbits want).1 hlt in
+    let h2 : leb (length bs) ip ≡ false =
+      (leb-eq-false_iff (length bs) ip).1 hpos in
+    let hb' : eqb (get_or bs ip 0) 255 ≡ true =
+      (eqb-eq-true_iff (get_or bs ip 0) 255).1 hb in
+    let h4 : leb (length bs) (ip + 1) ≡ false =
+      (leb-eq-false_iff (length bs) (ip + 1)).1 hp1 in
+    let h5 : eqb (get_or bs (ip + 1) 0) 0 ≡ false =
+      (eqb-eq-false_iff (get_or bs (ip + 1) 0) 0).1 hnext in
+    rw (h1, h2, hb', h4, h5) refl
+
+  fbStep_stuffed : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → nbits < want → ip < length bs
+    → get_or bs ip 0 ≡ 255 → ip + 1 < length bs
+    → get_or bs (ip + 1) 0 ≡ 0
+    → fbStep bs ip buf nbits want
+      ≡ some (((ip + 2, buf * 256 + 255), nbits + 8))
+  fbStep_stuffed bs ip buf nbits want hlt hpos hb hp1 hnext =
+    let h1 : ltb nbits want ≡ true = (ltb-eq-true_iff nbits want).1 hlt in
+    let h2 : leb (length bs) ip ≡ false =
+      (leb-eq-false_iff (length bs) ip).1 hpos in
+    let hb' : eqb (get_or bs ip 0) 255 ≡ true =
+      (eqb-eq-true_iff (get_or bs ip 0) 255).1 hb in
+    let h4 : leb (length bs) (ip + 1) ≡ false =
+      (leb-eq-false_iff (length bs) (ip + 1)).1 hp1 in
+    let h5 : eqb (get_or bs (ip + 1) 0) 0 ≡ true =
+      (eqb-eq-true_iff (get_or bs (ip + 1) 0) 0).1 hnext in
+    rw (h1, h2, hb', h4, h5) refl
+
+  fbStep_data_done : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → nbits < want → ip < length bs
+    → get_or bs ip 0 ≢ 255
+    → want ≤ nbits + 8
+    → fbStep bs ip buf nbits want
+      ≡ some (((ip + 1, buf * 256 + get_or bs ip 0), nbits + 8))
+  fbStep_data_done bs ip buf nbits want hlt hpos hbne hnb =
+    let h1 : ltb nbits want ≡ true = (ltb-eq-true_iff nbits want).1 hlt in
+    let h2 : leb (length bs) ip ≡ false =
+      (leb-eq-false_iff (length bs) ip).1 hpos in
+    let hb' : eqb (get_or bs ip 0) 255 ≡ false =
+      (eqb-eq-false_iff (get_or bs ip 0) 255).1 hbne in
+    let h4 : ltb (nbits + 8) want ≡ false =
+      (ltb-eq-false_iff (nbits + 8) want).1 hnb in
+    rw (h1, h2, hb', h4) refl
+
+  fbStep_data_end : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → nbits < want → ip < length bs
+    → get_or bs ip 0 ≢ 255
+    → nbits + 8 < want → length bs ≤ ip + 1
+    → fbStep bs ip buf nbits want
+      ≡ some (((ip + 1, buf * 256 + get_or bs ip 0), nbits + 8))
+  fbStep_data_end bs ip buf nbits want hlt hpos hbne hnb hend =
+    let h1 : ltb nbits want ≡ true = (ltb-eq-true_iff nbits want).1 hlt in
+    let h2 : leb (length bs) ip ≡ false =
+      (leb-eq-false_iff (length bs) ip).1 hpos in
+    let hb' : eqb (get_or bs ip 0) 255 ≡ false =
+      (eqb-eq-false_iff (get_or bs ip 0) 255).1 hbne in
+    let h4 : ltb (nbits + 8) want ≡ true =
+      (ltb-eq-true_iff (nbits + 8) want).1 hnb in
+    let h5 : ltb (ip + 1) (length bs) ≡ false =
+      (ltb-eq-false_iff (ip + 1) (length bs)).1 hend in
+    rw (h1, h2, hb', h4, h5) refl
+
+  fbStep_data_b2ff : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → nbits < want → ip < length bs
+    → get_or bs ip 0 ≢ 255
+    → nbits + 8 < want → ip + 1 < length bs
+    → get_or bs (ip + 1) 0 ≡ 255
+    → fbStep bs ip buf nbits want
+      ≡ some (((ip + 1, buf * 256 + get_or bs ip 0), nbits + 8))
+  fbStep_data_b2ff bs ip buf nbits want hlt hpos hbne hnb hp1 hb2 =
+    let h1 : ltb nbits want ≡ true = (ltb-eq-true_iff nbits want).1 hlt in
+    let h2 : leb (length bs) ip ≡ false =
+      (leb-eq-false_iff (length bs) ip).1 hpos in
+    let hb' : eqb (get_or bs ip 0) 255 ≡ false =
+      (eqb-eq-false_iff (get_or bs ip 0) 255).1 hbne in
+    let h4 : ltb (nbits + 8) want ≡ true =
+      (ltb-eq-true_iff (nbits + 8) want).1 hnb in
+    let h5 : ltb (ip + 1) (length bs) ≡ true =
+      (ltb-eq-true_iff (ip + 1) (length bs)).1 hp1 in
+    let h6 : eqb (get_or bs (ip + 1) 0) 255 ≡ true =
+      (eqb-eq-true_iff (get_or bs (ip + 1) 0) 255).1 hb2 in
+    rw (h1, h2, hb', h4, h5, h6) refl
+
+  fbStep_data_two : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → nbits < want → ip < length bs
+    → get_or bs ip 0 ≢ 255
+    → nbits + 8 < want → ip + 1 < length bs
+    → get_or bs (ip + 1) 0 ≢ 255
+    → fbStep bs ip buf nbits want
+      ≡ some ((((ip + 1) + 1,
+          (buf * 256 + get_or bs ip 0) * 256 + get_or bs (ip + 1) 0),
+        (nbits + 8) + 8))
+  fbStep_data_two bs ip buf nbits want hlt hpos hbne hnb hp1 hb2ne =
+    let h1 : ltb nbits want ≡ true = (ltb-eq-true_iff nbits want).1 hlt in
+    let h2 : leb (length bs) ip ≡ false =
+      (leb-eq-false_iff (length bs) ip).1 hpos in
+    let hb' : eqb (get_or bs ip 0) 255 ≡ false =
+      (eqb-eq-false_iff (get_or bs ip 0) 255).1 hbne in
+    let h4 : ltb (nbits + 8) want ≡ true =
+      (ltb-eq-true_iff (nbits + 8) want).1 hnb in
+    let h5 : ltb (ip + 1) (length bs) ≡ true =
+      (ltb-eq-true_iff (ip + 1) (length bs)).1 hp1 in
+    let h6 : eqb (get_or bs (ip + 1) 0) 255 ≡ false =
+      (eqb-eq-false_iff (get_or bs (ip + 1) 0) 255).1 hb2ne in
+    rw (h1, h2, hb', h4, h5, h6) refl
+
+abbrev fbStepState : (bs : List ℕ) (ip buf nbits want : ℕ) → FBState
+fbStepState bs ip buf nbits want =
+  elim (fbStep bs ip buf nbits want) [
+    | some p ↦ p
+    | none ↦ ((ip, buf), nbits)
+  ]
+
+abbrev fbFillM : (fuel : ℕ) (bs : List ℕ) (ip buf nbits want : ℕ)
+  → FBState
+fbFillM zero bs ip buf nbits want = ((ip, buf), nbits)
+fbFillM (suc f) bs ip buf nbits want =
+  let p = fbStepState bs ip buf nbits want in
+  fbFillM f bs p.0.0 p.0.1 p.1 want
+
+abbrev fbTail : (bs : List ℕ) (p : FBState) → List ℕ
+fbTail bs p = widthBits p.1 p.0.1 ++ entropyBits (drop p.0.0 bs)
+
+mod _ where
+  unfolding fbStepState fbTail
+  fbStepState_tail : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → ip ≤ length bs → buf < 2 ^ nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → fbTail bs (fbStepState bs ip buf nbits want)
+      ≡ fbTail bs ((ip, buf), nbits)
+  fbStepState_tail bs ip buf nbits want hple hbuf hbytes =
+    elim (dec_lt nbits want) [
+      | no hge ↦
+          let hg : want ≤ nbits = omega only hge in
+          let hnone = fbStep_stop_nbits bs ip buf nbits want hg in
+          rw hnone refl
+      | yes hlt ↦
+          elim (dec_le (length bs) ip) [
+            | yes hend ↦
+                let hnone = fbStep_stop_end bs ip buf nbits want hlt hend in
+                rw hnone refl
+            | no hno ↦
+                let hpos : ip < length bs = omega only hno in
+                let b = get_or bs ip 0 in
+                (elim (eqb b 255) as (λ kb. (eqb b 255 ≡ kb)
+                    → fbTail bs (fbStepState bs ip buf nbits want)
+                      ≡ fbTail bs ((ip, buf), nbits)) [
+                  | true ↦ λ hbeq.
+                      let hb255 : b ≡ 255 = (eqb-eq-true_iff b 255).0 hbeq in
+                      elim (dec_le (length bs) (ip + 1)) [
+                        | yes hend1 ↦
+                            let hnone = fbStep_stop_ffend bs ip buf nbits want
+                                hlt hpos hb255 hend1 in
+                            rw hnone refl
+                        | no hno1 ↦
+                            let hp1 : ip + 1 < length bs = omega only hno1 in
+                            (elim (eqb (get_or bs (ip + 1) 0) 0)
+                              as (λ kn. (eqb (get_or bs (ip + 1) 0) 0 ≡ kn)
+                                → fbTail bs (fbStepState bs ip buf nbits want)
+                                  ≡ fbTail bs ((ip, buf), nbits)) [
+                              | true ↦ λ hneq.
+                                  let hn0 : get_or bs (ip + 1) 0 ≡ 0 =
+                                    (eqb-eq-true_iff (get_or bs (ip + 1) 0) 0).0 hneq in
+                                  let hbr = fbStep_stuffed bs ip buf nbits want
+                                      hlt hpos hb255 hp1 hn0 in
+                                  let hpush = fbPushFF_tail bs ip buf nbits
+                                      hp1 hb255 hn0 hbuf in
+                                  rw hbr hpush
+                              | false ↦ λ hneq.
+                                  let hnne : get_or bs (ip + 1) 0 ≢ 0 =
+                                    (eqb-eq-false_iff (get_or bs (ip + 1) 0) 0).0 hneq in
+                                  let hnone = fbStep_stop_marker bs ip buf nbits want
+                                      hlt hpos hb255 hp1 hnne in
+                                  rw hnone refl
+                            ]) refl
+                      ]
+                  | false ↦ λ hbeq.
+                      let hbne : b ≢ 255 =
+                        (eqb-eq-false_iff b 255).0 hbeq in
+                      let hblt : b < 256 = hbytes ip hpos in
+                      elim (dec_lt (nbits + 8) want) [
+                        | no hge ↦
+                            let hwb : want ≤ nbits + 8 = omega only hge in
+                            let hbr = fbStep_data_done bs ip buf nbits want
+                                hlt hpos hbne hwb in
+                            let hpush = fbPushData_tail bs ip buf nbits b
+                                hpos refl hblt hbne hbuf in
+                            rw hbr hpush
+                        | yes hnb ↦
+                            elim (dec_lt (ip + 1) (length bs)) [
+                              | no hge ↦
+                                  let hend : length bs ≤ ip + 1 = omega only hge in
+                                  let hbr = fbStep_data_end bs ip buf nbits want
+                                      hlt hpos hbne hnb hend in
+                                  let hpush = fbPushData_tail bs ip buf nbits b
+                                      hpos refl hblt hbne hbuf in
+                                  rw hbr hpush
+                              | yes hp1 ↦
+                                  let b2 = get_or bs (ip + 1) 0 in
+                                  (elim (eqb b2 255) as (λ kb2. (eqb b2 255 ≡ kb2)
+                                      → fbTail bs (fbStepState bs ip buf nbits want)
+                                        ≡ fbTail bs ((ip, buf), nbits)) [
+                                    | true ↦ λ hb2eq.
+                                        let hb255 : b2 ≡ 255 =
+                                          (eqb-eq-true_iff b2 255).0 hb2eq in
+                                        let hbr = fbStep_data_b2ff bs ip buf nbits want
+                                            hlt hpos hbne hnb hp1 hb255 in
+                                        let hpush = fbPushData_tail bs ip buf nbits b
+                                            hpos refl hblt hbne hbuf in
+                                        rw hbr hpush
+                                    | false ↦ λ hb2eq.
+                                        let hb2ne : b2 ≢ 255 =
+                                          (eqb-eq-false_iff b2 255).0 hb2eq in
+                                        let hb2lt : b2 < 256 = hbytes (ip + 1) hp1 in
+                                        let hbr = fbStep_data_two bs ip buf nbits want
+                                            hlt hpos hbne hnb hp1 hb2ne in
+                                        let hbuf1 : buf * 256 + b < 2 ^ (nbits + 8) =
+                                          pushByte_bound buf nbits b hbuf hblt in
+                                        let h1 = fbPushData_tail bs ip buf nbits b
+                                            hpos refl hblt hbne hbuf in
+                                        let h2 = fbPushData_tail bs (ip + 1)
+                                            (buf * 256 + b) (nbits + 8) b2
+                                            hp1 refl hb2lt hb2ne hbuf1 in
+                                        rw hbr (h2 ∙ h1)
+                                  ]) refl
+                            ]
+                      ]
+                ]) refl
+          ]
+    ]
+
+mod _ where
+  unfolding fbStepState
+  fbStepState_bounds : (bs : List ℕ) (ip buf nbits want : ℕ)
+    → ip ≤ length bs → nbits ≤ 32 → want ≤ 24
+    → buf < 2 ^ nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → (fbStepState bs ip buf nbits want).0.0 ≤ length bs
+      × (fbStepState bs ip buf nbits want).1 ≤ 32
+      × (fbStepState bs ip buf nbits want).0.1
+        < 2 ^ (fbStepState bs ip buf nbits want).1
+  fbStepState_bounds bs ip buf nbits want hple hnb32 hwant24 hbuf hbytes =
+    elim (dec_lt nbits want) [
+      | no hge ↦
+          let hg : want ≤ nbits = omega only hge in
+          let hnone = fbStep_stop_nbits bs ip buf nbits want hg in
+          rw hnone (hple, hnb32, hbuf)
+      | yes hlt ↦
+          elim (dec_le (length bs) ip) [
+            | yes hend ↦
+                let hnone = fbStep_stop_end bs ip buf nbits want hlt hend in
+                rw hnone (hple, hnb32, hbuf)
+            | no hno ↦
+                let hpos : ip < length bs = omega only hno in
+                let b = get_or bs ip 0 in
+                (elim (eqb b 255) as (λ kb. (eqb b 255 ≡ kb)
+                    → (fbStepState bs ip buf nbits want).0.0 ≤ length bs
+                      × (fbStepState bs ip buf nbits want).1 ≤ 32
+                      × (fbStepState bs ip buf nbits want).0.1
+                        < 2 ^ (fbStepState bs ip buf nbits want).1) [
+                  | true ↦ λ hbeq.
+                      let hb255 : b ≡ 255 = (eqb-eq-true_iff b 255).0 hbeq in
+                      elim (dec_le (length bs) (ip + 1)) [
+                        | yes hend1 ↦
+                            let hnone = fbStep_stop_ffend bs ip buf nbits want
+                                hlt hpos hb255 hend1 in
+                            rw hnone (hple, hnb32, hbuf)
+                        | no hno1 ↦
+                            let hp1 : ip + 1 < length bs = omega only hno1 in
+                            (elim (eqb (get_or bs (ip + 1) 0) 0)
+                              as (λ kn. (eqb (get_or bs (ip + 1) 0) 0 ≡ kn)
+                                → (fbStepState bs ip buf nbits want).0.0 ≤ length bs
+                                  × (fbStepState bs ip buf nbits want).1 ≤ 32
+                                  × (fbStepState bs ip buf nbits want).0.1
+                                    < 2 ^ (fbStepState bs ip buf nbits want).1) [
+                              | true ↦ λ hneq.
+                                  let hn0 : get_or bs (ip + 1) 0 ≡ 0 =
+                                    (eqb-eq-true_iff (get_or bs (ip + 1) 0) 0).0 hneq in
+                                  let hbr = fbStep_stuffed bs ip buf nbits want
+                                      hlt hpos hb255 hp1 hn0 in
+                                  let hposle : (ip + 2) ≤ length bs =
+                                    omega only hp1 in
+                                  let hnb : nbits + 8 ≤ 32 =
+                                    omega only (hlt, hwant24, hnb32) in
+                                  let hff256 : 255 < 256 = omega in
+                                  let hbnd : buf * 256 + 255 < 2 ^ (nbits + 8) =
+                                    pushByte_bound buf nbits 255 hbuf hff256 in
+                                  rw hbr (hposle, hnb, hbnd)
+                              | false ↦ λ hneq.
+                                  let hnne : get_or bs (ip + 1) 0 ≢ 0 =
+                                    (eqb-eq-false_iff (get_or bs (ip + 1) 0) 0).0 hneq in
+                                  let hnone = fbStep_stop_marker bs ip buf nbits want
+                                      hlt hpos hb255 hp1 hnne in
+                                  rw hnone (hple, hnb32, hbuf)
+                            ]) refl
+                      ]
+                  | false ↦ λ hbeq.
+                      let hbne : b ≢ 255 =
+                        (eqb-eq-false_iff b 255).0 hbeq in
+                      let hblt : b < 256 = hbytes ip hpos in
+                      elim (dec_lt (nbits + 8) want) [
+                        | no hge ↦
+                            let hwb : want ≤ nbits + 8 = omega only hge in
+                            let hbr = fbStep_data_done bs ip buf nbits want
+                                hlt hpos hbne hwb in
+                            let hposle : ip + 1 ≤ length bs = omega only hpos in
+                            let hnb : nbits + 8 ≤ 32 =
+                              omega only (hlt, hwant24, hnb32) in
+                            let hbnd : buf * 256 + b < 2 ^ (nbits + 8) =
+                              pushByte_bound buf nbits b hbuf hblt in
+                            rw hbr (hposle, hnb, hbnd)
+                        | yes hnb ↦
+                            elim (dec_lt (ip + 1) (length bs)) [
+                              | no hge ↦
+                                  let hend : length bs ≤ ip + 1 = omega only hge in
+                                  let hbr = fbStep_data_end bs ip buf nbits want
+                                      hlt hpos hbne hnb hend in
+                                  let hposle : ip + 1 ≤ length bs =
+                                    omega only (hpos, hend) in
+                                  let hnb32' : nbits + 8 ≤ 32 =
+                                    omega only (hlt, hwant24, hnb32) in
+                                  let hbnd : buf * 256 + b < 2 ^ (nbits + 8) =
+                                    pushByte_bound buf nbits b hbuf hblt in
+                                  rw hbr (hposle, hnb32', hbnd)
+                              | yes hp1 ↦
+                                  let b2 = get_or bs (ip + 1) 0 in
+                                  (elim (eqb b2 255) as (λ kb2. (eqb b2 255 ≡ kb2)
+                                      → (fbStepState bs ip buf nbits want).0.0 ≤ length bs
+                                        × (fbStepState bs ip buf nbits want).1 ≤ 32
+                                        × (fbStepState bs ip buf nbits want).0.1
+                                          < 2 ^ (fbStepState bs ip buf nbits want).1) [
+                                    | true ↦ λ hb2eq.
+                                        let hb255 : b2 ≡ 255 =
+                                          (eqb-eq-true_iff b2 255).0 hb2eq in
+                                        let hbr = fbStep_data_b2ff bs ip buf nbits want
+                                            hlt hpos hbne hnb hp1 hb255 in
+                                        let hposle : ip + 1 ≤ length bs = omega only hp1 in
+                                        let hnb32' : nbits + 8 ≤ 32 =
+                                          omega only (hlt, hwant24, hnb32) in
+                                        let hbnd : buf * 256 + b < 2 ^ (nbits + 8) =
+                                          pushByte_bound buf nbits b hbuf hblt in
+                                        rw hbr (hposle, hnb32', hbnd)
+                                    | false ↦ λ hb2eq.
+                                        let hb2ne : b2 ≢ 255 =
+                                          (eqb-eq-false_iff b2 255).0 hb2eq in
+                                        let hb2lt : b2 < 256 = hbytes (ip + 1) hp1 in
+                                        let hbr = fbStep_data_two bs ip buf nbits want
+                                            hlt hpos hbne hnb hp1 hb2ne in
+                                        let hposle : (ip + 1) + 1 ≤ length bs =
+                                          omega only hp1 in
+                                        let hnb1 : nbits + 8 < want = hnb in
+                                        let hnb32' : (nbits + 8) + 8 ≤ 32 =
+                                          omega only (hnb1, hwant24, hnb32) in
+                                        let hbuf1 : buf * 256 + b < 2 ^ (nbits + 8) =
+                                          pushByte_bound buf nbits b hbuf hblt in
+                                        let hbnd : (buf * 256 + b) * 256 + b2
+                                            < 2 ^ ((nbits + 8) + 8) =
+                                          pushByte_bound (buf * 256 + b) (nbits + 8)
+                                            b2 hbuf1 hb2lt in
+                                        rw hbr (hposle, hnb32', hbnd)
+                                  ]) refl
+                            ]
+                      ]
+                ]) refl
+          ]
+    ]
+
+mod _ where
+  unfolding fbFillM fbTail
+  fbFillM_bounds : (fuel : ℕ) (bs : List ℕ) (ip buf nbits want : ℕ)
+    → ip ≤ length bs → nbits ≤ 32 → want ≤ 24
+    → buf < 2 ^ nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → (fbFillM fuel bs ip buf nbits want).0.0 ≤ length bs
+      × (fbFillM fuel bs ip buf nbits want).1 ≤ 32
+      × (fbFillM fuel bs ip buf nbits want).0.1
+        < 2 ^ (fbFillM fuel bs ip buf nbits want).1
+  fbFillM_bounds zero bs ip buf nbits want hple hnb32 hwant24 hbuf hbytes =
+    (hple, hnb32, hbuf)
+  fbFillM_bounds (suc f) bs ip buf nbits want hple hnb32 hwant24 hbuf hbytes =
+    let p = fbStepState bs ip buf nbits want in
+    let hs = fbStepState_bounds bs ip buf nbits want hple hnb32 hwant24 hbuf hbytes in
+    fbFillM_bounds f bs p.0.0 p.0.1 p.1 want hs.0 hs.1 hwant24 hs.2 hbytes
+
+  fbFillM_tail : (fuel : ℕ) (bs : List ℕ) (ip buf nbits want : ℕ)
+    → ip ≤ length bs → nbits ≤ 32 → want ≤ 24
+    → buf < 2 ^ nbits
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → fbTail bs (fbFillM fuel bs ip buf nbits want)
+      ≡ fbTail bs ((ip, buf), nbits)
+  fbFillM_tail zero bs ip buf nbits want hple hnb32 hwant24 hbuf hbytes = refl
+  fbFillM_tail (suc f) bs ip buf nbits want hple hnb32 hwant24 hbuf hbytes =
+    let p = fbStepState bs ip buf nbits want in
+    let hstep = fbStepState_tail bs ip buf nbits want hple hbuf hbytes in
+    let hs = fbStepState_bounds bs ip buf nbits want hple hnb32 hwant24 hbuf hbytes in
+    let ih = fbFillM_tail f bs p.0.0 p.0.1 p.1 want hs.0 hs.1 hwant24 hs.2 hbytes in
+    ih ∙ hstep
+
+
+
+
+
