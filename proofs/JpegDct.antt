@@ -1,0 +1,493 @@
+from RattleGenerated.Prelude use ThisTarget
+mod JpegDct ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, List, ◌+◌, ◌*◌, [], ◌∷◌
+from Rattle.uhdr.crate.needs use
+    jpegdct-fdct_row_f-returns-goal,
+    jpegdct-fdct_col_f-returns-goal,
+    jpegdct-idct_tmp_f-returns-goal,
+    jpegdct-idct_out_f-returns-goal
+from Rattle.uhdr.crate.contracts use
+    jpegdct-k_cos-value, jpegdct-k_c-value,
+    jpegdct-k_scale-value, jpegdct-k_idct_scale-value
+from Rattle.uhdr.specs.JpegDct use
+    kZeroF, kCosF, kCF, kScaleF, kIdctScaleF,
+    atF, sumAccF, fdctTmpCellF, fdctColCellF, idctTmpCellF, idctOutCellF,
+    fdctF, idctF
+from native.List use get_elem?, get_elem?-eq-get_or, get_or
+from std.Option use some
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Bits use of_bits
+from RattleIeee.Arithmetic use mul
+from native.Nat use mul_comm
+from std.Path use refl, sym, ap, ◌∙◌, ◌≡◌
+
+-- Element read bridge: `atF` (= get_or) returns the value of a known get_elem?.
+pub at_of_get : (l : List Float) (i : ℕ) {v : Float} → get_elem? l i ≡ some v → atF l i ≡ v
+at_of_get l i {v} found =
+    let bound = at_bound l i found in
+    grind only (atF, get_elem?-eq-get_or l kZeroF bound, found)
+
+-- ---- Exact table constants agree with the specs ---------------------------
+
+pub kCosF_code {𝓁} : (jpegdct-k_cos-value {𝓁}) ≡ kCosF
+kCosF_code = refl
+
+pub kCF_code {𝓁} : (jpegdct-k_c-value {𝓁}) ≡ kCF
+kCF_code = refl
+
+pub kScaleF_code {𝓁} : (jpegdct-k_scale-value {𝓁}) ≡ kScaleF
+kScaleF_code = refl
+
+pub kIdctScaleF_code {𝓁} : (jpegdct-k_idct_scale-value {𝓁}) ≡ kIdctScaleF
+kIdctScaleF_code = refl
+
+pub kCos_at {𝓁} : (n : ℕ) {v : Float} → get_elem? (jpegdct-k_cos-value {𝓁}) n ≡ some v → atF kCosF n ≡ v
+kCos_at n {v} found =
+  at_of_get kCosF n (sym (ap (λ l. get_elem? l n) (kCosF_code {𝓁})) ∙ found)
+
+pub kC_at {𝓁} : (n : ℕ) {v : Float} → get_elem? (jpegdct-k_c-value {𝓁}) n ≡ some v → atF kCF n ≡ v
+kC_at n {v} found =
+  at_of_get kCF n (sym (ap (λ l. get_elem? l n) (kCF_code {𝓁})) ∙ found)
+
+pub kScale_at {𝓁} : (n : ℕ) {v : Float} → get_elem? (jpegdct-k_scale-value {𝓁}) n ≡ some v → atF kScaleF n ≡ v
+kScale_at n {v} found =
+  at_of_get kScaleF n (sym (ap (λ l. get_elem? l n) (kScaleF_code {𝓁})) ∙ found)
+
+pub kIdctScale_at {𝓁} : (n : ℕ) {v : Float} → get_elem? (jpegdct-k_idct_scale-value {𝓁}) n ≡ some v → atF kIdctScaleF n ≡ v
+kIdctScale_at n {v} found =
+  at_of_get kIdctScaleF n (sym (ap (λ l. get_elem? l n) (kIdctScaleF_code {𝓁})) ∙ found)
+
+-- ---- Row-pass FDCT cell ----------------------------------------------------
+
+pub jpegdct-fdct_row_f-returns {𝓁} : jpegdct-fdct_row_f-returns-goal {𝓁}
+unfolding fdctTmpCellF sumAccF kZeroF
+jpegdct-fdct_row_f-returns known =
+  let block = known.args.block.now in
+  let u = known.args.u in
+  let y = known.args.y in
+  let cu : 8 * u ≡ u * 8 = mul_comm 8 u in
+  let cy : 8 * y ≡ y * 8 = mul_comm 8 y in
+  let b0 : atF block (8 * y + 0) ≡ known.element-block.value =
+    at_of_get block (8 * y + 0)
+      (ap (λ k. get_elem? block (k + 0)) cy ∙ sym (ap (λ k. get_elem? block (k + 0)) known.xy.is) ∙ known.element-block.is) in
+  let b1 : atF block (8 * y + 1) ≡ known.element-block-2.value =
+    at_of_get block (8 * y + 1)
+      (ap (λ k. get_elem? block (k + 1)) cy ∙ sym (ap (λ k. get_elem? block (k + 1)) known.xy.is) ∙ known.element-block-2.is) in
+  let b2 : atF block (8 * y + 2) ≡ known.element-block-3.value =
+    at_of_get block (8 * y + 2)
+      (ap (λ k. get_elem? block (k + 2)) cy ∙ sym (ap (λ k. get_elem? block (k + 2)) known.xy.is) ∙ known.element-block-3.is) in
+  let b3 : atF block (8 * y + 3) ≡ known.element-block-4.value =
+    at_of_get block (8 * y + 3)
+      (ap (λ k. get_elem? block (k + 3)) cy ∙ sym (ap (λ k. get_elem? block (k + 3)) known.xy.is) ∙ known.element-block-4.is) in
+  let b4 : atF block (8 * y + 4) ≡ known.element-block-5.value =
+    at_of_get block (8 * y + 4)
+      (ap (λ k. get_elem? block (k + 4)) cy ∙ sym (ap (λ k. get_elem? block (k + 4)) known.xy.is) ∙ known.element-block-5.is) in
+  let b5 : atF block (8 * y + 5) ≡ known.element-block-6.value =
+    at_of_get block (8 * y + 5)
+      (ap (λ k. get_elem? block (k + 5)) cy ∙ sym (ap (λ k. get_elem? block (k + 5)) known.xy.is) ∙ known.element-block-6.is) in
+  let b6 : atF block (8 * y + 6) ≡ known.element-block-7.value =
+    at_of_get block (8 * y + 6)
+      (ap (λ k. get_elem? block (k + 6)) cy ∙ sym (ap (λ k. get_elem? block (k + 6)) known.xy.is) ∙ known.element-block-7.is) in
+  let b7 : atF block (8 * y + 7) ≡ known.element-block-8.value =
+    at_of_get block (8 * y + 7)
+      (ap (λ k. get_elem? block (k + 7)) cy ∙ sym (ap (λ k. get_elem? block (k + 7)) known.xy.is) ∙ known.element-block-8.is) in
+  let c0 : atF kCosF (8 * u + 0) ≡ known.element-value.value =
+    kCos_at {𝓁} (8 * u + 0)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 0)) cu ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 0)) known.ux.is) ∙ known.element-value.is) in
+  let c1 : atF kCosF (8 * u + 1) ≡ known.element-value-2.value =
+    kCos_at {𝓁} (8 * u + 1)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 1)) cu ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 1)) known.ux.is) ∙ known.element-value-2.is) in
+  let c2 : atF kCosF (8 * u + 2) ≡ known.element-value-3.value =
+    kCos_at {𝓁} (8 * u + 2)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 2)) cu ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 2)) known.ux.is) ∙ known.element-value-3.is) in
+  let c3 : atF kCosF (8 * u + 3) ≡ known.element-value-4.value =
+    kCos_at {𝓁} (8 * u + 3)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 3)) cu ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 3)) known.ux.is) ∙ known.element-value-4.is) in
+  let c4 : atF kCosF (8 * u + 4) ≡ known.element-value-5.value =
+    kCos_at {𝓁} (8 * u + 4)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 4)) cu ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 4)) known.ux.is) ∙ known.element-value-5.is) in
+  let c5 : atF kCosF (8 * u + 5) ≡ known.element-value-6.value =
+    kCos_at {𝓁} (8 * u + 5)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 5)) cu ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 5)) known.ux.is) ∙ known.element-value-6.is) in
+  let c6 : atF kCosF (8 * u + 6) ≡ known.element-value-7.value =
+    kCos_at {𝓁} (8 * u + 6)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 6)) cu ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 6)) known.ux.is) ∙ known.element-value-7.is) in
+  let c7 : atF kCosF (8 * u + 7) ≡ known.element-value-8.value =
+    kCos_at {𝓁} (8 * u + 7)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 7)) cu ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 7)) known.ux.is) ∙ known.element-value-8.is) in
+  let mt0 : known.mul_f32-t0.result ≡
+      mul binary32 (atF block (8 * y + 0)) (atF kCosF (8 * u + 0)) =
+    known.mul_f32-t0.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value.value) (sym b0)
+      ∙ ap (λ q. mul binary32 (atF block (8 * y + 0)) q) (sym c0) in
+  let mt1 : known.mul_f32-t1.result ≡
+      mul binary32 (atF block (8 * y + 1)) (atF kCosF (8 * u + 1)) =
+    known.mul_f32-t1.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-2.value) (sym b1)
+      ∙ ap (λ q. mul binary32 (atF block (8 * y + 1)) q) (sym c1) in
+  let mt2 : known.mul_f32-t2.result ≡
+      mul binary32 (atF block (8 * y + 2)) (atF kCosF (8 * u + 2)) =
+    known.mul_f32-t2.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-3.value) (sym b2)
+      ∙ ap (λ q. mul binary32 (atF block (8 * y + 2)) q) (sym c2) in
+  let mt3 : known.mul_f32-t3.result ≡
+      mul binary32 (atF block (8 * y + 3)) (atF kCosF (8 * u + 3)) =
+    known.mul_f32-t3.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-4.value) (sym b3)
+      ∙ ap (λ q. mul binary32 (atF block (8 * y + 3)) q) (sym c3) in
+  let mt4 : known.mul_f32-t4.result ≡
+      mul binary32 (atF block (8 * y + 4)) (atF kCosF (8 * u + 4)) =
+    known.mul_f32-t4.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-5.value) (sym b4)
+      ∙ ap (λ q. mul binary32 (atF block (8 * y + 4)) q) (sym c4) in
+  let mt5 : known.mul_f32-t5.result ≡
+      mul binary32 (atF block (8 * y + 5)) (atF kCosF (8 * u + 5)) =
+    known.mul_f32-t5.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-6.value) (sym b5)
+      ∙ ap (λ q. mul binary32 (atF block (8 * y + 5)) q) (sym c5) in
+  let mt6 : known.mul_f32-t6.result ≡
+      mul binary32 (atF block (8 * y + 6)) (atF kCosF (8 * u + 6)) =
+    known.mul_f32-t6.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-7.value) (sym b6)
+      ∙ ap (λ q. mul binary32 (atF block (8 * y + 6)) q) (sym c6) in
+  let mt7 : known.mul_f32-t7.result ≡
+      mul binary32 (atF block (8 * y + 7)) (atF kCosF (8 * u + 7)) =
+    known.mul_f32-t7.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-8.value) (sym b7)
+      ∙ ap (λ q. mul binary32 (atF block (8 * y + 7)) q) (sym c7) in
+  grind only (known.add_f32-s0.ensures.value,
+    known.add_f32-s1.ensures.value,
+    known.add_f32-s2.ensures.value,
+    known.add_f32-s3.ensures.value,
+    known.add_f32-s4.ensures.value,
+    known.add_f32-s5.ensures.value,
+    known.add_f32-s6.ensures.value,
+    known.add_f32.ensures.value,
+    mt0,
+    mt1,
+    mt2,
+    mt3,
+    mt4,
+    mt5,
+    mt6,
+    mt7,
+    kZeroF)
+
+-- ---- Column-pass FDCT cell ---------------------------------------------------
+
+pub jpegdct-fdct_col_f-returns {𝓁} : jpegdct-fdct_col_f-returns-goal {𝓁}
+unfolding fdctColCellF sumAccF kZeroF
+jpegdct-fdct_col_f-returns known =
+  let tmp = known.args.tmp.now in
+  let u = known.args.u in
+  let v = known.args.v in
+  let cu : 8 * u ≡ u * 8 = mul_comm 8 u in
+  let cv : 8 * v ≡ v * 8 = mul_comm 8 v in
+  let b0 : atF tmp (8 * u + 0) ≡ known.element-tmp.value =
+    at_of_get tmp (8 * u + 0)
+      (ap (λ k. get_elem? tmp (k + 0)) cu ∙ sym (ap (λ k. get_elem? tmp (k + 0)) known.ub.is) ∙ known.element-tmp.is) in
+  let b1 : atF tmp (8 * u + 1) ≡ known.element-tmp-2.value =
+    at_of_get tmp (8 * u + 1)
+      (ap (λ k. get_elem? tmp (k + 1)) cu ∙ sym (ap (λ k. get_elem? tmp (k + 1)) known.ub.is) ∙ known.element-tmp-2.is) in
+  let b2 : atF tmp (8 * u + 2) ≡ known.element-tmp-3.value =
+    at_of_get tmp (8 * u + 2)
+      (ap (λ k. get_elem? tmp (k + 2)) cu ∙ sym (ap (λ k. get_elem? tmp (k + 2)) known.ub.is) ∙ known.element-tmp-3.is) in
+  let b3 : atF tmp (8 * u + 3) ≡ known.element-tmp-4.value =
+    at_of_get tmp (8 * u + 3)
+      (ap (λ k. get_elem? tmp (k + 3)) cu ∙ sym (ap (λ k. get_elem? tmp (k + 3)) known.ub.is) ∙ known.element-tmp-4.is) in
+  let b4 : atF tmp (8 * u + 4) ≡ known.element-tmp-5.value =
+    at_of_get tmp (8 * u + 4)
+      (ap (λ k. get_elem? tmp (k + 4)) cu ∙ sym (ap (λ k. get_elem? tmp (k + 4)) known.ub.is) ∙ known.element-tmp-5.is) in
+  let b5 : atF tmp (8 * u + 5) ≡ known.element-tmp-6.value =
+    at_of_get tmp (8 * u + 5)
+      (ap (λ k. get_elem? tmp (k + 5)) cu ∙ sym (ap (λ k. get_elem? tmp (k + 5)) known.ub.is) ∙ known.element-tmp-6.is) in
+  let b6 : atF tmp (8 * u + 6) ≡ known.element-tmp-7.value =
+    at_of_get tmp (8 * u + 6)
+      (ap (λ k. get_elem? tmp (k + 6)) cu ∙ sym (ap (λ k. get_elem? tmp (k + 6)) known.ub.is) ∙ known.element-tmp-7.is) in
+  let b7 : atF tmp (8 * u + 7) ≡ known.element-tmp-8.value =
+    at_of_get tmp (8 * u + 7)
+      (ap (λ k. get_elem? tmp (k + 7)) cu ∙ sym (ap (λ k. get_elem? tmp (k + 7)) known.ub.is) ∙ known.element-tmp-8.is) in
+  let c0 : atF kCosF (8 * v + 0) ≡ known.element-value.value =
+    kCos_at {𝓁} (8 * v + 0)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 0)) cv ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 0)) known.vb.is) ∙ known.element-value.is) in
+  let c1 : atF kCosF (8 * v + 1) ≡ known.element-value-2.value =
+    kCos_at {𝓁} (8 * v + 1)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 1)) cv ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 1)) known.vb.is) ∙ known.element-value-2.is) in
+  let c2 : atF kCosF (8 * v + 2) ≡ known.element-value-3.value =
+    kCos_at {𝓁} (8 * v + 2)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 2)) cv ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 2)) known.vb.is) ∙ known.element-value-3.is) in
+  let c3 : atF kCosF (8 * v + 3) ≡ known.element-value-4.value =
+    kCos_at {𝓁} (8 * v + 3)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 3)) cv ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 3)) known.vb.is) ∙ known.element-value-4.is) in
+  let c4 : atF kCosF (8 * v + 4) ≡ known.element-value-5.value =
+    kCos_at {𝓁} (8 * v + 4)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 4)) cv ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 4)) known.vb.is) ∙ known.element-value-5.is) in
+  let c5 : atF kCosF (8 * v + 5) ≡ known.element-value-6.value =
+    kCos_at {𝓁} (8 * v + 5)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 5)) cv ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 5)) known.vb.is) ∙ known.element-value-6.is) in
+  let c6 : atF kCosF (8 * v + 6) ≡ known.element-value-7.value =
+    kCos_at {𝓁} (8 * v + 6)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 6)) cv ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 6)) known.vb.is) ∙ known.element-value-7.is) in
+  let c7 : atF kCosF (8 * v + 7) ≡ known.element-value-8.value =
+    kCos_at {𝓁} (8 * v + 7)
+      (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 7)) cv ∙ sym (ap (λ k. get_elem? (jpegdct-k_cos-value {𝓁}) (k + 7)) known.vb.is) ∙ known.element-value-8.is) in
+  let mt0 : known.mul_f32-t0.result ≡
+      mul binary32 (atF tmp (8 * u + 0)) (atF kCosF (8 * v + 0)) =
+    known.mul_f32-t0.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value.value) (sym b0)
+      ∙ ap (λ q. mul binary32 (atF tmp (8 * u + 0)) q) (sym c0) in
+  let mt1 : known.mul_f32-t1.result ≡
+      mul binary32 (atF tmp (8 * u + 1)) (atF kCosF (8 * v + 1)) =
+    known.mul_f32-t1.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-2.value) (sym b1)
+      ∙ ap (λ q. mul binary32 (atF tmp (8 * u + 1)) q) (sym c1) in
+  let mt2 : known.mul_f32-t2.result ≡
+      mul binary32 (atF tmp (8 * u + 2)) (atF kCosF (8 * v + 2)) =
+    known.mul_f32-t2.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-3.value) (sym b2)
+      ∙ ap (λ q. mul binary32 (atF tmp (8 * u + 2)) q) (sym c2) in
+  let mt3 : known.mul_f32-t3.result ≡
+      mul binary32 (atF tmp (8 * u + 3)) (atF kCosF (8 * v + 3)) =
+    known.mul_f32-t3.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-4.value) (sym b3)
+      ∙ ap (λ q. mul binary32 (atF tmp (8 * u + 3)) q) (sym c3) in
+  let mt4 : known.mul_f32-t4.result ≡
+      mul binary32 (atF tmp (8 * u + 4)) (atF kCosF (8 * v + 4)) =
+    known.mul_f32-t4.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-5.value) (sym b4)
+      ∙ ap (λ q. mul binary32 (atF tmp (8 * u + 4)) q) (sym c4) in
+  let mt5 : known.mul_f32-t5.result ≡
+      mul binary32 (atF tmp (8 * u + 5)) (atF kCosF (8 * v + 5)) =
+    known.mul_f32-t5.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-6.value) (sym b5)
+      ∙ ap (λ q. mul binary32 (atF tmp (8 * u + 5)) q) (sym c5) in
+  let mt6 : known.mul_f32-t6.result ≡
+      mul binary32 (atF tmp (8 * u + 6)) (atF kCosF (8 * v + 6)) =
+    known.mul_f32-t6.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-7.value) (sym b6)
+      ∙ ap (λ q. mul binary32 (atF tmp (8 * u + 6)) q) (sym c6) in
+  let mt7 : known.mul_f32-t7.result ≡
+      mul binary32 (atF tmp (8 * u + 7)) (atF kCosF (8 * v + 7)) =
+    known.mul_f32-t7.ensures.value
+      ∙ ap (λ q. mul binary32 q known.element-value-8.value) (sym b7)
+      ∙ ap (λ q. mul binary32 (atF tmp (8 * u + 7)) q) (sym c7) in
+  let sc : atF kScaleF (8 * u + v) ≡ known.element-value-9.value =
+    kScale_at {𝓁} (8 * u + v)
+      (ap (λ k. get_elem? (jpegdct-k_scale-value {𝓁}) (k + v)) cu ∙ sym (ap (λ k. get_elem? (jpegdct-k_scale-value {𝓁}) (k + v)) known.ub.is) ∙ known.element-value-9.is) in
+  grind only (known.add_f32-s0.ensures.value,
+    known.add_f32-s1.ensures.value,
+    known.add_f32-s2.ensures.value,
+    known.add_f32-s3.ensures.value,
+    known.add_f32-s4.ensures.value,
+    known.add_f32-s5.ensures.value,
+    known.add_f32-s6.ensures.value,
+    known.add_f32.ensures.value,
+    mt0,
+    mt1,
+    mt2,
+    mt3,
+    mt4,
+    mt5,
+    mt6,
+    mt7,
+    known.mul_f32.ensures.value,
+    sc,
+    kZeroF)
+
+-- ---- IDCT cells -------------------------------------------------------------
+
+pub jpegdct-idct_tmp_f-returns {𝓁} : jpegdct-idct_tmp_f-returns-goal {𝓁}
+unfolding idctTmpCellF sumAccF
+jpegdct-idct_tmp_f-returns known = grind (at_of_get, kCosF_code, kCF_code)
+
+pub jpegdct-idct_out_f-returns {𝓁} : jpegdct-idct_out_f-returns-goal {𝓁}
+unfolding idctOutCellF sumAccF
+jpegdct-idct_out_f-returns known = grind (at_of_get, kCosF_code, kIdctScaleF_code)
+
+
+-- ---- Concrete vectors for the spec operation chains ------------------------
+-- Bits: 128.0f = 0x43000000 (1124073472).
+-- FDCT of all-128 fails to be exactly DC-only in binary32: DC is
+-- 1023.99993896484375 (0x448fffff, bits 1149239295, ideal 1024) and 24 AC
+-- entries hold small rounding residues (max |AC| = 1.07896e-5); the full
+-- 64-entry expected bit vector is below.
+-- IDCT of the DC-only 128 block is the constant 15.999999046325684f
+-- (0x41fffffe, bits 1098907647, ideal 16 = 128/8).
+-- IDCT(FDCT(all-128)) is the constant 127.99998474121094f (0x42fffffe,
+-- bits 1124073470), within 1.53e-5 of 128 on every sample.
+
+abbrev blockZeroF : List Float
+blockZeroF =
+  [
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF
+  ]
+
+abbrev blockConst128F : List Float
+blockConst128F =
+  [
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472, of_bits binary32 1124073472, of_bits binary32 1124073472,
+    of_bits binary32 1124073472
+  ]
+
+abbrev blockDc128F : List Float
+blockDc128F =
+  [
+    of_bits binary32 1124073472, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF, kZeroF, kZeroF,
+    kZeroF
+  ]
+
+abbrev fdctConst128F : List Float
+fdctConst128F =
+  [
+    of_bits binary32 1149239295, of_bits binary32 3073705203, of_bits binary32 0,
+    of_bits binary32 3073705203, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 3065316595, of_bits binary32 917832947, of_bits binary32 3073705203,
+    of_bits binary32 704643072, of_bits binary32 0, of_bits binary32 704643072,
+    of_bits binary32 0, of_bits binary32 0, of_bits binary32 696254464,
+    of_bits binary32 2843738112, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 0, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 0, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 3073705203, of_bits binary32 704643072, of_bits binary32 0,
+    of_bits binary32 704643072, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 696254464, of_bits binary32 2843738112, of_bits binary32 0,
+    of_bits binary32 0, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 0, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 0, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 0, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 0, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 3065316595, of_bits binary32 696254464, of_bits binary32 0,
+    of_bits binary32 696254464, of_bits binary32 0, of_bits binary32 0,
+    of_bits binary32 687865856, of_bits binary32 2835349504, of_bits binary32 917832947,
+    of_bits binary32 2843738112, of_bits binary32 0, of_bits binary32 2843738112,
+    of_bits binary32 0, of_bits binary32 0, of_bits binary32 2835349504,
+    of_bits binary32 687865856
+  ]
+
+abbrev const16ApproxF : List Float
+const16ApproxF =
+  [
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647, of_bits binary32 1098907647, of_bits binary32 1098907647,
+    of_bits binary32 1098907647
+  ]
+
+abbrev const128RoundF : List Float
+const128RoundF =
+  [
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470, of_bits binary32 1124073470, of_bits binary32 1124073470,
+    of_bits binary32 1124073470
+  ]
+
+pub fdct_zero_block : fdctF blockZeroF ≡ blockZeroF
+fdct_zero_block = refl
+
+pub fdct_const128_block : fdctF blockConst128F ≡ fdctConst128F
+fdct_const128_block = refl
+
+pub idct_dc128_block : idctF blockDc128F ≡ const16ApproxF
+idct_dc128_block = refl
+
+pub idct_fdct_const128_block : idctF (fdctF blockConst128F) ≡ const128RoundF
+idct_fdct_const128_block = refl

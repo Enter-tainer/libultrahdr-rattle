@@ -1,0 +1,352 @@
+//! 8x8 baseline JPEG FDCT/IDCT (ITU-T T.81 Annex A, A.3/A.4), binary32.
+//!
+//! A block is `JBlock = [f32; 64]` in row-major order: spatial sample
+//! `f(x,y)` is at `y*8+x`, coefficient `F(u,v)` is at `u*8+v`.
+//!
+//! The code is the separable two-pass transform:
+//!   FDCT:  tmp[u,y] = sum_x f(x,y)*cos(u,x)                (row pass)
+//!          F(u,v)  = scale(u,v) * sum_y tmp[u,y]*cos(v,y) (column pass)
+//!   IDCT:  tmp[u,y] = sum_v (F(u,v)*C(v))*cos(v,y)         (column pass)
+//!          f(x,y)  = sum_u (tmp[u,y]*cos(u,x))*(C(u)/4)   (row pass)
+//! with the cosine basis and C/scale tables stored as exact binary32 bit
+//! patterns (the decimal literals in `k_cos`, `k_c`, `k_scale`,
+//! `k_idct_scale` round back to the bit patterns listed in the comments and in
+//! `specs/JpegDct.antt`).  Accumulations start at +0.0f and add terms in
+//! increasing index order; both passes use `MaybeNan<f32>` addition and
+//! multiplication (`add_f32`/`mul_f32`) so the operation chain is exact and
+//! total for every f32 input, including NaN payload canonicalisation and
+//! signed zeros.  The naive cost is 64*8 multiplications/additions per pass,
+//! 1024 multiply-adds per transform.
+
+use core::num::MaybeNan;
+
+ghost {
+    from Rattle.uhdr.specs.JpegDct use
+        fdctTmpCellF, fdctColCellF, idctTmpCellF, idctOutCellF, fdctF, idctF
+};
+ghost { from RattleIeee.Arithmetic use add, mul };
+ghost { from RattleIeee.Float use binary32 };
+ghost { from Rattle.core.specs.Numbers.F64 use forget_nan_bits as forgetNanBits };
+
+/// Row-major 8x8 block, 64 binary32 values.
+pub type JBlock = [f32; 64];
+
+// ---- Exact binary32 tables -------------------------------------------------
+
+/// cos((2x+1)u*pi/16) as exact binary32, row-major `k_cos[u*8+x]`.
+pub const k_cos: [f32; 64] = [
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    0.9807852506637573, // bits 1065030846
+    0.8314695954322815, // bits 1062525745
+    0.5555702447891235, // bits 1057896922
+    0.19509032368659973, // bits 1044891074
+    -0.19509032368659973, // bits 3192374722
+    -0.5555702447891235, // bits 3205380570
+    -0.8314695954322815, // bits 3210009393
+    -0.9807852506637573, // bits 3212514494
+    0.9238795042037964, // bits 1064076126
+    0.3826834261417389, // bits 1053028117
+    -0.3826834261417389, // bits 3200511765
+    -0.9238795042037964, // bits 3211559774
+    -0.9238795042037964, // bits 3211559774
+    -0.3826834261417389, // bits 3200511765
+    0.3826834261417389, // bits 1053028117
+    0.9238795042037964, // bits 1064076126
+    0.8314695954322815, // bits 1062525745
+    -0.19509032368659973, // bits 3192374722
+    -0.9807852506637573, // bits 3212514494
+    -0.5555702447891235, // bits 3205380570
+    0.5555702447891235, // bits 1057896922
+    0.9807852506637573, // bits 1065030846
+    0.19509032368659973, // bits 1044891074
+    -0.8314695954322815, // bits 3210009393
+    0.7071067690849304, // bits 1060439283
+    -0.7071067690849304, // bits 3207922931
+    -0.7071067690849304, // bits 3207922931
+    0.7071067690849304, // bits 1060439283
+    0.7071067690849304, // bits 1060439283
+    -0.7071067690849304, // bits 3207922931
+    -0.7071067690849304, // bits 3207922931
+    0.7071067690849304, // bits 1060439283
+    0.5555702447891235, // bits 1057896922
+    -0.9807852506637573, // bits 3212514494
+    0.19509032368659973, // bits 1044891074
+    0.8314695954322815, // bits 1062525745
+    -0.8314695954322815, // bits 3210009393
+    -0.19509032368659973, // bits 3192374722
+    0.9807852506637573, // bits 1065030846
+    -0.5555702447891235, // bits 3205380570
+    0.3826834261417389, // bits 1053028117
+    -0.9238795042037964, // bits 3211559774
+    0.9238795042037964, // bits 1064076126
+    -0.3826834261417389, // bits 3200511765
+    -0.3826834261417389, // bits 3200511765
+    0.9238795042037964, // bits 1064076126
+    -0.9238795042037964, // bits 3211559774
+    0.3826834261417389, // bits 1053028117
+    0.19509032368659973, // bits 1044891074
+    -0.5555702447891235, // bits 3205380570
+    0.8314695954322815, // bits 1062525745
+    -0.9807852506637573, // bits 3212514494
+    0.9807852506637573, // bits 1065030846
+    -0.8314695954322815, // bits 3210009393
+    0.5555702447891235, // bits 1057896922
+    -0.19509032368659973, // bits 3192374722
+];
+
+/// T.81 Annex A scale factor C(u): 1/sqrt(2) at u=0, 1 elsewhere.
+pub const k_c: [f32; 8] = [
+    0.7071067690849304, // bits 1060439283
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+    1.0, // bits 1065353216
+];
+
+/// `f32((0.25f * C(u)) * C(v))`, row-major `k_scale[u*8+v]`.
+pub const k_scale: [f32; 64] = [
+    0.1249999925494194, // bits 1040187391
+    0.1767766922712326, // bits 1043662067
+    0.1767766922712326, // bits 1043662067
+    0.1767766922712326, // bits 1043662067
+    0.1767766922712326, // bits 1043662067
+    0.1767766922712326, // bits 1043662067
+    0.1767766922712326, // bits 1043662067
+    0.1767766922712326, // bits 1043662067
+    0.1767766922712326, // bits 1043662067
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.1767766922712326, // bits 1043662067
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.1767766922712326, // bits 1043662067
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.1767766922712326, // bits 1043662067
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.1767766922712326, // bits 1043662067
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.1767766922712326, // bits 1043662067
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.1767766922712326, // bits 1043662067
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+];
+
+/// `f32(0.25f * C(u))` for the IDCT output pass.
+pub const k_idct_scale: [f32; 8] = [
+    0.1767766922712326, // bits 1043662067
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+    0.25, // bits 1048576000
+];
+
+// ---- Total binary32 arithmetic helpers (same style as src/transfer.rt) -----
+
+/// Canonicalise a `MaybeNan<f32>` NaN payload to 0x7fc00000.
+#[total]
+fn canon_bits(m: MaybeNan<f32>) -> f32
+    ensures { result ≡ forgetNanBits m }
+{
+    let r = f32::from_bits(m.to_bits());
+    if r.is_nan() {
+        f32::from_bits(0x7FC00000)
+    } else {
+        r
+    }
+}
+
+/// `add binary32 x y` on arbitrary f32 operands, canonical NaN.
+#[total]
+fn add_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ add binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm + ym)
+}
+
+/// `mul binary32 x y` on arbitrary f32 operands, canonical NaN.
+#[total]
+fn mul_f32(x: f32, y: f32) -> f32
+    ensures { result ≡ mul binary32 x y }
+{
+    let xm: MaybeNan<f32> = MaybeNan::<f32>::new(x);
+    let ym: MaybeNan<f32> = MaybeNan::<f32>::new(y);
+    canon_bits(xm * ym)
+}
+
+// ---- First/second pass cells ----------------------------------------------
+
+/// FDCT row pass cell `tmp[u,y] = sum_x f(x,y)*cos(u,x)`.
+#[total]
+fn fdct_row_f(block: &JBlock, u: usize, y: usize) -> f32
+    requires { u < 8 × y < 8 }
+    ensures { result ≡ fdctTmpCellF block.now u y }
+{
+    let ux = u * 8;
+    let xy = y * 8;
+    let t0 = mul_f32(block[xy + 0], k_cos[ux + 0]);
+    let t1 = mul_f32(block[xy + 1], k_cos[ux + 1]);
+    let t2 = mul_f32(block[xy + 2], k_cos[ux + 2]);
+    let t3 = mul_f32(block[xy + 3], k_cos[ux + 3]);
+    let t4 = mul_f32(block[xy + 4], k_cos[ux + 4]);
+    let t5 = mul_f32(block[xy + 5], k_cos[ux + 5]);
+    let t6 = mul_f32(block[xy + 6], k_cos[ux + 6]);
+    let t7 = mul_f32(block[xy + 7], k_cos[ux + 7]);
+    let s0 = add_f32(0.0, t0);
+    let s1 = add_f32(s0, t1);
+    let s2 = add_f32(s1, t2);
+    let s3 = add_f32(s2, t3);
+    let s4 = add_f32(s3, t4);
+    let s5 = add_f32(s4, t5);
+    let s6 = add_f32(s5, t6);
+    add_f32(s6, t7)
+}
+
+/// FDCT column pass cell `F(u,v)`.
+#[total]
+fn fdct_col_f(tmp: &JBlock, u: usize, v: usize) -> f32
+    requires { u < 8 × v < 8 }
+    ensures { result ≡ fdctColCellF tmp.now u v }
+{
+    let ub = u * 8;
+    let vb = v * 8;
+    let t0 = mul_f32(tmp[ub + 0], k_cos[vb + 0]);
+    let t1 = mul_f32(tmp[ub + 1], k_cos[vb + 1]);
+    let t2 = mul_f32(tmp[ub + 2], k_cos[vb + 2]);
+    let t3 = mul_f32(tmp[ub + 3], k_cos[vb + 3]);
+    let t4 = mul_f32(tmp[ub + 4], k_cos[vb + 4]);
+    let t5 = mul_f32(tmp[ub + 5], k_cos[vb + 5]);
+    let t6 = mul_f32(tmp[ub + 6], k_cos[vb + 6]);
+    let t7 = mul_f32(tmp[ub + 7], k_cos[vb + 7]);
+    let s0 = add_f32(0.0, t0);
+    let s1 = add_f32(s0, t1);
+    let s2 = add_f32(s1, t2);
+    let s3 = add_f32(s2, t3);
+    let s4 = add_f32(s3, t4);
+    let s5 = add_f32(s4, t5);
+    let s6 = add_f32(s5, t6);
+    mul_f32(k_scale[ub + v], add_f32(s6, t7))
+}
+
+/// IDCT column pass cell `tmp[u,y] = sum_v (F(u,v)*C(v))*cos(v,y)`.
+#[total]
+fn idct_tmp_f(block: &JBlock, u: usize, y: usize) -> f32
+    requires { u < 8 × y < 8 }
+    ensures { result ≡ idctTmpCellF block.now u y }
+{
+    let ub = u * 8;
+    let t0 = mul_f32(mul_f32(block[ub + 0], k_c[0]), k_cos[0 * 8 + y]);
+    let t1 = mul_f32(mul_f32(block[ub + 1], k_c[1]), k_cos[1 * 8 + y]);
+    let t2 = mul_f32(mul_f32(block[ub + 2], k_c[2]), k_cos[2 * 8 + y]);
+    let t3 = mul_f32(mul_f32(block[ub + 3], k_c[3]), k_cos[3 * 8 + y]);
+    let t4 = mul_f32(mul_f32(block[ub + 4], k_c[4]), k_cos[4 * 8 + y]);
+    let t5 = mul_f32(mul_f32(block[ub + 5], k_c[5]), k_cos[5 * 8 + y]);
+    let t6 = mul_f32(mul_f32(block[ub + 6], k_c[6]), k_cos[6 * 8 + y]);
+    let t7 = mul_f32(mul_f32(block[ub + 7], k_c[7]), k_cos[7 * 8 + y]);
+    let s0 = add_f32(0.0, t0);
+    let s1 = add_f32(s0, t1);
+    let s2 = add_f32(s1, t2);
+    let s3 = add_f32(s2, t3);
+    let s4 = add_f32(s3, t4);
+    let s5 = add_f32(s4, t5);
+    let s6 = add_f32(s5, t6);
+    add_f32(s6, t7)
+}
+
+/// IDCT row pass cell `f(x,y)`.
+#[total]
+fn idct_out_f(tmp: &JBlock, y: usize, x: usize) -> f32
+    requires { y < 8 × x < 8 }
+    ensures { result ≡ idctOutCellF tmp.now y x }
+{
+    let t0 = mul_f32(mul_f32(tmp[0 * 8 + y], k_cos[0 * 8 + x]), k_idct_scale[0]);
+    let t1 = mul_f32(mul_f32(tmp[1 * 8 + y], k_cos[1 * 8 + x]), k_idct_scale[1]);
+    let t2 = mul_f32(mul_f32(tmp[2 * 8 + y], k_cos[2 * 8 + x]), k_idct_scale[2]);
+    let t3 = mul_f32(mul_f32(tmp[3 * 8 + y], k_cos[3 * 8 + x]), k_idct_scale[3]);
+    let t4 = mul_f32(mul_f32(tmp[4 * 8 + y], k_cos[4 * 8 + x]), k_idct_scale[4]);
+    let t5 = mul_f32(mul_f32(tmp[5 * 8 + y], k_cos[5 * 8 + x]), k_idct_scale[5]);
+    let t6 = mul_f32(mul_f32(tmp[6 * 8 + y], k_cos[6 * 8 + x]), k_idct_scale[6]);
+    let t7 = mul_f32(mul_f32(tmp[7 * 8 + y], k_cos[7 * 8 + x]), k_idct_scale[7]);
+    let s0 = add_f32(0.0, t0);
+    let s1 = add_f32(s0, t1);
+    let s2 = add_f32(s1, t2);
+    let s3 = add_f32(s2, t3);
+    let s4 = add_f32(s3, t4);
+    let s5 = add_f32(s4, t5);
+    let s6 = add_f32(s5, t6);
+    add_f32(s6, t7)
+}
+
+// ---- Public transforms -----------------------------------------------------
+
+/// 8x8 FDCT: row pass into `tmp` then column pass into the output block.
+#[total]
+pub fn fdct(block: &JBlock) -> JBlock
+    ensures { result ≡ fdctF block.now }
+{
+    let tmp: JBlock = [fdct_row_f(block, 0, 0), fdct_row_f(block, 0, 1), fdct_row_f(block, 0, 2), fdct_row_f(block, 0, 3), fdct_row_f(block, 0, 4), fdct_row_f(block, 0, 5), fdct_row_f(block, 0, 6), fdct_row_f(block, 0, 7), fdct_row_f(block, 1, 0), fdct_row_f(block, 1, 1), fdct_row_f(block, 1, 2), fdct_row_f(block, 1, 3), fdct_row_f(block, 1, 4), fdct_row_f(block, 1, 5), fdct_row_f(block, 1, 6), fdct_row_f(block, 1, 7), fdct_row_f(block, 2, 0), fdct_row_f(block, 2, 1), fdct_row_f(block, 2, 2), fdct_row_f(block, 2, 3), fdct_row_f(block, 2, 4), fdct_row_f(block, 2, 5), fdct_row_f(block, 2, 6), fdct_row_f(block, 2, 7), fdct_row_f(block, 3, 0), fdct_row_f(block, 3, 1), fdct_row_f(block, 3, 2), fdct_row_f(block, 3, 3), fdct_row_f(block, 3, 4), fdct_row_f(block, 3, 5), fdct_row_f(block, 3, 6), fdct_row_f(block, 3, 7), fdct_row_f(block, 4, 0), fdct_row_f(block, 4, 1), fdct_row_f(block, 4, 2), fdct_row_f(block, 4, 3), fdct_row_f(block, 4, 4), fdct_row_f(block, 4, 5), fdct_row_f(block, 4, 6), fdct_row_f(block, 4, 7), fdct_row_f(block, 5, 0), fdct_row_f(block, 5, 1), fdct_row_f(block, 5, 2), fdct_row_f(block, 5, 3), fdct_row_f(block, 5, 4), fdct_row_f(block, 5, 5), fdct_row_f(block, 5, 6), fdct_row_f(block, 5, 7), fdct_row_f(block, 6, 0), fdct_row_f(block, 6, 1), fdct_row_f(block, 6, 2), fdct_row_f(block, 6, 3), fdct_row_f(block, 6, 4), fdct_row_f(block, 6, 5), fdct_row_f(block, 6, 6), fdct_row_f(block, 6, 7), fdct_row_f(block, 7, 0), fdct_row_f(block, 7, 1), fdct_row_f(block, 7, 2), fdct_row_f(block, 7, 3), fdct_row_f(block, 7, 4), fdct_row_f(block, 7, 5), fdct_row_f(block, 7, 6), fdct_row_f(block, 7, 7)];
+    [fdct_col_f(&tmp, 0, 0), fdct_col_f(&tmp, 0, 1), fdct_col_f(&tmp, 0, 2), fdct_col_f(&tmp, 0, 3), fdct_col_f(&tmp, 0, 4), fdct_col_f(&tmp, 0, 5), fdct_col_f(&tmp, 0, 6), fdct_col_f(&tmp, 0, 7), fdct_col_f(&tmp, 1, 0), fdct_col_f(&tmp, 1, 1), fdct_col_f(&tmp, 1, 2), fdct_col_f(&tmp, 1, 3), fdct_col_f(&tmp, 1, 4), fdct_col_f(&tmp, 1, 5), fdct_col_f(&tmp, 1, 6), fdct_col_f(&tmp, 1, 7), fdct_col_f(&tmp, 2, 0), fdct_col_f(&tmp, 2, 1), fdct_col_f(&tmp, 2, 2), fdct_col_f(&tmp, 2, 3), fdct_col_f(&tmp, 2, 4), fdct_col_f(&tmp, 2, 5), fdct_col_f(&tmp, 2, 6), fdct_col_f(&tmp, 2, 7), fdct_col_f(&tmp, 3, 0), fdct_col_f(&tmp, 3, 1), fdct_col_f(&tmp, 3, 2), fdct_col_f(&tmp, 3, 3), fdct_col_f(&tmp, 3, 4), fdct_col_f(&tmp, 3, 5), fdct_col_f(&tmp, 3, 6), fdct_col_f(&tmp, 3, 7), fdct_col_f(&tmp, 4, 0), fdct_col_f(&tmp, 4, 1), fdct_col_f(&tmp, 4, 2), fdct_col_f(&tmp, 4, 3), fdct_col_f(&tmp, 4, 4), fdct_col_f(&tmp, 4, 5), fdct_col_f(&tmp, 4, 6), fdct_col_f(&tmp, 4, 7), fdct_col_f(&tmp, 5, 0), fdct_col_f(&tmp, 5, 1), fdct_col_f(&tmp, 5, 2), fdct_col_f(&tmp, 5, 3), fdct_col_f(&tmp, 5, 4), fdct_col_f(&tmp, 5, 5), fdct_col_f(&tmp, 5, 6), fdct_col_f(&tmp, 5, 7), fdct_col_f(&tmp, 6, 0), fdct_col_f(&tmp, 6, 1), fdct_col_f(&tmp, 6, 2), fdct_col_f(&tmp, 6, 3), fdct_col_f(&tmp, 6, 4), fdct_col_f(&tmp, 6, 5), fdct_col_f(&tmp, 6, 6), fdct_col_f(&tmp, 6, 7), fdct_col_f(&tmp, 7, 0), fdct_col_f(&tmp, 7, 1), fdct_col_f(&tmp, 7, 2), fdct_col_f(&tmp, 7, 3), fdct_col_f(&tmp, 7, 4), fdct_col_f(&tmp, 7, 5), fdct_col_f(&tmp, 7, 6), fdct_col_f(&tmp, 7, 7)]
+}
+
+/// 8x8 IDCT: column pass into `tmp` then row pass into the output block.
+#[total]
+pub fn idct(block: &JBlock) -> JBlock
+    ensures { result ≡ idctF block.now }
+{
+    let tmp: JBlock = [idct_tmp_f(block, 0, 0), idct_tmp_f(block, 0, 1), idct_tmp_f(block, 0, 2), idct_tmp_f(block, 0, 3), idct_tmp_f(block, 0, 4), idct_tmp_f(block, 0, 5), idct_tmp_f(block, 0, 6), idct_tmp_f(block, 0, 7), idct_tmp_f(block, 1, 0), idct_tmp_f(block, 1, 1), idct_tmp_f(block, 1, 2), idct_tmp_f(block, 1, 3), idct_tmp_f(block, 1, 4), idct_tmp_f(block, 1, 5), idct_tmp_f(block, 1, 6), idct_tmp_f(block, 1, 7), idct_tmp_f(block, 2, 0), idct_tmp_f(block, 2, 1), idct_tmp_f(block, 2, 2), idct_tmp_f(block, 2, 3), idct_tmp_f(block, 2, 4), idct_tmp_f(block, 2, 5), idct_tmp_f(block, 2, 6), idct_tmp_f(block, 2, 7), idct_tmp_f(block, 3, 0), idct_tmp_f(block, 3, 1), idct_tmp_f(block, 3, 2), idct_tmp_f(block, 3, 3), idct_tmp_f(block, 3, 4), idct_tmp_f(block, 3, 5), idct_tmp_f(block, 3, 6), idct_tmp_f(block, 3, 7), idct_tmp_f(block, 4, 0), idct_tmp_f(block, 4, 1), idct_tmp_f(block, 4, 2), idct_tmp_f(block, 4, 3), idct_tmp_f(block, 4, 4), idct_tmp_f(block, 4, 5), idct_tmp_f(block, 4, 6), idct_tmp_f(block, 4, 7), idct_tmp_f(block, 5, 0), idct_tmp_f(block, 5, 1), idct_tmp_f(block, 5, 2), idct_tmp_f(block, 5, 3), idct_tmp_f(block, 5, 4), idct_tmp_f(block, 5, 5), idct_tmp_f(block, 5, 6), idct_tmp_f(block, 5, 7), idct_tmp_f(block, 6, 0), idct_tmp_f(block, 6, 1), idct_tmp_f(block, 6, 2), idct_tmp_f(block, 6, 3), idct_tmp_f(block, 6, 4), idct_tmp_f(block, 6, 5), idct_tmp_f(block, 6, 6), idct_tmp_f(block, 6, 7), idct_tmp_f(block, 7, 0), idct_tmp_f(block, 7, 1), idct_tmp_f(block, 7, 2), idct_tmp_f(block, 7, 3), idct_tmp_f(block, 7, 4), idct_tmp_f(block, 7, 5), idct_tmp_f(block, 7, 6), idct_tmp_f(block, 7, 7)];
+    [idct_out_f(&tmp, 0, 0), idct_out_f(&tmp, 0, 1), idct_out_f(&tmp, 0, 2), idct_out_f(&tmp, 0, 3), idct_out_f(&tmp, 0, 4), idct_out_f(&tmp, 0, 5), idct_out_f(&tmp, 0, 6), idct_out_f(&tmp, 0, 7), idct_out_f(&tmp, 1, 0), idct_out_f(&tmp, 1, 1), idct_out_f(&tmp, 1, 2), idct_out_f(&tmp, 1, 3), idct_out_f(&tmp, 1, 4), idct_out_f(&tmp, 1, 5), idct_out_f(&tmp, 1, 6), idct_out_f(&tmp, 1, 7), idct_out_f(&tmp, 2, 0), idct_out_f(&tmp, 2, 1), idct_out_f(&tmp, 2, 2), idct_out_f(&tmp, 2, 3), idct_out_f(&tmp, 2, 4), idct_out_f(&tmp, 2, 5), idct_out_f(&tmp, 2, 6), idct_out_f(&tmp, 2, 7), idct_out_f(&tmp, 3, 0), idct_out_f(&tmp, 3, 1), idct_out_f(&tmp, 3, 2), idct_out_f(&tmp, 3, 3), idct_out_f(&tmp, 3, 4), idct_out_f(&tmp, 3, 5), idct_out_f(&tmp, 3, 6), idct_out_f(&tmp, 3, 7), idct_out_f(&tmp, 4, 0), idct_out_f(&tmp, 4, 1), idct_out_f(&tmp, 4, 2), idct_out_f(&tmp, 4, 3), idct_out_f(&tmp, 4, 4), idct_out_f(&tmp, 4, 5), idct_out_f(&tmp, 4, 6), idct_out_f(&tmp, 4, 7), idct_out_f(&tmp, 5, 0), idct_out_f(&tmp, 5, 1), idct_out_f(&tmp, 5, 2), idct_out_f(&tmp, 5, 3), idct_out_f(&tmp, 5, 4), idct_out_f(&tmp, 5, 5), idct_out_f(&tmp, 5, 6), idct_out_f(&tmp, 5, 7), idct_out_f(&tmp, 6, 0), idct_out_f(&tmp, 6, 1), idct_out_f(&tmp, 6, 2), idct_out_f(&tmp, 6, 3), idct_out_f(&tmp, 6, 4), idct_out_f(&tmp, 6, 5), idct_out_f(&tmp, 6, 6), idct_out_f(&tmp, 6, 7), idct_out_f(&tmp, 7, 0), idct_out_f(&tmp, 7, 1), idct_out_f(&tmp, 7, 2), idct_out_f(&tmp, 7, 3), idct_out_f(&tmp, 7, 4), idct_out_f(&tmp, 7, 5), idct_out_f(&tmp, 7, 6), idct_out_f(&tmp, 7, 7)]
+}
