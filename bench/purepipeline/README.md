@@ -23,7 +23,7 @@ a C++ libultrahdr v2.0.2 baseline.
   decoder defaults (64bppRGBAHalfFloat/LINEAR/FLT_MAX boost).  Directional
   baseline only; input HDR packing, output format/transfer and decoder boost
   weighting differ from the Rattle driver.  Encoded stream size is close
-  (C++ 399974 B vs pure 399770 B; both main JPEGs are 4:4:4, versus the
+  (C++ 399974 B vs pure 401157 B; both main JPEGs are 4:4:4, versus the
   shim/libjpeg 4:2:0 212694 B stream).
 - `run.sh` - builds the O3 Rattle binary (unless `SKIP_BUILD=1`), g++s
   `bench.cpp`, runs the executables 15 times interleaved (rotating order)
@@ -55,5 +55,13 @@ primary + 64x64 gray gain map).  The requested O3 whole-program build is the
 only Rattle build timed here; a dev-build scratch attempt succeeded for
 encode/encode-components but trace-trapped (SIGTRAP) in 512x512 pure colour
 decode (likely unoptimised recursion stack/table exhaustion), so dev numbers
-are not reported.  See `notes/perf-plan.md` section 10 for the measured
-numbers and caveats.
+are not reported.
+
+Latest measurement on master `7b3964e` (2026-12-20, 15 interleaved pinned-core
+rounds): `enc_pure` median 52.361 ns/px (13.726 ms/img; 4.04x faster vs the
+pre-optimization 211.489 ns/px, still 5.27x shim and 1.30x C++);
+`dec_pure` median 70.315 ns/px (18.433 ms/img; 1.75x faster vs 122.807 ns/px,
+still 1.41x shim but 1.07x faster than C++).  See `notes/perf-plan.md`
+section 10 for the pre-optimization run and section 12 for the after-wave
+numbers, component breakdown (pure colour encode now 91.9% of pure encode,
+pure colour decode 40.5% / apply 58.7% of pure decode) and caveats.
