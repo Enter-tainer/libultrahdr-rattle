@@ -281,26 +281,39 @@ fn rgb_pack8(yv: u8x8, cbv: u8x8, crv: u8x8) -> u8x32 {
 #[total]
 #[inline(always)]
 fn rgb_pack16(yv: u8x16, cbv: u8x16, crv: u8x16) -> u8x64 {
-    let y32: i32x16 = yv.cast::<i32>();
-    let cb32: i32x16 = cbv.cast::<i32>();
-    let cr32: i32x16 = crv.cast::<i32>();
-    let sh16 = i32x16::splat(16);
-    let kr = i32x16::splat(32768 - 128 * 91881);
-    let kg = i32x16::splat(32768 + 128 * (22554 + 46802));
-    let kb = i32x16::splat(32768 - 128 * 116130);
-    let rv = y32 + ((cr32 * i32x16::splat(91881) + kr) >> sh16);
-    let gv = y32 + ((cb32 * i32x16::splat(-22554) + cr32 * i32x16::splat(-46802) + kg) >> sh16);
-    let bv = y32 + ((cb32 * i32x16::splat(116130) + kb) >> sh16);
-    let lo = i32x16::splat(0);
-    let hi = i32x16::splat(255);
-    let r = rv.simd_max(lo).simd_min(hi).cast::<u32>();
-    let cr = gv.simd_max(lo).simd_min(hi).cast::<u32>();
-    let b = bv.simd_max(lo).simd_min(hi).cast::<u32>();
+    let y16: i16x16 = yv.cast::<i16>();
+    let cbx: i16x16 = cbv.cast::<i16>() - i16x16::splat(128);
+    let crx: i16x16 = crv.cast::<i16>() - i16x16::splat(128);
+    let bias = u16x16::splat(32768);
+    let sh8u = u16x16::splat(8);
+    let sh8i = i16x16::splat(8);
+    let zero = i16x16::splat(0);
+    let hi = i16x16::splat(255);
+    let r_p1 = crx * i16x16::splat(-23);
+    let r_p2 = crx * i16x16::splat(103);
+    let r_s = r_p1.cast_unsigned() + bias;
+    let r_a = r_s >> sh8u;
+    let r_t = (r_p2 + r_a.cast_signed()) >> sh8i;
+    let rv = y16 + crx + r_t;
+    let r: u32x16 = rv.simd_max(zero).simd_min(hi).cast::<u32>();
+    let g_p1 = cbx * i16x16::splat(-26) + crx * i16x16::splat(46);
+    let g_p2 = cbx * i16x16::splat(-88) + crx * i16x16::splat(73);
+    let g_s = g_p1.cast_unsigned() + bias;
+    let g_a = g_s >> sh8u;
+    let g_t = (g_p2 + g_a.cast_signed()) >> sh8i;
+    let gv = y16 - crx + g_t;
+    let g: u32x16 = gv.simd_max(zero).simd_min(hi).cast::<u32>();
+    let b_p1 = cbx * i16x16::splat(-94);
+    let b_p2 = cbx * i16x16::splat(198);
+    let b_s = b_p1.cast_unsigned() + bias;
+    let b_a = b_s >> sh8u;
+    let b_t = (b_p2 + b_a.cast_signed()) >> sh8i;
+    let bv = y16 + cbx + b_t;
+    let b: u32x16 = bv.simd_max(zero).simd_min(hi).cast::<u32>();
     let sh8 = u32x16::splat(8);
-    let sh16u = u32x16::splat(16);
+    let sh16 = u32x16::splat(16);
     let sh24 = u32x16::splat(24);
-    let alpha = u32x16::splat(255) << sh24;
-    let packed = r | (cr << sh8) | (b << sh16u) | alpha;
+    let packed = r | (g << sh8) | (b << sh16) | (u32x16::splat(255) << sh24);
     packed.to_le_bytes()
 }
 
@@ -731,9 +744,21 @@ fn make_dec_huff(counts_v: &[u8], syms: &[u8]) -> Option<DecHuff>
     if total != syms.len() {
         return None;
     }
-    let hc = build_huff_codes(&arr, syms);
-    let codes: Vec<u32> = hc.code;
-    let lens: Vec<u8> = hc.len;
+    let mut codes: Vec<u32> = Vec::with_capacity(syms.len());
+    let mut lens: Vec<u8> = Vec::with_capacity(syms.len());
+    let mut code_l: u32 = 0;
+    let mut li: usize = 0;
+    while li < 16 {
+        let c: u32 = arr[li] as u32;
+        let mut j: u32 = 0;
+        while j < c {
+            codes.push(code_l.wrapping_add(j));
+            lens.push((li + 1) as u8);
+            j = j + 1;
+        }
+        code_l = code_l.wrapping_add(c).wrapping_mul(2);
+        li = li + 1;
+    }
     let mut sym = Vec::new();
     sym.extend_from_bytes(syms);
     let mut lut_dec: [u16; 256] = [0u16; 256];
@@ -2318,27 +2343,26 @@ fn idct_row_only_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
         idct_slow64(coeff, quant, out);
         return;
     }
-    let a0 = d0[0].wrapping_shl(2);
-    let a1 = d0[1].wrapping_shl(2);
-    let a2 = d0[2].wrapping_shl(2);
-    let a3 = d0[3].wrapping_shl(2);
-    let a4 = d0[4].wrapping_shl(2);
-    let a5 = d0[5].wrapping_shl(2);
-    let a6 = d0[6].wrapping_shl(2);
-    let a7 = d0[7].wrapping_shl(2);
-    let (ks0, ks1, ks2, ks3, ks4, ks5, ks6, ks7) =
-        islow_kernel_i32(a0, a1, a2, a3, a4, a5, a6, a7);
-    let c131 = 131072i32;
-    let x0 = range_mask_i32(ks0.wrapping_add(ks7).wrapping_add(c131) >> 18);
-    let x7 = range_mask_i32(ks0.wrapping_sub(ks7).wrapping_add(c131) >> 18);
-    let x1 = range_mask_i32(ks1.wrapping_add(ks6).wrapping_add(c131) >> 18);
-    let x6 = range_mask_i32(ks1.wrapping_sub(ks6).wrapping_add(c131) >> 18);
-    let x2 = range_mask_i32(ks2.wrapping_add(ks5).wrapping_add(c131) >> 18);
-    let x5 = range_mask_i32(ks2.wrapping_sub(ks5).wrapping_add(c131) >> 18);
-    let x3 = range_mask_i32(ks3.wrapping_add(ks4).wrapping_add(c131) >> 18);
-    let x4 = range_mask_i32(ks3.wrapping_sub(ks4).wrapping_add(c131) >> 18);
-    let row: [u8; 8] = [x0, x1, x2, x3, x4, x5, x6, x7];
-    let rowv: u8x8 = Simd::from_slice(&row[0..8]);
+    let v0 = i32x8::splat(d0[0]);
+    let v1 = i32x8::splat(d0[1]);
+    let v2 = i32x8::splat(d0[2]);
+    let v3 = i32x8::splat(d0[3]);
+    let v4 = i32x8::splat(d0[4]);
+    let v5 = i32x8::splat(d0[5]);
+    let v6 = i32x8::splat(d0[6]);
+    let v7 = i32x8::splat(d0[7]);
+    let c1: i32x8 = Simd::from_array([45452, 38532, 25748, 9040, -9040, -25748, -38532, -45452]);
+    let c2: i32x8 = Simd::from_array([42812, 17732, -17732, -42812, -42812, -17732, 17732, 42812]);
+    let c3: i32x8 = Simd::from_array([38532, -9036, -45448, -25744, 25744, 45448, 9036, -38532]);
+    let c4: i32x8 = Simd::from_array([32768, -32768, -32768, 32768, 32768, -32768, -32768, 32768]);
+    let c5: i32x8 = Simd::from_array([25748, -45448, 9044, 38532, -38532, -9044, 45448, -25748]);
+    let c6: i32x8 = Simd::from_array([17732, -42816, 42816, -17732, -17732, 42816, -42816, 17732]);
+    let c7: i32x8 = Simd::from_array([9040, -25744, 38532, -45452, 45452, -38532, 25744, -9040]);
+    let sh15 = i32x8::splat(15);
+    let s01 = (v0 << sh15) + v1 * c1 + v2 * c2 + v3 * c3;
+    let s45 = v4 * c4 + v5 * c5 + v6 * c6 + v7 * c7;
+    let xx = (s01 + s45 + i32x8::splat(131072)) >> i32x8::splat(18);
+    let rowv: u8x8 = range_mask_vec8(xx);
     rowv.copy_to_slice(&mut out[0..8]);
     rowv.copy_to_slice(&mut out[8..16]);
     rowv.copy_to_slice(&mut out[16..24]);
@@ -2359,6 +2383,7 @@ fn idct_row_only_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
 /// byte-identical for every input.  Blocks whose only nonzero coefficients
 /// lie in natural row 0 take the exact row-only 1-D fast path.
 #[total]
+#[inline(never)]
 fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     requires { length quant.now ≡ 64 }
 {
