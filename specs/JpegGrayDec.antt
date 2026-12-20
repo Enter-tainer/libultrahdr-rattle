@@ -1,0 +1,72 @@
+-- Pure-Rattle baseline grayscale JPEG decoder (`src/jpeggraydec.rt`).
+--
+-- Formal building blocks for the baseline sequential grayscale (1 component,
+-- SOF0 precision 8, 1x1 sampling, Ss=0 Se=63 Ah=Al=0, 8-bit DQT) whole-file
+-- decoder:
+--   * `extendF bits size` is the T.81 F.2.2.1 sign extension of a `size`-bit
+--     magnitude `bits`: size 0 gives 0; otherwise values below 2^(size-1)
+--     are negative, `bits - (2^size - 1)`, and the rest are positive `bits`.
+--   * `sumFromIdx xs i rem` folds `rem` count entries starting at `i`
+--     (right-associated like `sumCounts`), used by `sum_counts`.
+--   * `readerStateOk nbytes pos nbits buf` is the BitReader cursor invariant:
+--     pos ≤ nbytes, nbits ≤ 8, buf < 2^nbits.
+--   * `grayImageOk width height pixels` is the decode result shape contract:
+--     dimensions in 1..=8192 and output length width*height.
+--   * `graySofOk`/`graySosOk` record the baseline grayscale frame/scan
+--     parameter restrictions; unsupported streams (multi-component,
+--     non-baseline scans, restart intervals) return None.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, get_or, drop
+from std.Option use Option, none, some
+from native.Bool use eqb, leb, ltb
+from std.Path use ◌≡◌
+from RattleIntegers.Integer use ℤ, pos, negsuc
+
+-- Maximum accepted image dimension (matches libultrahdr kMaxDimension).
+abbrev pub kGrayMaxDim : ℕ
+kGrayMaxDim = 8192
+
+-- Sign extension of a `size`-bit magnitude field (JPEG F.2.2.1):
+--   size = 0        -> 0
+--   bits < 2^(size-1) -> negative value bits - (2^size - 1)
+--   otherwise       -> positive value bits
+abbrev pub extendF : ℕ → ℕ → ℤ
+extendF bits zero = pos 0
+extendF bits (suc n) =
+    cond (ltb bits (2 ^ n))
+      (negsuc (2 ^ (n + 1) - 2 - bits))
+      (pos bits)
+
+-- Right-associated sum of `rem` entries of `xs` starting at index `i`.
+abbrev pub sumFromIdx : List ℕ → ℕ → ℕ → ℕ
+sumFromIdx xs i zero = zero
+sumFromIdx xs i (suc rem) = get_or xs i zero + sumFromIdx xs (i + 1) rem
+
+-- BitReader cursor validity: within the byte slice, ≤ 8 buffered bits, and the
+-- buffered value fits the pending bit count.
+abbrev pub readerStateOk : ℕ → ℕ → ℕ → ℕ → Bool
+readerStateOk nbytes p nbits buf =
+    leb p nbytes && leb nbits 8 && ltb buf (2 ^ nbits)
+
+-- Decoded grayscale image shape: nonempty dimensions within the supported
+-- range, and one byte per pixel.
+abbrev pub grayImageOk : ℕ → ℕ → List ℕ → Bool
+grayImageOk width height pixels =
+    ltb 0 width && leb width kGrayMaxDim
+  && (ltb 0 height && leb height kGrayMaxDim)
+  && eqb (length pixels) (width * height)
+
+-- Baseline grayscale SOF0 component restrictions: one component, 1x1
+-- sampling, quantization table 0.
+abbrev pub graySofOk : ℕ → ℕ → ℕ → ℕ → Bool
+graySofOk ncomp h v tq =
+    eqb ncomp 1 && eqb h 1 && eqb v 1 && eqb tq 0
+
+-- Baseline grayscale SOS scan restrictions: one component, DC/AC table 0,
+-- spectral selection Ss=0 Se=63, successive approximation Ah=Al=0.
+abbrev pub graySosOk : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+graySosOk ns ss se ah al =
+    eqb ns 1 && eqb ss 0 && eqb se 63 && eqb ah 0 && eqb al 0
