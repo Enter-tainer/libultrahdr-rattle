@@ -3,12 +3,16 @@ mod GainFlow ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use inl, inr, ◌≡◌, false, cond
 from std.Path use ap, ◌∙◌, refl
-from Rattle.uhdr.crate.needs use gainflow-luma_value-returns-goal
+from Rattle.uhdr.crate.needs use
+    gainflow-luma_value-returns-goal,
+    gainflow-generate_gain_encoded_scalar_pre-returns-goal
 from Rattle.uhdr.specs.GainFlow use
     kSdrWhiteNitsF, kSdrOffsetF, maxChannelF, gainLumaF, gainLumaNitsF,
-    offsetNitsF
+    offsetNitsF, GenerateGainEncodedOut
+from Rattle.uhdr.specs.GainF use EncodeGainScaledOut
 from Rattle.uhdr.types use color-Color as Color32
-from RattleIeee.Float use binary32
+from RattleIeee.Float use binary32, Float
+from RattleIeee.Arithmetic use mul
 from RattleIeee.Bits use of_bits
 from Rattle.core.specs.Numbers.F64 use forget_nan_bits
 
@@ -70,3 +74,32 @@ pub gainLumaNitsF_hdr1000 :
     gainLumaNitsF cMaxTest false (of_bits binary32 1148846080)
       ≡ of_bits binary32 1157234688
 gainLumaNitsF_hdr1000 = refl
+
+-- ---- Hoisted-log-bounds scalar encode flow ---------------------------------
+
+pub mul_forget_nan : (x y : Float)
+    → mul binary32 x y ≡ mul binary32 (forget_nan_bits x) y
+unfolding mul forget_nan_bits
+mul_forget_nan x y = grind
+
+pub gainflow-generate_gain_encoded_scalar_pre-returns {𝓁} :
+    gainflow-generate_gain_encoded_scalar_pre-returns-goal {𝓁}
+unfolding GenerateGainEncodedOut EncodeGainScaledOut gainLumaNitsF kSdrWhiteNitsF
+gainflow-generate_gain_encoded_scalar_pre-returns known =
+  let ys = known.mul_f32-sdr_y_nits.result in
+  let yh = known.mul_f32-hdr_y_nits.result in
+  let l1 : forget_nan_bits known.luma_value.result
+      ≡ gainLumaF known.args.sdr known.args.use_luminance =
+    known.luma_value.ensures.value in
+  let l2 : forget_nan_bits known.luma_value-2.result
+      ≡ gainLumaF known.args.hdr known.args.use_luminance =
+    known.luma_value-2.ensures.value in
+  let ysEq : ys ≡ gainLumaNitsF known.args.sdr known.args.use_luminance kSdrWhiteNitsF =
+    known.mul_f32-sdr_y_nits.ensures.value
+    ∙ mul_forget_nan known.luma_value.result kSdrWhiteNitsF
+    ∙ ap (λ a. mul binary32 a kSdrWhiteNitsF) l1 in
+  let yhEq : yh ≡ gainLumaNitsF known.args.hdr known.args.use_luminance known.args.hdr_sample_nits =
+    known.mul_f32-hdr_y_nits.ensures.value
+    ∙ mul_forget_nan known.luma_value-2.result known.args.hdr_sample_nits
+    ∙ ap (λ a. mul binary32 a known.args.hdr_sample_nits) l2 in
+  (ys, yh, ysEq, yhEq, known.encode_gain_scaled_pre.ensures.value)
