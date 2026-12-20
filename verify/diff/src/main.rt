@@ -1,0 +1,908 @@
+//! Differential-test Rattle side; emits the same `TAG ID OUT tokens...`
+//! protocol as verify/diff/cpp/diff.cpp.  Float outputs are binary32 bit
+//! patterns in decimal.  This crate is unproved (Rust dialect) and generates
+//! identical deterministic inputs from the same LCG seeds as the C++ side.
+
+#![dialect(Rust)]
+
+use core::num::casts::FloatCast;
+use uhdr::color::{
+    Color, srgb_luminance, p3_luminance, bt2100_luminance, srgb_rgb_to_yuv, srgb_yuv_to_rgb,
+    p3_rgb_to_yuv, p3_yuv_to_rgb, bt2100_rgb_to_yuv, bt2100_yuv_to_rgb,
+    bt709_to_p3, bt709_to_bt2100, p3_to_bt709, p3_to_bt2100, bt2100_to_bt709, bt2100_to_p3,
+    yuv_709_to_601, yuv_709_to_bt2100, yuv_601_to_709, yuv_601_to_bt2100,
+    yuv_bt2100_to_709, yuv_bt2100_to_601,
+};
+use uhdr::pixel::{norm_y8, rgba8888_color};
+use uhdr::pixloop::sample_rgba8888;
+use uhdr::gain::{
+    compute_gain_log2, affine_map_gain, encode_gain_scaled, apply_gain_scalar,
+};
+use uhdr::gainflow::apply_gain_color;
+use uhdr::gainlut::{
+    build_gain_lut, get_gain_factor, apply_gain_lut_scalar, apply_gain_lut_color,
+};
+use uhdr::gainsample::{shepard_weights4, shepard_sample4};
+use uhdr::floats::fraction_to_float;
+use uhdr::metafrac::real_to_frac;
+use uhdr::meta::{encode_layout_a, decode_meta, frac_valid};
+use uhdr::half::{float_to_half, half_to_float};
+use uhdr::transfer::{
+    srgb_inv_oetf_color, srgb_oetf_color, hlg_oetf_color, hlg_inv_oetf_color,
+    pq_oetf_color, pq_inv_oetf_color, hlg_ootf_approx, hlg_inverse_ootf_approx,
+};
+use uhdr::{ChanFrac, HeadFrac, MetaFrac, GainMapMetaReal};
+
+struct Rng {
+    s: u32,
+}
+
+impl Rng {
+    fn new(seed: u32) -> Rng {
+        Rng { s: seed }
+    }
+    fn next(&mut self) -> u32 {
+        self.s = self.s.wrapping_mul(1664525).wrapping_add(1013904223);
+        self.s
+    }
+}
+
+fn rpos(r: &mut Rng, lo: i32, hi: i32) -> f32 {
+    let x = r.next();
+    let e = (lo as u32) + (x % ((hi - lo + 1) as u32));
+    let mant = (x >> 9) & 0x7FFFFF;
+    f32::from_bits((e << 23) | mant)
+}
+fn rsgn(r: &mut Rng, lo: i32, hi: i32) -> f32 {
+    let x = r.next();
+    let sign: u32 = if (x & 1) != 0 { 0x80000000 } else { 0 };
+    let e = (lo as u32) + ((x >> 1) % ((hi - lo + 1) as u32));
+    let mant = (x >> 12) & 0x7FFFFF;
+    f32::from_bits(sign | (e << 23) | mant)
+}
+
+fn col3(r: f32, g: f32, b: f32) -> Color {
+    Color { r, g, b }
+}
+fn rcolor(r: &mut Rng) -> Color {
+    let rr = rsgn(r, 122, 128);
+    let gg = rsgn(r, 122, 128);
+    let bb = rsgn(r, 122, 128);
+    col3(rr, gg, bb)
+}
+fn rposcolor(r: &mut Rng) -> Color {
+    let rr = rpos(r, 124, 127);
+    let gg = rpos(r, 124, 127);
+    let bb = rpos(r, 124, 127);
+    col3(rr, gg, bb)
+}
+
+fn pf(x: f32) {
+    print!("{} ", x.to_bits());
+}
+fn pu(x: u32) {
+    print!("{} ", x);
+}
+fn pi(x: i32) {
+    print!("{} ", x);
+}
+fn pb(x: bool) {
+    print!("{} ", if x { 1 } else { 0 });
+}
+fn pcol(c: Color) {
+    pf(c.r);
+    pf(c.g);
+    pf(c.b);
+}
+fn start(tag: &str, id: usize) {
+    print!("{} {} OUT ", tag, id);
+}
+
+fn pick3(a: (f32, f32, f32), i: u32) -> f32 {
+    if i == 0 {
+        a.0
+    } else if i == 1 {
+        a.1
+    } else {
+        a.2
+    }
+}
+
+// ---- Float metadata generator (matches C++ FMeta/gen_fmeta) ----------------
+fn gen_fmeta_chan(r: &mut Rng) -> (f32, f32, f32, f32, f32) {
+    let mn = rpos(r, 124, 126);
+    let mx = rpos(r, 128, 131);
+    let gm = rpos(r, 126, 128);
+    let os = if r.next() % 4 == 0 { 0.0 } else { rpos(r, 120, 126) };
+    let oh = if r.next() % 4 == 0 { 0.0 } else { rpos(r, 120, 126) };
+    (mn, mx, gm, os, oh)
+}
+
+fn gen_fmeta(r: &mut Rng, single: bool) -> GainMapMetaReal {
+    let c0 = gen_fmeta_chan(r);
+    let (mn1, mx1, g1, os1, oh1, mn2, mx2, g2, os2, oh2) = if single {
+        (c0.0, c0.1, c0.2, c0.3, c0.4, c0.0, c0.1, c0.2, c0.3, c0.4)
+    } else {
+        let c1 = gen_fmeta_chan(r);
+        let c2 = gen_fmeta_chan(r);
+        (c1.0, c1.1, c1.2, c1.3, c1.4, c2.0, c2.1, c2.2, c2.3, c2.4)
+    };
+    let capmin = rpos(r, 127, 127);
+    let capmax = rpos(r, 129, 131);
+    let usebase = r.next() % 2 == 0;
+    GainMapMetaReal {
+        max_content_boost: (c0.1, mx1, mx2),
+        min_content_boost: (c0.0, mn1, mn2),
+        gamma: (c0.2, g1, g2),
+        offset_sdr: (c0.3, os1, os2),
+        offset_hdr: (c0.4, oh1, oh2),
+        hdr_capacity_max: capmax,
+        hdr_capacity_min: capmin,
+        use_base_cg: usebase,
+    }
+}
+
+fn print_fmeta(m: &GainMapMetaReal) {
+    pf(m.max_content_boost.0); pf(m.max_content_boost.1); pf(m.max_content_boost.2);
+    pf(m.min_content_boost.0); pf(m.min_content_boost.1); pf(m.min_content_boost.2);
+    pf(m.gamma.0); pf(m.gamma.1); pf(m.gamma.2);
+    pf(m.offset_sdr.0); pf(m.offset_sdr.1); pf(m.offset_sdr.2);
+    pf(m.offset_hdr.0); pf(m.offset_hdr.1); pf(m.offset_hdr.2);
+    pf(m.hdr_capacity_max);
+    pf(m.hdr_capacity_min);
+    pb(m.use_base_cg);
+}
+
+// ---- Fraction metadata generator (matches C++ gen_frac) --------------------
+fn gen_frac_chan(r: &mut Rng) -> ChanFrac {
+    let min_n = -((r.next() % 51) as i32);
+    let min_d = 1 + r.next() % 1000;
+    let max_n = (r.next() % 65) as i32;
+    let max_d = 1 + r.next() % 1000;
+    let gamma_n = 1 + r.next() % 2000;
+    let gamma_d = 1 + r.next() % 1000;
+    let base_off_n = (r.next() % 1001) as i32;
+    let base_off_d = 1 + r.next() % 1000;
+    let alt_off_n = (r.next() % 1001) as i32;
+    let alt_off_d = 1 + r.next() % 1000;
+    ChanFrac {
+        min_n, min_d, max_n, max_d, gamma_n, gamma_d,
+        base_off_n, base_off_d, alt_off_n, alt_off_d,
+    }
+}
+
+fn gen_frac(r: &mut Rng, single: bool, backward: bool) -> MetaFrac {
+    let c0 = gen_frac_chan(r);
+    let (c1, c2) = if single {
+        (c0, c0)
+    } else {
+        let c1 = gen_frac_chan(r);
+        let c2 = gen_frac_chan(r);
+        (c1, c2)
+    };
+    let base_n = r.next() % 51;
+    let base_d = 1 + r.next() % 1000;
+    let alt_n = base_n + 1 + (r.next() % 51);
+    let alt_d = base_d;
+    MetaFrac {
+        c0, c1, c2,
+        hr: HeadFrac { base_n, base_d, alt_n, alt_d },
+        backward,
+        use_base_cg: r.next() % 2 == 0,
+    }
+}
+
+fn print_chan(c: &ChanFrac) {
+    pi(c.min_n); pu(c.min_d);
+    pi(c.max_n); pu(c.max_d);
+    pu(c.gamma_n); pu(c.gamma_d);
+    pi(c.base_off_n); pu(c.base_off_d);
+    pi(c.alt_off_n); pu(c.alt_off_d);
+}
+
+fn print_frac(m: &MetaFrac) {
+    print_chan(&m.c0);
+    print_chan(&m.c1);
+    print_chan(&m.c2);
+    pu(m.hr.base_n); pu(m.hr.base_d);
+    pu(m.hr.alt_n); pu(m.hr.alt_d);
+    pb(m.backward); pb(m.use_base_cg);
+}
+
+// Manual big-endian helpers for malformed-input construction.
+fn push_u16be(v: &mut Vec<u8>, x: u16) {
+    v.push((x >> 8) as u8);
+    v.push((x & 0xff) as u8);
+}
+fn push_u32be(v: &mut Vec<u8>, x: u32) {
+    v.push(((x >> 24) & 0xff) as u8);
+    v.push(((x >> 16) & 0xff) as u8);
+    v.push(((x >> 8) & 0xff) as u8);
+    v.push((x & 0xff) as u8);
+}
+fn push_s32be(v: &mut Vec<u8>, x: i32) {
+    push_u32be(v, x as u32);
+}
+
+fn gen_layout_b_bytes(r: &mut Rng) -> Vec<u8> {
+    let multi = r.next() % 2 == 0;
+    let useb = r.next() % 2 == 0;
+    let back = r.next() % 4 == 0;
+    let d = 1 + r.next() % 1000;
+    let base_n = r.next() % 2001;
+    let alt_n = base_n + 1 + r.next() % 2000;
+    let mut v = Vec::new();
+    push_u16be(&mut v, 0);
+    push_u16be(&mut v, 0);
+    let mut flags: u8 = 8;
+    if multi { flags = flags + 128; }
+    if useb { flags = flags + 64; }
+    if back { flags = flags + 4; }
+    v.push(flags);
+    push_u32be(&mut v, d);
+    push_u32be(&mut v, base_n);
+    push_u32be(&mut v, alt_n);
+    let nchan: usize = if multi { 3 } else { 1 };
+    for _c in 0..nchan {
+        let min_n = -((r.next() % 2001) as i32);
+        let max_n = (r.next() % 4001) as i32;
+        let gamma_n = 1 + r.next() % 2000;
+        let base_off_n = (r.next() % 1001) as i32;
+        let alt_off_n = (r.next() % 1001) as i32;
+        push_s32be(&mut v, min_n);
+        push_s32be(&mut v, max_n);
+        push_u32be(&mut v, gamma_n);
+        push_s32be(&mut v, base_off_n);
+        push_s32be(&mut v, alt_off_n);
+    }
+    v
+}
+
+const WORD_EDGES: [u32; 8] = [
+    0x00000000, 0x00000001, 0x000000ff, 0x0000ff00,
+    0x00ff0000, 0xff000000, 0xffffffff, 0x80ff7f00,
+];
+const COLOR_EDGES: [[u32; 3]; 8] = [
+    [0x00000000, 0x00000000, 0x00000000],
+    [0x3f800000, 0x3f800000, 0x3f800000],
+    [0x3f000000, 0x3e800000, 0x3f400000],
+    [0xbe800000, 0x3f000000, 0x3dcccccd],
+    [0x40000000, 0xbf800000, 0x3f000000],
+    [0x00000000, 0x3f800000, 0x00000000],
+    [0x3a83126f, 0x3f7fbe77, 0x3f000000],
+    [0x42c80000, 0xc2c80000, 0x3f800000],
+];
+const TRANSFER_EDGES: [[u32; 3]; 8] = [
+    [0x00000000, 0x3a83126f, 0x40000000],
+    [0x3b000000, 0x3d170a3d, 0x3d2aaaab],
+    [0x3d555555, 0x3e000000, 0x3f000000],
+    [0x3f800000, 0x3f800000, 0x3f800000],
+    [0x3eaaaaab, 0x3f400000, 0x40000000],
+    [0x3c000000, 0x3e800000, 0x3fc00000],
+    [0x3d800000, 0x3f000000, 0x3e100000],
+    [0x00000000, 0x00000000, 0x00000000],
+];
+const HALF_EDGES: [u16; 16] = [
+    0x0000, 0x8000, 0x0001, 0x03ff, 0x0400, 0x3c00, 0xbc00, 0x4000,
+    0x3555, 0x7bff, 0x7b80, 0x7c00, 0xfc00, 0x7e00, 0xfe00, 0x000f,
+];
+const FLOAT_EDGES: [u32; 16] = [
+    0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x3f000000,
+    0xbf000000, 0x40000000, 0xc0000000, 0x00800000, 0x00000001,
+    0x477fe000, 0x477ff000, 0x7f800000, 0xff800000, 0x7fc00000,
+    0x3f400000,
+];
+
+fn main() {
+    // ---------------- 1. RGBA8888 pixel word unpack --------------------------
+    {
+        let mut r = Rng::new(0xA001);
+        for k in 0..160usize {
+            let w = if k < 8 { WORD_EDGES[k] } else { r.next() };
+            let c = rgba8888_color(w);
+            start("RGBA8888COL", k);
+            pcol(c);
+            println!();
+        }
+    }
+
+    // ---------------- 2. sampleRgba8888 box sampler --------------------------
+    {
+        let cfgs: [(usize, usize, usize); 5] =
+            [(8, 8, 1), (16, 16, 2), (16, 16, 4), (32, 16, 8), (15, 9, 3)];
+        let mut id: usize = 0;
+        for ci in 0..5usize {
+            let (w, h, s) = cfgs[ci];
+            let mut bytes: Vec<u8> = Vec::new();
+            for i in 0..(w * h * 4) {
+                bytes.push(((i * 37 + 11 + ci * 17) % 256) as u8);
+            }
+            for by in 0..(h / s) {
+                for bx in 0..(w / s) {
+                    let c = sample_rgba8888(&bytes, w, h, s, bx, by);
+                    start("SAMPLE", id);
+                    pcol(c);
+                    println!();
+                    id += 1;
+                }
+            }
+        }
+        {
+            let w: usize = 512;
+            let h: usize = 512;
+            let s: usize = 8;
+            let mut bytes: Vec<u8> = Vec::new();
+            for i in 0..(w * h * 4) {
+                bytes.push(((i * 37 + 11 + 5 * 17) % 256) as u8);
+            }
+            let mut r = Rng::new(0xA003);
+            for _k in 0..32usize {
+                let bx = (r.next() % ((w / s) as u32)) as usize;
+                let by = (r.next() % ((h / s) as u32)) as usize;
+                let c = sample_rgba8888(&bytes, w, h, s, bx, by);
+                start("SAMPLE", id);
+                pcol(c);
+                println!();
+                id += 1;
+            }
+        }
+    }
+
+    // ---------------- 3. Colour luminance / RGB-YUV / gamut matrices ---------
+    {
+        let mut r = Rng::new(0xA004);
+        for k in 0..144usize {
+            let e = if k < 8 {
+                col3(f32::from_bits(COLOR_EDGES[k][0]),
+                     f32::from_bits(COLOR_EDGES[k][1]),
+                     f32::from_bits(COLOR_EDGES[k][2]))
+            } else {
+                rcolor(&mut r)
+            };
+            start("COLOR", k);
+            pf(srgb_luminance(e));
+            pf(p3_luminance(e));
+            pf(bt2100_luminance(e));
+            pcol(srgb_rgb_to_yuv(e));
+            pcol(srgb_yuv_to_rgb(e));
+            pcol(p3_rgb_to_yuv(e));
+            pcol(p3_yuv_to_rgb(e));
+            pcol(bt2100_rgb_to_yuv(e));
+            pcol(bt2100_yuv_to_rgb(e));
+            pcol(bt709_to_p3(e));
+            pcol(bt709_to_bt2100(e));
+            pcol(p3_to_bt709(e));
+            pcol(p3_to_bt2100(e));
+            pcol(bt2100_to_bt709(e));
+            pcol(bt2100_to_p3(e));
+            pcol(yuv_709_to_601(e));
+            pcol(yuv_709_to_bt2100(e));
+            pcol(yuv_601_to_709(e));
+            pcol(yuv_601_to_bt2100(e));
+            pcol(yuv_bt2100_to_709(e));
+            pcol(yuv_bt2100_to_601(e));
+            println!();
+        }
+    }
+
+    // ---------------- 4. Transfer functions -----------------------------------
+    {
+        let mut r = Rng::new(0xA005);
+        for k in 0..64usize {
+            let e = if k < 8 {
+                col3(f32::from_bits(TRANSFER_EDGES[k][0]),
+                     f32::from_bits(TRANSFER_EDGES[k][1]),
+                     f32::from_bits(TRANSFER_EDGES[k][2]))
+            } else {
+                let rr = rpos(&mut r, 122, 128);
+                let gg = rpos(&mut r, 122, 128);
+                let bb = rpos(&mut r, 122, 128);
+                col3(rr, gg, bb)
+            };
+            start("TRANSFER", k);
+            pcol(srgb_inv_oetf_color(e));
+            pcol(srgb_oetf_color(e));
+            pcol(hlg_oetf_color(e));
+            pcol(hlg_inv_oetf_color(e));
+            pcol(pq_oetf_color(e));
+            pcol(pq_inv_oetf_color(e));
+            pcol(hlg_ootf_approx(e));
+            pcol(hlg_inverse_ootf_approx(e));
+            println!();
+        }
+    }
+
+    // ---------------- 5. computeGain ------------------------------------------
+    {
+        let mut r = Rng::new(0xA006);
+        let koff: f32 = 1.0 / 64.0;
+        for k in 0..140usize {
+            let (sdr, hdr, osdr, ohdr) = if k == 0 {
+                (0.0, 0.0, koff, koff)
+            } else if k == 1 {
+                (0.0, 1.0, koff, koff)
+            } else if k == 2 {
+                (1.0, 0.0, koff, koff)
+            } else if k == 3 {
+                (koff, 1.0, 0.0, 0.0)
+            } else if k == 4 {
+                (0.007, 0.5, koff, koff)
+            } else if k == 5 {
+                (0.5, 4.0, 0.0, 0.0)
+            } else if k == 6 {
+                (1.0, 1.0, koff, koff)
+            } else if k == 7 {
+                (0.001, 10.0, koff, koff)
+            } else {
+                let s = rpos(&mut r, 113, 129);
+                let h = rpos(&mut r, 113, 131);
+                let os = rpos(&mut r, 118, 126);
+                let oh = rpos(&mut r, 118, 126);
+                (s, h, os, oh)
+            };
+            let out = compute_gain_log2(sdr, hdr, osdr, ohdr);
+            start("COMPUTEGAIN", k);
+            pf(out);
+            println!();
+        }
+    }
+
+    // ---------------- 6. affineMapGain ---------------------------------------
+    {
+        let mut r = Rng::new(0xA007);
+        for k in 0..140usize {
+            let out: u8 = if k < 8 {
+                let (gl, mn, mx, ga): (i32, i32, i32, i32) = if k == 0 {
+                    (0, 0, 0, 1)
+                } else if k == 1 {
+                    (1, 1, 2, 1)
+                } else if k == 2 {
+                    (0, 1, 2, 1)
+                } else if k == 3 {
+                    (2, 1, 2, 1)
+                } else if k == 4 {
+                    (1, 0, 4, 2)
+                } else if k == 5 {
+                    (700, 512, 900, 3)
+                } else if k == 6 {
+                    (-100, -200, 200, 1)
+                } else {
+                    (50, 0, 100, 1)
+                };
+                let g = (gl as f32) / 256.0;
+                let minb = (mn as f32) / 256.0;
+                let maxb = (mx as f32) / 256.0;
+                let gam = ga as f32;
+                let f = affine_map_gain(g, minb, maxb, gam);
+                FloatCast::cast(f)
+            } else {
+                let a = rsgn(&mut r, 124, 128);
+                let b = rsgn(&mut r, 124, 128);
+                let c = rsgn(&mut r, 124, 128);
+                let (mnf, mxf) = if k % 7 == 0 {
+                    (b, c)
+                } else if b < c {
+                    (b, c)
+                } else {
+                    (c, b)
+                };
+                let gam = if k % 5 == 0 { 1.0 } else { rpos(&mut r, 126, 128) };
+                let f = affine_map_gain(a, mnf, mxf, gam);
+                FloatCast::cast(f)
+            };
+            start("AFFINE", k);
+            pu(out as u32);
+            println!();
+        }
+    }
+
+    // ---------------- 7. encodeGain -------------------------------------------
+    {
+        let mut r = Rng::new(0xA008);
+        for k in 0..140usize {
+            let single = r.next() % 3 == 0;
+            let meta = gen_fmeta(&mut r, single);
+            let idx = r.next() % 3;
+            let ys = if r.next() % 10 == 0 { 0.0 } else { rpos(&mut r, 113, 129) };
+            let yh = if r.next() % 10 == 0 { 0.0 } else { rpos(&mut r, 113, 131) };
+            let minb = pick3(meta.min_content_boost, idx);
+            let maxb = pick3(meta.max_content_boost, idx);
+            let gam = pick3(meta.gamma, idx);
+            let f = encode_gain_scaled(ys, yh, minb, maxb, gam);
+            let out: u8 = FloatCast::cast(f);
+            start("ENCODEGAIN", k);
+            pu(out as u32);
+            println!();
+        }
+    }
+
+    // ---------------- 8. applyGain scalar -------------------------------------
+    {
+        let mut r = Rng::new(0xA009);
+        for k in 0..140usize {
+            let single = r.next() % 3 == 0;
+            let meta = gen_fmeta(&mut r, single);
+            let (e, g, weight) = if k < 8 {
+                let ev: [[f32; 3]; 8] = [
+                    [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.25, 0.5, 0.75],
+                    [0.0625, 0.125, 0.5], [1.5, 0.25, 2.0], [0.5, 0.5, 0.5],
+                    [0.75, 1.0, 0.125], [0.1, 0.2, 0.3]];
+                let gv: [f32; 8] = [0.0, 0.25, 0.5, 0.75, 1.0, 0.5, 0.25, 1.0];
+                let wv: [f32; 8] = [1.0, 0.5, 0.0, 0.25, 1.0, 1.5, 0.75, 1.0];
+                (col3(ev[k][0], ev[k][1], ev[k][2]), gv[k], wv[k])
+            } else {
+                let e = rcolor(&mut r);
+                let g = rpos(&mut r, 124, 127);
+                let w = if k % 9 == 0 { 1.0 } else { rpos(&mut r, 126, 127) };
+                (e, g, w)
+            };
+            let a = apply_gain_scalar(
+                e, g, meta.gamma.0, meta.min_content_boost.0, meta.max_content_boost.0,
+                meta.offset_sdr.0, meta.offset_hdr.0, 1.0,
+            );
+            let b = apply_gain_scalar(
+                e, g, meta.gamma.0, meta.min_content_boost.0, meta.max_content_boost.0,
+                meta.offset_sdr.0, meta.offset_hdr.0, weight,
+            );
+            start("APPLYSCALAR", k);
+            pcol(a);
+            pcol(b);
+            println!();
+        }
+    }
+
+    // ---------------- 9. applyGain per-channel --------------------------------
+    {
+        let mut r = Rng::new(0xA00A);
+        for k in 0..140usize {
+            let single = r.next() % 3 == 0;
+            let meta = gen_fmeta(&mut r, single);
+            let (e, gc, weight) = if k < 8 {
+                let ev: [[f32; 3]; 8] = [
+                    [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.25, 0.5, 0.75],
+                    [0.0625, 0.125, 0.5], [1.5, 0.25, 2.0], [0.5, 0.5, 0.5],
+                    [0.75, 1.0, 0.125], [0.1, 0.2, 0.3]];
+                let gv: [[f32; 3]; 8] = [
+                    [0.0, 0.0, 0.0], [1.0, 0.25, 0.5], [0.25, 0.75, 1.0],
+                    [0.125, 0.5, 0.0625], [0.75, 0.25, 1.0], [0.5, 0.5, 0.5],
+                    [0.25, 1.0, 0.0], [0.1, 0.2, 0.3]];
+                let wv: [f32; 8] = [1.0, 0.5, 0.0, 0.25, 1.0, 1.5, 0.75, 1.0];
+                (col3(ev[k][0], ev[k][1], ev[k][2]),
+                 col3(gv[k][0], gv[k][1], gv[k][2]), wv[k])
+            } else {
+                let e = rcolor(&mut r);
+                let gc = rposcolor(&mut r);
+                let w = if k % 9 == 0 { 1.0 } else { rpos(&mut r, 126, 127) };
+                (e, gc, w)
+            };
+            let a = apply_gain_color(e, gc, &meta, 1.0);
+            let b = apply_gain_color(e, gc, &meta, weight);
+            start("APPLYCOLOR", k);
+            pcol(a);
+            pcol(b);
+            println!();
+        }
+    }
+
+    // ---------------- 10. GainLUT tables + lookups + applyGainLUT ------------
+    {
+        let mut r = Rng::new(0xA00B);
+        let mut id: usize = 0;
+        for c in 0..16usize {
+            let single = c < 8;
+            let meta = gen_fmeta(&mut r, single);
+            let weight = if c % 5 == 0 { 1.0 } else { rpos(&mut r, 126, 127) };
+            let lut = build_gain_lut(&meta, weight);
+            for j in 0..32usize {
+                let g = if j % 11 == 0 {
+                    1.0
+                } else if j % 13 == 0 {
+                    0.0
+                } else {
+                    rpos(&mut r, 123, 128)
+                };
+                let e = rcolor(&mut r);
+                let gc = rposcolor(&mut r);
+                let f0 = get_gain_factor(&lut, 0, g);
+                let f1 = get_gain_factor(&lut, 1, g);
+                let f2 = get_gain_factor(&lut, 2, g);
+                let as_ = apply_gain_lut_scalar(e, g, &lut, &meta);
+                let ac = apply_gain_lut_color(e, gc, &lut, &meta);
+                start("GAINLUT", id);
+                pf(f0); pf(f1); pf(f2);
+                pcol(as_); pcol(ac);
+                println!();
+                id += 1;
+            }
+        }
+    }
+
+    // ---------------- 11. ShepardsIDW weight tables --------------------------
+    {
+        let mut id: usize = 0;
+        for scale in 1..=4usize {
+            for y in 0..scale {
+                for x in 0..scale {
+                    let pos_x = (x as f32) / (scale as f32);
+                    let pos_y = (y as f32) / (scale as f32);
+                    for t in 0..4usize {
+                        let (incr, incb): (f32, f32) = if t == 0 {
+                            (1.0, 1.0)
+                        } else if t == 1 {
+                            (0.0, 1.0)
+                        } else if t == 2 {
+                            (1.0, 0.0)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let w = shepard_weights4(pos_x, pos_y, 0.0, 0.0, incr, incb);
+                        start("SHEPARD", id);
+                        pf(w.0); pf(w.1); pf(w.2); pf(w.3);
+                        println!();
+                        id += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------- 12. sampleMap (float scale) vs Shepard sample ----------
+    {
+        let mut r = Rng::new(0xA00D);
+        let w: usize = 8;
+        let h: usize = 8;
+        let mut bytes: Vec<u8> = Vec::new();
+        for i in 0..(w * h) {
+            bytes.push(((i * 37 + 11) % 256) as u8);
+        }
+        let max_x: usize = w - 1;
+        let max_y: usize = h - 1;
+        for k in 0..64usize {
+            let scale = if k == 0 {
+                1.0
+            } else if k == 1 {
+                0.5
+            } else if k == 2 {
+                2.0
+            } else {
+                rpos(&mut r, 125, 127)
+            };
+            let x = r.next() % ((w * 4) as u32);
+            let y = r.next() % ((h * 4) as u32);
+            let xm = (x as f32) / scale;
+            let ym = (y as f32) / scale;
+            let xl: usize = if xm >= (max_x as f32) { max_x } else { FloatCast::cast(xm) };
+            let xu: usize = if xl < max_x { xl + 1 } else { max_x };
+            let yl: usize = if ym >= (max_y as f32) { max_y } else { FloatCast::cast(ym) };
+            let yu: usize = if yl < max_y { yl + 1 } else { max_y };
+            let e1 = norm_y8(bytes[xl + yl * w]);
+            let e2 = norm_y8(bytes[xl + yu * w]);
+            let e3 = norm_y8(bytes[xu + yl * w]);
+            let e4 = norm_y8(bytes[xu + yu * w]);
+            let out = shepard_sample4(
+                e1, e2, e3, e4, xm, ym,
+                xl as f32, yl as f32, xu as f32, yu as f32,
+            );
+            start("SAMPLEMAP", k);
+            pf(out);
+            println!();
+        }
+    }
+
+    // ---------------- 13. half conversions -----------------------------------
+    {
+        let mut r = Rng::new(0xA00E);
+        for k in 0..160usize {
+            let h: u16 = if k < 16 {
+                HALF_EDGES[k]
+            } else {
+                (r.next() & 0xffff) as u16
+            };
+            let out = half_to_float(h);
+            start("HALF_H2F", k);
+            pf(out);
+            println!();
+        }
+    }
+    {
+        let mut r = Rng::new(0xA00F);
+        for k in 0..160usize {
+            let bits = if k < 16 { FLOAT_EDGES[k] } else { r.next() };
+            let out = float_to_half(f32::from_bits(bits));
+            start("HALF_F2H", k);
+            pu(out as u32);
+            println!();
+        }
+    }
+
+    // ---------------- 14. float metadata -> fraction -------------------------
+    {
+        let mut r = Rng::new(0xA010);
+        for k in 0..160usize {
+            let single = r.next() % 3 == 0;
+            let meta = gen_fmeta(&mut r, single);
+            start("F2F", k);
+            match real_to_frac(&meta) {
+                Some(m) => {
+                    pu(0);
+                    print_frac(&m);
+                }
+                None => {
+                    pu(1);
+                }
+            }
+            println!();
+        }
+    }
+
+    // ---------------- 15. fraction metadata -> float -------------------------
+    {
+        let mut r = Rng::new(0xA011);
+        for k in 0..160usize {
+            let single = r.next() % 3 == 0;
+            let frac = gen_frac(&mut r, single, false);
+            let fm = fraction_to_float(&frac);
+            start("FRAC2FLOAT", k);
+            pu(0);
+            print_fmeta(&fm);
+            println!();
+        }
+    }
+
+    // ---------------- 16. metadata encode (layout A) -------------------------
+    {
+        let mut r = Rng::new(0xA012);
+        for k in 0..160usize {
+            let single = r.next() % 3 == 0;
+            let frac = gen_frac(&mut r, single, false);
+            let bytes = encode_layout_a(&frac);
+            start("METAENC", k);
+            pu(0);
+            pu(bytes.len() as u32);
+            for i in 0..bytes.len() {
+                pu(bytes[i] as u32);
+            }
+            println!();
+        }
+    }
+
+    // ---------------- 17. metadata decode valid A/B --------------------------
+    {
+        let mut r = Rng::new(0xA013);
+        for k in 0..96usize {
+            let single = r.next() % 3 == 0;
+            let bytes = if k % 2 == 0 {
+                let back = r.next() % 4 == 0;
+                let frac = gen_frac(&mut r, single, back);
+                encode_layout_a(&frac)
+            } else {
+                gen_layout_b_bytes(&mut r)
+            };
+            start("METADEC", k);
+            match decode_meta(&bytes) {
+                Some(m) => {
+                    pu(0);
+                    print_frac(&m);
+                }
+                None => {
+                    pu(1);
+                }
+            }
+            println!();
+        }
+    }
+
+    // ---------------- 18. metadata decode malformed --------------------------
+    {
+        let mut r = Rng::new(0xA014);
+        for q in 0..64usize {
+            let single = r.next() % 3 == 0;
+            let mut bytes = if q % 2 == 0 {
+                let back = r.next() % 4 == 0;
+                let frac = gen_frac(&mut r, single, back);
+                encode_layout_a(&frac)
+            } else {
+                gen_layout_b_bytes(&mut r)
+            };
+            let cat = q % 8;
+            let is_b = bytes.len() > 4 && (bytes[4] & 8) != 0;
+            if cat == 0 {
+                let newlen = q % bytes.len();
+                let mut nb: Vec<u8> = Vec::new();
+                for i in 0..newlen {
+                    nb.push(bytes[i]);
+                }
+                bytes = nb;
+            } else if cat == 1 {
+                if bytes.len() >= 2 {
+                    bytes[0] = 1;
+                    bytes[1] = 0;
+                }
+            } else if cat == 2 {
+                if bytes.len() >= 5 {
+                    bytes[4] = bytes[4] | 8;
+                }
+            } else if cat == 3 {
+                if bytes.len() >= 29 {
+                    if is_b {
+                        bytes[5] = 0; bytes[6] = 0; bytes[7] = 0; bytes[8] = 0;
+                    } else {
+                        bytes[25] = 0; bytes[26] = 0; bytes[27] = 0; bytes[28] = 0;
+                    }
+                }
+            } else if cat == 4 {
+                if bytes.len() >= 21 {
+                    if is_b {
+                        bytes[5] = 0; bytes[6] = 0; bytes[7] = 0; bytes[8] = 0;
+                    } else {
+                        bytes[17] = 0; bytes[18] = 0; bytes[19] = 0; bytes[20] = 0;
+                    }
+                }
+            } else if cat == 5 {
+                let len = (q * 3) % 200;
+                let mut nb: Vec<u8> = Vec::new();
+                for _i in 0..len {
+                    nb.push((r.next() & 0xff) as u8);
+                }
+                if len >= 2 {
+                    nb[0] = 0;
+                    nb[1] = 0;
+                }
+                bytes = nb;
+            } else if cat == 6 {
+                if bytes.len() >= 5 {
+                    bytes[4] = bytes[4] ^ 8;
+                }
+            } else {
+                if bytes.len() >= 5 {
+                    bytes[4] = bytes[4] ^ 128;
+                }
+            }
+            start("METADEC_BAD", q);
+            match decode_meta(&bytes) {
+                Some(m) => {
+                    pu(0);
+                    print_frac(&m);
+                }
+                None => {
+                    pu(1);
+                }
+            }
+            println!();
+        }
+    }
+
+    // ---------------- 19. fraction validity vs C++ conversion status ---------
+    {
+        let mut r = Rng::new(0xA015);
+        for k in 0..192usize {
+            let single = r.next() % 3 == 0;
+            let back = r.next() % 4 == 0;
+            let mut frac = gen_frac(&mut r, single, back);
+            let cat = k % 8;
+            if cat == 1 {
+                frac.c0.gamma_n = 0;
+            } else if cat == 2 {
+                frac.c0.base_off_n = -1;
+            } else if cat == 3 {
+                frac.c0.min_d = 0;
+            } else if cat == 4 {
+                frac.hr.alt_n = frac.hr.base_n;
+            } else if cat == 5 {
+                frac.backward = true;
+            } else if cat == 6 {
+                frac.c0.min_n = 1000;
+                frac.c0.max_n = 0;
+            } else if cat == 7 {
+                frac.c1.gamma_d = 0;
+            }
+            start("FRACVALID", k);
+            if frac_valid(&frac) {
+                pu(0);
+            } else {
+                pu(1);
+            }
+            println!();
+        }
+    }
+}
