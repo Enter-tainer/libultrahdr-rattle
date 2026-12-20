@@ -1,0 +1,676 @@
+//! End-to-end JPEGR pipeline benchmark: pure-Rattle `purerun` vs the libjpeg
+//! shim drivers (`encrun`/`decrun`), plus component breakdown, on fixed
+//! 512x512 synthetic SDR/HDR RGBA8888 images (s=8, q=90, realtime one-pass).
+//!
+//! Unproved Rust-dialect binary (`proved = False`), observations only.
+//! Each E2E line is 1 warmup + ITERS timed calls of the whole driver:
+//!   enc_pure : encode_jpegr_full_pure
+//!   enc_shim : encode_jpegr_full (libjpeg-turbo shim)
+//!   dec_pure : decode_render_full_pure on the pure-encoded JPEGR
+//!   dec_shim : decode_render_full on the shim-encoded JPEGR
+//! COMP lines time the constituent calls (one call per pipeline image) so the
+//! whole-driver numbers can be attributed: prepare_encode (+ imggen separately),
+//! pure/shim colour and gain-map encodes, finalize_encode; probe_plan,
+//! pure/shim colour and gain-map decodes, apply_decoded.
+//! Run the executable several times and aggregate min/median in run.sh.
+
+#![dialect(Rust)]
+
+use std::time::Instant;
+use uhdr::codeciface::JpegDecodeDims;
+use uhdr::codecshim::{
+    jpeg_decode_gray, jpeg_decode_rgba, jpeg_encode_gray, jpeg_encode_rgba, jpeg_probe,
+};
+use uhdr::decapply::apply_decoded;
+use uhdr::decplan::probe_plan;
+use uhdr::decrun::decode_render_full;
+use uhdr::encfinalize::finalize_encode;
+use uhdr::encrun::encode_jpegr_full;
+use uhdr::encstage::prepare_encode;
+use uhdr::imggen::gen_gainmap_rgba8888;
+use uhdr::jpegcolordec::decode_color_jpeg;
+use uhdr::jpegcolorenc::encode_color_jpeg;
+use uhdr::jpeggraydec::decode_jpeg_gray_pure;
+use uhdr::jpeggrayenc::encode_jpeg_gray_pure;
+use uhdr::purerun::{decode_render_full_pure, encode_jpegr_full_pure};
+
+const W: usize = 512;
+const H: usize = 512;
+const PX: usize = W * H;
+const S: usize = 8;
+const MW: usize = W / S;
+const MH: usize = H / S;
+const RQ: u32 = 90;
+const GQ: u32 = 90;
+const ITERS: usize = 5;
+const CAP: usize = 2 * 1024 * 1024;
+
+fn make_rgba(w: usize, h: usize, bright: bool) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let mut r = (x * 17 + y * 7 + 3) % 256;
+            let mut g = (x * 5 + y * 19 + 31) % 256;
+            let mut b = (x * 13 + y * 29 + 77) % 256;
+            if bright {
+                r = (r * 3 + 17) / 2 % 256;
+                g = (g * 3 + 11) / 2 % 256;
+                b = (b * 3 + 7) / 2 % 256;
+            }
+            v.push(r as u8);
+            v.push(g as u8);
+            v.push(b as u8);
+            v.push(255);
+        }
+    }
+    v
+}
+
+fn sample_rgba(p: &[u8]) -> u64 {
+    let n = p.len();
+    (p[0] as u64) + (p[1] as u64) + (p[n - 4] as u64) + (p[n - 1] as u64)
+}
+
+fn sample_pair(p: &[u8]) -> u64 {
+    (p[0] as u64) + (p[p.len() - 1] as u64)
+}
+
+fn main() -> u8 {
+    let sdr = make_rgba(W, H, false);
+    let hdr = make_rgba(W, H, true);
+
+    // ---- whole pure driver: encode ----
+    let pure_fix = match encode_jpegr_full_pure(
+        &sdr, &hdr, W, H, S,
+        true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
+        1000.0f32, -1.0f32,
+        false, false, true, true, RQ, GQ,
+    ) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc_pure warm returned None");
+            return 1;
+        }
+    };
+    let pure_bytes = pure_fix.len();
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_jpegr_full_pure(
+            &sdr, &hdr, W, H, S,
+            true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
+            1000.0f32, -1.0f32,
+            false, false, true, true, RQ, GQ,
+        ) {
+            Some(v) => {
+                chk += sample_pair(&v);
+                len_sum += v.len();
+            }
+            None => {
+                bad += 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "E2E enc_pure px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- whole shim driver: encode ----
+    let shim_fix = match encode_jpegr_full(
+        &sdr, &hdr, W, H, S,
+        true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
+        1000.0f32, -1.0f32,
+        false, false, true, true, RQ, GQ,
+    ) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc_shim warm returned None");
+            return 1;
+        }
+    };
+    let shim_bytes = shim_fix.len();
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_jpegr_full(
+            &sdr, &hdr, W, H, S,
+            true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
+            1000.0f32, -1.0f32,
+            false, false, true, true, RQ, GQ,
+        ) {
+            Some(v) => {
+                chk += sample_pair(&v);
+                len_sum += v.len();
+            }
+            None => {
+                bad += 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "E2E enc_shim px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    println!(
+        "FIXTURE px={} pure_bytes={} shim_bytes={} s={} rq={} gq={} iters={}",
+        PX, pure_bytes, shim_bytes, S, RQ, GQ, ITERS
+    );
+
+    // ---- whole pure driver: decode+render ----
+    let warm_out = match decode_render_full_pure(&pure_fix, 0, 0, 0) {
+        Some(v) => v.len(),
+        None => {
+            println!("ERR dec_pure warm returned None");
+            return 1;
+        }
+    };
+    if warm_out != PX * 4 {
+        println!("ERR dec_pure warm len={}", warm_out);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_render_full_pure(&pure_fix, 0, 0, 0) {
+            Some(v) => {
+                if v.len() != PX * 4 {
+                    bad += 1;
+                }
+                chk += sample_rgba(&v);
+                len_sum += v.len();
+            }
+            None => {
+                bad += 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "E2E dec_pure px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- whole shim driver: decode+render ----
+    let warm_out = match decode_render_full(&shim_fix, 0, 0, 0) {
+        Some(v) => v.len(),
+        None => {
+            println!("ERR dec_shim warm returned None");
+            return 1;
+        }
+    };
+    if warm_out != PX * 4 {
+        println!("ERR dec_shim warm len={}", warm_out);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_render_full(&shim_fix, 0, 0, 0) {
+            Some(v) => {
+                if v.len() != PX * 4 {
+                    bad += 1;
+                }
+                chk += sample_rgba(&v);
+                len_sum += v.len();
+            }
+            None => {
+                bad += 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "E2E dec_shim px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- encode components ----
+    let stage = match prepare_encode(
+        &sdr, &hdr, W, H, S,
+        true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
+        1000.0f32, -1.0f32,
+        false, false, true, true,
+    ) {
+        Some(st) => st,
+        None => {
+            println!("ERR prepare_encode warm returned None");
+            return 1;
+        }
+    };
+    if stage.map_bytes.len() != MW * MH {
+        println!("ERR prepare map_len={}", stage.map_bytes.len());
+        return 1;
+    }
+
+    // prepare_encode (metadata + validation + imggen)
+    let mut ok: u32 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match prepare_encode(
+            &sdr, &hdr, W, H, S,
+            true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
+            1000.0f32, -1.0f32,
+            false, false, true, true,
+        ) {
+            Some(st) => {
+                ok += 1;
+                len_sum += st.map_bytes.len();
+            }
+            None => {}
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP enc_prepare px={} calls={} ok={} len_sum={} ns={} ns_per_call={}",
+        PX, ITERS, ok, len_sum, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // imggen alone
+    let gmax: f32 = 1000.0f32 / 203.0f32;
+    let warm_map = gen_gainmap_rgba8888(
+        &sdr, &hdr, W, H, S, true, 1.0f32, gmax, 1.0f32, 1000.0f32,
+    );
+    if warm_map.len() != MW * MH {
+        println!("ERR gen_gainmap warm len={}", warm_map.len());
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        let m = gen_gainmap_rgba8888(
+            &sdr, &hdr, W, H, S, true, 1.0f32, gmax, 1.0f32, 1000.0f32,
+        );
+        chk += sample_pair(&m);
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP enc_imggen px={} calls={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // pure colour encode
+    let prim = match encode_color_jpeg(&sdr, W, H, RQ) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc_color_pure warm returned None");
+            return 1;
+        }
+    };
+    let prim_len = prim.len();
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_color_jpeg(&sdr, W, H, RQ) {
+            Some(v) => {
+                chk += sample_pair(&v);
+                len_sum += v.len();
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP enc_color_pure px={} calls={} bad={} warm_len={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, prim_len, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // pure gain-map gray encode (64x64)
+    let gmap = match encode_jpeg_gray_pure(&stage.map_bytes, MW, MH, GQ) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc_gray_pure warm returned None");
+            return 1;
+        }
+    };
+    let gmap_len = gmap.len();
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_jpeg_gray_pure(&stage.map_bytes, MW, MH, GQ) {
+            Some(v) => {
+                chk += sample_pair(&v);
+                len_sum += v.len();
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP enc_gray_pure px={} calls={} bad={} warm_len={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, gmap_len, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // finalize (rationalise + assemble)
+    let fin = match finalize_encode(&prim, &gmap, &stage) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc_finalize warm returned None");
+            return 1;
+        }
+    };
+    let fin_len = fin.len();
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match finalize_encode(&prim, &gmap, &stage) {
+            Some(v) => {
+                chk += sample_pair(&v);
+                len_sum += v.len();
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP enc_finalize px={} calls={} bad={} warm_len={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, fin_len, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // shim colour encode
+    let mut sbuf = vec![0u8; CAP];
+    let mut slen: usize = 0;
+    let code = jpeg_encode_rgba(&sdr, W as u32, H as u32, RQ, sbuf.as_mut_slice(), &mut slen);
+    if code != 0 || slen < 4 {
+        println!("ERR enc_color_shim warm code={} len={}", code, slen);
+        return 1;
+    }
+    let sclen = slen;
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        slen = 0;
+        let code = jpeg_encode_rgba(&sdr, W as u32, H as u32, RQ, sbuf.as_mut_slice(), &mut slen);
+        if code != 0 || slen < 4 {
+            bad += 1;
+        } else {
+            chk += sample_pair(&sbuf[..slen]);
+            len_sum += slen;
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP enc_color_shim px={} calls={} bad={} warm_len={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, sclen, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // shim gain-map gray encode (64x64)
+    let mut gbuf = vec![0u8; CAP];
+    let mut glen: usize = 0;
+    let code = jpeg_encode_gray(
+        &stage.map_bytes, MW as u32, MH as u32, GQ, gbuf.as_mut_slice(), &mut glen,
+    );
+    if code != 0 || glen < 4 {
+        println!("ERR enc_gray_shim warm code={} len={}", code, glen);
+        return 1;
+    }
+    let sglen = glen;
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        glen = 0;
+        let code = jpeg_encode_gray(
+            &stage.map_bytes, MW as u32, MH as u32, GQ, gbuf.as_mut_slice(), &mut glen,
+        );
+        if code != 0 || glen < 4 {
+            bad += 1;
+        } else {
+            chk += sample_pair(&gbuf[..glen]);
+            len_sum += glen;
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP enc_gray_shim px={} calls={} bad={} warm_len={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, sglen, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // ---- decode components ----
+    let plan = probe_plan(&pure_fix);
+    if plan.stage != 0 {
+        println!("ERR probe_plan pure stage={}", plan.stage);
+        return 1;
+    }
+    let pranges = match plan.ranges {
+        Some(r) => r,
+        None => {
+            println!("ERR probe_plan pure ranges None");
+            return 1;
+        }
+    };
+    let pmeta = match plan.meta {
+        Some(m) => m,
+        None => {
+            println!("ERR probe_plan pure meta None");
+            return 1;
+        }
+    };
+    let pprimary = &pure_fix[pranges.primary_begin..pranges.primary_begin + pranges.primary_size];
+    let psecondary = &pure_fix[pranges.secondary_begin..pranges.secondary_begin + pranges.secondary_size];
+
+    // probe_plan (1000 calls for a stable micro number)
+    let n_probe: usize = 1000;
+    let mut pchk: u64 = 0;
+    let t0 = Instant::now();
+    for _ in 0..n_probe {
+        let p = probe_plan(&pure_fix);
+        pchk += p.stage as u64;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP dec_probe px={} calls={} chk={} ns={} ns_per_call={}",
+        PX, n_probe, pchk, ns, (ns as f64) / (n_probe as f64)
+    );
+
+    // pure colour decode of primary (4:4:4)
+    let pimg = match decode_color_jpeg(pprimary) {
+        Some(im) => im,
+        None => {
+            println!("ERR dec_color_pure warm returned None");
+            return 1;
+        }
+    };
+    if pimg.width != W || pimg.height != H {
+        println!("ERR dec_color_pure dims {}x{}", pimg.width, pimg.height);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_color_jpeg(pprimary) {
+            Some(im) => {
+                chk += sample_rgba(&im.pixels);
+                len_sum += im.pixels.len();
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP dec_color_pure px={} calls={} bad={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // pure gray decode of secondary (64x64)
+    let gimg = match decode_jpeg_gray_pure(psecondary) {
+        Some(im) => im,
+        None => {
+            println!("ERR dec_gray_pure warm returned None");
+            return 1;
+        }
+    };
+    if gimg.width != MW || gimg.height != MH {
+        println!("ERR dec_gray_pure dims {}x{}", gimg.width, gimg.height);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_jpeg_gray_pure(psecondary) {
+            Some(im) => {
+                chk += sample_pair(&im.pixels);
+                len_sum += im.pixels.len();
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP dec_gray_pure px={} calls={} bad={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // apply (shared by both drivers; one call per image)
+    let warm_apply = match apply_decoded(
+        &pimg.pixels, &gimg.pixels, pimg.width, pimg.height,
+        gimg.width, gimg.height, &pmeta, 1, 0, 0, 0,
+    ) {
+        Some(v) => v.len(),
+        None => {
+            println!("ERR dec_apply warm returned None");
+            return 1;
+        }
+    };
+    if warm_apply != PX * 4 {
+        println!("ERR dec_apply warm len={}", warm_apply);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match apply_decoded(
+            &pimg.pixels, &gimg.pixels, pimg.width, pimg.height,
+            gimg.width, gimg.height, &pmeta, 1, 0, 0, 0,
+        ) {
+            Some(v) => {
+                chk += sample_rgba(&v);
+                len_sum += v.len();
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP dec_apply px={} calls={} bad={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    // shim decode components on the shim-encoded JPEGR
+    let splan = probe_plan(&shim_fix);
+    if splan.stage != 0 {
+        println!("ERR probe_plan shim stage={}", splan.stage);
+        return 1;
+    }
+    let sranges = match splan.ranges {
+        Some(r) => r,
+        None => {
+            println!("ERR probe_plan shim ranges None");
+            return 1;
+        }
+    };
+    let spr = &shim_fix[sranges.primary_begin..sranges.primary_begin + sranges.primary_size];
+    let ssec = &shim_fix[sranges.secondary_begin..sranges.secondary_begin + sranges.secondary_size];
+    let pinfo = match jpeg_probe(spr) {
+        Some(i) => i,
+        None => {
+            println!("ERR jpeg_probe shim primary None");
+            return 1;
+        }
+    };
+    let sw = pinfo.width as usize;
+    let sh = pinfo.height as usize;
+    let mut sbase = vec![0u8; sw * sh * 4];
+    let mut sdims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+    let mut swritten: u32 = 0;
+    let code = jpeg_decode_rgba(spr, &mut sdims, sbase.as_mut_slice(), &mut swritten);
+    if code != 0 || swritten as usize != sw * sh * 4 {
+        println!("ERR dec_color_shim warm code={} written={}", code, swritten);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        sdims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+        swritten = 0;
+        let code = jpeg_decode_rgba(spr, &mut sdims, sbase.as_mut_slice(), &mut swritten);
+        if code != 0 || swritten as usize != sw * sh * 4 {
+            bad += 1;
+        }
+        chk += sample_rgba(&sbase);
+        len_sum += swritten as usize;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP dec_color_shim px={} calls={} bad={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    let ginfo = match jpeg_probe(ssec) {
+        Some(i) => i,
+        None => {
+            println!("ERR jpeg_probe shim secondary None");
+            return 1;
+        }
+    };
+    let gmw = ginfo.width as usize;
+    let gmh = ginfo.height as usize;
+    let mut sgm = vec![0u8; gmw * gmh];
+    let mut gdims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+    let mut gwritten: u32 = 0;
+    let code = jpeg_decode_gray(ssec, &mut gdims, sgm.as_mut_slice(), &mut gwritten);
+    if code != 0 || gwritten as usize != gmw * gmh {
+        println!("ERR dec_gray_shim warm code={} written={}", code, gwritten);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        gdims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+        gwritten = 0;
+        let code = jpeg_decode_gray(ssec, &mut gdims, sgm.as_mut_slice(), &mut gwritten);
+        if code != 0 || gwritten as usize != gmw * gmh {
+            bad += 1;
+        }
+        chk += sample_pair(&sgm);
+        len_sum += gwritten as usize;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP dec_gray_shim px={} calls={} bad={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    0
+}
