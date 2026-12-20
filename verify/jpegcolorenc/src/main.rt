@@ -18,7 +18,7 @@
 
 use uhdr::codeciface::JpegDecodeDims;
 use uhdr::codecshim::{jpeg_decode_rgba, jpeg_encode_ycbcr444, jpeg_encode_rgba};
-use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
+use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420, rgb8_row_ycbcr};
 use uhdr::jpegcolordec::decode_color_jpeg;
 use uhdr::jpegcolor::rgb_to_ycbcr;
 
@@ -230,6 +230,47 @@ fn check_case_420(name: &str, rgba: &[u8], w: usize, h: usize, q: u32) -> u8 {
     if ok { 0 } else { 2 }
 }
 
+fn check_simd_rgb_exhaustive() -> u32 {
+    let mut buf: [u8; 32] = [0u8; 32];
+    let mut bad: u32 = 0;
+    let mut base: usize = 0;
+    while base < 16777216 {
+        let mut j: usize = 0;
+        while j < 8 {
+            let n: usize = base + j;
+            let r: u8 = ((n >> 16) & 255) as u8;
+            let g: u8 = ((n >> 8) & 255) as u8;
+            let b: u8 = (n & 255) as u8;
+            buf[j * 4] = r;
+            buf[j * 4 + 1] = g;
+            buf[j * 4 + 2] = b;
+            buf[j * 4 + 3] = 255;
+            j += 1;
+        }
+        let (yy, cbv, crv) = rgb8_row_ycbcr(&buf);
+        let mut k: usize = 0;
+        while k < 8 {
+            let n: usize = base + k;
+            let r: u8 = ((n >> 16) & 255) as u8;
+            let g: u8 = ((n >> 8) & 255) as u8;
+            let b: u8 = (n & 255) as u8;
+            let (sy, scb, scr) = rgb_to_ycbcr(r, g, b);
+            if yy[k] != sy || cbv[k] != scb || crv[k] != scr {
+                if bad == 0 {
+                    println!(
+                        "SIMD_MISMATCH r={} g={} b={} simd=({},{},{}) scalar=({},{},{})",
+                        r, g, b, yy[k], cbv[k], crv[k], sy, scb, scr
+                    );
+                }
+                bad += 1;
+            }
+            k += 1;
+        }
+        base += 8;
+    }
+    bad
+}
+
 fn make_rgba(w: usize, h: usize) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
     for y in 0..h {
@@ -251,6 +292,8 @@ fn main() -> u8 {
     let img1 = make_rgba(1, 1);
     let img32 = make_rgba(32, 32);
     let img33x17 = make_rgba(33, 17);
+    let simd_bad = check_simd_rgb_exhaustive();
+    println!("COLORENC simd_rgb_exhaustive_2p24_bad={}", simd_bad);
     let r1 = check_case("8x8", &img8, 8, 8, 90);
     let r2 = check_case("17x13", &img17, 17, 13, 90);
     let r3 = check_case("23x11", &img23, 23, 11, 50);
@@ -287,5 +330,5 @@ fn main() -> u8 {
     if r1 == 0 && r2 == 0 && r3 == 0
         && r4 == 0 && r5 == 0 && r6 == 0 && r7 == 0 && r8 == 0
         && r9 == 0 && r10 == 0
-        && guards && guards420 { 0 } else { 3 }
+        && guards && guards420 && simd_bad == 0 { 0 } else { 3 }
 }
