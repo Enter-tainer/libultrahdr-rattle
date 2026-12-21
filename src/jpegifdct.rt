@@ -300,6 +300,24 @@ fn transpose8_i32(v: [i32x8; 8]) -> [i32x8; 8]
     [o0, o1, o2, o3, o4, o5, o6, o7]
 }
 
+/// Transpose a 4x4 matrix of i32x4 rows to four column vectors.
+#[total]
+#[inline(always)]
+fn transpose4_i32(
+    v0: i32x4, v1: i32x4, v2: i32x4, v3: i32x4,
+) -> (i32x4, i32x4, i32x4, i32x4)
+{
+    let t0 = simd_swizzle!(v0, v1, [0, 4, 1, 5]);
+    let t1 = simd_swizzle!(v0, v1, [2, 6, 3, 7]);
+    let t2 = simd_swizzle!(v2, v3, [0, 4, 1, 5]);
+    let t3 = simd_swizzle!(v2, v3, [2, 6, 3, 7]);
+    let o0 = simd_swizzle!(t0, t2, [0, 1, 4, 5]);
+    let o1 = simd_swizzle!(t0, t2, [2, 3, 6, 7]);
+    let o2 = simd_swizzle!(t1, t3, [0, 1, 4, 5]);
+    let o3 = simd_swizzle!(t1, t3, [2, 3, 6, 7]);
+    (o0, o1, o2, o3)
+}
+
 /// Shared forward LL&M butterfly on eight i32x4 half vectors (4 lanes).
 #[total]
 #[inline(always)]
@@ -707,43 +725,60 @@ pub fn fdct_islow_fast_i32_quant_into(
 )
     requires { length qt.now ≡ 320 }
 {
-    let r0: i32x8 = Simd::from_slice(&block[0..8]);
-    let r1: i32x8 = Simd::from_slice(&block[8..16]);
-    let r2: i32x8 = Simd::from_slice(&block[16..24]);
-    let r3: i32x8 = Simd::from_slice(&block[24..32]);
-    let r4: i32x8 = Simd::from_slice(&block[32..40]);
-    let r5: i32x8 = Simd::from_slice(&block[40..48]);
-    let r6: i32x8 = Simd::from_slice(&block[48..56]);
-    let r7: i32x8 = Simd::from_slice(&block[56..64]);
-    let r = [r0, r1, r2, r3, r4, r5, r6, r7];
-    let cols = transpose8_i32(r);
-    let c0 = cols[0];
-    let c1 = cols[1];
-    let c2 = cols[2];
-    let c3 = cols[3];
-    let c4 = cols[4];
-    let c5 = cols[5];
-    let c6 = cols[6];
-    let c7 = cols[7];
-    let kp = fwd_kernel_v(c0, c1, c2, c3, c4, c5, c6, c7);
-    let sh2p = i32x8::splat(2i32);
-    let d1024p = i32x8::splat(1024i32);
-    let sh11p = i32x8::splat(11i32);
-    let ro = [
-        kp.0 << sh2p,
-        (kp.1 + d1024p) >> sh11p,
-        (kp.2 + d1024p) >> sh11p,
-        (kp.3 + d1024p) >> sh11p,
-        kp.4 << sh2p,
-        (kp.5 + d1024p) >> sh11p,
-        (kp.6 + d1024p) >> sh11p,
-        (kp.7 + d1024p) >> sh11p,
-    ];
-    let rows = transpose8_i32(ro);
-    let kc = fwd_kernel_v(
-        rows[0], rows[1], rows[2], rows[3],
-        rows[4], rows[5], rows[6], rows[7],
-    );
+    let x00: i32x4 = Simd::from_slice(&block[0..4]);
+    let x01: i32x4 = Simd::from_slice(&block[4..8]);
+    let x10: i32x4 = Simd::from_slice(&block[8..12]);
+    let x11: i32x4 = Simd::from_slice(&block[12..16]);
+    let x20: i32x4 = Simd::from_slice(&block[16..20]);
+    let x21: i32x4 = Simd::from_slice(&block[20..24]);
+    let x30: i32x4 = Simd::from_slice(&block[24..28]);
+    let x31: i32x4 = Simd::from_slice(&block[28..32]);
+    let (ca0, ca1, ca2, ca3) = transpose4_i32(x00, x10, x20, x30);
+    let (ca4, ca5, ca6, ca7) = transpose4_i32(x01, x11, x21, x31);
+    let x40: i32x4 = Simd::from_slice(&block[32..36]);
+    let x41: i32x4 = Simd::from_slice(&block[36..40]);
+    let x50: i32x4 = Simd::from_slice(&block[40..44]);
+    let x51: i32x4 = Simd::from_slice(&block[44..48]);
+    let x60: i32x4 = Simd::from_slice(&block[48..52]);
+    let x61: i32x4 = Simd::from_slice(&block[52..56]);
+    let x70: i32x4 = Simd::from_slice(&block[56..60]);
+    let x71: i32x4 = Simd::from_slice(&block[60..64]);
+    let (cb0, cb1, cb2, cb3) = transpose4_i32(x40, x50, x60, x70);
+    let (cb4, cb5, cb6, cb7) = transpose4_i32(x41, x51, x61, x71);
+    let ka = fwd_kernel_v4(ca0, ca1, ca2, ca3, ca4, ca5, ca6, ca7);
+    let kb = fwd_kernel_v4(cb0, cb1, cb2, cb3, cb4, cb5, cb6, cb7);
+    let sh2p = i32x4::splat(2i32);
+    let d1024p = i32x4::splat(1024i32);
+    let sh11p = i32x4::splat(11i32);
+    let ar0: i32x4 = ka.0 << sh2p;
+    let ar1: i32x4 = (ka.1 + d1024p) >> sh11p;
+    let ar2: i32x4 = (ka.2 + d1024p) >> sh11p;
+    let ar3: i32x4 = (ka.3 + d1024p) >> sh11p;
+    let ar4: i32x4 = ka.4 << sh2p;
+    let ar5: i32x4 = (ka.5 + d1024p) >> sh11p;
+    let ar6: i32x4 = (ka.6 + d1024p) >> sh11p;
+    let ar7: i32x4 = (ka.7 + d1024p) >> sh11p;
+    let br0: i32x4 = kb.0 << sh2p;
+    let br1: i32x4 = (kb.1 + d1024p) >> sh11p;
+    let br2: i32x4 = (kb.2 + d1024p) >> sh11p;
+    let br3: i32x4 = (kb.3 + d1024p) >> sh11p;
+    let br4: i32x4 = kb.4 << sh2p;
+    let br5: i32x4 = (kb.5 + d1024p) >> sh11p;
+    let br6: i32x4 = (kb.6 + d1024p) >> sh11p;
+    let br7: i32x4 = (kb.7 + d1024p) >> sh11p;
+    let (ap0, ap1, ap2, ap3) = transpose4_i32(ar0, ar1, ar2, ar3);
+    let (aq0, aq1, aq2, aq3) = transpose4_i32(ar4, ar5, ar6, ar7);
+    let (bp0, bp1, bp2, bp3) = transpose4_i32(br0, br1, br2, br3);
+    let (bq0, bq1, bq2, bq3) = transpose4_i32(br4, br5, br6, br7);
+    let r0: i32x8 = join4_i32(ap0, aq0);
+    let r1: i32x8 = join4_i32(ap1, aq1);
+    let r2: i32x8 = join4_i32(ap2, aq2);
+    let r3: i32x8 = join4_i32(ap3, aq3);
+    let r4: i32x8 = join4_i32(bp0, bq0);
+    let r5: i32x8 = join4_i32(bp1, bq1);
+    let r6: i32x8 = join4_i32(bp2, bq2);
+    let r7: i32x8 = join4_i32(bp3, bq3);
+    let kc = fwd_kernel_v(r0, r1, r2, r3, r4, r5, r6, r7);
     let sh2 = i32x8::splat(2i32);
     let d2 = i32x8::splat(2i32);
     let d16384 = i32x8::splat(16384i32);
