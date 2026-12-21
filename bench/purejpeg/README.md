@@ -30,7 +30,14 @@ Synthetic bytes `byte[i] = (i * 37 + 11) mod 256` identical in both harnesses.
 Gray input is 512x512 1-channel (262144 B); color input is 512x512 RGBA8888
 (1048576 B).  The q90 gray and color JPEG fixtures are produced once by the
 shim (`jpeg_encode_gray`/`jpeg_encode_rgba`), outside the timed region, and
-both pure and shim decoders consume the same bytes:
+both pure and shim decoders consume the same bytes.  In addition, the Rattle
+harness times the pure colour encoders on the exact `bench/purepipeline` SDR
+gradient bytes (`*_grad` lines, identical `make_rgba` gradient) so the
+standalone kernel and pipeline colour stage are directly comparable; the
+legacy fill-fixture lines remain unchanged.  Matched output checks confirm
+identity: gradient `warm_len`/`len_sum` 397042/1985210 (4:4:4) and
+208931/1044655 (4:2:0) equal the pipeline COMP lines; fill lines equal the
+legacy 206127/1030635 and 105748/528740.
 
 - `gray_bytes = 66762` (q90 grayscale JPEG)
 - `color_bytes = 86478` (q90 libjpeg-default 4:2:0 JPEG from the RGBA input)
@@ -410,3 +417,42 @@ warm_len/len_sum identical (pure enc_gray 80586/402930, enc_color
 dec_color 1048576/5242880), all shim/C lines `bad=0`, fixtures
 `gray_bytes=66762 color_bytes=86478`.  The older tables above are historical
 baselines; `last_run_summary.txt` now holds the clean §18 summary.
+
+## Fixture reconciliation and 128-bit AC bit writer (2026-12-21)
+
+Clean 15 interleaved pinned-core (core 9, host load ~12 decaying, no heavy
+sibling rattle compile during the measured session) before/after on the same
+harness (`encpipe_final_jpeg_raw.txt`; before = base HEAD `8decc5a`, after =
+128-bit pending-bit AC writer in `jpegcolorenc`), O3 whole-program ns/px:
+
+| Kernel | Before min / med | After min / med | After med ms | Change (med) |
+|---|---:|---:|---:|---:|
+| `enc_color420_pure` (fill) | 2.373 / 2.414 | 2.415 / 2.445 | 0.641 | +1.3% |
+| `enc_color420_pure_grad` (gradient) | 7.918 / 7.949 | **5.514 / 5.549** | 1.455 | **-30.2% (1.432x)** |
+| `enc_color_pure` (444 fill) | 4.101 / 4.154 | 4.179 / 4.222 | 1.107 | +1.6% |
+| `enc_color_pure_grad` (444 gradient) | 14.638 / 14.705 | **10.150 / 10.211** | 2.677 | **-30.6% (1.440x)** |
+| `enc_color_shim` (fill control) | 2.056 / 2.072 | 2.057 / 2.070 | 0.543 | flat |
+| `dec_color_pure` (control) | 2.370 / 2.382 | 2.368 / 2.390 | 0.626 | flat |
+| `dec_gray_pure` (control) | 3.352 / 3.419 | 3.330 / 3.399 | 0.891 | flat |
+| `enc_gray_pure` (control) | 3.493 / 3.587 | 3.508 / 3.604 | 0.945 | flat |
+
+The gradient kernel matches the pipeline component: before 2.084 ms vs
+pipeline `enc_color_pure420` 2.115 ms (1.015x), after 1.455 ms vs 1.479 ms
+(1.016x); fill kernel matches pipeline fill COMP 0.633 vs 0.640 ms before and
+0.641 vs 0.648 ms after.  This resolves the old §18 gap (pipeline gradient
+2.768 ms vs standalone fill 0.820 ms): it was fixture selectivity — gradient
+blocks have ~43 nonzero quantized AC coefficients vs ~7 for fill (streams
+208931 B vs 105748 B), so bit emission dominates dense blocks (temporary
+skip-AC attribution before the change: gradient colour420 17.50 -> 5.47 ns/px
+loaded, ~69% bit emission; fill only 7.02 -> 5.12).  The new writer packs
+symbols into a 128-bit two-word pending accumulator and emits the top 8 bytes
+at once through `flush_acc` when >=64 bits accumulate, keeping `nacc <= 63`
+between symbols; fast symbol path/slow fallback semantics and every output
+byte are unchanged (all fixture hashes below identical, `warm_len`/`len_sum`/
+`chk`/fixture checks unchanged).  Sparse fill kernels show a small +1.3-1.6%
+layout trade-off.  Since the collapse is in `ac_run_terms_bits`'s bit packing,
+the residual gradient colour cost is the per-symbol lookup chain
+(`zigzag_nat` -> `qcz` -> `k_ac_info` -> `fast_len/shifted`) plus fixed
+FDCT/quant/fill.  `verify/jpegcolorenc` all 4:4:4/4:2:0 hashes unchanged and
+`simd_rgb_exhaustive_2p24_bad=0`; `verify/purerun` exact 1024/884; full
+`bazel build //:uhdr` theorem+typing green (300.5 s), no proof/axiom edits.

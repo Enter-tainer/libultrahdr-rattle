@@ -12,11 +12,18 @@ a C++ libultrahdr v2.0.2 baseline.
 
 - `src/main.rt` - Rust-dialect Rattle benchmark binary (`purepipeline_perf`
   O3 whole-program).  One warmup + `ITERS=5`
-  timed calls per `E2E` line (`enc_pure`, `enc_shim`, `dec_pure`, `dec_shim`)
-  and per `COMP` line (component breakdown: `enc_prepare`, `enc_imggen`,
-  `enc_color_pure`, `enc_gray_pure`, `enc_finalize`, `enc_color_shim`,
-  `enc_gray_shim`, `dec_probe` (1000 calls), `dec_color_pure`, `dec_gray_pure`,
-  `dec_apply`, `dec_color_shim`, `dec_gray_shim`).
+  timed calls per `E2E` line (`enc_pure`, `enc_pure_444`, `enc_shim`,
+  `dec_pure`, `dec_pure_444`, `dec_shim`) and per `COMP` line (component
+  breakdown: `enc_prepare`, `enc_imggen`, `enc_color_pure`,
+  `enc_color_pure420`, `enc_color_pure_fill`, `enc_color_pure420_fill`,
+  `enc_gray_pure`, `enc_finalize`, `enc_color_shim`, `enc_gray_shim`,
+  `dec_probe` (1000 calls), `dec_color_pure`, `dec_color_pure420`,
+  `dec_gray_pure`, `dec_apply`, `dec_color_shim`, `dec_gray_shim`).  The
+  `*_fill` COMP lines time the same colour encoders on the exact dense
+  `bench/purejpeg` fixture for matched cross-harness comparisons.  `WARM`
+  lines report the timed warmup call (`enc_pure`, `enc_pure_444`,
+  `enc_prepare`, `enc_color_pure`, `enc_color_pure420`, `enc_gray_pure`,
+  `enc_finalize`) for warm-vs-repeated analysis.
 - `bench.cpp` - C++ libultrahdr baseline (static `libuhdr.a` v2.0.2, g++ -O3):
   encodes the same gradient (HDR intent packed as 32bppRGBA1010102/HLG since
   the C++ API rejects RGBA8888 HDR intent) and decodes that stream with the
@@ -57,7 +64,71 @@ encode/encode-components but trace-trapped (SIGTRAP) in 512x512 pure colour
 decode (likely unoptimised recursion stack/table exhaustion), so dev numbers
 are not reported.
 
-Latest measurement on master `b5fbaea` (2026-12-20, 15 interleaved pinned-core
+## Fixture reconciliation and 128-bit AC bit writer (2026-12-21)
+
+Clean 15 interleaved pinned-core (core 9, host load ~12 decaying, no heavy
+sibling rattle build during the measured session) before/after on the same
+harness (`encpipe_final_pipeline_raw.txt`; before = base HEAD `8decc5a` binary,
+after = 128-bit pending-bit AC writer in `jpegcolorenc`):
+
+| Metric | Before min / med | After min / med | After med ms | Change (med) |
+|---|---:|---:|---:|---:|
+| `enc_pure` (420) | 10.872 / 10.987 ns/px | **8.465 / 8.548** | 2.241 | **-22.2% (1.286x)** |
+| `enc_pure_444` | 17.513 / 17.593 | **13.127 / 13.201** | 3.461 | **-25.0% (1.333x)** |
+| `enc_shim` (control) | 7.758 / 7.863 | 7.785 / 7.843 | 2.056 | flat (-0.3%) |
+| `enc_color_pure420` (gradient) | 2097519.6 / 2114801.8 ns | **1470319.6 / 1479006.0** | 1.479 | **-30.1% (1.430x)** |
+| `enc_color_pure` (444 gradient) | 3848443.8 / 3875160.6 | **2691835.6 / 2706067.4** | 2.706 | **-30.2% (1.432x)** |
+| `enc_color_pure420_fill` | 634387.6 / 639905.0 | 641929.8 / 647542.2 | 0.648 | +1.2% |
+| `enc_color_pure_fill` (444) | 1070813.2 / 1080182.2 | 1093553.6 / 1098638.0 | 1.099 | +1.7% |
+| `enc_prepare` | 622338.2 / 628357.0 | 617675.4 / 630325.0 | 0.630 | flat (+0.3%) |
+| `enc_gray_pure` | 43610.6 / 46603.0 | 44277.4 / 46004.6 | 0.046 | flat (-1.3%) |
+| `enc_finalize` | 45563.4 / 49518.4 | 45132.8 / 48000.4 | 0.048 | -3.1% (noise) |
+
+`enc_pure` after is **1.090x slower** than the shim driver (min 1.087x) vs
+1.397x before in this session; gradient colour420 is 1.26x slower than shim
+colour (`enc_color_shim` 1.196 ms) vs 1.77x before.  Decode controls
+(`dec_pure`, `dec_pure_444`, `dec_shim`, `dec_apply`, colour/gray components)
+are flat within 0.2%.  All non-timing fields (`bad=0`, stream lengths, `chk`,
+`len_sum`, warm lengths) are byte-identical before/after and match §16/§18:
+`pure_bytes=213046`, `pure444_bytes=401157`, `shim_bytes=212694`.
+
+Fixture reconciliation: the old §18 apparent gap (`enc_color_pure420` 2.768 ms
+in the pipeline vs standalone `enc_color420_pure` 0.820 ms) was **fixture
+skew, not wrapper overhead**: the pipeline gradient fixture produces 208931 B
+(q90 4:2:0) with ~43 nonzero quantized AC coefficients per block, while the
+`purejpeg` fill fixture produces 105748 B with ~7 nonzero AC coefficients per
+block.  With both harnesses now timing both fixtures the matched before/after
+numbers agree: gradient pipeline 2.115 ms vs standalone 2.084 ms (1.015x),
+fill pipeline 0.640 ms vs standalone 0.633 ms (1.011x); the new `*_grad`
+KERNEL lines in `bench/purejpeg` print `warm_len=397042/208931` and
+`len_sum=1985210/1044655`, identical to the pipeline gradient COMP lines,
+and the new `*_fill` COMP lines print `warm_len=206127/105748` and
+`len_sum=1030635/528740`, identical to `bench/purejpeg`.
+
+Warm vs repeated (`WARM` lines, after binary): `enc_pure` warm median 2.607 ms
+vs repeated median 2.241 ms (+16.3%; first-call allocator/page-fault/cache
+warmup); `enc_pure_444` 3.744 vs 3.461 ms (+8.2%); `enc_prepare` 0.666 vs
+0.630 ms (+5.6%); `enc_color_pure420` 1.506 vs 1.479 ms (+1.8%);
+`enc_color_pure` 2.769 vs 2.706 ms (+2.3%); `enc_gray_pure` 0.066 vs 0.046 ms
+(+20 µs); `enc_finalize` 0.047 vs 0.048 ms (noise).  Summed after components
+(prepare + colour420 + gray + finalize = 2.203 ms) vs E2E 2.241 ms leaves
+only 0.038 ms (1.7%) wrapper/return/allocation overhead; constant Huffman
+tables are already built at compile time and the per-call qtable build is
+~1.4-2.3 µs (notes/colenc-opt5-report.md), so there is no meaningful
+first-call table rebuild.  A temporary skip-AC experiment before the rewrite
+showed bit emission was ~69% of gradient colour encode (17.50 -> 5.47 ns/px
+loaded), motivating the 128-bit writer (emits the top 8 bytes at once via
+`flush_acc` when >=64 bits are pending, keeping `nacc <= 63` between
+symbols).  Remaining: colour420 1.479 ms is 66% of E2E and still 1.26x shim
+colour; `enc_prepare` 0.630 ms (28%) is imggen sampling-dominated; the
+residual colour cost is the per-symbol lookup chain (zigzag_nat -> qcz ->
+k_ac_info -> fast_len/shifted) plus fixed FDCT/quant/fill; fill fixtures show
++1.2-1.7% layout trade-off.  `verify/jpegcolorenc` fixture hashes and
+`verify/purerun` (420 2942/2983, 444 3123/3117, exact 1024/884,
+guards_ok=true) are unchanged; `bazel build //:uhdr` full theorem+typing is
+green (300.5 s) with no proof or axiom edits.
+
+Prior measurement on master `b5fbaea` (2026-12-20, 15 interleaved pinned-core
 rounds on a clean-ish host load ~2-3; includes #136/#138 encfast3/4, #135
 decfast3, #141 decfast4, #130 applyrem, #132/#139 bake parity, #134 genopt2):
 `enc_pure` (420 default) median 13.487 ns/px (min 13.416, 3.536 ms/img;

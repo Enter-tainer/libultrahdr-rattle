@@ -86,7 +86,7 @@ print("## Component breakdown (ns per call; one call per 512x512 pipeline image;
 print("component        build            min ns/call  med ns/call  med ms  n")
 blds = {"o3": "Rattle O3", "c": "C++ libultrahdr"}
 for name in [
-    "enc_prepare", "enc_imggen", "enc_color_pure", "enc_color_pure420", "enc_gray_pure", "enc_finalize",
+    "enc_prepare", "enc_imggen", "enc_color_pure", "enc_color_pure420", "enc_color_pure_fill", "enc_color_pure420_fill", "enc_gray_pure", "enc_finalize",
     "enc_color_shim", "enc_gray_shim",
     "dec_probe", "dec_color_pure", "dec_color_pure420", "dec_gray_pure", "dec_apply",
     "dec_color_shim", "dec_gray_shim",

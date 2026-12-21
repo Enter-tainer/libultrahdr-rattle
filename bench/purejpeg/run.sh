@@ -99,6 +99,8 @@ for pure, shim, shimc, libjpeg in order:
     if pure == "enc_color_pure":
         row("enc_color420_pure", "Rattle O3", "o3")
         row("enc_color420_pure", "Rattle dev", "dev")
+        row("enc_color_pure_grad", "Rattle O3", "o3")
+        row("enc_color420_pure_grad", "Rattle O3", "o3")
         print()
 print("## Component micro-kernels (ns per call; deriv ns/px assumes one call per")
 print("## pixel for quantize_safe/rgb_to_ycbcr/ycbcr_to_rgb and 4096 blocks per")

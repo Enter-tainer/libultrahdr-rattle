@@ -2524,6 +2524,54 @@ fn put_symbol_acc(
     }
 }
 
+/// Append one symbol to a 128-bit (two-word) pending-bit accumulator:
+/// `acc` holds the low 64 pending bits (right-aligned), `hi` the overflow
+/// bits when an append crosses 64, and `nacc` the pending bit count.  When
+/// 64 or more bits accumulate, the top 64 bits are emitted as eight bytes
+/// through `flush_acc` (same MSB-first order and 0xFF stuffing), keeping
+/// `nacc <= 63` between symbols.  Fast path is identical to
+/// `put_symbol_acc`'s fast path; cold cases flush to the 7-bit writer state
+/// and call `put_symbol_bits_slow`.
+#[total]
+#[inline(always)]
+fn put_symbol_acc128(
+    bytes: Vec<u8>, acc: u64, hi: u64, nacc: u32,
+    table: &CombHuff, sym: u8, amp: u32, cat: u32,
+) -> (Vec<u8>, u64, u64, u32)
+    requires { nacc ≤ 64 }
+    ensures { result.3 ≤ 64 }
+{
+    let idx: usize = sym as usize;
+    let n: u32 = table.fast_len[idx];
+    if cat < 16u32 && n > 0u32 && n <= 32u32 {
+        let low: u64 = (table.shifted[idx] as u64) | (amp as u64);
+        let new_lo: u64 = (acc << n) | low;
+        let new_hi: u64 = (hi << n) | (acc >> (64u32 - n));
+        let nb2: u32 = nacc + n;
+        if nb2 >= 64u32 {
+            let s: u32 = nb2 - 64u32;
+            let chunk: u64 = if s == 0u32 {
+                new_lo
+            } else {
+                (new_lo >> s) | (new_hi << (64u32 - s))
+            };
+            let rem_lo: u64 = if s == 0u32 {
+                0u64
+            } else {
+                new_lo & ((!0u64) >> (64u32 - s))
+            };
+            let f = flush_acc(bytes, chunk, 64u32);
+            (f.0, rem_lo, 0u64, s)
+        } else {
+            (bytes, new_lo, new_hi, nb2)
+        }
+    } else {
+        let s1 = flush_acc(bytes, acc, nacc);
+        let s2 = put_symbol_bits_slow((s1.0, s1.1, s1.2), table, sym, amp, cat);
+        (s2.0, s2.1 as u64, 0u64, s2.2)
+    }
+}
+
 /// Iterative AC run-length entropy emission for one 8x8 block, matching
 /// `jpeggrayenc::ac_run_terms` (ZRL at 16 zeros, run/category symbol plus
 /// amplitude bits for nonzeros, trailing EOB; no EOB after a nonzero at 63).
@@ -2605,6 +2653,7 @@ fn ac_run_terms_bits(
     let (b0, buf0, nb0) = state;
     let mut bytes = b0;
     let mut acc: u64 = buf0 as u64;
+    let mut hi: u64 = 0u64;
     let mut nacc: u32 = nb0;
     let mut zmask: u64 = 0u64;
     let mut i: usize = 0;
@@ -2620,10 +2669,11 @@ fn ac_run_terms_bits(
         zmask = zmask & (zmask - 1u64);
         let mut gap: u32 = pos.wrapping_sub(prev).wrapping_sub(1u32);
         while gap >= 16u32 {
-            let r = put_symbol_acc(bytes, acc, nacc, table, 0xF0u8, 0u32, 0u32);
+            let r = put_symbol_acc128(bytes, acc, hi, nacc, table, 0xF0u8, 0u32, 0u32);
             bytes = r.0;
             acc = r.1;
-            nacc = r.2;
+            hi = r.2;
+            nacc = r.3;
             gap = gap - 16u32;
         }
         let nat: usize = zigzag_nat(pos as usize);
@@ -2638,27 +2688,31 @@ fn ac_run_terms_bits(
         };
         let sy: u32 = ((gap << 4) | cat) & 0xFFu32;
         let sym: u8 = sy as u8;
-        let r = put_symbol_acc(bytes, acc, nacc, table, sym, amp, cat);
+        let r = put_symbol_acc128(bytes, acc, hi, nacc, table, sym, amp, cat);
         bytes = r.0;
         acc = r.1;
-        nacc = r.2;
+        hi = r.2;
+        nacc = r.3;
         prev = pos;
     }
     let mut tail: u32 = 63u32 - prev;
     while tail >= 16u32 {
-        let r = put_symbol_acc(bytes, acc, nacc, table, 0xF0u8, 0u32, 0u32);
+        let r = put_symbol_acc128(bytes, acc, hi, nacc, table, 0xF0u8, 0u32, 0u32);
         bytes = r.0;
         acc = r.1;
-        nacc = r.2;
+        hi = r.2;
+        nacc = r.3;
         tail = tail - 16u32;
     }
     if tail > 0u32 {
-        let r = put_symbol_acc(bytes, acc, nacc, table, 0u8, 0u32, 0u32);
+        let r = put_symbol_acc128(bytes, acc, hi, nacc, table, 0u8, 0u32, 0u32);
         bytes = r.0;
         acc = r.1;
-        nacc = r.2;
+        hi = r.2;
+        nacc = r.3;
     }
-    flush_acc(bytes, acc, nacc)
+    let f = flush_acc(bytes, acc, nacc);
+    f
 }
 
 /// Encode one 8x8 block for component `comp` at pixel origin (x0, y0): FDCT,

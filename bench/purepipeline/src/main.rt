@@ -79,11 +79,23 @@ fn sample_pair(p: &[u8]) -> u64 {
     (p[0] as u64) + (p[p.len() - 1] as u64)
 }
 
+// Same dense fill fixture as bench/purejpeg (`byte[i] = (i*37+11) % 256`) so
+// the colour encoder kernel can be timed on both the pipeline gradient and the
+// standalone-benchmark fixture inside one harness.
+fn make_fill(n: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(n);
+    for i in 0..n {
+        v.push(((i * 37 + 11) % 256) as u8);
+    }
+    v
+}
+
 fn main() -> u8 {
     let sdr = make_rgba(W, H, false);
     let hdr = make_rgba(W, H, true);
 
     // ---- whole pure driver: encode (default 4:2:0) ----
+    let warm_t0 = Instant::now();
     let pure_fix = match encode_jpegr_full_pure_420(
         &sdr, &hdr, W, H, S,
         true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
@@ -96,6 +108,8 @@ fn main() -> u8 {
             return 1;
         }
     };
+    let warm_ns = warm_t0.elapsed().as_nanos();
+    println!("WARM enc_pure ns={}", warm_ns);
     let pure_bytes = pure_fix.len();
     let mut chk: u64 = 0;
     let mut len_sum: usize = 0;
@@ -124,6 +138,7 @@ fn main() -> u8 {
     );
 
     // ---- whole pure driver: encode (4:4:4 variant) ----
+    let warm_t0 = Instant::now();
     let pure_fix_444 = match encode_jpegr_full_pure(
         &sdr, &hdr, W, H, S,
         true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
@@ -136,6 +151,8 @@ fn main() -> u8 {
             return 1;
         }
     };
+    let warm_ns = warm_t0.elapsed().as_nanos();
+    println!("WARM enc_pure_444 ns={}", warm_ns);
     let pure_bytes_444 = pure_fix_444.len();
     let mut chk: u64 = 0;
     let mut len_sum: usize = 0;
@@ -317,6 +334,7 @@ fn main() -> u8 {
     );
 
     // ---- encode components ----
+    let warm_t0 = Instant::now();
     let stage = match prepare_encode(
         &sdr, &hdr, W, H, S,
         true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
@@ -329,6 +347,8 @@ fn main() -> u8 {
             return 1;
         }
     };
+    let warm_ns = warm_t0.elapsed().as_nanos();
+    println!("WARM enc_prepare ns={}", warm_ns);
     if stage.map_bytes.len() != MW * MH {
         println!("ERR prepare map_len={}", stage.map_bytes.len());
         return 1;
@@ -382,6 +402,7 @@ fn main() -> u8 {
     );
 
     // pure colour encode
+    let warm_t0 = Instant::now();
     let prim = match encode_color_jpeg(&sdr, W, H, RQ) {
         Some(v) => v,
         None => {
@@ -389,6 +410,8 @@ fn main() -> u8 {
             return 1;
         }
     };
+    let warm_ns = warm_t0.elapsed().as_nanos();
+    println!("WARM enc_color_pure ns={}", warm_ns);
     let prim_len = prim.len();
     let mut chk: u64 = 0;
     let mut len_sum: usize = 0;
@@ -410,6 +433,7 @@ fn main() -> u8 {
     );
 
     // pure 4:2:0 colour encode (default primary)
+    let warm_t0 = Instant::now();
     let prim420 = match encode_color_jpeg_420(&sdr, W, H, RQ) {
         Some(v) => v,
         None => {
@@ -417,6 +441,8 @@ fn main() -> u8 {
             return 1;
         }
     };
+    let warm_ns = warm_t0.elapsed().as_nanos();
+    println!("WARM enc_color_pure420 ns={}", warm_ns);
     let prim420_len = prim420.len();
     let mut chk: u64 = 0;
     let mut len_sum: usize = 0;
@@ -437,7 +463,69 @@ fn main() -> u8 {
         PX, ITERS, bad, prim420_len, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
     );
 
+    // ---- pure colour encode on the bench/purejpeg fill fixture ----
+    // The fixture above is the SDR gradient shared with bench.cpp. To compare
+    // the pipeline colour stage against the standalone kernel benchmark
+    // without fixture skew, time the same encoder functions on the exact dense
+    // fill bytes bench/purejpeg uses (`(i*37+11) % 256`).
+    let fill = make_fill(PX * 4);
+
+    let fill444 = match encode_color_jpeg(&fill, W, H, RQ) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc_color_pure_fill warm returned None");
+            return 1;
+        }
+    };
+    let fill444_len = fill444.len();
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_color_jpeg(&fill, W, H, RQ) {
+            Some(v) => {
+                chk += sample_pair(&v);
+                len_sum += v.len();
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP enc_color_pure_fill px={} calls={} bad={} warm_len={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, fill444_len, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
+    let fill420 = match encode_color_jpeg_420(&fill, W, H, RQ) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc_color_pure420_fill warm returned None");
+            return 1;
+        }
+    };
+    let fill420_len = fill420.len();
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_color_jpeg_420(&fill, W, H, RQ) {
+            Some(v) => {
+                chk += sample_pair(&v);
+                len_sum += v.len();
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "COMP enc_color_pure420_fill px={} calls={} bad={} warm_len={} len_sum={} chk={} ns={} ns_per_call={}",
+        PX, ITERS, bad, fill420_len, len_sum, chk, ns, (ns as f64) / (ITERS as f64)
+    );
+
     // pure gain-map gray encode (64x64)
+    let warm_t0 = Instant::now();
     let gmap = match encode_jpeg_gray_pure(&stage.map_bytes, MW, MH, GQ) {
         Some(v) => v,
         None => {
@@ -445,6 +533,8 @@ fn main() -> u8 {
             return 1;
         }
     };
+    let warm_ns = warm_t0.elapsed().as_nanos();
+    println!("WARM enc_gray_pure ns={}", warm_ns);
     let gmap_len = gmap.len();
     let mut chk: u64 = 0;
     let mut len_sum: usize = 0;
@@ -466,6 +556,7 @@ fn main() -> u8 {
     );
 
     // finalize (rationalise + assemble)
+    let warm_t0 = Instant::now();
     let fin = match finalize_encode(&prim, &gmap, &stage) {
         Some(v) => v,
         None => {
@@ -473,6 +564,8 @@ fn main() -> u8 {
             return 1;
         }
     };
+    let warm_ns = warm_t0.elapsed().as_nanos();
+    println!("WARM enc_finalize ns={}", warm_ns);
     let fin_len = fin.len();
     let mut chk: u64 = 0;
     let mut len_sum: usize = 0;
