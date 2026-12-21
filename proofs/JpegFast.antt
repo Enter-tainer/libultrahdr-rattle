@@ -14194,3 +14194,543 @@ mod _ where
       fbFillM_3_suff bs p 8 hple hnb hw24 hbuf hbytes hlen8 in
     fb_fast_decode_ge8_lut_eq counts syms bs n p hlen hsumN hn256
       hsymLen hsymlt hple hnb hbuf hbytes hge8
+
+-- ---- Wide (16-bit) decode-LUT semantics model ------------------------------
+-- `build_wide_lut` fills a 65536-entry list from canonical codes of lengths
+-- 1..16: a code `c` of length `l` owns the block of `2^(16-l)` prefixes
+-- starting at `c*2^(16-l)`, each entry packing `(l << 8) | symbol`.  The
+-- model below mirrors the fill loop (`fill_wide_run` / `fill_wide_lut_k`) over
+-- bit-set lists and proves the effective table entry at every prefix in a
+-- canonical code's block, using canonical prefix-freeness
+-- (`canon_range_disjoint16`).  Runtime guard arithmetic (`wide_block_bounds`)
+-- confirms the runtime base/count range checks are always true on a valid
+-- canonical block, so the value-guarded model matches the source loop there.
+-- The `refill24` bridge and the conditional `huff_decode_fb_wide` runtime
+-- control-flow model (including its `huff_decode_long_walk` fallback) remain
+-- separate obligations noted in PROGRESS.
+
+abbrev decValid16 : (l c : ℕ) → Bool
+decValid16 l c = (leb 1 l && leb l 16) && ltb c (2 ^ l)
+
+abbrev wBase : (l c : ℕ) → ℕ
+wBase l c = c * 2 ^ (16 - l)
+
+abbrev wCount : (l : ℕ) → ℕ
+wCount l = 2 ^ (16 - l)
+
+mod _ where
+  unfolding decValid16 decValid
+  decValid16_parts : (l c : ℕ) → decValid16 l c ≡ true
+    → (1 ≤ l) × (l ≤ 16) × (c < 2 ^ l)
+  decValid16_parts l c h =
+    let p1 = and_true_parts (leb 1 l && leb l 16) (ltb c (2 ^ l)) h in
+    let p2 = and_true_parts (leb 1 l) (leb l 16) p1.0 in
+    ((leb-eq-true_iff 1 l).0 p2.0,
+     (leb-eq-true_iff l 16).0 p2.1,
+     (ltb-eq-true_iff c (2 ^ l)).0 p1.1)
+
+  decValid16_of : (l c : ℕ) → 1 ≤ l → l ≤ 16 → c < 2 ^ l
+    → decValid16 l c ≡ true
+  decValid16_of l c hl1 hl16 hc =
+    let h1 : leb 1 l ≡ true = (leb-eq-true_iff 1 l).1 hl1 in
+    let h2 : leb l 16 ≡ true = (leb-eq-true_iff l 16).1 hl16 in
+    let h3 : ltb c (2 ^ l) ≡ true = (ltb-eq-true_iff c (2 ^ l)).1 hc in
+    rw (h1, h2, h3) refl
+
+mod _ where
+  unfolding optLen optCode decValid16
+  canon_at_some_valid16 : (cs : List ℕ) (k : ℕ)
+    → decValid16 (optLen (canonicalAt cs k)) (optCode (canonicalAt cs k)) ≡ true
+    → canonicalAt cs k ≡ some (optCode (canonicalAt cs k), optLen (canonicalAt cs k))
+  canon_at_some_valid16 cs k h =
+    let o = canonicalAt cs k in
+    elim o as (λ z. (o ≡ z)
+        → o ≡ some (optCode o, optLen o)) [
+      | none ↦ λ ho.
+          let hz : decValid16 (optLen none) (optCode none) ≡ true =
+            subst (λ q. decValid16 (optLen q) (optCode q) ≡ true) ho h in
+          let hf : decValid16 (optLen none) (optCode none) ≡ false = refl in
+          absurd (false≢true (sym hf ∙ hz))
+      | some q ↦ λ ho. rw ho refl
+    ] refl
+
+abbrev fillWideRunM : (entry p rem : ℕ) (out : List ℕ) → List ℕ
+fillWideRunM entry p zero out = out
+fillWideRunM entry p (suc m) out =
+  fillWideRunM entry (p + 1) m (set out p entry)
+
+mod _ where
+  unfolding fillWideRunM
+  fillWideRunM_len : (entry p rem : ℕ) (out : List ℕ)
+    → length (fillWideRunM entry p rem out) ≡ length out
+  fillWideRunM_len entry p zero out = refl
+  fillWideRunM_len entry p (suc m) out =
+    fillWideRunM_len entry (p + 1) m (set out p entry) ∙ length-set out p entry
+
+  fillWideRunM_get_out : (entry p rem q : ℕ) (out : List ℕ)
+    → (q < p) ⊎ (p + rem ≤ q)
+    → get_or (fillWideRunM entry p rem out) q 0 ≡ get_or out q 0
+  fillWideRunM_get_out entry p zero q out hout = refl
+  fillWideRunM_get_out entry p (suc m) q out hout =
+    let out1 = set out p entry in
+    elim hout [
+      | inl hlt ↦
+          let hp1 : q < p + 1 = omega only hlt in
+          let ih = fillWideRunM_get_out entry (p + 1) m q out1 (inl hp1) in
+          let hset : get_or out1 q 0 ≡ get_or out q 0 =
+            get_or-set-ne out p q entry 0 (omega only hlt) in
+          ih ∙ hset
+      | inr hge ↦
+          let hp1 : (p + 1) + m ≤ q = omega only hge in
+          let ih = fillWideRunM_get_out entry (p + 1) m q out1 (inr hp1) in
+          let hset : get_or out1 q 0 ≡ get_or out q 0 =
+            get_or-set-ne out p q entry 0 (omega only hge) in
+          ih ∙ hset
+    ]
+
+  fillWideRunM_get_in : (entry p rem q : ℕ) (out : List ℕ)
+    → p ≤ q → q < p + rem → q < length out
+    → get_or (fillWideRunM entry p rem out) q 0 ≡ entry
+  fillWideRunM_get_in entry p zero q out hle hlt hqLen =
+    absurd (omega only (hle, hlt))
+  fillWideRunM_get_in entry p (suc m) q out hle hlt hqLen =
+    let out1 = set out p entry in
+    elim (eq-or-lt_of_le hle) [
+      | inl heq ↦
+          let hqlt : q < p + 1 = omega only heq in
+          let houtq = fillWideRunM_get_out entry (p + 1) m q out1 (inl hqlt) in
+          let hpLen : p < length out =
+            subst (λ z. z < length out) (sym heq) hqLen in
+          let hsame : get_or out1 p 0 ≡ entry =
+            get_or-set_same out p entry 0 hpLen in
+          let hsetq : get_or out1 q 0 ≡ entry =
+            subst (λ z. get_or (set out p entry) z 0 ≡ entry) heq hsame in
+          houtq ∙ hsetq
+      | inr hltq ↦
+          let hp1le : p + 1 ≤ q = omega only hltq in
+          let hqlt : q < (p + 1) + m = omega only hlt in
+          let hqLen1 : q < length out1 =
+            subst (λ L. q < L) (sym (length-set out p entry)) hqLen in
+          fillWideRunM_get_in entry (p + 1) m q out1 hp1le hqlt hqLen1
+    ]
+
+abbrev fillWideHit : (codes lens : List ℕ) (p k : ℕ) → Bool
+fillWideHit codes lens p k =
+  let l = get_or lens k 0 in
+  let c = get_or codes k 0 in
+  cond (decValid16 l c)
+    (leb (wBase l c) p && ltb p (wBase l c + wCount l))
+    false
+
+abbrev fillWideLutM : (codes lens syms : List ℕ) (k rem : ℕ) (out : List ℕ)
+  → List ℕ
+fillWideLutM codes lens syms k zero out = out
+fillWideLutM codes lens syms k (suc m) out =
+  let l = get_or lens k 0 in
+  let c = get_or codes k 0 in
+  let out1 = cond (decValid16 l c)
+    (fillWideRunM (decEntry l (get_or syms k 0)) (wBase l c) (wCount l) out)
+    out in
+  fillWideLutM codes lens syms (k + 1) m out1
+
+abbrev wideLutTable : (counts syms : List ℕ) (n : ℕ) → List ℕ
+wideLutTable counts syms n =
+  fillWideLutM (buildCodeList counts 0 n) (buildLensList counts 0 n)
+    syms 0 n (replicate 65536 zero)
+
+mod _ where
+  unfolding fillWideLutM
+  fillWideLutM_len : (codes lens syms : List ℕ) (k rem : ℕ) (out : List ℕ)
+    → length (fillWideLutM codes lens syms k rem out) ≡ length out
+  fillWideLutM_len codes lens syms k zero out = refl
+  fillWideLutM_len codes lens syms k (suc m) out =
+    let l = get_or lens k 0 in
+    let c = get_or codes k 0 in
+    elim (decValid16 l c) as (λ z. (decValid16 l c ≡ z)
+        → length (fillWideLutM codes lens syms k (suc m) out) ≡ length out) [
+      | true ↦ λ hd.
+          rw hd (fillWideLutM_len codes lens syms (k + 1) m
+            (fillWideRunM (decEntry l (get_or syms k 0)) (wBase l c)
+              (wCount l) out)
+            ∙ fillWideRunM_len (decEntry l (get_or syms k 0))
+                (wBase l c) (wCount l) out)
+      | false ↦ λ hd.
+          rw hd (fillWideLutM_len codes lens syms (k + 1) m out)
+    ] refl
+
+  and_false_parts : (a b : Bool) → (a && b) ≡ false
+    → (a ≡ false) ⊎ (b ≡ false)
+  and_false_parts true true h = absurd (false≢true (sym h))
+  and_false_parts true false h = inr refl
+  and_false_parts false b h = inl refl
+
+  fillWideLutM_get_out : (codes lens syms : List ℕ) (k rem p : ℕ)
+    (out : List ℕ)
+    → ((j : ℕ) → k ≤ j → j < k + rem → fillWideHit codes lens p j ≡ false)
+    → get_or (fillWideLutM codes lens syms k rem out) p 0
+      ≡ get_or out p 0
+  fillWideLutM_get_out codes lens syms k zero p out hno = refl
+  fillWideLutM_get_out codes lens syms k (suc m) p out hno =
+    let l = get_or lens k 0 in
+    let c = get_or codes k 0 in
+    let hitcond = leb (wBase l c) p && ltb p (wBase l c + wCount l) in
+    let run = fillWideRunM (decEntry l (get_or syms k 0))
+      (wBase l c) (wCount l) out in
+    let hk0 = hno k (le_refl k) (omega only) in
+    elim (decValid16 l c) as (λ z. (decValid16 l c ≡ z)
+        → get_or (fillWideLutM codes lens syms k (suc m) out) p 0
+          ≡ get_or out p 0) [
+      | true ↦ λ hd.
+          let hH : fillWideHit codes lens p k ≡ hitcond =
+            rw hd refl in
+          let hhitF : hitcond ≡ false = sym hH ∙ hk0 in
+          let hparts = and_false_parts
+            (leb (wBase l c) p) (ltb p (wBase l c + wCount l)) hhitF in
+          elim hparts [
+            | inl hleF ↦
+                let hltp : p < wBase l c =
+                  (leb-eq-false_iff (wBase l c) p).0 hleF in
+                let hrun : get_or run p 0 ≡ get_or out p 0 =
+                  fillWideRunM_get_out (decEntry l (get_or syms k 0))
+                    (wBase l c) (wCount l) p out (inl hltp) in
+                let hstep : fillWideLutM codes lens syms k (suc m) out
+                    ≡ fillWideLutM codes lens syms (k + 1) m run =
+                  rw hd refl in
+                let ih = fillWideLutM_get_out codes lens syms (k + 1) m p run
+                  (λ j hj hlt. hno j (omega only hj) (omega only hlt)) in
+                ap (λ L. get_or L p 0) hstep ∙ ih ∙ hrun
+            | inr hltF ↦
+                let hendle : wBase l c + wCount l ≤ p =
+                  (ltb-eq-false_iff p (wBase l c + wCount l)).0 hltF in
+                let hrun : get_or run p 0 ≡ get_or out p 0 =
+                  fillWideRunM_get_out (decEntry l (get_or syms k 0))
+                    (wBase l c) (wCount l) p out (inr hendle) in
+                let hstep : fillWideLutM codes lens syms k (suc m) out
+                    ≡ fillWideLutM codes lens syms (k + 1) m run =
+                  rw hd refl in
+                let ih = fillWideLutM_get_out codes lens syms (k + 1) m p run
+                  (λ j hj hlt. hno j (omega only hj) (omega only hlt)) in
+                ap (λ L. get_or L p 0) hstep ∙ ih ∙ hrun
+          ]
+      | false ↦ λ hd.
+          let hstep : fillWideLutM codes lens syms k (suc m) out
+              ≡ fillWideLutM codes lens syms (k + 1) m out =
+            rw hd refl in
+          let ih = fillWideLutM_get_out codes lens syms (k + 1) m p out
+            (λ j hj hlt. hno j (omega only hj) (omega only hlt)) in
+          ap (λ L. get_or L p 0) hstep ∙ ih
+    ] refl
+
+  fillWideLutM_split : (codes lens syms : List ℕ) (start a b : ℕ)
+    (out : List ℕ)
+    → fillWideLutM codes lens syms start (a + b) out
+      ≡ fillWideLutM codes lens syms (start + a) b
+          (fillWideLutM codes lens syms start a out)
+  fillWideLutM_split codes lens syms start zero b out =
+    let hL : fillWideLutM codes lens syms start (zero + b) out
+        ≡ fillWideLutM codes lens syms start b out =
+      ap (λ z. fillWideLutM codes lens syms start z out) (zero-add b) in
+    let hR1 : fillWideLutM codes lens syms (start + zero) b
+          (fillWideLutM codes lens syms start zero out)
+        ≡ fillWideLutM codes lens syms (start + zero) b out =
+      ap (λ L. fillWideLutM codes lens syms (start + zero) b L) refl in
+    let hR2 : fillWideLutM codes lens syms (start + zero) b out
+        ≡ fillWideLutM codes lens syms start b out =
+      ap (λ s. fillWideLutM codes lens syms s b out) (add-zero start) in
+    hL ∙ sym (hR1 ∙ hR2)
+  fillWideLutM_split codes lens syms start (suc a) b out =
+    let l = get_or lens start 0 in
+    let c = get_or codes start 0 in
+    let out1 = cond (decValid16 l c)
+      (fillWideRunM (decEntry l (get_or syms start 0))
+        (wBase l c) (wCount l) out) out in
+    let hsa : suc a + b ≡ suc (a + b) = suc-add a b in
+    let hL1 : fillWideLutM codes lens syms start (suc a + b) out
+        ≡ fillWideLutM codes lens syms start (suc (a + b)) out =
+      ap (λ z. fillWideLutM codes lens syms start z out) hsa in
+    let hL2 : fillWideLutM codes lens syms start (suc (a + b)) out
+        ≡ fillWideLutM codes lens syms (start + 1) (a + b) out1 = refl in
+    let ih = fillWideLutM_split codes lens syms (start + 1) a b out1 in
+    let hL : fillWideLutM codes lens syms start (suc a + b) out
+        ≡ fillWideLutM codes lens syms ((start + 1) + a) b
+            (fillWideLutM codes lens syms (start + 1) a out1) =
+      hL1 ∙ hL2 ∙ ih in
+    let hIdx : (start + 1) + a ≡ start + suc a = omega in
+    let hOut1 : fillWideLutM codes lens syms start (suc a) out
+        ≡ fillWideLutM codes lens syms (start + 1) a out1 = refl in
+    let hR1 : fillWideLutM codes lens syms (start + suc a) b
+          (fillWideLutM codes lens syms start (suc a) out)
+        ≡ fillWideLutM codes lens syms (start + suc a) b
+            (fillWideLutM codes lens syms (start + 1) a out1) =
+      ap (λ L. fillWideLutM codes lens syms (start + suc a) b L) hOut1 in
+    let hR2 : fillWideLutM codes lens syms (start + suc a) b
+          (fillWideLutM codes lens syms (start + 1) a out1)
+        ≡ fillWideLutM codes lens syms ((start + 1) + a) b
+            (fillWideLutM codes lens syms (start + 1) a out1) =
+      ap (λ s. fillWideLutM codes lens syms s b
+          (fillWideLutM codes lens syms (start + 1) a out1)) (sym hIdx) in
+    hL ∙ sym (hR1 ∙ hR2)
+
+mod _ where
+  unfolding fillWideLutM fillWideHit wideLutTable
+  fillWideLutM_unique_hit : (codes lens syms : List ℕ) (n k p : ℕ)
+    (out : List ℕ)
+    → k < n → p < length out → fillWideHit codes lens p k ≡ true
+    → ((j : ℕ) → j < n → j ≢ k → fillWideHit codes lens p j ≡ false)
+    → get_or (fillWideLutM codes lens syms 0 n out) p 0
+      ≡ decEntry (get_or lens k 0) (get_or syms k 0)
+  fillWideLutM_unique_hit codes lens syms n k p out hkn hpOut hhit hno =
+    let l = get_or lens k 0 in
+    let c = get_or codes k 0 in
+    let entry = decEntry l (get_or syms k 0) in
+    let m = n - k - 1 in
+    let hrem : n - k ≡ suc m = omega only hkn in
+    let hdec : n ≡ k + (n - k) = omega only hkn in
+    let hdecomp : fillWideLutM codes lens syms 0 n out
+        ≡ fillWideLutM codes lens syms 0 (k + (n - k)) out =
+      ap (λ z. fillWideLutM codes lens syms 0 z out) hdec in
+    let hsplit = fillWideLutM_split codes lens syms 0 k (n - k) out in
+    let outPre = fillWideLutM codes lens syms 0 k out in
+    let hstart : fillWideLutM codes lens syms (0 + k) (n - k) outPre
+        ≡ fillWideLutM codes lens syms k (n - k) outPre =
+      ap (λ s. fillWideLutM codes lens syms s (n - k) outPre) (zero-add k) in
+    let hdv : decValid16 l c ≡ true =
+      elim (decValid16 l c) as (λ z. (decValid16 l c ≡ z)
+          → decValid16 l c ≡ true) [
+        | true ↦ λ hz. hz
+        | false ↦ λ hz.
+            let hitcond = leb (wBase l c) p
+              && ltb p (wBase l c + wCount l) in
+            let hfc : cond false hitcond false ≡ true =
+              subst (λ v. cond v hitcond false ≡ true) hz hhit in
+            absurd (false≢true hfc)
+      ] refl in
+    let outAt = cond (decValid16 l c)
+      (fillWideRunM entry (wBase l c) (wCount l) outPre) outPre in
+    let hOutAt : outAt ≡ fillWideRunM entry (wBase l c) (wCount l) outPre =
+      rw hdv refl in
+    let hStepRem : fillWideLutM codes lens syms k (n - k) outPre
+        ≡ fillWideLutM codes lens syms (k + 1) m outAt =
+      let h1 : fillWideLutM codes lens syms k (n - k) outPre
+          ≡ fillWideLutM codes lens syms k (suc m) outPre =
+        ap (λ z. fillWideLutM codes lens syms k z outPre) hrem in
+      h1 ∙ refl in
+    let hModel : fillWideLutM codes lens syms 0 n out
+        ≡ fillWideLutM codes lens syms (k + 1) m outAt =
+      hdecomp ∙ hsplit ∙ hstart ∙ hStepRem in
+    let htailNo : (j : ℕ) → k + 1 ≤ j → j < (k + 1) + m
+        → fillWideHit codes lens p j ≡ false =
+      λ j hj hlt.
+        let hjn : j < n = omega only (hkn, hj, hlt) in
+        let hjk : j ≢ k = λ e. omega only (hj, e) in
+        hno j hjn hjk in
+    let htailGet : get_or (fillWideLutM codes lens syms (k + 1) m outAt) p 0
+        ≡ get_or outAt p 0 =
+      fillWideLutM_get_out codes lens syms (k + 1) m p outAt htailNo in
+    let hitcond = leb (wBase l c) p && ltb p (wBase l c + wCount l) in
+    let hHitCond : hitcond ≡ true =
+      let hrew : cond (decValid16 l c) hitcond false ≡ hitcond =
+        subst (λ v. cond v hitcond false ≡ hitcond) (sym hdv) refl in
+      let hcTrue : cond (decValid16 l c) hitcond false ≡ true = hhit in
+      sym hrew ∙ hcTrue in
+    let hparts = and_true_parts (leb (wBase l c) p)
+      (ltb p (wBase l c + wCount l)) hHitCond in
+    let hle : wBase l c ≤ p = (leb-eq-true_iff _ _).0 hparts.0 in
+    let hlt : p < wBase l c + wCount l = (ltb-eq-true_iff _ _).0 hparts.1 in
+    let hRunGet : get_or
+          (fillWideRunM entry (wBase l c) (wCount l) outPre) p 0
+        ≡ entry =
+      let hpPreLen : p < length outPre =
+        subst (λ L. p < L) (sym (fillWideLutM_len codes lens syms 0 k out))
+          hpOut in
+      fillWideRunM_get_in entry (wBase l c) (wCount l) p outPre
+        hle hlt hpPreLen in
+    let hAtGet : get_or outAt p 0 ≡ entry =
+      ap (λ L. get_or L p 0) hOutAt ∙ hRunGet in
+    ap (λ L. get_or L p 0) hModel ∙ htailGet ∙ hAtGet
+
+mod _ where
+  unfolding wideLutTable fillWideLutM fillWideHit decValid16 decEntry replicate
+    buildCodeList buildLensList
+  wide_block_bounds : (l c : ℕ) → 1 ≤ l → l ≤ 16 → c < 2 ^ l
+    → (wBase l c < 65536)
+      × (wCount l ≤ 65536)
+      × (wBase l c + wCount l ≤ 65536)
+  wide_block_bounds l c hl1 hl16 hc =
+    let K = wCount l in
+    let h65536 : 2 ^ 16 ≡ 65536 = refl in
+    let hKle : K ≤ 65536 =
+      let hleExp : 16 - l ≤ 16 = omega only hl1 in
+      let hpowle : 2 ^ (16 - l) ≤ 2 ^ 16 = two-pow-le-two-pow (16 - l) 16 hleExp in
+      subst (λ z. 2 ^ (16 - l) ≤ z) h65536 hpowle in
+    let hKpos : 0 < K = two-pow-pos (16 - l) in
+    let hcle : c + 1 ≤ 2 ^ l = omega only hc in
+    let hendRaw : (c + 1) * K ≤ 2 ^ l * K =
+      mul-le-mul_right K hcle in
+    let hpow : 2 ^ l * K ≡ 65536 =
+      let hadd : l + (16 - l) ≡ 16 = omega only hl16 in
+      let hp : 2 ^ (l + (16 - l)) ≡ 2 ^ l * 2 ^ (16 - l) =
+        pow-add 2 l (16 - l) in
+      sym hp ∙ ap (λ z. 2 ^ z) hadd ∙ h65536 in
+    let hend : (c + 1) * K ≤ 65536 =
+      subst (λ z. (c + 1) * K ≤ z) hpow hendRaw in
+    let hbc : (c + 1) * K ≡ c * K + K =
+      grind only (add-mul, one-mul) in
+    let hsum : wBase l c + K ≤ 65536 =
+      subst (λ z. z ≤ 65536) hbc hend in
+    let hbaseLt : wBase l c < 65536 = omega only (hsum, hKpos) in
+    (hbaseLt, hKle, hsum)
+
+  wide_lut_table_len : (counts syms : List ℕ) (n : ℕ)
+    → length (wideLutTable counts syms n) ≡ 65536
+  wide_lut_table_len counts syms n =
+    fillWideLutM_len (buildCodeList counts 0 n) (buildLensList counts 0 n)
+      syms 0 n (replicate 65536 zero) ∙ length-replicate 65536 zero
+
+  pub wide_lut_entry : (counts syms : List ℕ) (n k c l p : ℕ)
+    → length counts ≡ 16 → sumCounts counts ≡ n → n ≤ 256
+    → length syms ≡ n
+    → k < n → canonicalAt counts k ≡ some (c, l)
+    → 1 ≤ l → l ≤ 16 → c < 2 ^ l
+    → p < 65536
+    → wBase l c ≤ p → p < wBase l c + wCount l
+    → get_or (wideLutTable counts syms n) p 0
+      ≡ decEntry l (get_or syms k 0)
+  wide_lut_entry counts syms n k c l p hlen hsumN hn256 hsymLen hkn
+      hcan hl1 hl16 hclt hp hle hlt =
+    let codes = buildCodeList counts 0 n in
+    let lens = buildLensList counts 0 n in
+    let hsum256 : sumCounts counts ≤ 256 =
+      subst (λ z. z ≤ 256) (sym hsumN) hn256 in
+    let hkSum : k < sumCounts counts =
+      subst (λ z. k < z) (sym hsumN) hkn in
+    let hdv16 : decValid16 l c ≡ true = decValid16_of l c hl1 hl16 hclt in
+    let hcodeK : get_or codes k 0 ≡ optCode (canonicalAt counts k) =
+      codes_canon_at counts codes n k refl hkn in
+    let hlenK : get_or lens k 0 ≡ optLen (canonicalAt counts k) =
+      lens_canon_at counts lens n k refl hkn in
+    let huniq : fillWideHit codes lens p k ≡ true =
+      let hcond : (leb (wBase l c) p
+          && ltb p (wBase l c + wCount l)) ≡ true =
+        rw ((leb-eq-true_iff _ _).1 hle,
+            (ltb-eq-true_iff _ _).1 hlt) refl in
+      rw (hcodeK, hlenK, hcan, hdv16, hcond) (cond_true_eq true false) in
+    let hno : (j : ℕ) → j < n → j ≢ k → fillWideHit codes lens p j ≡ false =
+      λ j hjn hjk.
+        bool_false_of_not_true (fillWideHit codes lens p j) (λ hhitj.
+          let hdvj : decValid16 (get_or lens j 0) (get_or codes j 0) ≡ true =
+            elim (decValid16 (get_or lens j 0) (get_or codes j 0)) as
+              (λ z. (decValid16 (get_or lens j 0) (get_or codes j 0) ≡ z)
+                → decValid16 (get_or lens j 0) (get_or codes j 0) ≡ true) [
+              | true ↦ λ hz. hz
+              | false ↦ λ hz.
+                  let hfc : cond false
+                      (leb (wBase (get_or lens j 0) (get_or codes j 0)) p
+                       && ltb p (wBase (get_or lens j 0) (get_or codes j 0)
+                           + wCount (get_or lens j 0))) false ≡ true =
+                    subst (λ v. cond v
+                        (leb (wBase (get_or lens j 0) (get_or codes j 0)) p
+                         && ltb p (wBase (get_or lens j 0) (get_or codes j 0)
+                             + wCount (get_or lens j 0))) false ≡ true) hz hhitj in
+                  absurd (false≢true hfc)
+            ] refl in
+          let hcJ : get_or codes j 0 ≡ optCode (canonicalAt counts j) =
+            codes_canon_at counts codes n j refl hjn in
+          let hlJ : get_or lens j 0 ≡ optLen (canonicalAt counts j) =
+            lens_canon_at counts lens n j refl hjn in
+          let hdvjOpt : decValid16 (optLen (canonicalAt counts j))
+                (optCode (canonicalAt counts j)) ≡ true =
+            subst (λ b. decValid16 (optLen (canonicalAt counts j)) b ≡ true)
+              hcJ
+              (subst (λ a. decValid16 a (get_or codes j 0) ≡ true)
+                hlJ hdvj) in
+          let hcanJ = canon_at_some_valid16 counts j hdvjOpt in
+          let cj = optCode (canonicalAt counts j) in
+          let lj = optLen (canonicalAt counts j) in
+          let hcj : get_or codes j 0 ≡ cj = hcJ ∙ ap optCode hcanJ in
+          let hlj : get_or lens j 0 ≡ lj = hlJ ∙ ap optLen hcanJ in
+          let hpJ = decValid16_parts lj cj hdvjOpt in
+          let hl1j : 1 ≤ lj = hpJ.0 in
+          let hl16j : lj ≤ 16 = hpJ.1 in
+          let hcltj : cj < 2 ^ lj = hpJ.2 in
+          let hhitcond : (leb (wBase (get_or lens j 0)
+                (get_or codes j 0)) p
+              && ltb p (wBase (get_or lens j 0) (get_or codes j 0)
+                  + wCount (get_or lens j 0))) ≡ true =
+            let hrew : cond (decValid16 (get_or lens j 0) (get_or codes j 0))
+                (leb (wBase (get_or lens j 0) (get_or codes j 0)) p
+                 && ltb p (wBase (get_or lens j 0) (get_or codes j 0)
+                     + wCount (get_or lens j 0))) false
+                ≡ leb (wBase (get_or lens j 0) (get_or codes j 0)) p
+                 && ltb p (wBase (get_or lens j 0) (get_or codes j 0)
+                     + wCount (get_or lens j 0)) =
+              subst (λ v. cond v
+                  (leb (wBase (get_or lens j 0) (get_or codes j 0)) p
+                   && ltb p (wBase (get_or lens j 0) (get_or codes j 0)
+                       + wCount (get_or lens j 0))) false
+                  ≡ leb (wBase (get_or lens j 0) (get_or codes j 0)) p
+                   && ltb p (wBase (get_or lens j 0) (get_or codes j 0)
+                       + wCount (get_or lens j 0))) (sym hdvj) refl in
+            sym hrew ∙ hhitj in
+          let hpj = and_true_parts (leb (wBase (get_or lens j 0)
+                (get_or codes j 0)) p)
+            (ltb p (wBase (get_or lens j 0) (get_or codes j 0)
+                + wCount (get_or lens j 0))) hhitcond in
+          let hleJ : wBase (get_or lens j 0) (get_or codes j 0) ≤ p =
+            (leb-eq-true_iff _ _).0 hpj.0 in
+          let hltJ : p < wBase (get_or lens j 0) (get_or codes j 0)
+              + wCount (get_or lens j 0) = (ltb-eq-true_iff _ _).0 hpj.1 in
+          let hleJ' : wBase lj cj ≤ p =
+            subst (λ b. wBase lj b ≤ p) hcj
+              (subst (λ a. wBase a (get_or codes j 0) ≤ p) hlj hleJ) in
+          let hltJ' : p < wBase lj cj + wCount lj =
+            subst (λ b. p < wBase lj b + wCount lj) hcj
+              (subst (λ a. p < wBase a (get_or codes j 0) + wCount a)
+                hlj hltJ) in
+          let hbcJ : (cj + 1) * 2 ^ (16 - lj)
+              ≡ cj * 2 ^ (16 - lj) + 2 ^ (16 - lj) =
+            grind only (add-mul, one-mul) in
+          let hbcK : (c + 1) * 2 ^ (16 - l)
+              ≡ c * 2 ^ (16 - l) + 2 ^ (16 - l) =
+            grind only (add-mul, one-mul) in
+          let hltJ'' : p < (cj + 1) * 2 ^ (16 - lj) =
+            subst (λ z. p < z) (sym hbcJ) hltJ' in
+          let hltK : p < (c + 1) * 2 ^ (16 - l) =
+            subst (λ z. p < z) (sym hbcK) hlt in
+          let hjSum : j < sumCounts counts =
+            subst (λ z. j < z) (sym hsumN) hjn in
+          elim (dec_lt j k) [
+            | yes hjklt ↦
+                let hdis = canon_range_disjoint16 counts j k cj lj c l
+                    hlen hsum256 hjklt hkSum hcanJ hcan
+                    hl1j hl16j hcltj hl1 hl16 hclt in
+                absurd (omega only (hdis, hle, hltK, hltJ''))
+            | no hnle ↦
+                elim (dec_lt k j) [
+                  | yes hkjlt ↦
+                      let hdis = canon_range_disjoint16 counts k j c l cj lj
+                          hlen hsum256 hkjlt hjSum hcan hcanJ
+                          hl1 hl16 hclt hl1j hl16j hcltj in
+                      absurd (omega only (hdis, hle, hltK, hleJ'))
+                  | no hnle2 ↦
+                      let hkj : k ≤ j = omega only hnle in
+                      let hjk2 : j ≤ k = omega only hnle2 in
+                      let heq : j ≡ k = omega only (hkj, hjk2) in
+                      absurd (hjk heq)
+                ]
+          ]) in
+    let hpLenOut : p < length (replicate 65536 zero) =
+      subst (λ z. p < z) (sym (length-replicate 65536 zero)) hp in
+    let hlenVal : get_or lens k 0 ≡ l = hlenK ∙ ap optLen hcan in
+    let hraw = fillWideLutM_unique_hit codes lens syms n k p
+      (replicate 65536 zero) hkn hpLenOut huniq hno in
+    let hrawL : get_or (fillWideLutM codes lens syms 0 n
+          (replicate 65536 zero)) p 0
+        ≡ decEntry l (get_or syms k 0) =
+      subst (λ z. get_or (fillWideLutM codes lens syms 0 n
+          (replicate 65536 zero)) p 0 ≡ decEntry z (get_or syms k 0))
+        hlenVal hraw in
+    let hWideDef : wideLutTable counts syms n
+        ≡ fillWideLutM codes lens syms 0 n (replicate 65536 zero) = refl in
+    subst (λ L. get_or L p 0 ≡ decEntry l (get_or syms k 0))
+      (sym hWideDef) hrawL
