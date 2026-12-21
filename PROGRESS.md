@@ -110,11 +110,21 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   `wideLutTable`, run get/length lemmas, `fillWideLutM_split`,
   `fillWideLutM_unique_hit`, `wide_lut_table_len`, `wide_block_bounds` and
   `wide_lut_entry` for every prefix in a canonical code's 16-bit block via
-  `canon_range_disjoint16`).  Remaining exact gaps: the `huff_decode_fb_wide`
-  runtime control-flow model plus `refill24` and `huff_decode_long_walk`
-  fallback bridges; and Q20-vs-binary32 byte equality (composed row error
-  bound + chroma tie-side lemma, hence `fill_blocks_color_420` per-block
-  equality).  Exhaustive 2^24 testing (not machine-checked) gives worst Q20-vs-
+  (`canon_range_disjoint16`).  New in wideproof: `refill24M` mirroring the
+  three fast append branches/delegate with `refill24_eq_fill24 ≡ fbFillM 3 …
+  24`, `refill24_tail` and `refill24_bounds`; wide runtime model
+  `fbWideDecodeM`/`fbWideArmM` (8-bit/16-bit lookups, `fbFastDecodeM`
+  fallback, `fbWidePfx` bridge, `fbLongWalkM` unroll model) and canonical
+  short/long (9..16) equality `fb_wide_decode_short_canon`/
+  `fb_wide_decode_long_canon` plus `_from_canon` BitReader joins, using
+  `wide_lut_entry` and `fb_lut_zero_of_long`; `fb_long_walk_canon` proves the
+  `huff_decode_long_walk` model `fbLongWalkM` equal to the canonical bit walk
+  for a canonical long code (`level_hit_canon16`, `no_prefix_canon`,
+  `fb_top_len_of_tail`).  Remaining exact gaps: arbitrary wide-miss /
+  nonzero-wide-entry converse tails and no-hit `None` equivalence of
+  `fbLongWalkM`; plus Q20-vs-binary32 byte equality (composed row error bound
+  + chroma tie-side lemma, hence `fill_blocks_color_420` per-block equality).
+  Exhaustive 2^24 testing (not machine-checked) gives worst Q20-vs-
   binary32 value gaps 108/2^20 Y, 130 Cb, 60 Cr, with Q20 Cb/Cr bytes matching
   the scalar chain on all triples and Y's 6803 mismatches all inside the
   near-half guard; Cb/Cr Q20 fractions are at exact half only when r=g and
