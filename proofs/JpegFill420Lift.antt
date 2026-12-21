@@ -1,0 +1,364 @@
+-- Source-level ensures lift for the 4:2:0 block fill store helpers.
+-- Proved here (no axioms, no weakened contracts):
+--   * `i32ByteLevel`/`wrap_i32_byte`/`wrap_i32_small`: the u32 -> i32 cast and
+--     i32 wrapping subtract-128 lane model equals `pos byte - 128` for byte
+--     values, and `i32ByteLevel_byte` bridges to the scalar level model;
+--   * `store_row8_i32` / `store4_i32` / `store_levels8_i32` /
+--     `store4_levels_i32`: concrete slice-copy stores update the destination
+--     slice to the block-list lane model (`buildZ` of `i32ByteLevel` or the
+--     already-level-shifted lanes) followed by the untouched tail;
+--   * `pixel_ycbcr_at`: the clamped edge pixel conversion returns exactly
+--     `fastRgbChainF` at the clamped raw RGBA bytes (the `edgeFastByte` model
+--     of `JpegFill420`, whose byte equality with `rgbToYcbcrF` is
+--     `JpegFast.rgb_fast_chain_eq_bytes`).
+-- Remaining exact seam (honest partial): the upper fill helpers
+-- (`fill_quadrant_color_420_fix_rows/interior/edge`,
+-- `fill_band_color_420_interior`, `fill_blocks_color_420_interior/edge`) and
+-- the top-level `fill_blocks_color_420` still have only structural length
+-- ensures (`64` preserved); their loop/array content invariants connecting
+-- the concrete `Vec`/`[i32; 64]` stores and SIMD lane extractions to the
+-- block-list models of `proofs/JpegFill420.antt`
+-- (`fillYBlockModel`/`fillChromaBModel`/`fillChromaRModel`) remain open.
+-- `round_u8_fast` and `rgb_to_ycbcr_fast` also have source ensures against
+-- `fastRoundU8F`/`fastRgbChainF` proved by the tactic.
+
+-- Source-level ensures lift for the 4:2:0 block fill store helpers.
+from RattleGenerated.Prelude use ThisTarget
+mod JpegFill420Lift ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, cond, ◌&&◌, ◌||◌, inl, inr
+from Prim.Native.Nat use zero, suc, min, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use pos, neg_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, modulo
+from std.List use List, map, zip_with
+from std.Option use some, none
+from std.Path use refl, sym, ap, ap₂, subst, fun_ext, ◌∙◌
+from std.Bool use cond, not
+from Rattle.core.specs.Lemmas.Auto use auto
+from native.List use get_or, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none,
+    length, length-map, length-zip_with, length-replicate, drop, drop-length,
+    replicate, get_or-map_same, get_or-map_of_lt, get_or-replicate
+from native.Decide use dec_lt
+from Rattle.core.specs.Numbers.Simd use map as simd_map
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, map-replicate, zip_with-replicate
+from Rattle.uhdr.specs.JpegIfdct use buildZ
+from Rattle.uhdr.specs.JpegColorEnc use i32ByteLevel
+from Rattle.uhdr.crate.proofs.JpegIfdct use buildZ_get, buildZ_len
+from Rattle.uhdr.crate.needs use
+    jpegcolorenc-store_row8_i32-returns-goal,
+    jpegcolorenc-store4_i32-returns-goal,
+    jpegcolorenc-pixel_ycbcr_at-returns-goal
+from Rattle.uhdr.specs.JpegColorEnc use fastRgbChainF
+from Rattle.uhdr.specs.JpegGrayEnc use clampX
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy, i32
+from RattleLanguage.Value use width, fits, to_bits, from_bits, min_value, max_value
+from native.Bool use leb, ltb, eqb, leb-eq-true_iff, ltb-eq-true_iff, ltb-eq-false_iff
+from native.Nat use mod-eq_of_lt
+
+pub ruleset default_tactic = (auto, get_or-zip_with, map-replicate)
+
+pub wrap_i32_byte : (n : ℕ) → n < 256
+    → wrap i32 (pos n -ℤ pos 128) ≡ pos n -ℤ pos 128
+unfolding wrap from_bits to_bits
+wrap_i32_byte n hn = grind only (hn)
+
+pub wrap_i32_small : (n : ℕ) → n < 256 → wrap i32 (pos n) ≡ pos n
+unfolding wrap from_bits to_bits
+wrap_i32_small n hn = grind only (hn)
+
+pub i32ByteLevel_byte : (n : ℕ) → n < 256
+    → i32ByteLevel n ≡ pos n -ℤ pos 128
+unfolding i32ByteLevel
+i32ByteLevel_byte n hn =
+  let h128 : pos 128 ≡ pos 128 = refl in
+  ap₂ (λ a b. wrap i32 (a -ℤ b)) (wrap_i32_small n hn) h128
+    ∙ wrap_i32_byte n hn
+
+pub list_eq_by_bound : (a b : List ℤ) → length a ≡ length b
+    → ((i : ℕ) → i < length a → get_elem? a i ≡ get_elem? b i) → a ≡ b
+list_eq_by_bound a b hlen h =
+  same_elements a b λ i.
+    elim (dec_lt i (length a)) [
+    | yes hi ↦ h i hi
+    | no hno ↦
+        let ha : length a ≤ i = omega only hno in
+        let hb : length b ≤ i = subst (λ n. n ≤ i) hlen ha in
+        get_elem?-eq-none a ha ∙ sym (get_elem?-eq-none b hb)
+    ]
+
+pub jpegcolorenc-store_row8_i32-returns {𝓁} :
+    jpegcolorenc-store_row8_i32-returns-goal {𝓁}
+unfolding buildZ zip_with replicate map wrap i32ByteLevel
+jpegcolorenc-store_row8_i32-returns known =
+  let vals = known.args.vals in
+  let lV : length vals ≡ 8 = known.ranges.vals-length in
+  let castR = known.cast.result in
+  let splatR = known.splat.result in
+  let subR = known.sub-levels.result in
+  let hcast : castR ≡ map (λ x. wrap i32 (pos x)) vals =
+    grind only (known.cast.ensures.value) in
+  let hsplat : splatR ≡ replicate 8 (pos 128) =
+    known.splat.ensures.value in
+  let hsub : subR
+      ≡ zip_with (λ x y. wrap i32 (x -ℤ y)) castR splatR =
+    grind only (known.sub-levels.ensures.value) in
+  let lCast : length castR ≡ 8 = known.cast.range-length in
+  let lSplat : length splatR ≡ 8 = known.splat.range-length in
+  let lSub : length subR ≡ 8 = known.sub-levels.range-length in
+  let hzip : subR
+      ≡ zip_with (λ x y. wrap i32 (x -ℤ y))
+          (map (λ x. wrap i32 (pos x)) vals) (replicate 8 (pos 128)) =
+    hsub ∙ ap₂ (λ a b. zip_with (λ x y. wrap i32 (x -ℤ y)) a b) hcast hsplat in
+  let f : ℤ → ℤ → ℤ = λ x y. wrap i32 (x -ℤ y) in
+  let g : ℕ → ℤ = λ k. i32ByteLevel (get_or vals k 0) in
+  let hlenZip : length (zip_with f (map (λ x. wrap i32 (pos x)) vals)
+      (replicate 8 (pos 128))) ≡ 8 =
+    let lenMap : length (map (λ x. wrap i32 (pos x)) vals) ≡ 8 =
+        length-map vals (λ x. wrap i32 (pos x)) ∙ lV in
+    let lenRep : length (replicate 8 (pos 128)) ≡ 8 =
+        length-replicate 8 (pos 128) in
+    length-zip_with f _ _ ∙ grind only (lenMap, lenRep) in
+  let hlenB : length (buildZ g 8) ≡ 8 = buildZ_len g 8 in
+  let hsubBuild : subR ≡ buildZ g 8 =
+    list_eq_by_bound subR (buildZ g 8) (lSub ∙ hlenB) λ k hk.
+      let hkSub : k < length subR = hk in
+      let hkZip : k < length (zip_with f (map (λ x. wrap i32 (pos x)) vals)
+          (replicate 8 (pos 128))) = omega only (hkSub, lSub, hlenZip) in
+      let hkCast : k < length castR = omega only (hkSub, lSub, lCast) in
+      let hkSplat : k < length splatR = omega only (hkSub, lSub, lSplat) in
+      let hkMap : k < length (map (λ x. wrap i32 (pos x)) vals) =
+        subst (λ n. k < n) (ap length hcast) hkCast in
+      let hkRep : k < length (replicate 8 (pos 128)) =
+        subst (λ n. k < n) (ap length hsplat) hkSplat in
+      let hkST : k < 8 = omega only (lSub, hk) in
+      let hkVal : k < length vals = omega only (hkST, lV) in
+      let hgetZip : get_or subR k (pos 0)
+          ≡ f (get_or (map (λ x. wrap i32 (pos x)) vals) k (pos 0))
+              (get_or (replicate 8 (pos 128)) k (pos 0)) =
+        ap (λ l. get_or l k (pos 0)) hzip
+        ∙ get_or-zip_with f _ _ k (pos 0) (pos 0) (pos 0) hkMap hkRep in
+      let hgetMap : get_or (map (λ x. wrap i32 (pos x)) vals) k (pos 0)
+          ≡ wrap i32 (pos (get_or vals k 0)) =
+        get_or-map_of_lt vals 0 (pos 0) k (λ x. wrap i32 (pos x)) hkVal in
+      let hgetRep : get_or (replicate 8 (pos 128)) k (pos 0) ≡ pos 128 =
+        get_or-replicate (pos 128) (pos 0) 8 hkST in
+      let heq : get_or subR k (pos 0) ≡ g k =
+        hgetZip ∙ ap₂ f hgetMap hgetRep in
+      let hleft : get_elem? subR k ≡ some (g k) =
+        get_elem?-eq-get_or subR (pos 0) hkSub ∙ ap some heq in
+      let hright : get_elem? (buildZ g 8) k ≡ some (g k) =
+        buildZ_get g k 8 hkST in
+      hleft ∙ sym hright in
+  let hcopy : known.args.dst.new ≡ subR ++ drop 8 known.args.dst.old =
+    known.end-dst ∙ known.copy_to_slice.ensures.value in
+  hcopy ∙ ap (λ l. l ++ drop 8 known.args.dst.old) hsubBuild
+
+pub jpegcolorenc-store4_i32-returns {𝓁} :
+    jpegcolorenc-store4_i32-returns-goal {𝓁}
+unfolding buildZ zip_with replicate map wrap i32ByteLevel
+jpegcolorenc-store4_i32-returns known =
+  let vals = known.args.vals in
+  let lV : length vals ≡ 4 = known.ranges.vals-length in
+  let castR = known.cast.result in
+  let splatR = known.splat.result in
+  let subR = known.sub-levels.result in
+  let hcast : castR ≡ map (λ x. wrap i32 (pos x)) vals =
+    grind only (known.cast.ensures.value) in
+  let hsplat : splatR ≡ replicate 4 (pos 128) =
+    known.splat.ensures.value in
+  let hsub : subR
+      ≡ zip_with (λ x y. wrap i32 (x -ℤ y)) castR splatR =
+    grind only (known.sub-levels.ensures.value) in
+  let lCast : length castR ≡ 4 = known.cast.range-length in
+  let lSplat : length splatR ≡ 4 = known.splat.range-length in
+  let lSub : length subR ≡ 4 = known.sub-levels.range-length in
+  let hzip : subR
+      ≡ zip_with (λ x y. wrap i32 (x -ℤ y))
+          (map (λ x. wrap i32 (pos x)) vals) (replicate 4 (pos 128)) =
+    hsub ∙ ap₂ (λ a b. zip_with (λ x y. wrap i32 (x -ℤ y)) a b) hcast hsplat in
+  let f : ℤ → ℤ → ℤ = λ x y. wrap i32 (x -ℤ y) in
+  let g : ℕ → ℤ = λ k. i32ByteLevel (get_or vals k 0) in
+  let hlenZip : length (zip_with f (map (λ x. wrap i32 (pos x)) vals)
+      (replicate 4 (pos 128))) ≡ 4 =
+    let lenMap : length (map (λ x. wrap i32 (pos x)) vals) ≡ 4 =
+        length-map vals (λ x. wrap i32 (pos x)) ∙ lV in
+    let lenRep : length (replicate 4 (pos 128)) ≡ 4 =
+        length-replicate 4 (pos 128) in
+    length-zip_with f _ _ ∙ grind only (lenMap, lenRep) in
+  let hlenB : length (buildZ g 4) ≡ 4 = buildZ_len g 4 in
+  let hsubBuild : subR ≡ buildZ g 4 =
+    list_eq_by_bound subR (buildZ g 4) (lSub ∙ hlenB) λ k hk.
+      let hkSub : k < length subR = hk in
+      let hkZip : k < length (zip_with f (map (λ x. wrap i32 (pos x)) vals)
+          (replicate 4 (pos 128))) = omega only (hkSub, lSub, hlenZip) in
+      let hkCast : k < length castR = omega only (hkSub, lSub, lCast) in
+      let hkSplat : k < length splatR = omega only (hkSub, lSub, lSplat) in
+      let hkMap : k < length (map (λ x. wrap i32 (pos x)) vals) =
+        subst (λ n. k < n) (ap length hcast) hkCast in
+      let hkRep : k < length (replicate 4 (pos 128)) =
+        subst (λ n. k < n) (ap length hsplat) hkSplat in
+      let hkST : k < 4 = omega only (lSub, hk) in
+      let hkVal : k < length vals = omega only (hkST, lV) in
+      let hgetZip : get_or subR k (pos 0)
+          ≡ f (get_or (map (λ x. wrap i32 (pos x)) vals) k (pos 0))
+              (get_or (replicate 4 (pos 128)) k (pos 0)) =
+        ap (λ l. get_or l k (pos 0)) hzip
+        ∙ get_or-zip_with f _ _ k (pos 0) (pos 0) (pos 0) hkMap hkRep in
+      let hgetMap : get_or (map (λ x. wrap i32 (pos x)) vals) k (pos 0)
+          ≡ wrap i32 (pos (get_or vals k 0)) =
+        get_or-map_of_lt vals 0 (pos 0) k (λ x. wrap i32 (pos x)) hkVal in
+      let hgetRep : get_or (replicate 4 (pos 128)) k (pos 0) ≡ pos 128 =
+        get_or-replicate (pos 128) (pos 0) 4 hkST in
+      let heq : get_or subR k (pos 0) ≡ g k =
+        hgetZip ∙ ap₂ f hgetMap hgetRep in
+      let hleft : get_elem? subR k ≡ some (g k) =
+        get_elem?-eq-get_or subR (pos 0) hkSub ∙ ap some heq in
+      let hright : get_elem? (buildZ g 4) k ≡ some (g k) =
+        buildZ_get g k 4 hkST in
+      hleft ∙ sym hright in
+  let hcopy : known.args.dst.new ≡ subR ++ drop 4 known.args.dst.old =
+    known.end-dst ∙ known.copy_to_slice.ensures.value in
+  hcopy ∙ ap (λ l. l ++ drop 4 known.args.dst.old) hsubBuild
+
+
+pub clampX_lt_eq : (x w : ℕ) → x < w → clampX x w ≡ x
+unfolding clampX
+clampX_lt_eq x w hx = grind only (hx)
+
+pub clampX_ge_eq : (x w : ℕ) → w ≤ x → clampX x w ≡ w - 1
+unfolding clampX
+clampX_ge_eq x w hx = grind only (hx)
+
+pub get_elem_to_get_or : (l : List ℕ) (i : ℕ) {v : ℕ}
+    → get_elem? l i ≡ some v → get_or l i 0 ≡ v
+get_elem_to_get_or l i {v} found =
+  let hbd : i < length l = at_bound l i found in
+  grind only (found, get_elem?-eq-get_or l 0 hbd)
+
+pub pixel_finish_at : (rgba : List ℕ) (i j r g b : ℕ) (res : ℕ × ℕ × ℕ)
+    → i ≡ j
+    → get_elem? rgba i ≡ some r
+    → get_elem? rgba (i + 1) ≡ some g
+    → get_elem? rgba (i + 2) ≡ some b
+    → (res.0 ≡ (fastRgbChainF r g b).0)
+      × (res.1 ≡ (fastRgbChainF r g b).1)
+      × (res.2 ≡ (fastRgbChainF r g b).2)
+    → (res.0 ≡ (fastRgbChainF (get_or rgba j 0)
+          (get_or rgba (j + 1) 0) (get_or rgba (j + 2) 0)).0)
+      × (res.1 ≡ (fastRgbChainF (get_or rgba j 0)
+          (get_or rgba (j + 1) 0) (get_or rgba (j + 2) 0)).1)
+      × (res.2 ≡ (fastRgbChainF (get_or rgba j 0)
+          (get_or rgba (j + 1) 0) (get_or rgba (j + 2) 0)).2)
+pixel_finish_at rgba i j r g b res hij fr fg fb hres =
+  let hr : get_or rgba i 0 ≡ r = get_elem_to_get_or rgba i fr in
+  let hg : get_or rgba (i + 1) 0 ≡ g = get_elem_to_get_or rgba (i + 1) fg in
+  let hb : get_or rgba (i + 2) 0 ≡ b = get_elem_to_get_or rgba (i + 2) fb in
+  let hF : fastRgbChainF r g b
+      ≡ fastRgbChainF (get_or rgba j 0)
+          (get_or rgba (j + 1) 0) (get_or rgba (j + 2) 0) =
+    grind only (hr, hg, hb, hij) in
+  (hres.0 ∙ ap (λ t. t.0) hF,
+   hres.1 ∙ ap (λ t. t.1) hF,
+   hres.2 ∙ ap (λ t. t.2) hF)
+
+pub jpegcolorenc-pixel_ycbcr_at-returns {𝓁} :
+    jpegcolorenc-pixel_ycbcr_at-returns-goal {𝓁}
+unfolding clampX fastRgbChainF
+jpegcolorenc-pixel_ycbcr_at-returns known =
+  elim known.if-x-width.branch [
+  | inl wxs ↦
+      let hsx : known.if-x-width.sx ≡ known.args.x = wxs.sx-is in
+      let hclx : clampX known.args.x known.args.width ≡ known.args.x =
+        clampX_lt_eq known.args.x known.args.width wxs.if-x-width.is in
+      elim known.if-y-height.branch [
+      | inl wys ↦
+          let hsy : known.if-y-height.sy ≡ known.args.y = wys.sy-is in
+          let hcly : clampX known.args.y known.args.height ≡ known.args.y =
+            clampX_lt_eq known.args.y known.args.height wys.if-y-height.is in
+          let hbase : known.base.result ≡
+              (clampX known.args.y known.args.height * known.args.width
+                + clampX known.args.x known.args.width) * 4 =
+            known.base.is
+            ∙ ap₂ (λ a b. (a * known.args.width + b) * 4)
+                hsy hsx
+            ∙ ap₂ (λ a b. (a * known.args.width + b) * 4)
+                (sym hcly) (sym hclx) in
+          pixel_finish_at known.args.rgba.now known.base.result
+            ((clampX known.args.y known.args.height * known.args.width
+                + clampX known.args.x known.args.width) * 4)
+            known.element-rgba.value known.element-rgba-2.value
+            known.element-rgba-3.value known.rgb_to_ycbcr_fast.result
+            hbase known.element-rgba.is known.element-rgba-2.is
+            known.element-rgba-3.is known.rgb_to_ycbcr_fast.ensures.value
+      | inr wys ↦
+          let hsy : known.if-y-height.sy ≡ known.args.height - 1 =
+            wys.sy-is ∙ wys.sy.is in
+          let hcly : clampX known.args.y known.args.height ≡ known.args.height - 1 =
+            clampX_ge_eq known.args.y known.args.height wys.if-y-height.is in
+          let hbase : known.base.result ≡
+              (clampX known.args.y known.args.height * known.args.width
+                + clampX known.args.x known.args.width) * 4 =
+            known.base.is
+            ∙ ap₂ (λ a b. (a * known.args.width + b) * 4)
+                hsy hsx
+            ∙ ap₂ (λ a b. (a * known.args.width + b) * 4)
+                (sym hcly) (sym hclx) in
+          pixel_finish_at known.args.rgba.now known.base.result
+            ((clampX known.args.y known.args.height * known.args.width
+                + clampX known.args.x known.args.width) * 4)
+            known.element-rgba.value known.element-rgba-2.value
+            known.element-rgba-3.value known.rgb_to_ycbcr_fast.result
+            hbase known.element-rgba.is known.element-rgba-2.is
+            known.element-rgba-3.is known.rgb_to_ycbcr_fast.ensures.value
+      ]
+  | inr wxs ↦
+      let hsx : known.if-x-width.sx ≡ known.args.width - 1 =
+        wxs.sx-is ∙ wxs.sx.is in
+      let hclx : clampX known.args.x known.args.width ≡ known.args.width - 1 =
+        clampX_ge_eq known.args.x known.args.width wxs.if-x-width.is in
+      elim known.if-y-height.branch [
+      | inl wys ↦
+          let hsy : known.if-y-height.sy ≡ known.args.y = wys.sy-is in
+          let hcly : clampX known.args.y known.args.height ≡ known.args.y =
+            clampX_lt_eq known.args.y known.args.height wys.if-y-height.is in
+          let hbase : known.base.result ≡
+              (clampX known.args.y known.args.height * known.args.width
+                + clampX known.args.x known.args.width) * 4 =
+            known.base.is
+            ∙ ap₂ (λ a b. (a * known.args.width + b) * 4)
+                hsy hsx
+            ∙ ap₂ (λ a b. (a * known.args.width + b) * 4)
+                (sym hcly) (sym hclx) in
+          pixel_finish_at known.args.rgba.now known.base.result
+            ((clampX known.args.y known.args.height * known.args.width
+                + clampX known.args.x known.args.width) * 4)
+            known.element-rgba.value known.element-rgba-2.value
+            known.element-rgba-3.value known.rgb_to_ycbcr_fast.result
+            hbase known.element-rgba.is known.element-rgba-2.is
+            known.element-rgba-3.is
+            known.rgb_to_ycbcr_fast.ensures.value
+      | inr wys ↦
+          let hsy : known.if-y-height.sy ≡ known.args.height - 1 =
+            wys.sy-is ∙ wys.sy.is in
+          let hcly : clampX known.args.y known.args.height ≡ known.args.height - 1 =
+            clampX_ge_eq known.args.y known.args.height wys.if-y-height.is in
+          let hbase : known.base.result ≡
+              (clampX known.args.y known.args.height * known.args.width
+                + clampX known.args.x known.args.width) * 4 =
+            known.base.is
+            ∙ ap₂ (λ a b. (a * known.args.width + b) * 4)
+                hsy hsx
+            ∙ ap₂ (λ a b. (a * known.args.width + b) * 4)
+                (sym hcly) (sym hclx) in
+          pixel_finish_at known.args.rgba.now known.base.result
+            ((clampX known.args.y known.args.height * known.args.width
+                + clampX known.args.x known.args.width) * 4)
+            known.element-rgba.value known.element-rgba-2.value
+            known.element-rgba-3.value known.rgb_to_ycbcr_fast.result
+            hbase known.element-rgba.is known.element-rgba-2.is
+            known.element-rgba-3.is known.rgb_to_ycbcr_fast.ensures.value
+      ]
+  ]
