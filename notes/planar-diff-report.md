@@ -241,3 +241,71 @@ caller-selected RGB888 sampling uses the new per-format entry; padded gray
 decode remains 1-component-only (3-component rejects status 1), now with
 full padded-region parity against edge-clamped source under a 64-sample
 bound rather than byte identity; codec parity remains pinned-build evidence.
+
+## Amendment 008 update (branch `planar5`, base HEAD `01831f4`)
+
+Unified encoder sampling selector and 3-component YCbCr padded gray decode.
+`SPEC.md`/`SPEC.lock.md` unchanged; boundary additions recorded in
+`amendments/008-unified-sampling-selector-gray3.md`.  No new foreign function
+is added, so the verdict remains 22 shim foreign axioms plus 2 logic axioms
+(`Prim.Axiom.ac`, `Prim.Axiom.lem`) = 24 axiom lines in
+`codecshim_verify.verdict.axioms`.
+
+Unified encode (`shim_jpeg_encode` / `jpeg_encode`) gains optional
+`h_samp, v_samp` after `quality`.  `(0,0)` preserves amendment 006 defaults
+and bytes: RGBA/RGB default 4:2:0, gray/YCbCr444 1x1, planar fmt-implied
+sampling.  RGB888 (`fmt=11`) accepts all six luma sampling pairs
+`(1,1)/(2,2)/(2,1)/(1,2)/(4,1)/(4,2)` with chroma 1x1 (byte-identical to
+`jpeg_encode_rgb_samp`, tight and strided); YCbCr444 (`fmt=6`) accepts only
+`(1,1)`; planar raw `1/7/8/9/10` accept the pair matching the format sampling
+(mismatch status 3); RGBA/gray require `(0,0)`.  Malformed/partial pairs and
+disallowed formats return status 3; capacity 4 and short slice 3 unchanged.
+
+Padded gray400 decode (`shim_jpeg_decode_gray_planar`) now accepts both the
+existing 1-component grayscale sources and standard 3-component **YCbCr**
+sources, extracting the full-resolution luma component (component 0) into the
+padded gray plane (`out_fmt=2`, `num_components=1`); chroma planes decode into
+internal per-call scratch and are discarded.  Probe finding: libjpeg-turbo
+2.1.5 `raw_data_out=TRUE` with `out_color_space=JCS_GRAYSCALE` on a 3-component
+YCbCr source is accepted (`output_components=1`) but performs no colour
+conversion and writes all three native component planes; its packed
+`JCS_GRAYSCALE` scanline decode of a YCbCr source equals component 0 (Y)
+byte-exact, so padded luma extraction is the raw-data-out analogue.  RGB-color
+space JPEGs, non-full-resolution luma, non-1x1 chroma, unsupported geometry or
+malformed streams still return status 1.  This explicitly qualifies amendment
+006's 3-component rejection; no parity claim is silently relaxed.
+
+New driver coverage (same 96 colour cases + 4 metadata + 2 multi-COM):
+
+- **UNIFIED SAMPLING SELECTOR:** `usel rgb_ok=576 rgb_same=576
+  rgb_stride_ok=576 rgb_stride_same=576 planar_ok=576 planar_same=576
+  bad3=1056 cap4=96 short3=96` — 6 RGB888 selector encodes per case
+  (tight+strided) byte-equal to `jpeg_encode_rgb_samp`; 6 planar/444 explicit
+  selector encodes per case byte-equal to per-format bytes; 11 invalid-selector
+  probes per case status 3 (3 RGB malformed pairs, 4 planar mismatches, fmt 1
+  and fmt 6 mismatches, RGBA/gray nonzero); unified RGB selector capacity 4
+  and short input 3.
+- **3-COMPONENT PADDED GRAY:** `gray3 ok=576 real_exact=576 pad_exact=576
+  real_pixels=400032 pad_pixels=442368 pad_maxdiff=36 pad_bound=576
+  stride_ok=576 stride_content=576 stride_pad=576 bad3=576 cap4=576` — six
+  streams per case (420/444/422/440/411/410): dims, real region byte-exact vs
+  packed `jpeg_decode_gray`, full padded plane byte-exact vs raw planar decode
+  component-0 Y plane, padded vs edge-clamped input luma within 64 bound,
+  strided sentinel/content, bad stride 3, capacity 4.
+- **UNIFIED PACKED GRAY ON 3-COMP:** unified `jpeg_decode` fmt `2` on the
+  3-component 4:2:0 stream matches packed gray decode; unified decode checks
+  rise to 960/case aggregate (`cases=960 ok=960 same=960`), packed stride
+  content/pad 384/384; all prior checks remain green.
+- 1-component padded gray coverage unchanged (`graypad ok=96 exact=96
+  pad_maxdiff=36 pad_bound=96 ...`).  Header parity `hdr_pure_ok=1542
+  hdr_c_ok=1158`; `tolerance_bad=0`; driver exits 0.
+
+Honest remaining: no literal RGB888 planar raw API (libjpeg raw mode ignores
+RGB tags; previous probe); unified encode `(0,0)` still leaves RGB888 default
+at 4:2:0 for backward compatibility; 3-component padded gray decode covers
+standard YCbCr six geometries with full-resolution component 0 and 1x1 chroma
+(RGB-color-space or unusual 3-component sampling still status 1; libjpeg
+raw_data_out does not perform color conversion—luma extraction equivalence is
+tested, pinned libjpeg-turbo 2.1.5 evidence).  Codec pixel/byte parity remains
+pinned-build differential-test evidence; shim memory safety/ABI/linkage/
+executable remain trusted, no pixel-identity theorem.

@@ -260,6 +260,7 @@ typedef struct ShimDecodeCtx {
     int created;
     unsigned char *rowbuf;
     JOCTET *icc_buf;
+    unsigned char *scratch[2];
     JSAMPROW rawrows[3][32];
     JSAMPARRAY rawimg[3];
 } ShimDecodeCtx;
@@ -273,6 +274,10 @@ static void shim_decode_cleanup(ShimDecodeCtx *ctx) {
     ctx->rowbuf = NULL;
     free(ctx->icc_buf);
     ctx->icc_buf = NULL;
+    free(ctx->scratch[0]);
+    ctx->scratch[0] = NULL;
+    free(ctx->scratch[1]);
+    ctx->scratch[1] = NULL;
     free(ctx);
 }
 
@@ -966,17 +971,27 @@ uint32_t shim_jpeg_decode_ycbcr_planar(const uint8_t *data, size_t len,
                                          v_out, v_cap);
 }
 
-/* Decode a 1-component grayscale JPEG into its padded raw_data_out gray400
- * planar layout (out_fmt=2, num_components=1, 1x1 sampling).  `dims->y_stride`
- * is read on entry as a caller-requested output row stride: 0 selects the
- * tight DCT-block stride `width_in_blocks*8` (align8(width)), nonzero must be
- * at least that tight width.  Rows are `height_in_blocks*8` (align8(height)),
- * `y_bytes = chosen_stride*rows`; u/v fields are zeroed.  3-component sources
- * are rejected (status 1) since raw_data_out does not perform colour
- * conversion.  Status 4 if y cap is smaller than y_bytes (no write); status 0
- * writes tight rows leaving stride padding untouched; status 1 on malformed/
- * unsupported/libjpeg error; status 3 on null/short args or requested stride
- * below the tight width. */
+/* Decode a padded raw_data_out gray400 plane (out_fmt=2, num_components=1,
+ * 1x1 padded gray layout).  Two source classes are accepted:
+ *   - 1-component grayscale JPEGs: native JCS_GRAYSCALE raw_data_out plane.
+ *   - 3-component YCbCr JPEGs: libjpeg raw_data_out performs no color
+ *     conversion and writes the three native component planes even when
+ *     out_color_space is JCS_GRAYSCALE; component 0 is the full-resolution
+ *     luma plane, which equals libjpeg's JCS_GRAYSCALE scanline conversion
+ *     for YCbCr sources (luma passthrough).  The luma plane is delivered as
+ *     the padded gray plane while chroma planes decode into internal scratch
+ *     buffers and are discarded.  Only standard sampling geometries with
+ *     full-resolution component 0 (h/v == max_h/max_v) and 1x1 chroma are
+ *     accepted; RGB-color-space, unusual sampling or malformed sources
+ *     return status 1.
+ * `dims->y_stride` is read on entry as a caller-requested output row stride:
+ * 0 selects the tight DCT-block stride `width_in_blocks*8` (align8(width)),
+ * nonzero must be at least that tight width.  Rows are
+ * `height_in_blocks*8` (align8(height)), `y_bytes = chosen_stride*rows`;
+ * u/v fields are zeroed.  Status 4 if y cap is smaller than y_bytes (no
+ * write); status 0 writes tight rows leaving stride padding untouched;
+ * status 1 on malformed/unsupported/libjpeg error; status 3 on null/short
+ * args or requested stride below the tight width. */
 uint32_t shim_jpeg_decode_gray_planar(const uint8_t *data, size_t len,
                                       ShimJpegPlanarDims *dims,
                                       uint8_t *y_out, size_t y_cap) {
@@ -1017,22 +1032,53 @@ uint32_t shim_jpeg_decode_gray_planar(const uint8_t *data, size_t len,
     uint32_t w = (uint32_t)ctx->cinfo.image_width;
     uint32_t h = (uint32_t)ctx->cinfo.image_height;
     uint32_t nc = (uint32_t)ctx->cinfo.num_components;
-    if (w < 1 || w > SHIM_MAX_DIM || h < 1 || h > SHIM_MAX_DIM || nc != 1
-        || ctx->cinfo.comp_info == NULL
-        || ctx->cinfo.comp_info[0].h_samp_factor != 1
-        || ctx->cinfo.comp_info[0].v_samp_factor != 1) {
+    if (w < 1 || w > SHIM_MAX_DIM || h < 1 || h > SHIM_MAX_DIM
+        || (nc != 1 && nc != 3) || ctx->cinfo.comp_info == NULL) {
         shim_decode_cleanup(ctx);
         return SHIM_CODEC_ERROR;
     }
 
-    ctx->cinfo.out_color_space = JCS_GRAYSCALE;
+    uint32_t max_h = 1, max_v = 1;
+    if (nc == 1) {
+        if ((uint32_t)ctx->cinfo.comp_info[0].h_samp_factor != 1
+            || (uint32_t)ctx->cinfo.comp_info[0].v_samp_factor != 1) {
+            shim_decode_cleanup(ctx);
+            return SHIM_CODEC_ERROR;
+        }
+    } else {
+        if (ctx->cinfo.jpeg_color_space != JCS_YCbCr) {
+            shim_decode_cleanup(ctx);
+            return SHIM_CODEC_ERROR;
+        }
+        max_h = (uint32_t)ctx->cinfo.max_h_samp_factor;
+        max_v = (uint32_t)ctx->cinfo.max_v_samp_factor;
+        if (max_h < 1 || max_h > 4 || max_v < 1 || max_v > 4
+            || (uint32_t)ctx->cinfo.comp_info[0].h_samp_factor != max_h
+            || (uint32_t)ctx->cinfo.comp_info[0].v_samp_factor != max_v
+            || (uint32_t)ctx->cinfo.comp_info[1].h_samp_factor != 1
+            || (uint32_t)ctx->cinfo.comp_info[1].v_samp_factor != 1
+            || (uint32_t)ctx->cinfo.comp_info[2].h_samp_factor != 1
+            || (uint32_t)ctx->cinfo.comp_info[2].v_samp_factor != 1) {
+            shim_decode_cleanup(ctx);
+            return SHIM_CODEC_ERROR;
+        }
+        int geom_ok = (max_h == 2 && max_v == 2) || (max_h == 2 && max_v == 1)
+            || (max_h == 1 && max_v == 2) || (max_h == 1 && max_v == 1)
+            || (max_h == 4 && max_v == 1) || (max_h == 4 && max_v == 2);
+        if (!geom_ok) {
+            shim_decode_cleanup(ctx);
+            return SHIM_CODEC_ERROR;
+        }
+    }
+
+    ctx->cinfo.out_color_space = (nc == 1) ? JCS_GRAYSCALE : JCS_YCbCr;
     ctx->cinfo.dct_method = JDCT_ISLOW;
     ctx->cinfo.do_fancy_upsampling = FALSE;
     ctx->cinfo.raw_data_out = TRUE;
     jpeg_start_decompress(&ctx->cinfo);
     if ((uint32_t)ctx->cinfo.output_width != w
         || (uint32_t)ctx->cinfo.output_height != h
-        || ctx->cinfo.output_components != 1
+        || ctx->cinfo.output_components != ((nc == 1) ? 1 : 3)
         || ctx->cinfo.comp_info == NULL) {
         shim_decode_cleanup(ctx);
         return SHIM_CODEC_ERROR;
@@ -1043,6 +1089,14 @@ uint32_t shim_jpeg_decode_gray_planar(const uint8_t *data, size_t len,
     if (tight == 0 || rows == 0) {
         shim_decode_cleanup(ctx);
         return SHIM_CODEC_ERROR;
+    }
+    if (nc == 3) {
+        uint32_t aw = ((w + 7u) / 8u) * 8u;
+        uint32_t ah = ((h + 7u) / 8u) * 8u;
+        if (tight != aw || rows != ah) {
+            shim_decode_cleanup(ctx);
+            return SHIM_CODEC_ERROR;
+        }
     }
     uint32_t stride = 0;
     if (req_y == 0) {
@@ -1071,21 +1125,70 @@ uint32_t shim_jpeg_decode_gray_planar(const uint8_t *data, size_t len,
         return SHIM_MEM_ERROR;
     }
 
-    uint32_t nmy = (h + 7u) / 8u;
-    for (uint32_t im = 0; im < nmy; im++) {
-        for (uint32_t r = 0; r < 8u; r++) {
-            uint32_t ridx = im * 8u + r;
-            if (ridx >= rows) {
-                ridx = rows - 1u;
+    uint32_t chroma_stride[2] = {0, 0};
+    uint32_t chroma_rows[2] = {0, 0};
+    if (nc == 3) {
+        for (uint32_t ci = 1; ci < 3u; ci++) {
+            chroma_stride[ci - 1] =
+                (uint32_t)ctx->cinfo.comp_info[ci].width_in_blocks * 8u;
+            chroma_rows[ci - 1] =
+                (uint32_t)ctx->cinfo.comp_info[ci].height_in_blocks * 8u;
+            if (chroma_stride[ci - 1] == 0 || chroma_rows[ci - 1] == 0) {
+                shim_decode_cleanup(ctx);
+                return SHIM_CODEC_ERROR;
             }
-            ctx->rawrows[0][r] =
-                (JSAMPROW)(y_out + (size_t)ridx * (size_t)stride);
+            size_t cbytes = (size_t)chroma_stride[ci - 1]
+                            * (size_t)chroma_rows[ci - 1];
+            ctx->scratch[ci - 1] = (unsigned char *)malloc(cbytes);
+            if (ctx->scratch[ci - 1] == NULL) {
+                shim_decode_cleanup(ctx);
+                return SHIM_CODEC_ERROR;
+            }
         }
-        ctx->rawimg[0] = ctx->rawrows[0];
-        JDIMENSION got = jpeg_read_raw_data(&ctx->cinfo, ctx->rawimg, 8u);
-        if (got == 0) {
-            shim_decode_cleanup(ctx);
-            return SHIM_CODEC_ERROR;
+    }
+
+    uint32_t mcu_rows = (nc == 3) ? max_v * 8u : 8u;
+    uint32_t nmy = (h + mcu_rows - 1u) / mcu_rows;
+    for (uint32_t im = 0; im < nmy; im++) {
+        if (nc == 1) {
+            for (uint32_t r = 0; r < 8u; r++) {
+                uint32_t ridx = im * 8u + r;
+                if (ridx >= rows) {
+                    ridx = rows - 1u;
+                }
+                ctx->rawrows[0][r] =
+                    (JSAMPROW)(y_out + (size_t)ridx * (size_t)stride);
+            }
+            ctx->rawimg[0] = ctx->rawrows[0];
+            JDIMENSION got = jpeg_read_raw_data(&ctx->cinfo, ctx->rawimg, 8u);
+            if (got == 0) {
+                shim_decode_cleanup(ctx);
+                return SHIM_CODEC_ERROR;
+            }
+        } else {
+            for (uint32_t ci = 0; ci < 3u; ci++) {
+                uint32_t vrows = (uint32_t)ctx->cinfo.comp_info[ci].v_samp_factor
+                                 * 8u;
+                uint32_t rows_avail =
+                    (uint32_t)ctx->cinfo.comp_info[ci].height_in_blocks * 8u;
+                unsigned char *base = (ci == 0) ? y_out : ctx->scratch[ci - 1];
+                uint32_t plane_stride = (ci == 0) ? stride : chroma_stride[ci - 1];
+                for (uint32_t r = 0; r < vrows; r++) {
+                    uint32_t ridx = im * vrows + r;
+                    if (ridx >= rows_avail) {
+                        ridx = rows_avail - 1u;
+                    }
+                    ctx->rawrows[ci][r] =
+                        (JSAMPROW)(base + (size_t)ridx * (size_t)plane_stride);
+                }
+                ctx->rawimg[ci] = ctx->rawrows[ci];
+            }
+            JDIMENSION got = jpeg_read_raw_data(&ctx->cinfo, ctx->rawimg,
+                                               (JDIMENSION)mcu_rows);
+            if (got == 0) {
+                shim_decode_cleanup(ctx);
+                return SHIM_CODEC_ERROR;
+            }
         }
     }
     jpeg_finish_decompress(&ctx->cinfo);
@@ -1944,13 +2047,22 @@ uint32_t shim_jpeg_read_com(const uint8_t *data, size_t len,
  *   6  = 24bppYCbCr444 full-resolution planes y/u/v (stride >= width)
  *   1/7/8/9/10 = planar YCbCr raw_data_in with luma sampling 2x2/2x1/1x2/4x1/4x2
  *        (chroma 1x1), padded plane geometry as shim_jpeg_encode_ycbcr_samp.
+ * `h_samp`/`v_samp` are an optional luma sampling selector: (0,0) preserves
+ * the per-format default above (RGB888/RGBA 4:2:0, gray/444 1x1, planar
+ * fmt-implied geometry).  A valid nonzero pair is one of
+ * (1,1)/(2,2)/(2,1)/(1,2)/(4,1)/(4,2); one-zero or other pairs are status 3.
+ * RGB888 (11) accepts every valid pair as luma sampling with chroma 1x1
+ * (identical to shim_jpeg_encode_rgb888_samp); YCbCr444 (6) accepts only (1,1);
+ * planar raw 1/7/8/9/10 accept the pair matching the format's sampling (mismatch
+ * status 3); RGBA8888 (3) and gray8 (2) require (0,0).
  * A stride value of 0 selects the tight row stride for that format.  u/v are
  * ignored for packed formats.  Optional ICC (APP2) and COM markers are
  * attached when non-empty.  Status 0 success with 4 <= *out_len <= out_cap,
  * 4 capacity short with *out_len = required capacity, 1 libjpeg/internal
- * error, 3 invalid fmt/dims/quality/stride/slice coverage/null args. */
+ * error, 3 invalid fmt/dims/quality/selector/stride/slice coverage/null args. */
 uint32_t shim_jpeg_encode(uint32_t fmt,
                           uint32_t width, uint32_t height, uint32_t quality,
+                          uint32_t h_samp, uint32_t v_samp,
                           const uint8_t *y, size_t y_len,
                           const uint8_t *u, size_t u_len,
                           const uint8_t *v, size_t v_len,
@@ -1974,8 +2086,19 @@ uint32_t shim_jpeg_encode(uint32_t fmt,
         || (icc_len > 0 && icc == NULL) || (com_len > 0 && com == NULL)) {
         return SHIM_INVALID_PARAM;
     }
+    int has_sel = (h_samp != 0 || v_samp != 0);
+    int sel_ok = (h_samp == 1 && v_samp == 1)
+        || (h_samp == 2 && v_samp == 2) || (h_samp == 2 && v_samp == 1)
+        || (h_samp == 1 && v_samp == 2) || (h_samp == 4 && v_samp == 1)
+        || (h_samp == 4 && v_samp == 2);
+    if (has_sel && !sel_ok) {
+        return SHIM_INVALID_PARAM;
+    }
 
     if (fmt == SHIM_OUT_FMT_RGBA8888 || fmt == SHIM_OUT_FMT_RGB888) {
+        if (fmt == SHIM_OUT_FMT_RGBA8888 && has_sel) {
+            return SHIM_INVALID_PARAM;
+        }
         uint32_t channels = (fmt == SHIM_OUT_FMT_RGBA8888) ? 4u : 3u;
         uint64_t tight = (uint64_t)channels * (uint64_t)width;
         uint64_t rs64 = y_stride ? (uint64_t)y_stride : tight;
@@ -1985,14 +2108,19 @@ uint32_t shim_jpeg_encode(uint32_t fmt,
         if (y_len < (size_t)((uint64_t)height * rs64)) {
             return SHIM_INVALID_PARAM;
         }
+        uint32_t sh = (fmt == SHIM_OUT_FMT_RGB888 && has_sel) ? h_samp : 0u;
+        uint32_t sv = (fmt == SHIM_OUT_FMT_RGB888 && has_sel) ? v_samp : 0u;
         return shim_encode_kernel(
             fmt == SHIM_OUT_FMT_RGBA8888 ? SHIM_ENC_RGBA : SHIM_ENC_RGB,
-            y, NULL, NULL, width, height, quality, 0, 0,
+            y, NULL, NULL, width, height, quality, sh, sv,
             (size_t)rs64, 0, 0, icc, icc_len, com, com_len,
             out, out_cap, out_len);
     }
 
     if (fmt == SHIM_OUT_FMT_GRAY8) {
+        if (has_sel) {
+            return SHIM_INVALID_PARAM;
+        }
         uint64_t tight = (uint64_t)width;
         uint64_t rs64 = y_stride ? (uint64_t)y_stride : tight;
         if (rs64 < tight || (uint64_t)height * rs64 > (uint64_t)SIZE_MAX
@@ -2006,6 +2134,9 @@ uint32_t shim_jpeg_encode(uint32_t fmt,
     }
 
     if (fmt == SHIM_OUT_FMT_YCBCR444) {
+        if (has_sel && !(h_samp == 1 && v_samp == 1)) {
+            return SHIM_INVALID_PARAM;
+        }
         if (u == NULL || v == NULL) {
             return SHIM_INVALID_PARAM;
         }
@@ -2042,6 +2173,9 @@ uint32_t shim_jpeg_encode(uint32_t fmt,
     } else if (fmt == SHIM_OUT_FMT_YCBCR410) {
         hs = 4u; vs = 2u;
     } else {
+        return SHIM_INVALID_PARAM;
+    }
+    if (has_sel && (h_samp != hs || v_samp != vs)) {
         return SHIM_INVALID_PARAM;
     }
     if (u == NULL || v == NULL) {

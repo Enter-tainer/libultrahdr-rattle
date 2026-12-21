@@ -54,7 +54,9 @@ qfactor, iccBuffer, iccSize)` (`lib/src/jpegencoderhelper.h:57-76`,
   native JPEG component planes only; a literal RGB888 planar raw API therefore
   does not exist.  The shim exposes packed RGB888 scanline encode with
   selectable luma sampling via `shim_jpeg_encode_rgb888_samp` (amendment 007),
-  with `(1,1)` matching libultrahdr's gain-map path.
+  with `(1,1)` matching libultrahdr's gain-map path; the unified encoder
+  `shim_jpeg_encode`/`jpeg_encode` also takes an optional `(h_samp,v_samp)`
+  luma selector for RGB888 and matching planar formats (amendment 008).
 - ICC is written as an APP2 marker (`jpeg_write_marker` at `203-204`); gain-map
   JPEGs also get a COM comment `"Source: google libuhdr v%s, Coder: libjpeg
   v%d, Attrib: GainMap Image"` (`206-211`). Format `24bppRGB888` is encoded as
