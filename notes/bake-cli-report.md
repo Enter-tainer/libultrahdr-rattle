@@ -1100,3 +1100,45 @@ Flags multichannel hashes: 512 `ef217870...`, 30MP `b1264ecc...`, gallery
 - Remaining gap is effectively closed: total outputs are within +14 B / -135 B
   / -777 B of reference (<=0.0017%), and the remaining difference is locked-core
   offset spelling plus input-map pixel variance, not JPEG encoding.
+## 16. Final reproducible bake refresh on master `4717a8b` (branch `benchfinal`, 2026-12-21)
+
+HEAD `4717a8b` (= `origin/master` at run time; includes encfast9 #169,
+decfast10 #170, applyfa2 #168 and fastproof15; on top of `ab9b73f`).  No
+source/spec/proof/CLI/bench-script changes; this section only records
+measurements on the existing `bake_cli` binary (built via repo systemd-run
+`bazel build //bake:bake_cli //:uhdr --jobs=1`, full theorem+typing verdict
+green in 515.9 s, 314 actions).  Pinned core 5 interleaved `bake/bench.py`
+explicit mode: 512 synthetic `bake_fixtures/{hdr_src.jpg,sdr.jpg}` 15 rounds;
+30MP `bake_big/{img1_hdr.uhdr.jpg,img1_sdr.jpg}` 5 rounds; gallery
+`gallery-20261121-MGT07181-merge.jpg` HDR + `gallery-primary.jpg` SDR 3
+rounds; reference binary
+`/home/mgt/.hermes/cache/scratch/libultrahdr-bake-ref/target/release/ultrahdr-bake`.
+Host is shared with sibling work/tests: load ~14-16 during 512 and ~16-22
+during 30MP/gallery (decayed from ~16), so absolute ms move with
+load/frequency; interleaved min/median and ref/ours ratios are the stable
+comparison.  Raw logs `/home/mgt/.hermes/cache/scratch/benchfinal/bake_{512,30mp,gallery}.txt`;
+outputs `benchfinal/bake_out_{512,30mp,gallery}/{ours,ref}.jpg`.
+
+| Case | §14 ours med ms | §16 ours min / med ms | §16 ref min / med ms | ref/ours med (min) | ours / ref bytes | change vs §14 ours / ref |
+|---|---:|---:|---:|---:|---:|---:|
+| 512 synthetic (15 rounds) | 25.82 | **27.66 / 29.04** | 61.55 / 63.28 | **2.179x** (2.225x) | 823,365 / 822,840 (1.00064x) | +12.5% / +10.7% |
+| 30MP derived (5 rounds) | 1902.59 | **2075.39 / 2321.14** | 5891.45 / 6468.19 | **2.787x** (2.839x) | 46,803,066 / 45,931,682 (1.01897x) | +22.0% / +17.2% |
+| real gallery (3 rounds) | 2025.67 | **1904.73 / 1984.29** | 5798.58 / 5877.64 | **2.962x** (3.044x) | 60,606,443 / 59,442,582 (1.01958x) | -2.0% / -7.2% |
+
+- Ratios are 2.18x / 2.79x / 2.96x (min 2.23x / 2.84x / 3.04x), versus
+  2.21x / 2.90x / 3.13x in §14 and 1.24x / 1.50x / 1.29x in §18; absolute
+  times for both binaries moved with host load in the same direction, so the
+  ratio remains ~2.2-3.0x faster than the reference.
+- **Outputs byte-identical to §11/§13/§14:** ours 512 823,365 B sha256
+  `702c6fad852a3d894761ac0064c0824070bd27f641a6326cd038c28ebb6957e8`;
+  30MP 46,803,066 B
+  `ba9ba154be74baaedfc3b27d68d3ce585b16fef890b79378c138317e54bcf4a1`;
+  gallery 60,606,443 B
+  `f714cde76d33e0b3e22f0053b8a46eede12f1e93bc46ed624c4eda2b7bbb93f3`.  Reference
+  822,840 / 45,931,682 / 59,442,582 B (`5db6d1f1...`/`5d128c42...`/`7e62274a...`).
+  `bake_cli check` all three: `probe_stage=0`, `bytes` match, `decode_ok=true`,
+  decoded checksums 117,868,215 / 11,325,748,577 / 8,678,294,406 unchanged;
+  meta max_boost 7704.684 / 2369.471 / 25.089, cap_max 4.926/4.926/4.925.
+- Caveat: reference is BestQuality two-pass, preserves SDR base and may use
+  multiple threads; ours pinned one core; only existing fixtures/settings
+  exercised (`--scale 1`, default multichannel, q90/gm-q90 flags as §13).

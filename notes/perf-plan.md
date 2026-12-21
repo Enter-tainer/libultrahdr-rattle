@@ -2260,3 +2260,216 @@ Pinned core 5 interleaved `bake/bench.py` explicit mode; 512 synthetic
   Bake reference uses BestQuality two-pass, preserves the SDR compressed base
   and may use multiple threads while our CLI is pinned one core.  All
   benchmark outputs and checks are unchanged from prior sessions.
+
+## 23. Final full reproducible benchmark refresh on master `4717a8b` after encfast9, decfast10 and applyfa2 (branch `benchfinal`, 2026-12-21)
+
+Status: worktree `/home/mgt/projects/libultrahdr-benchfinal`, HEAD `4717a8b`
+(identical to `origin/master` at run time; includes encfast9 #169,
+decfast10 #170, applyfa2 #168 and fastproof15 docs/proofs with no code change,
+on top of `ab9b73f`).  No `src/`, `specs/` or `proofs/` changes and no harness
+changes in this task; only benchmark runs and docs.  Build via the repo
+convention (`systemd-run --user --scope --collect --unit=b-benchfinal
+-p MemoryMin=10G ... bazel build //:uhdr
+//bench/purepipeline:purepipeline_perf //bench/purejpeg:purejpeg_perf
+//bench/purejpeg:purejpeg_perf_dev //bake:bake_cli
+//verify/purerun:purerun_verify --jobs=1`): 314 actions, 515.9 s elapsed,
+critical path 230.2 s, green; `//:uhdr` theorem+typing verdict passed with no
+new axioms.
+
+Methodology identical to sections 18/22: 512x512 synthetic RGBA/SDR/HDR
+gradient, s=8, q=90, realtime one-pass, XMP off, luminance on, base-cg on; 15
+interleaved pinned-core (core 5) O3 whole-program `purepipeline_perf` rounds
+vs the g++ `-O3` C++ baseline (static `libuhdr.a` from
+`/home/mgt/.hermes/cache/scratch/bench5/uhdr-build`, v2.0.2) and libjpeg shim
+drivers, with all optional fixtures enabled: `genratios.c` 422/440
+gradient+dense and `genreal.c` real-photo 420/444/422/440 from
+`REALSRC=/home/mgt/.hermes/cache/scratch/benchfinal/gallery-primary.jpg`.
+15 interleaved core-5 rounds of standalone `bench/purejpeg`
+(O3/dev/C-shim/direct-libjpeg) and `bake/bench.py` explicit mode for 512 (15
+rounds), 30MP (5 rounds), gallery (3 rounds).  **Load caveat:** shared 12-vCPU
+x86-64 host with sibling Bazel work; load average ~14-13 during pipeline,
+~14 during purejpeg, ~16-22 during bake (decaying from ~16).  Interleaved
+min/median and paired same-session ratios are primary; absolute times move
+with load/frequency, so differences of a few percent across sessions are
+noise and no absolute number is a hardware floor.  Raw logs in
+`/home/mgt/.hermes/cache/scratch/benchfinal/`: `purepipeline_raw.txt` +
+`purepipeline_summary.txt`, `purejpeg_raw.txt` + `purejpeg_summary.txt`,
+`bake_512.txt`, `bake_30mp.txt`, `bake_gallery.txt`, and
+`bake_out_{512,30mp,gallery}/{ours,ref}.jpg`.
+
+### 23.1 End-to-end pipeline: section 22 -> section 23 and comparators
+
+| Pipeline | Build | §22 med ns/px | §23 min ns/px | §23 med ns/px | §23 med ms/img | Change vs §22 (med) | vs comparator (med) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `enc_pure` (420 default) | Rattle O3 | 7.983 | 7.691 | **7.998** | **2.097** | flat (+0.2%) | **0.972x vs shim** (8.229; shim control moved +9.1%); **4.51x faster than C++** (36.098) |
+| `enc_pure_444` | Rattle O3 | 11.883 | 11.760 | **12.143** | **3.183** | +2.2% | 1.476x slower than shim; 2.97x faster than C++ |
+| `enc_shim` | Rattle O3 | 7.546 | 7.764 | **8.229** | **2.157** | +9.1% | control |
+| `enc_cpp` | C++ libultrahdr | 33.517 | 34.992 | **36.098** | **9.463** | +7.7% | control |
+| `dec_pure` (420 default) | Rattle O3 | 10.457 | 10.509 | **10.719** | **2.810** | +2.5% | **1.062x slower than shim** (10.091); **6.62x faster than C++** (70.943) |
+| `dec_pure_444` | Rattle O3 | 17.080 | 17.123 | **17.564** | **4.604** | +2.8% | 1.741x slower than shim; 4.04x faster than C++ |
+| `dec_shim` | Rattle O3 | 9.881 | 9.974 | **10.091** | **2.645** | +2.1% | control |
+| `dec_cpp` | C++ libultrahdr | 67.708 | 69.656 | **70.943** | **18.597** | +4.8% | control |
+
+- **Against §22 / recent waves:** in this session the C++ baseline rose
+  +7.7% / +4.8%, `enc_shim` +9.1%, `dec_shim` +2.1%, while pure 420 encode
+  stayed flat (+0.2%) and pure decoders moved +2.5-2.8%; pure-vs-shim 420
+  encode is now **0.972x** (slightly faster in this session; §22 1.058x) and
+  decode **1.062x** (similar to §22 1.058x).  Pure is 4.51x / 6.62x faster
+  than C++.  Paired wave reports on these commits recorded encfast9 E2E
+  420 -4.58%, 444 -2.08%, gradient420 -6.31%, dense420 -1.88%; decfast10
+  direction ratios -1-2.9%; applyfa2 `dec_apply` -1.1%; fastproof15 had no
+  code change.  In this unpaired refresh the encode colour stage reproduces
+  the encfast9 direction (gradient420 -5.9%, 444 gradient -1.1%, dense 420
+  -0.5%) and `dec_apply` is 0.697 ms (+1.3% vs §22 0.688 with flat shim
+  controls), so the small decode/apply paired gains are below this
+  session's load drift; absolute E2E comparisons are dominated by the host
+  movement above and same-session ratios are the stable result.
+
+### 23.2 Component breakdown: Rattle O3, one call per 512x512 image (n=15, min/med)
+
+Median ms = med ns/1e6, ns/px = med ns/262144.
+
+| Component | min / med ns/call | med ms | ns/px | Change vs §22 | Share / ratio |
+|---|---:|---:|---:|---:|---|
+| `enc_prepare` | 564,564.2 / **569,093.6** | 0.569 | 2.171 | +1.8% vs 0.559 ms | 27.1% of pure enc |
+| `enc_imggen` | 558,125.4 / **563,148.6** | 0.563 | 2.148 | +1.1% vs 0.557 ms | 98.9% of prepare |
+| `enc_color_pure420` (gradient) | 1,305,869.2 / **1,318,474.8** | **1.318** | 5.030 | **-5.9% vs §22 1.400 ms** | **62.9% of pure enc**; 1.092x shim colour (1.208 ms, 4.606 ns/px) |
+| `enc_color_pure` (444 gradient) | 2,378,981.4 / **2,407,179.8** | **2.407** | 9.183 | -1.1% vs §22 2.433 ms | 75.6% of 444 enc; 1.993x shim colour |
+| `enc_color_pure420_fill` (dense) | 628,565.0 / **637,607.2** | 0.638 | 2.432 | -0.5% vs §22 0.641 ms | 0.528x shim colour |
+| `enc_color_pure_fill` (444 dense) | 1,061,431.2 / **1,076,061.4** | 1.076 | 4.105 | -0.2% vs §22 1.078 ms | 0.891x shim colour |
+| `enc_gray_pure` | 43,236.4 / **44,985.6** | 0.045 | 0.172 | flat | 2.15% of pure enc |
+| `enc_finalize` | 51,442.4 / **60,636.0** | 0.061 | 0.231 | +12 µs (noise) | 2.89% of pure enc |
+| `enc_color_shim` / `enc_gray_shim` | 1,194,544.0 / 1,207,522.0; 14,795.0 / 15,107.6 | 1.208; 0.015 | 4.606; 0.058 | +1.2% / flat (controls) | shim stages |
+| `dec_probe` | 172.57 / **173.37** | 0.0002 | 0.001 | flat | negligible |
+| `dec_color_pure420` (420 gradient) | 2,029,029.2 / **2,062,015.6** | **2.062** | 7.866 | +1.6% vs §22 2.029 ms | **73.4% of pure dec**; 1.125x shim colour (1.832 ms, 6.990 ns/px) |
+| `dec_color_pure` (444 gradient) | 3,790,453.4 / **3,859,112.6** | **3.859** | 14.721 | +2.4% vs §22 3.768 ms | 80.1% of 444 dec; 2.106x shim colour |
+| `dec_gray_pure` | 46,091.2 / **49,108.4** | 0.049 | 0.187 | flat | 1.75% of pure dec |
+| `dec_apply` | 693,714.2 / **697,046.8** | **0.697** | 2.659 | +1.3% vs §22 0.688 ms (applyfa2 paired -1.1% masked by load) | **24.8% of pure dec** |
+| `dec_color_shim` / `dec_gray_shim` | 1,823,679.2 / 1,832,351.2; 20,354.0 / 20,595.0 | 1.832; 0.021 | 6.990; 0.079 | flat controls (≤0.5%) | shim stages |
+
+- Component sums: encode (`prepare` + `color420` + `gray` + `finalize`,
+  excluding separately-timed `imggen`) = 1.993 ms vs E2E 2.097 ms (+0.104 ms,
+  5.0% wrapper/return/alloc/load; §22 gap was 2.0%); decode (`color420` +
+  `gray` + `apply` + `probe`) = 2.808 ms vs E2E 2.810 ms (-0.002 ms, noise).
+  Shim encode components 1.223 ms vs shim E2E 2.157 ms, shim decode 1.853 ms
+  vs 2.645 ms.
+- Colour encode remains the dominant pure stage (62.9% at 1.318 ms, 1.09x
+  shim colour); decode is colour 73.4% + apply 24.8%, and pure colour decode
+  is 1.13x shim colour.
+
+### 23.3 Per-sampling / per-fixture decode (all ratios available)
+
+Pure decoder component medians/min in ns/px (ms/image in parentheses) with
+matching libjpeg shim control on the same fixture bytes; gradient =
+pipeline 512x512 q90 gradient, dense = same-fixture dense fill, real =
+512x512 q90 from real photo source (`gallery-primary.jpg`).  All have
+`bad=0` and `chk` identical to shim and identical to §22; stream lengths in
+bytes unchanged.
+
+| Sampling / fixture | Stream B (pure=shim where JS) | Pure min ns/px | Pure med ns/px | Pure med ms | Shim med ns/px (ms) | Pure/shim med |
+|---|---:|---:|---:|---:|---:|---:|
+| 4:2:0 gradient | 213046 (pure JPEGR) / 212694 (shim) | 7.740 | **7.866** | 2.062 | 6.990 (1.832) | 1.125x |
+| 4:2:0 dense | 105748 pure / 86478 shim | 2.549 | **2.578** | 0.676 | 2.348 (0.615) | 1.098x |
+| 4:2:0 real | 177901 | 7.051 | **7.136** | 1.871 | 6.328 (1.659) | 1.128x |
+| 4:4:4 gradient | 401157 pure (444 JPEGR) / 212694 shim | 14.459 | **14.721** | 3.859 | 6.990 (1.832) | 2.106x |
+| 4:4:4 dense | 206127 pure / 86478 shim | 4.004 | **4.075** | 1.068 | 2.348 (0.615) | 1.736x |
+| 4:4:4 real | 276354 | 11.486 | **11.633** | 3.050 | 10.149 (2.660) | 1.146x |
+| 4:2:2 gradient | 273470 | 10.174 | **10.285** | 2.696 | 9.086 (2.382) | 1.132x |
+| 4:2:2 dense | 111217 | 2.749 | **2.803** | 0.735 | 2.840 (0.745) | **0.987x** (faster) |
+| 4:2:2 real | 209480 | 8.587 | **8.715** | 2.285 | 7.576 (1.986) | 1.150x |
+| 4:4:0 gradient | 268160 | 9.629 | **9.768** | 2.561 | 9.711 (2.546) | 1.006x |
+| 4:4:0 dense | 115250 | 2.688 | **2.729** | 0.715 | 3.664 (0.961) | **0.745x** (faster) |
+| 4:4:0 real | 206252 | 8.437 | **8.638** | 2.264 | 8.304 (2.177) | 1.040x |
+
+Ratios are within ~1-2% of §22 across all 12 cells (e.g. 4:4:0 dense 0.745x
+vs 0.728x, 4:2:2 dense 0.987x vs 0.960x, 4:4:4 gradient 2.106x vs 2.057x);
+4:4:0/4:2:2 dense remain faster than the shim and 4:4:4 gradient remains
+the largest gap.  Fixture files are byte-identical to §22 (`cmp` equal on all
+eight 422/440/real JPEGs; sha256 prefix `fb2cf747...`/`fdbc0855...`,
+`81c05c82...`/`938bd965...`, real `38d1162c...`/`3599ff8e...`/`10be7cef...`/
+`354dce04...`; sizes 177901/276354/209480/206252 bytes).
+
+### 23.4 Standalone codec kernels (`bench/purejpeg`, n=15, O3 unless noted)
+
+512x512 q90 fixed fill fixture; gradient kernels also time the matched
+pipeline gradient fixture.  ns/px min/med, med ms/image.
+
+| Kernel | §22 med ns/px | §23 min / med ns/px | §23 med ms | Change vs §22 | vs libjpeg/shim med |
+|---|---:|---:|---:|---:|---:|
+| `dec_gray_pure` (O3) | 3.352 | 3.529 / **3.664** | 0.960 | +9.3% (control drift) | 2.61x slower than libjpeg 1.403 (shimc 1.437) |
+| `dec_color_pure` (420 fill) | 2.190 | 2.181 / **2.330** | 0.611 | +6.4% | **0.933x libjpeg** 2.497 (shimc 2.537) — faster |
+| `dec_color_pure_fill` (dense) | 2.325 | 2.349 / **2.498** | 0.654 | +7.4% | 1.000x libjpeg 2.497 (parity); 0.993x shim 2.517 |
+| `dec_color_pure_grad` (420 gradient) | 7.496 | 8.054 / **8.212** | 2.153 | +9.6% | 1.108x shim grad 7.413 |
+| `dec_color_pure_grad_lj` | 7.500 | 7.976 / **8.113** | 2.127 | +8.2% | libjpeg-encoded fixture, same pure decoder |
+| `enc_gray_pure` | 3.564 | 3.065 / **3.260** | 0.854 | -8.5% | 1.80x slower than libjpeg 1.815 (shim 1.698) |
+| `enc_color_pure` (444 fill) | 4.171 | 4.099 / **4.361** | 1.143 | +4.6% | 1.82x slower than libjpeg 2.394 (shim 2.254) |
+| `enc_color420_pure` (fill) | 2.426 | 2.460 / **2.573** | 0.675 | +6.1% | 1.075x slower than libjpeg 2.394 (shim 2.254) |
+| `enc_color_pure_grad` (444) | 9.283 | 9.280 / **9.860** | 2.585 | +6.2% | 1.07x pipeline colour 9.183 |
+| `enc_color420_pure_grad` | 5.312 | 5.152 / **5.355** | 1.404 | +0.8% | 1.06x pipeline colour 5.030 |
+
+- Dev build (`ulimit -s unlimited`): `dec_color_pure` 7.947 / **8.907**
+  (2.335 ms), `enc_color_pure` 7.423 / **7.812** (2.048 ms),
+  `enc_color420_pure` 4.419 / **4.656** (1.221 ms); O3 is 3.82x / 1.79x /
+  1.81x faster on these kernels.  C controls rose with load (dec_color_shimc
+  2.537 vs §22 2.366, libjpeg 2.497 vs 2.318; enc_color_shimc 2.356 vs
+  2.097, libjpeg 2.394 vs 2.147; enc_gray shimc 1.733, libjpeg 1.815;
+  dec_gray shimc 1.437, libjpeg 1.403), so kernel-vs-libjpeg ratios are the
+  stable comparison and all remain in the same shape as §22.
+- O3 micro med: `fdct` 1574.39 ns/block (24.600 ns/px derived), `ifdct_islow`
+  74.17 (1.159), `idct_islow` 296.53 (4.633), `quantize_safe` 1.90,
+  `rgb_to_ycbcr` 4.99, `ycbcr_to_rgb` 4.33, `huff_encode_symbol` 1.12,
+  `huff_decode_fast` 5.52, `huff_decode_slow` 7.99, `huff_put` 4.73,
+  `put_bits` 1.90, `level_shift` 0.69.  (Exact per-kernel rows in
+  `bench/purejpeg/last_run_summary.txt`.)
+
+### 23.5 Bake CLI: all three fixtures vs reference and §22
+
+Pinned core 5 interleaved `bake/bench.py` explicit mode; 512 synthetic
+`bake_fixtures/{hdr_src.jpg,sdr.jpg}` 15 rounds, 30MP
+`bake_big/{img1_hdr.uhdr.jpg,img1_sdr.jpg}` 5 rounds, gallery
+`gallery-20261121-MGT07181-merge.jpg` + `gallery-primary.jpg` 3 rounds.
+Note: 30MP/gallery ran while host load rose to ~16-22.
+
+| Case | §22 ours med ms | §23 ours min / med ms | §23 ref min / med ms | ref/ours med (min) | §23 ours / ref bytes | vs §22 ours / ref |
+|---|---:|---:|---:|---:|---:|---:|
+| 512 synthetic (15 rounds) | 25.82 | **27.66 / 29.04** | 61.55 / 63.28 | **2.179x** (2.225x) | 823,365 / 822,840 (1.00064x) | +12.5% / +10.7% |
+| 30MP derived (5 rounds) | 1902.59 | **2075.39 / 2321.14** | 5891.45 / 6468.19 | **2.787x** (2.839x) | 46,803,066 / 45,931,682 (1.01897x) | +22.0% / +17.2% |
+| real gallery (3 rounds) | 2025.67 | **1904.73 / 1984.29** | 5798.58 / 5877.64 | **2.962x** (3.044x) | 60,606,443 / 59,442,582 (1.01958x) | -2.0% / -7.2% |
+
+- Ratios are 2.18x / 2.79x / 2.96x (min 2.23x / 2.84x / 3.04x) vs 2.21x /
+  2.90x / 3.13x in §22; absolute times both moved with host load in the same
+  direction, so ratios remain ~2.2-3.0x faster than the reference.
+- **Outputs byte-identical to §11/§14/§22:** ours 512 823,365 B sha256
+  `702c6fad6f...` (full
+  `702c6fad852a3d894761ac0064c0824070bd27f641a6326cd038c28ebb6957e8`),
+  30MP 46,803,066 B `ba9ba154be...`, gallery 60,606,443 B `f714cde76d...`;
+  reference 822,840 / 45,931,682 / 59,442,582 B (`5db6d1f1...`/`5d128c42...`/
+  `7e62274a...`).  `bake_cli check` all three: `probe_stage=0`, bytes match,
+  `decode_ok=true`, decoded checksums 117,868,215 / 11,325,748,577 /
+  8,678,294,406 unchanged; meta max_boost 7704.684 / 2369.471 / 25.089,
+  cap_max 4.926/4.926/4.925.
+
+### 23.6 Verification and honest caveats
+
+- `//:uhdr` full theorem+typing verdict green (314 actions, 515.9 s elapsed,
+  critical path 230.2 s; no source/spec/proof changes).
+- `verify/purerun:purerun_verify` passes: 420 16x16 len=2942, 17x13 len=2983,
+  444 16x16 len=3123, 17x13 len=3117, `pure_vs_shim total=0`,
+  `exact=1024`/884, `guards_ok=true`.
+- **Checksums/lengths unchanged:** all 52 pipeline raw keys and all 63
+  purejpeg raw keys have identical non-timing fields across all 15 rounds and
+  are byte-identical to the §22 `bench5` raw logs (verified programmatically:
+  0 mismatches, 0 diffs, all `bad=0`); pipeline fields include
+  `pure_bytes=213046`, `pure444_bytes=401157`, `shim_bytes=212694`,
+  `cpp_bytes=399974`; fixture files 422/440 273470/111217 and 268160/115250 B
+  and real 177901/276354/209480/206252 B; purejpeg fixtures
+  `gray_bytes=66762 color_bytes=86478`.
+- **Load caveats:** pipeline load ~14-13, purejpeg ~14, bake ~16-22 on the
+  shared host with sibling Bazel builds active; absolute medians moved
+  +1-10% (some controls) relative to §22 while same-session paired ratios
+  stayed stable.  Interleaved min/median and ratios on pinned core 5 are the
+  reported result; C++ baseline remains directional (HDR intent
+  32bppRGBA1010102/HLG vs RGBA8888; stream 399974 vs 401157/212694 B).
+  Bake reference uses BestQuality two-pass, preserves SDR base and may use
+  multiple threads while ours is pinned one core.  All benchmark outputs and
+  checks unchanged from prior sessions.
