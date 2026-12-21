@@ -85,15 +85,24 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   `q20_floor_shift_ge`/`_lt` and `q20_chroma_avg_eq` prove the shifted signed
   `(S+2-512)>>2` average equals the old spec byte average minus 128 for all
   byte sums.  Runtime row-store bounds `row_store_idx_lt`/`_4`/`row_store_guard`
-  show every guarded row-loop store offset is inside the output; plus 229
+  show every guarded row-loop store offset is inside the output; plus 240
   explicit generated Vec goal answers for `store_rgba` and
-  `render_rows_444/440/422/420` (in-bounds, overflow, cast, index/requires)
-  closed by `grind`.  Remaining: arbitrary >=8-bit non-canonical/zero-LUT-tail
-  equality for `huff_decode_fb_fast`, `huff_decode_fb_wide` runtime model
-  (wide LUT entry semantics/refill24 bridge), the Q20-vs-binary32 rounding
-  bridge (bounded mul/add error + chroma tie-side lemma) and hence
-  `fill_blocks_color_420` per-block equality, and 11 generated Vec goals whose
-  guard/range facts nest past `grind` (listed in the proof header).
+  `render_rows_444/440/422/420` (in-bounds, overflow, cast, index/requires).
+  New in fastproof14: the last 11 generated Vec goals (`render_rows_440`
+  overflow_mul/add-o, overflow_add-o-then-oi-len{,-2,-3},
+  in_bounds-value{,-2,-3,-4}; `render_rows_420` overflow_mul/add-o) closed
+  explicitly with typed output-length decompositions and `omega` instead of
+  `grind`; zero-LUT general decode tail equality
+  (`zero_lut_no_hit`, `skip_prefix8_eq`, `fb_fast_decode_zero_lut_eq`) for
+  arbitrary >=8-bit tails with a zero 8-bit LUT entry, including
+  non-canonical/None and symbol-index-out-of-range tails; Q20 binary32
+  per-operation rounding bounds `mul_err`/`add_err` and exact rational values
+  of all nine forward coefficients (`val_kYRF` ... `val_kCrBF`).  Remaining:
+  nonzero LUT entry failing the short guard and general no-match/None tails
+  whose entry is not zero, `huff_decode_fb_wide` runtime model (wide LUT
+  entry semantics/refill24 bridge), the composed Q20 row error bound (observed
+  worst-case binary32 mismatch ~130/2^20 Cb, 60 Cr, 108 Y) and chroma
+  tie-side lemma, hence `fill_blocks_color_420` per-block equality.
 - **Known blockers / deferred**: `fmt_g6` formal ensures blocked by core `rounded_word` None arm
   (`notes/fmtg6-core-blocker.md`); `fraction_to_float` ExpFinite only conditional on
   `MetaRangeBound126`; codec shim is the 6-axiom FFI trust boundary; HEIF/AVIF deferred

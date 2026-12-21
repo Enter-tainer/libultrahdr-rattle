@@ -172,13 +172,13 @@
 --    ordered inputs, `q20_near_eq` proves the unsigned `(frac - 524192) <= 192`
 --    guard equals the closed range `524192 <= frac <= 524384` on 20-bit
 --    fractions, and `q20_coeff_sums` records the exact Q20 coefficient row
---    sums (`313524+615514+119538 = 2^20`, two's-complement constants).
+--    sums (`313524+615514+119538 = 2 ^ 20`, two's-complement constants).
 --    New in fastproof12: `q20_wmul_mod`/`q20_shl_sub_mod`/`q20_wsum2`/
 --    `q20_wsum3` collapse wrapped multiply/shift/add terms modulo 2^32.
 --    `q20_rowY_linear` proves the luma row is the nonnegative natural
 --    weighted sum `313524*r + 615514*g + 119538*b` (no 32-bit wrap on bytes),
 --    `q20_y_rounded_byte` identifies its half-up rounded byte with
---    `(q20SumY+524288)/2^20`, and `q20_y_rounded_range` bounds it to 0..255.
+--    `(q20SumY+524288)/2 ^ 20`, and `q20_y_rounded_range` bounds it to 0..255.
 --    `q20_rowB_unrolled`/`q20_rowR_unrolled` prove the chroma rows equal
 --    their exact wrapped linear expressions modulo 2^32.
 --  * General below-8/empty decode tails: `fb_fast_decode_below8_eq` proves
@@ -204,7 +204,7 @@
 --    bound those values below 2^31, and `wrapped32_fits` (with
 --    `q20_rowB_signed`/`q20_rowR_signed`) proves the two's-complement
 --    `signed 32` cast recovers the exact signed sums.  The byte-extraction
---    model `q20BLevel`/`q20RLevel` (floor division by `2^20`) is bounded to
+--    model `q20BLevel`/`q20RLevel` (floor division by `2 ^ 20`) is bounded to
 --    `[-127,128]` by `q20_level_bounds`/`q20_B_level_bounds`/`q20_R_level_bounds`;
 --    the 127 clamp is bounded to `[-127,127]` by `q20_B_clamp_bounds`/
 --    `q20_R_clamp_bounds`; `q20_B_byte_bounds`/`q20_R_byte_bounds` show the
@@ -221,47 +221,63 @@
 --    `oi + x*4` satisfies `+3 < out.len()`, `o < out.len()-3` and the
 --    `satSub3` guard for 444/440/422/420 (so the `o+1..o+3` offsets cannot
 --    overflow and `store_rgba` accepts the write).
---  * Generated Vec contract goal answers: 229 explicit answers for
+--  * Generated Vec contract goal answers: 240 explicit answers for
 --    `store_rgba` and `render_rows_444/440/422/420` in-bounds, overflow, u32
---    cast, index-requires and callee-requires goals, closed by `grind` over
---    the generated step facts (the store/row-offset bound lemmas above supply
---    the underlying arithmetic).
+--    cast, index-requires and callee-requires goals.  The last 11 (previously
+--    left to the default tactic) are now explicit too: the `render_rows_440`
+--    `overflow_mul-o`, `overflow_add-o`, `overflow_add-o-then-oi-len{,-2,-3}`
+--    and `in_bounds-value{,-2,-3,-4}` goals, and the `render_rows_420`
+--    `overflow_mul-o` / `overflow_add-o` goals.  Their answers combine the
+--    store/row-offset bounds with typed length decompositions of the output
+--    slice (`length deref_mut.result.old ≡ length loop-x.out ≡ args.out.old`
+--    from `deref_mut.ensures.before/after`, `end-value`, `length-set` and the
+--    loop invariants) and `omega` over the guard facts, so they avoid the
+--    nested-record limit that `grind` hit.
+--  * Binary32 per-operation rounding bounds and exact Q20 coefficient values:
+--    `mul_err` and `add_err` prove each finite in-range binary32 `mul`/`add`
+--    differs from the exact rational operation by at most
+--    `unit_error * |exact| + underflow_error` (through `mul_val`/`add_val` and
+--    `fl_error`).  `val_kYRF`, `val_kYGF`, `val_kYBF`, `val_kCbRF`,
+--    `val_kCbGF`, `val_kCbBF`, `val_kCrRF`, `val_kCrGF`, `val_kCrBF` (and
+--    `val_k128F`) give the exact rational value of every forward binary32
+--    coefficient.  Compared with the Q20 targets the exact offsets are
+--    7/2^25, 1/2^23, -43/2^27, 31/2^26, -15/2^25, 0, 0, -3/2^24, 3/2^24.
+--  * Zero-LUT general decode tail: `canonHitF_true` and `scanCanonV_hit_ne`
+--    show a hit yields a non-zero scan value; `zero_lut_no_hit` turns a zero
+--    8-bit decode-LUT entry into "no short canonical code covers this prefix".
+--    `widthBits_prefix_step`, `code_shift_eq`, `level_hit_canon`,
+--    `skip_hit_cover`, `huffSkipStep`, `skip_rem_eq` and `skip_prefix8_eq`
+--    show the canonical bit walk survives its first 8 bits and lands in the
+--    `len = 8, firstWalk counts 8, cumWalk counts 8, code = prefix` state for
+--    every p < 256 with no short match.  `fb_fast_decode_zero_lut_eq` (via
+--    `fb_fast_zero_from8` and `fb_decode_loop_eq`) gives the top-level model
+--    equality for arbitrary >=8-bit tails whose 8-bit LUT entry is zero,
+--    including non-canonical/None tails and symbol-index-out-of-range results,
+--    and `fb_fast_decode_short/long_canon` still cover canonical codes.
 --
 -- Remaining exact goals (honest partial):
---  * `huff_decode_fb_fast` general-tail equality beyond short/empty tails and
---    canonical short/long `Some`: for arbitrary >=8-bit tails with a zero
---    8-bit LUT entry, the spec walk must be shown to survive its first 8 bits
---    in the `firstWalk counts 8`/`cumWalk counts 8` state; arbitrary
---    non-canonical/no-match tails returning `None` (and symbol index out of
---    range) remain open.  `huff_decode_fb_wide` has no runtime model yet: its
---    one-pass 16-bit `build_wide_lut` fill semantics, `wide_lut_entry`/
---    prefix-free table theorem, and `refill24`/`huff_decode_long_walk` bridge
---    need a separate proof module to avoid import cycles.
+--  * `huff_decode_fb_fast` arbitrary-tail equality: the zero-LUT case is now
+--    proved; remaining are a non-zero 8-bit LUT entry that still fails the
+--    short guard (malformed/out-of-range table entry), and general no-match
+--    or `None` tails whose entry is not zero.  `huff_decode_fb_wide` has no
+--    runtime model yet: its one-pass 16-bit `build_wide_lut` fill semantics,
+--    `wide_lut_entry` / prefix-free table theorem, and
+--    `refill24`/`huff_decode_long_walk` bridge need a separate proof module
+--    to avoid import cycles.
 --  * Q20-vs-binary32 byte equality (the remaining half of the SIMD gap):
 --    the signed Q20 extraction, rounding to the ideal half-up byte, clamping
---    and cast are now proved.  What is still missing is an exact spec/model
---    lemma connecting the IEEE binary32 chain `rowF`/`add` (whose equality
---    with `fastRgbChainF` is proved) to the exact rational rows `q20SumY` /
---    `q20BExact` / `q20RExact` for the same byte inputs.  Needed: a bounded
---    rounding theorem for each of the nine `mul`/three `add` operations (using
---    `val kCoeff_e` exact rationals, `val-round_rat`, `round_gives` and
---    `fl_mono`) giving `|val (rowF ...) - exact/rational| < 97/2^20` (Y clears
---    the 96/2^20 near guard) and a discrete tie-side lemma for chroma when the
---    exact fraction is exactly half an integer (half-up must match the
---    binary32 half-even/accumulated-rounding side); no uniform margin suffices
---    for chroma because exact Q20 fractions include half-integers.  Without
---    those two lemmas neither `fastRoundU8F` nor `rgb_to_ycbcr_fast` byte
---    equality can be derived, so `fill_blocks_color_420` block/model equality
---    is only at the structural/average level (`q20_chroma_avg_eq`), not yet a
---    full per-block equality.
---  * 11 generated Vec goals still have no explicit answer (they are left to
---    the default tactic): `render_rows_420-overflow_add-o`,
---    `render_rows_420-overflow_mul-o`, the four
---    `render_rows_440-in_bounds-value*` goals and the five
---    `render_rows_440-overflow_add-o*` / `overflow_mul-o` goals; their
---    arithmetic depends on unpacking guard/range facts whose generated
---    record types nest past `grind`'s limit (all other 229 goals are explicit
---    `grind` answers).
+--    and cast, per-operation rounding bounds and exact coefficient values
+--    are proved.  Still missing is the composed row error lemma bounding
+--    `val (rowF ...)` against `q20SumY/2^20`, `q20BExact/2^20`,
+--    `q20RExact/2^20` (the observed worst-case binary32-chain mismatch is
+--    about 130/2^20 in Cb, 60/2^20 in Cr and 108/2^20 in Y, so the earlier
+--    97/2^20 target does not hold for all triples), followed by the discrete
+--    chroma tie-side lemma for exact half-integer fractions (half-up must
+--    match the binary32 half-even/accumulated-rounding side).  Without those
+--    two lemmas neither `fastRoundU8F` nor `rgb_to_ycbcr_fast` byte equality
+--    can be derived, so `fill_blocks_color_420` block/model equality is only
+--    at the structural/average level (`q20_chroma_avg_eq`), not yet a full
+--    per-block equality.
 
 from RattleGenerated.Prelude use ThisTarget
 mod JpegFast ⦃this_target : ThisTarget⦄ where
@@ -533,7 +549,7 @@ from native.List use
     drop-eq-get_or-cons, drop_of_length-le, length-drop, get_or-drop, ext_get_or,
     length-append, length-take, replicate-append-replicate,
     drop-append_of_le, take-append_of_le, take_of_length-le
-from native.Nat use le_trans, le-add_right, add-suc, suc-add, div-add-mod', div-div-eq-div-mul, mod-mod_of_dvd, mod-eq-sub-div-mul, dvd-mul_right, mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
+from native.Nat use le_trans, le-add_right, add-suc, suc-add, div-one, div-add-mod', div-div-eq-div-mul, mod-mod_of_dvd, mod-eq-sub-div-mul, dvd-mul_right, mod-lt, mod-eq_of_lt, pow-suc, pow-add, div-add-mod, mod-add-mod, add-mul-mod_self_right, add-mul-mod_self_left,
     mul-add, add-mul, mul_assoc, mul_comm, add_assoc, add_comm, one-mul, mod-one, add-zero, mul-one, mul-le-mul_right, mul-le-mul_left,
     mod-le, add-div_left, add-mod_right, zero-add, le_refl, sub-zero, add-sub_of_le, sub-add-eq
 from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-two-pow-sub-one, lt-log2_self, test_bit, test_bit-div-two-pow, test_bit-mod-two-pow, bit_and-one
@@ -572,13 +588,14 @@ from RattleSep.Proofs.Ieee.Signs use with_sign-round
 from RattleSep.Proofs.Ieee.Class use is_sign_negative-with_sign
 from RattleIntegers.Integer use positive_part, negative
 from RattleSep.Proofs.Ieee.Fits use down_pos
-from native.Nat use min-eq_left, min-eq_right
-from RattleFloats.Value use val, IsFinite, HasVal, largest, signed as valSigned, fl
+from native.Nat use min-eq_left, min-eq_right, eq-or-lt_of_le
+from RattleFloats.Value use val, IsFinite, HasVal, largest, signed as valSigned, fl,
+    unit_error, underflow_error
 from RattleFloats.Proofs.FloatOps use Made, add_made, mul_val, add_val, InRange, Gives, round_gives
 from RattleFloats.Proofs.RoundRat use
     round_rat-//, round_rat-neg-//, round_rat_mono,
     val-round_rat, fl-nat, HasVal-round_rat
-from RattleFloats.Proofs.Rounding use fl_mono, fl_of_nonneg, fl_nonneg, fl-neg
+from RattleFloats.Proofs.Rounding use fl_mono, fl_of_nonneg, fl_nonneg, fl-neg, fl_error
 from RattleFloats.Proofs.Fractions use //_le_iff, //_pos, //_same, //_mono, ratio_is, add-//, zero-//
 from RattleFloats.Proofs.Compare use lt_iff, le_iff
 from RattleFloats.Proofs.Bounds use val_mono, val_strict, true_of_T, T_of_true
@@ -586,9 +603,10 @@ from Rattle.core.specs.Numbers.F64.Plain use least as fLeast, greatest as fGreat
 from RattleFloats.Rounds use round_rat
 from RattleFloats.Solve.Rat use atom, follows, lin, ring, alike, ◌&◌
 from RattleFloats.Support.Numbers use T
+from RattleFloats.Ordered use Within
 from reals.Rational.Rat use
     nat, neg as qneg, ℚ, 𝟘, 𝟙,
-    ◌*◌ as mulQ, ◌+◌ as addQ, ◌-◌ as subQ, ◌//◌, ◌<◌ as ltQ, ◌≤◌ as leQ
+    ◌*◌ as mulQ, ◌+◌ as addQ, ◌-◌ as subQ, ◌//◌, ◌<◌ as ltQ, ◌≤◌ as leQ, abs as qabs
 from reals.Rational.RatLaws use //_nonneg, ≤_trans, ℚ_algebra, ≤_dec, add_mono, nat-add
 from reals.Solver.Order use neg_anti, ≤_refl
 from RattleFloats.Proofs.Signed use signed-zero
@@ -11713,7 +11731,7 @@ mod _ where
 -- `ycbcr8_row_fast_only` computes the Cb/Cr level as the arithmetic shift
 -- `(signed(sum) + 2^19) >> 20` (floor division), caps it at 127 with the SIMD
 -- minimum, and `ycbcr8_row_simd` adds 128 before the unsigned cast.  For byte
--- inputs the exact sum lies in [-127.5*2^20, +127.5*2^20], so the rounded
+-- inputs the exact sum lies in [-127.5*2 ^ 20, +127.5*2^20], so the rounded
 -- level lies in [-127, 128]; after the 127 cap and +128 it lies in [1, 255],
 -- hence the `i32 -> u32` cast is just the natural value.
 
@@ -12965,3 +12983,936 @@ mod _ where
   jpegcolordec-render_rows_422-h2v1_block8-requires known =
     grind (integers, lengths)
 
+pub jpegcolordec-render_rows_440-in_bounds-value {𝓁} :
+    jpegcolordec-render_rows_440-in_bounds-value-goal {𝓁}
+jpegcolordec-render_rows_440-in_bounds-value known =
+  let h1 : length known.deref_mut.result.old ≡ length known.loop-x.out =
+    ap length known.deref_mut.ensures.before in
+  let hx : length known.loop-x.out ≡ length known.args.out.old =
+    known.loop-x.invariant.1 in
+  let hy : length known.loop-y.out ≡ length known.args.out.old =
+    known.loop-y.invariant.1 in
+  let hl : known.len-then-w4-len.result ≡ length known.loop-y.out =
+    known.len-then-w4-len.ensures.value in
+  let hlen : length known.deref_mut.result.old ≡ known.len-then-w4-len.result =
+    h1 ∙ hx ∙ sym hy ∙ sym hl in
+  let ho : known.o.result < known.len-then-w4-len.result =
+    omega only (known.o.is, known.if-oi-len.is, known.if-w4-len.is,
+      known.len-then-row2b-len.ensures.value,
+      known.len-then-w4-len.ensures.value,
+      known.len-then-w4-len.range, known.w4.is, known.loop-x-test.is,
+      known.if-width-gt8192.is, known.wide_words.address_space) in
+  rw hlen ho
+
+pub jpegcolordec-render_rows_440-in_bounds-value-2 {𝓁} :
+    jpegcolordec-render_rows_440-in_bounds-value-2-goal {𝓁}
+jpegcolordec-render_rows_440-in_bounds-value-2 known =
+  let h1 : length known.deref_mut.result.old ≡ length known.loop-x.out =
+    ap length known.deref_mut.ensures.before in
+  let hx : length known.loop-x.out ≡ length known.args.out.old =
+    known.loop-x.invariant.1 in
+  let hy : length known.loop-y.out ≡ length known.args.out.old =
+    known.loop-y.invariant.1 in
+  let hl : known.len-then-w4-len.result ≡ length known.loop-y.out =
+    known.len-then-w4-len.ensures.value in
+  let h2 : length known.deref_mut-then-oi-len.result.old ≡ length known.loop-x.out =
+    ap length known.deref_mut-then-oi-len.ensures.before
+    ∙ sym (ap length known.deref_mut.ensures.after)
+    ∙ ap length known.end-value
+    ∙ length-set known.deref_mut.result.old known.o.result known.rgb_fast_i32-r.result.0
+    ∙ h1 in
+  let hlen : length known.deref_mut-then-oi-len.result.old ≡ known.len-then-w4-len.result =
+    h2 ∙ hx ∙ sym hy ∙ sym hl in
+  let ho : known.o.result + 1 < known.len-then-w4-len.result =
+    omega only (known.o.is, known.if-oi-len.is, known.if-w4-len.is,
+      known.len-then-row2b-len.ensures.value,
+      known.len-then-w4-len.ensures.value,
+      known.len-then-w4-len.range, known.w4.is, known.loop-x-test.is,
+      known.if-width-gt8192.is, known.wide_words.address_space) in
+  rw hlen ho
+
+pub jpegcolordec-render_rows_440-in_bounds-value-3 {𝓁} :
+    jpegcolordec-render_rows_440-in_bounds-value-3-goal {𝓁}
+jpegcolordec-render_rows_440-in_bounds-value-3 known =
+  let h1 : length known.deref_mut.result.old ≡ length known.loop-x.out =
+    ap length known.deref_mut.ensures.before in
+  let hx : length known.loop-x.out ≡ length known.args.out.old =
+    known.loop-x.invariant.1 in
+  let hy : length known.loop-y.out ≡ length known.args.out.old =
+    known.loop-y.invariant.1 in
+  let hl : known.len-then-w4-len.result ≡ length known.loop-y.out =
+    known.len-then-w4-len.ensures.value in
+  let h2 : length known.deref_mut-then-oi-len.result.old ≡ length known.loop-x.out =
+    ap length known.deref_mut-then-oi-len.ensures.before
+    ∙ sym (ap length known.deref_mut.ensures.after)
+    ∙ ap length known.end-value
+    ∙ length-set known.deref_mut.result.old known.o.result known.rgb_fast_i32-r.result.0
+    ∙ h1 in
+  let h3 : length known.deref_mut-then-oi-len-2.result.old
+        ≡ length known.deref_mut-then-oi-len.result.old =
+    ap length known.deref_mut-then-oi-len-2.ensures.before
+    ∙ sym (ap length known.deref_mut-then-oi-len.ensures.after)
+    ∙ ap length known.end-value-2
+    ∙ length-set known.deref_mut-then-oi-len.result.old
+        (known.o.result + 1) known.rgb_fast_i32-r.result.1 in
+  let hlen : length known.deref_mut-then-oi-len-2.result.old
+        ≡ known.len-then-w4-len.result =
+    h3 ∙ h2 ∙ hx ∙ sym hy ∙ sym hl in
+  let ho : known.o.result + 2 < known.len-then-w4-len.result =
+    omega only (known.o.is, known.if-oi-len.is, known.if-w4-len.is,
+      known.len-then-row2b-len.ensures.value,
+      known.len-then-w4-len.ensures.value,
+      known.len-then-w4-len.range, known.w4.is, known.loop-x-test.is,
+      known.if-width-gt8192.is, known.wide_words.address_space) in
+  rw hlen ho
+
+pub jpegcolordec-render_rows_440-in_bounds-value-4 {𝓁} :
+    jpegcolordec-render_rows_440-in_bounds-value-4-goal {𝓁}
+jpegcolordec-render_rows_440-in_bounds-value-4 known =
+  let h1 : length known.deref_mut.result.old ≡ length known.loop-x.out =
+    ap length known.deref_mut.ensures.before in
+  let hx : length known.loop-x.out ≡ length known.args.out.old =
+    known.loop-x.invariant.1 in
+  let hy : length known.loop-y.out ≡ length known.args.out.old =
+    known.loop-y.invariant.1 in
+  let hl : known.len-then-w4-len.result ≡ length known.loop-y.out =
+    known.len-then-w4-len.ensures.value in
+  let h2 : length known.deref_mut-then-oi-len.result.old ≡ length known.loop-x.out =
+    ap length known.deref_mut-then-oi-len.ensures.before
+    ∙ sym (ap length known.deref_mut.ensures.after)
+    ∙ ap length known.end-value
+    ∙ length-set known.deref_mut.result.old known.o.result known.rgb_fast_i32-r.result.0
+    ∙ h1 in
+  let h3 : length known.deref_mut-then-oi-len-2.result.old
+        ≡ length known.deref_mut-then-oi-len.result.old =
+    ap length known.deref_mut-then-oi-len-2.ensures.before
+    ∙ sym (ap length known.deref_mut-then-oi-len.ensures.after)
+    ∙ ap length known.end-value-2
+    ∙ length-set known.deref_mut-then-oi-len.result.old
+        (known.o.result + 1) known.rgb_fast_i32-r.result.1 in
+  let h4 : length known.deref_mut-then-oi-len-3.result.old
+        ≡ length known.deref_mut-then-oi-len-2.result.old =
+    ap length known.deref_mut-then-oi-len-3.ensures.before
+    ∙ sym (ap length known.deref_mut-then-oi-len-2.ensures.after)
+    ∙ ap length known.end-value-3
+    ∙ length-set known.deref_mut-then-oi-len-2.result.old
+        (known.o.result + 2) known.rgb_fast_i32-r.result.2 in
+  let hlen : length known.deref_mut-then-oi-len-3.result.old
+        ≡ known.len-then-w4-len.result =
+    h4 ∙ h3 ∙ h2 ∙ hx ∙ sym hy ∙ sym hl in
+  let ho : known.o.result + 3 < known.len-then-w4-len.result =
+    omega only (known.o.is, known.if-oi-len.is, known.if-w4-len.is,
+      known.len-then-row2b-len.ensures.value,
+      known.len-then-w4-len.ensures.value,
+      known.len-then-w4-len.range, known.w4.is, known.loop-x-test.is,
+      known.if-width-gt8192.is, known.wide_words.address_space) in
+  rw hlen ho
+
+pub jpegcolordec-render_rows_440-overflow_mul-o {𝓁} :
+    jpegcolordec-render_rows_440-overflow_mul-o-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_mul-o known =
+  omega only (known.if-width-gt8192.is, known.loop-x-test.is,
+    known.wide_words.address_space)
+
+pub jpegcolordec-render_rows_440-overflow_add-o {𝓁} :
+    jpegcolordec-render_rows_440-overflow_add-o-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_add-o known =
+  omega only (known.if-oi-len.is, known.if-w4-len.is,
+    known.len-then-row2b-len.ensures.value,
+    known.len-then-w4-len.ensures.value,
+    known.len-then-w4-len.range, known.w4.is, known.loop-x-test.is,
+    known.wide_words.address_space)
+
+pub jpegcolordec-render_rows_440-overflow_add-o-then-oi-len {𝓁} :
+    jpegcolordec-render_rows_440-overflow_add-o-then-oi-len-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_add-o-then-oi-len known =
+  omega only (known.o.is, known.if-oi-len.is, known.if-w4-len.is,
+    known.len-then-row2b-len.ensures.value,
+    known.len-then-w4-len.ensures.value,
+    known.len-then-w4-len.range, known.w4.is, known.loop-x-test.is,
+    known.wide_words.address_space)
+
+pub jpegcolordec-render_rows_440-overflow_add-o-then-oi-len-2 {𝓁} :
+    jpegcolordec-render_rows_440-overflow_add-o-then-oi-len-2-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_add-o-then-oi-len-2 known =
+  omega only (known.o.is, known.if-oi-len.is, known.if-w4-len.is,
+    known.len-then-row2b-len.ensures.value,
+    known.len-then-w4-len.ensures.value,
+    known.len-then-w4-len.range, known.w4.is, known.loop-x-test.is,
+    known.wide_words.address_space)
+
+pub jpegcolordec-render_rows_440-overflow_add-o-then-oi-len-3 {𝓁} :
+    jpegcolordec-render_rows_440-overflow_add-o-then-oi-len-3-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_add-o-then-oi-len-3 known =
+  omega only (known.o.is, known.if-oi-len.is, known.if-w4-len.is,
+    known.len-then-row2b-len.ensures.value,
+    known.len-then-w4-len.ensures.value,
+    known.len-then-w4-len.range, known.w4.is, known.loop-x-test.is,
+    known.wide_words.address_space)
+
+pub jpegcolordec-render_rows_420-overflow_mul-o {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-o-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-o known =
+  omega only (known.if-width-gt8192.is, known.if-i-width.is,
+    known.wide_words.address_space)
+
+pub jpegcolordec-render_rows_420-overflow_add-o {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-o-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-o known =
+  omega only (known.if-oi-len.is, known.if-w4-len.is,
+    known.len-then-row0-len.ensures.value,
+    known.len-then-w4-len.ensures.value,
+    known.len-then-w4-len.range, known.w4.is, known.if-i-width.is,
+    known.if-width-gt8192.is, known.wide_words.address_space)
+
+-- ---- Binary32 rounding error of a single Q20-chain operation --------------
+-- Generic error bounds: when `x*y` (or `x+y`, `x-y`) is inside binary32
+-- range, the rounded operation value differs from the exact rational product
+-- or sum by at most one unit roundoff (`unit_error`) times its magnitude plus
+-- the subnormal floor (`underflow_error`).  These are the per-operation
+-- pieces for the Q20-vs-binary32 row bridge.
+
+mod _ where
+  unfolding val
+  pub mul_err : (x y : Float)
+    → IsFinite x → IsFinite y → InRange binary32 (mulQ (val x) (val y))
+    → Within ℚ_algebra (addQ (mulQ (unit_error binary32) (qabs (mulQ (val x) (val y))))
+        (underflow_error binary32))
+        (val (mul binary32 x y)) (mulQ (val x) (val y))
+  mul_err x y hx hy hr =
+    let hv : HasVal (mul binary32 x y) (fl binary32 (mulQ (val x) (val y))) =
+      mul_val binary32 x y hx hy hr in
+    let he : Within ℚ_algebra (addQ (mulQ (unit_error binary32) (qabs (mulQ (val x) (val y))))
+          (underflow_error binary32))
+        (fl binary32 (mulQ (val x) (val y))) (mulQ (val x) (val y)) =
+      fl_error binary32 (mulQ (val x) (val y)) in
+    subst (λ z. Within ℚ_algebra (addQ (mulQ (unit_error binary32) (qabs (mulQ (val x) (val y))))
+          (underflow_error binary32)) z (mulQ (val x) (val y)))
+      (sym hv.1) he
+
+mod _ where
+  unfolding val
+  pub add_err : (x y : Float)
+    → IsFinite x → IsFinite y → InRange binary32 (addQ (val x) (val y))
+    → Within ℚ_algebra (addQ (mulQ (unit_error binary32) (qabs (addQ (val x) (val y))))
+        (underflow_error binary32))
+        (val (add binary32 x y)) (addQ (val x) (val y))
+  add_err x y hx hy hr =
+    let hv : HasVal (add binary32 x y) (fl binary32 (addQ (val x) (val y))) =
+      add_val binary32 x y hx hy hr in
+    let he : Within ℚ_algebra (addQ (mulQ (unit_error binary32) (qabs (addQ (val x) (val y))))
+          (underflow_error binary32))
+        (fl binary32 (addQ (val x) (val y))) (addQ (val x) (val y)) =
+      fl_error binary32 (addQ (val x) (val y)) in
+    subst (λ z. Within ℚ_algebra (addQ (mulQ (unit_error binary32) (qabs (addQ (val x) (val y))))
+          (underflow_error binary32)) z (addQ (val x) (val y)))
+      (sym hv.1) he
+
+-- ---- Exact binary32 rational values of the Q20 coefficients ----------------
+-- Each coefficient float's exact value, as a rational; compared with the
+-- 20-bit fixed-point targets (313524, 615514, 119538, -176933, -347355,
+-- 524288, 524288, -439026, -85262 over 2 ^ 20) the mismatches are the small
+-- offsets listed in the PROGRESS notes (all <= 31/2^26).
+
+mod _ where
+  unfolding val
+  val_k128F : val k128F ≡ nat 128
+  val_k128F = refl
+
+  val_kYRF : val kYRF ≡ 10032775 // 33554432
+  val_kYRF = refl
+
+  val_kYGF : val kYGF ≡ 4924113 // 8388608
+  val_kYGF = refl
+
+  val_kYBF : val kYBF ≡ 15300821 // 134217728
+  val_kYBF = refl
+
+  val_kCbRF : val kCbRF ≡ qneg (11323681 // 67108864)
+  val_kCbRF = refl
+
+  val_kCbGF : val kCbGF ≡ qneg (11115375 // 33554432)
+  val_kCbGF = refl
+
+  val_kCbBF : val kCbBF ≡ 1 // 2
+  val_kCbBF = refl
+
+  val_kCrRF : val kCrRF ≡ 1 // 2
+  val_kCrRF = refl
+
+  val_kCrGF : val kCrGF ≡ qneg (7024419 // 16777216)
+  val_kCrGF = refl
+
+  val_kCrBF : val kCrBF ≡ qneg (1364189 // 16777216)
+  val_kCrBF = refl
+
+
+-- ---- Zero decode-LUT entry implies no short canonical hit -----------------
+-- `canonHitF` true at a prefix means the entry at that prefix is a valid
+-- non-zero short decode entry; `scanCanonV` returns non-zero at the first
+-- hit.  Hence a zero entry in the canonical decode LUT means no canonical
+-- short code covers that 8-bit prefix (the hypothesis the general-tail
+-- equality needs before the first 8 bits can be skipped).
+
+mod _ where
+  unfolding canonHitF optLen optCode decValid
+  pub canonHitF_true : (cs : List ℕ) (p k : ℕ) → canonHitF cs p k ≡ true
+    → decValid (optLen (canonicalAt cs k)) (optCode (canonicalAt cs k)) ≡ true
+      × decBase (optLen (canonicalAt cs k)) (optCode (canonicalAt cs k)) ≤ p
+      × p < decBase (optLen (canonicalAt cs k)) (optCode (canonicalAt cs k))
+            + decCount (optLen (canonicalAt cs k))
+  canonHitF_true cs p k h =
+    let l = optLen (canonicalAt cs k) in
+    let c = optCode (canonicalAt cs k) in
+    let x = leb (decBase l c) p && ltb p (decBase l c + decCount l) in
+    elim (decValid l c) as (λ kk. (decValid l c ≡ kk)
+        → decValid l c ≡ true
+          × decBase l c ≤ p
+          × p < decBase l c + decCount l) [
+      | true ↦ λ hd.
+          let hcond : cond true x false ≡ true =
+            subst (λ z. cond z x false ≡ true) hd h in
+          let hh = and_true_parts (leb (decBase l c) p)
+              (ltb p (decBase l c + decCount l)) hcond in
+          let hle : decBase l c ≤ p = (leb-eq-true_iff _ _).0 hh.0 in
+          let hlt : p < decBase l c + decCount l =
+            (ltb-eq-true_iff _ _).0 hh.1 in
+          (hd, hle, hlt)
+      | false ↦ λ hd.
+          let hcond : cond false x false ≡ true =
+            subst (λ z. cond z x false ≡ true) hd h in
+          absurd (false≢true hcond)
+    ] refl
+
+mod _ where
+  unfolding scanCanonV
+  pub scanCanonV_hit_ne : (cs syms : List ℕ) (p dflt start rem j : ℕ)
+    → start ≤ j → j < start + rem
+    → canonHitF cs p j ≡ true
+    → scanCanonV cs syms p dflt start rem ≢ 0
+  scanCanonV_hit_ne cs syms p dflt start zero j hle hlt hhit =
+    absurd (omega only (hle, hlt))
+  scanCanonV_hit_ne cs syms p dflt start (suc m) j hle hlt hhit =
+    let entry = decEntry (optLen (canonicalAt cs start))
+        (get_or syms start 0) in
+    let rest = scanCanonV cs syms p dflt (start + 1) m in
+    elim (canonHitF cs p start) as (λ b. (canonHitF cs p start ≡ b)
+        → scanCanonV cs syms p dflt start (suc m) ≢ 0) [
+      | true ↦ λ hs.
+          let hstep : scanCanonV cs syms p dflt start (suc m) ≡ entry =
+            rw hs (cond_true_eq entry rest) in
+          let htrue = canonHitF_true cs p start hs in
+          let hparts = decValid_parts (optLen (canonicalAt cs start))
+              (optCode (canonicalAt cs start)) htrue.0 in
+          let hl : 1 ≤ optLen (canonicalAt cs start) = hparts.0 in
+          let hpos : 0 < entry = omega only hl in
+          rw hstep (λ hzero. omega only (hpos, hzero))
+      | false ↦ λ hf.
+          let hne : start ≢ j = λ e.
+            let hft : canonHitF cs p j ≡ false =
+              sym (ap (λ z. canonHitF cs p z) e) ∙ hf in
+            false≢true (sym hft ∙ hhit) in
+          let hstep : scanCanonV cs syms p dflt start (suc m) ≡ rest =
+            rw hf (cond_false_eq entry rest) in
+          elim (eq-or-lt_of_le hle) [
+            | inl heq ↦ absurd (hne heq)
+            | inr hltj ↦
+                let hle1 : start + 1 ≤ j = omega only hltj in
+                let hlt1 : j < (start + 1) + m = omega only hlt in
+                let ih = scanCanonV_hit_ne cs syms p dflt (start + 1) m j
+                  hle1 hlt1 hhit in
+                rw hstep ih
+          ]
+    ] refl
+
+mod _ where
+  unfolding decLutTable
+  pub zero_lut_no_hit : (counts syms : List ℕ) (n p : ℕ)
+    → length counts ≡ 16 → sumCounts counts ≡ n → sumCounts counts ≤ 256
+    → length syms ≡ n → p < 256
+    → get_or (decLutTable counts syms n) p 0 ≡ 0
+    → (k : ℕ) → k < n → canonHitF counts p k ≡ false
+  zero_lut_no_hit counts syms n p hlen hsum hn256 hsym hp hentry k hk =
+    let hbuilt : get_or (decLutTable counts syms n) p 0
+        ≡ scanCanonV counts syms p 0 0 n =
+      build_huff_decode_lut_eq counts syms n hlen hsum (omega only (hsum, hn256))
+        hsym p hp in
+    let hscan : scanCanonV counts syms p 0 0 n ≡ 0 = sym hbuilt ∙ hentry in
+    elim (canonHitF counts p k) as (λ b. (canonHitF counts p k ≡ b)
+        → canonHitF counts p k ≡ false) [
+      | true ↦ λ hh.
+          let hno : scanCanonV counts syms p 0 0 n ≢ 0 =
+            scanCanonV_hit_ne counts syms p 0 0 n k (omega only)
+              (omega only hk) hh in
+          absurd (hno hscan)
+      | false ↦ λ hf. hf
+    ] refl
+
+-- ---- Spec-level hit corresponds to a canonical short code ---------------
+-- If the bit walk at length `i < 8` sees a hit condition with code1 being
+-- the top (i+1) bits of the 8-bit prefix `p`, then canonicalAt finds a
+-- symbol of length i+1 with code code1.  This is the inverse of
+-- `decode_canon_one`, used for the zero-LUT skip of the first 8 bits.
+
+mod _ where
+  unfolding bin_get cumWalk firstWalk canonicalAt_hit
+  pub level_hit_canon : (counts : List ℕ) (i p code1 : ℕ)
+    → length counts ≡ 16 → sumCounts counts ≤ 256
+    → i < 8
+    → code1 ≡ p / 2 ^ (7 - i)
+    → leb (firstWalk counts i) code1 ≡ true
+    → ltb code1 (wadd (firstWalk counts i) (get_or counts i 0)) ≡ true
+    → (k : ℕ) × (k < sumCounts counts)
+        × (canonicalAt counts k ≡ some (code1, i + 1))
+  level_hit_canon counts i p code1 hlen hsum256 hi hcode hleb hltb =
+    let c = get_or counts i 0 in
+    let first = firstWalk counts i in
+    let valptr = cumWalk counts i in
+    let hupper = wadd first c in
+    let hle : first ≤ code1 = (leb-eq-true_iff first code1).0 hleb in
+    let hltU : code1 < hupper = (ltb-eq-true_iff code1 hupper).0 hltb in
+    let hi16 : i < 16 = omega only hi in
+    let hilen : i < length counts = subst (λ z. i < z) (sym hlen) hi16 in
+    let hcLe : c ≤ sumCounts counts = get_or_le_sum counts i hilen in
+    let hfirstLt : first < 2 ^ 25 =
+      firstWalk_lt25 counts i (sumCounts counts) hlen refl hsum256 (omega only hi) in
+    let hsum31 : first + c < 2 ^ 31 =
+      omega only (hfirstLt, hcLe, hsum256) in
+    let hsumLt : first + c < 2 ^ 32 = omega only hsum31 in
+    let hupperEq : hupper ≡ first + c = wadd_small first c hsumLt in
+    let hlt : code1 < first + c = subst (λ z. code1 < z) hupperEq hltU in
+    let hcPos : 0 < c = omega only (hle, hlt) in
+    let k = valptr + (code1 - first) in
+    let hdiff : code1 - first < c = omega only (hle, hlt) in
+    let hcs : cumWalk counts (suc i) ≡ valptr + c = cumWalk_suc counts i in
+    let hkCumLt : k < cumWalk counts (suc i) =
+      subst (λ z. k < z) (sym hcs) (omega only hdiff) in
+    let hcumLe : cumWalk counts (suc i) ≤ sumCounts counts =
+      let h : cumWalk counts (suc i) ≤ cumWalk counts 16 =
+        cumWalk_le_cum counts (suc i) 16 hlen (omega only hi) (omega only) in
+      let h16 : cumWalk counts 16 ≡ sumCounts counts = cumWalk_16_eq_sum counts hlen in
+      subst (λ z. cumWalk counts (suc i) ≤ z) h16 h in
+    let hkSum : k < sumCounts counts = omega only (hkCumLt, hcumLe) in
+    let hkdef : k ≡ valptr + (code1 - first) = refl in
+    let w = canonicalAt_hit counts k hlen hsum256 hkSum in
+    let hjEq : w.0 ≡ i =
+      elim (dec_le w.0 i) [
+        | yes hleji ↦
+            elim (eq-or-lt_of_le hleji) [
+              | inl heq ↦ heq
+              | inr hltj ↦
+                  let hleS : suc w.0 ≤ i = omega only hltj in
+                  let hcw : cumWalk counts (suc w.0) ≤ cumWalk counts i =
+                    cumWalk_le_cum counts (suc w.0) i hlen hleS (omega only hi) in
+                  absurd (omega only (w.3, hcw, hkdef, hle))
+            ]
+        | no hno ↦
+            let hlti : i < w.0 = omega only hno in
+            let hleSi : suc i ≤ w.0 = omega only hlti in
+            let hcw : cumWalk counts (suc i) ≤ cumWalk counts w.0 =
+              cumWalk_le_cum counts (suc i) w.0 hlen hleSi (omega only w.1) in
+            absurd (omega only (hkCumLt, hcw, w.2))
+      ]
+    in
+    let e1 : firstWalk counts w.0 ≡ first =
+      ap (λ z. firstWalk counts z) hjEq in
+    let e2 : cumWalk counts w.0 ≡ valptr =
+      ap (λ z. cumWalk counts z) hjEq in
+    let hA : firstWalk counts w.0 + (k - cumWalk counts w.0)
+        ≡ first + (k - valptr) =
+      ap₂ (λ a b. a + (k - b)) e1 e2 in
+    let hB : first + (k - valptr) ≡ code1 = omega only (hle, hkdef) in
+    let hleft : firstWalk counts w.0 + (k - cumWalk counts w.0) ≡ code1 =
+      hA ∙ hB in
+    let hright : suc w.0 ≡ i + 1 = omega only hjEq in
+    let hcan0 : canonicalAt counts k
+        ≡ some (firstWalk counts w.0 + (k - cumWalk counts w.0), suc w.0) = w.4 in
+    let hcan1 : canonicalAt counts k ≡ some (code1, suc w.0) =
+      subst (λ z. canonicalAt counts k ≡ some (z, suc w.0)) hleft hcan0 in
+    let hcan : canonicalAt counts k ≡ some (code1, i + 1) =
+      subst (λ z. canonicalAt counts k ≡ some (code1, z)) hright hcan1 in
+    (k, hkSum, hcan)
+
+mod _ where
+  unfolding widthBits
+  pub widthBits_prefix_step : (i p : ℕ) → i < 8
+    → widthBits (8 - i) (p % 2 ^ (8 - i))
+      ≡ bit_and (p / 2 ^ (7 - i)) 1
+        ∷ widthBits (7 - i) (p % 2 ^ (7 - i))
+  widthBits_prefix_step i p hi =
+    let r = 7 - i in
+    let hsr : 8 - i ≡ suc r = omega only hi in
+    let h1 : widthBits (8 - i) (p % 2 ^ (8 - i))
+        ≡ widthBits (suc r) (p % 2 ^ (suc r)) =
+      ap₂ widthBits hsr (ap (λ z. p % 2 ^ z) hsr) in
+    let h2 : widthBits (suc r) (p % 2 ^ (suc r))
+        ≡ bit_and ((p % 2 ^ (suc r)) / 2 ^ r) 1
+          ∷ widthBits r ((p % 2 ^ (suc r)) % 2 ^ r) =
+      widthBits_suc_eq r (p % 2 ^ suc r) in
+    let hhead : bit_and ((p % 2 ^ (suc r)) / 2 ^ r) 1
+        ≡ bit_and (p / 2 ^ r) 1 = mod_div_bit p r in
+    let htail : widthBits r ((p % 2 ^ (suc r)) % 2 ^ r)
+        ≡ widthBits r (p % 2 ^ r) =
+      ap (λ z. widthBits r z) (mod_pow_drop2 p r) in
+    h1 ∙ h2 ∙ ap₂ (λ a b. a ∷ b) hhead htail
+
+mod _ where
+  unfolding wmul wadd
+  pub code_shift_eq : (i p : ℕ) → i < 8 → p < 256
+    → wadd (wmul (p / 2 ^ (8 - i)) 2) (bit_and (p / 2 ^ (7 - i)) 1)
+      ≡ p / 2 ^ (7 - i)
+  code_shift_eq i p hi hp =
+    let r = 7 - i in
+    let hsr : 8 - i ≡ suc r = omega only hi in
+    let hqSub : p / 2 ^ suc r ≡ p / 2 ^ (8 - i) =
+      ap (λ z. p / 2 ^ z) (sym hsr) in
+    let hpow8 : 2 ^ 8 ≡ 256 = refl in
+    let hp2 : p < 2 ^ 8 = subst (λ z. p < z) (sym hpow8) hp in
+    let hlt1 : p / 2 ^ r < 2 ^ 31 =
+      let h : p / 2 ^ r < 2 ^ (8 - r) = div_lt_pow p r 8 hp2 (omega only hi) in
+      let h2 : 2 ^ (8 - r) < 2 ^ 31 =
+        two-pow-lt-two-pow (8 - r) 31 (omega only) in
+      omega only (h, h2) in
+    let hlt2 : p / 2 ^ suc r < 2 ^ 31 =
+      let h : p / 2 ^ suc r < 2 ^ (8 - suc r) =
+        div_lt_pow p (suc r) 8 hp2 (omega only hi) in
+      let h2 : 2 ^ (8 - suc r) < 2 ^ 31 =
+        two-pow-lt-two-pow (8 - suc r) 31 (omega only) in
+      omega only (h, h2) in
+    let hcore : wadd (wmul (p / 2 ^ suc r) 2) (bit_and (p / 2 ^ r) 1)
+        ≡ p / 2 ^ r = code_step_eq p r hlt1 hlt2 in
+    let hA : wadd (wmul (p / 2 ^ (8 - i)) 2) (bit_and (p / 2 ^ r) 1)
+        ≡ wadd (wmul (p / 2 ^ suc r) 2) (bit_and (p / 2 ^ r) 1) =
+      ap (λ z. wadd (wmul z 2) (bit_and (p / 2 ^ r) 1)) (sym hqSub) in
+    hA ∙ hcore
+
+mod _ where
+  unfolding decValid decBase decCount
+  pub skip_hit_cover : (counts : List ℕ) (i p : ℕ)
+    → length counts ≡ 16 → sumCounts counts ≤ 256 → i < 8 → p < 256
+    → leb (firstWalk counts i) (p / 2 ^ (7 - i)) ≡ true
+    → ltb (p / 2 ^ (7 - i)) (wadd (firstWalk counts i) (get_or counts i 0)) ≡ true
+    → (k : ℕ) × (k < sumCounts counts)
+        × (canonicalAt counts k ≡ some (p / 2 ^ (7 - i), suc i))
+        × (decValid (suc i) (p / 2 ^ (7 - i)) ≡ true)
+        × (decBase (suc i) (p / 2 ^ (7 - i)) ≤ p)
+        × (p < decBase (suc i) (p / 2 ^ (7 - i)) + decCount (suc i))
+  skip_hit_cover counts i p hlen hsum256 hi hp hleb hltb =
+    let r = 7 - i in
+    let code = p / 2 ^ r in
+    let hw = level_hit_canon counts i p code hlen hsum256 hi refl hleb hltb in
+    let k = hw.0 in
+    let hkSum = hw.1 in
+    let hcan0 = hw.2 in
+    let hisuc : i + 1 ≡ suc i = omega only in
+    let hcan : canonicalAt counts k ≡ some (code, suc i) =
+      hcan0 ∙ ap (λ z. some (code, z)) hisuc in
+    let hpow8 : 2 ^ 8 ≡ 256 = refl in
+    let hp2 : p < 2 ^ 8 = subst (λ z. p < z) (sym hpow8) hp in
+    let hexp : 8 - suc i ≡ r = omega only hi in
+    let hclt0 : code < 2 ^ (8 - r) =
+      div_lt_pow p r 8 hp2 (omega only hi) in
+    let hexpDiv : 8 - r ≡ suc i = omega only hi in
+    let hclt : code < 2 ^ (suc i) =
+      subst (λ z. code < 2 ^ z) hexpDiv hclt0 in
+    let hl1 : 1 ≤ suc i = omega only in
+    let hl8 : suc i ≤ 8 = omega only hi in
+    let hdv : decValid (suc i) code ≡ true = decValid_of (suc i) code hl1 hl8 hclt in
+    let hdiv : p / 2 ^ r ≡ code = refl in
+    let hup : p < (code + 1) * 2 ^ r = div_lt_succ_mul p r code hdiv in
+    let hbaseEq : decBase (suc i) code ≡ code * 2 ^ r =
+      ap (λ e. code * 2 ^ e) hexp in
+    let hdadd : code * 2 ^ r + p % 2 ^ r ≡ p = div-add-mod' p (2 ^ r) in
+    let hlow0 : code * 2 ^ r + p % 2 ^ r ≡ p = hdadd in
+    let hlow : code * 2 ^ r ≤ p = omega only hlow0 in
+    let hleBase : decBase (suc i) code ≤ p = subst (λ z. z ≤ p) (sym hbaseEq) hlow in
+    let hsumEq : decBase (suc i) code + decCount (suc i) ≡ (code + 1) * 2 ^ r =
+      subst (λ z. decBase (suc i) code + decCount (suc i) ≡ (code + 1) * 2 ^ z)
+        hexp (decBase_add_count (suc i) code) in
+    let hltUp : p < decBase (suc i) code + decCount (suc i) =
+      subst (λ z. p < z) (sym hsumEq) hup in
+    (k, hkSum, hcan, hdv, hleBase, hltUp)
+
+mod _ where
+  unfolding huffDecodeBits wmul wadd bin_get cumWalk firstWalk
+  pub huffSkipStep : (counts syms : List ℕ) (p : ℕ) (rest : List ℕ) (i : ℕ)
+    → length counts ≡ 16 → sumCounts counts ≤ 256 → i < 8 → p < 256
+    → ((k : ℕ) → k < sumCounts counts → canonHitF counts p k ≡ false)
+    → huffDecodeBits counts syms
+        (widthBits (8 - i) (p % 2 ^ (8 - i)) ++ rest)
+        (16 - i) i (firstWalk counts i) (cumWalk counts i) (p / 2 ^ (8 - i))
+      ≡ huffDecodeBits counts syms
+        (widthBits (7 - i) (p % 2 ^ (7 - i)) ++ rest)
+        (16 - suc i) (suc i) (firstWalk counts (suc i))
+        (cumWalk counts (suc i)) (p / 2 ^ (7 - i))
+  huffSkipStep counts syms p rest i hlen hsum256 hi hp hno =
+    let c = get_or counts i 0 in
+    let bit = bit_and (p / 2 ^ (7 - i)) 1 in
+    let code = p / 2 ^ (8 - i) in
+    let first = firstWalk counts i in
+    let valptr = cumWalk counts i in
+    let code1 = wadd (wmul code 2) bit in
+    let upper = wadd first c in
+    let hcode1 : code1 ≡ p / 2 ^ (7 - i) = code_shift_eq i p hi hp in
+    let hprefix : widthBits (8 - i) (p % 2 ^ (8 - i))
+        ≡ bit ∷ widthBits (7 - i) (p % 2 ^ (7 - i)) =
+      widthBits_prefix_step i p hi in
+    let hlist : widthBits (8 - i) (p % 2 ^ (8 - i)) ++ rest
+        ≡ bit ∷ (widthBits (7 - i) (p % 2 ^ (7 - i)) ++ rest) =
+      ap (λ L. L ++ rest) hprefix in
+    let hfS : 16 - i ≡ suc (15 - i) = omega only hi in
+    let hfNext : 15 - i ≡ 16 - suc i = omega only hi in
+    let hisuc : i + 1 ≡ suc i = omega only hi in
+    let hi16 : i < 16 = omega only hi in
+    let hilen : i < length counts = subst (λ z. i < z) (sym hlen) hi16 in
+    let hcLe : c ≤ sumCounts counts = get_or_le_sum counts i hilen in
+    let hfirstLt : first < 2 ^ 25 =
+      firstWalk_lt25 counts i (sumCounts counts) hlen refl hsum256 (omega only hi) in
+    let hsum31 : first + c < 2 ^ 31 =
+      omega only (hfirstLt, hcLe, hsum256) in
+    let hsumLt : first + c < 2 ^ 32 = omega only hsum31 in
+    let hupperEq : upper ≡ first + c = wadd_small first c hsumLt in
+    let hwmulEq : wmul upper 2 ≡ wmul (first + c) 2 =
+      ap (λ z. wmul z 2) hupperEq in
+    let hwmulSmall : wmul (first + c) 2 ≡ (first + c) * 2 =
+      wmul2_small (first + c) hsum31 in
+    let hfw : firstWalk counts (suc i) ≡ (first + c) * 2 = firstWalk_suc counts i in
+    let hnewFirst : wmul upper 2 ≡ firstWalk counts (suc i) =
+      hwmulEq ∙ hwmulSmall ∙ sym hfw in
+    let hvalLe : valptr ≤ sumCounts counts =
+      cumWalk_le_sum counts i hlen (omega only hi) in
+    let hvsumLt : valptr + c < 2 ^ 32 =
+      omega only (hvalLe, hcLe, hsum256) in
+    let hwaddEq : wadd valptr c ≡ valptr + c = wadd_small valptr c hvsumLt in
+    let hcs : cumWalk counts (suc i) ≡ valptr + c = cumWalk_suc counts i in
+    let hnewValptr : wadd valptr c ≡ cumWalk counts (suc i) =
+      hwaddEq ∙ sym hcs in
+    let hHfalse : (leb first code1 && ltb code1 upper) ≡ false =
+      bool_false_of_not_true (leb first code1 && ltb code1 upper) (λ hH.
+        let hparts = and_true_parts (leb first code1) (ltb code1 upper) hH in
+        let hleBool : leb first (p / 2 ^ (7 - i)) ≡ true =
+          subst (λ z. leb first z ≡ true) hcode1 hparts.0 in
+        let hltBool : ltb (p / 2 ^ (7 - i)) upper ≡ true =
+          subst (λ z. ltb z upper ≡ true) hcode1 hparts.1 in
+        let hcov = skip_hit_cover counts i p hlen hsum256 hi hp hleBool hltBool in
+        let k = hcov.0 in
+        let hkSum = hcov.1 in
+        let hcan = hcov.2 in
+        let hdv = hcov.3 in
+        let hleB = hcov.4 in
+        let hltU = hcov.5 in
+        let hhit : canonHitF counts p k ≡ true =
+          canonHitF_some counts p k (p / 2 ^ (7 - i)) (suc i)
+            hcan hdv hleB hltU in
+        let hnoK : canonHitF counts p k ≡ false = hno k hkSum in
+        false≢true (sym hnoK ∙ hhit)
+      ) in
+    elim (eqb c 0) as (λ b. (eqb c 0 ≡ b)
+        → huffDecodeBits counts syms
+            (widthBits (8 - i) (p % 2 ^ (8 - i)) ++ rest)
+            (16 - i) i (firstWalk counts i) (cumWalk counts i) (p / 2 ^ (8 - i))
+          ≡ huffDecodeBits counts syms
+            (widthBits (7 - i) (p % 2 ^ (7 - i)) ++ rest)
+            (16 - suc i) (suc i) (firstWalk counts (suc i))
+            (cumWalk counts (suc i)) (p / 2 ^ (7 - i))) [
+      | true ↦ λ hs.
+          rw (hlist, hfS, hs, hisuc, hfNext, hnewFirst, hnewValptr, hcode1) refl
+      | false ↦ λ hf.
+          rw (hlist, hfS, hf, hHfalse, hisuc, hfNext, hnewFirst, hnewValptr, hcode1) refl
+    ] refl
+
+mod _ where
+  pub huffDecodeBits_congr : (counts syms : List ℕ)
+    (bits1 bits2 : List ℕ) (fuel1 fuel2 len1 len2 first1 first2 val1 val2 code1 code2 : ℕ)
+    → bits1 ≡ bits2 → fuel1 ≡ fuel2 → len1 ≡ len2
+    → first1 ≡ first2 → val1 ≡ val2 → code1 ≡ code2
+    → huffDecodeBits counts syms bits1 fuel1 len1 first1 val1 code1
+      ≡ huffDecodeBits counts syms bits2 fuel2 len2 first2 val2 code2
+  huffDecodeBits_congr counts syms bits1 bits2 fuel1 fuel2 len1 len2
+      first1 first2 val1 val2 code1 code2 hb hf hl hfst hv hc =
+    let s1 = ap (λ b. huffDecodeBits counts syms b fuel1 len1 first1 val1 code1) hb in
+    let s2 = ap (λ x. huffDecodeBits counts syms bits2 x len1 first1 val1 code1) hf in
+    let s3 = ap (λ x. huffDecodeBits counts syms bits2 fuel2 x first1 val1 code1) hl in
+    let s4 = ap (λ x. huffDecodeBits counts syms bits2 fuel2 len2 x val1 code1) hfst in
+    let s5 = ap (λ x. huffDecodeBits counts syms bits2 fuel2 len2 first2 x code1) hv in
+    let s6 = ap (λ x. huffDecodeBits counts syms bits2 fuel2 len2 first2 val2 x) hc in
+    s1 ∙ s2 ∙ s3 ∙ s4 ∙ s5 ∙ s6
+
+mod _ where
+  unfolding huffDecodeBits
+  pub skip_rem_eq : (counts syms : List ℕ) (p rem : ℕ) (rest : List ℕ)
+    → length counts ≡ 16 → sumCounts counts ≤ 256 → rem ≤ 8 → p < 256
+    → ((k : ℕ) → k < sumCounts counts → canonHitF counts p k ≡ false)
+    → huffDecodeBits counts syms (widthBits rem (p % 2 ^ rem) ++ rest)
+        (8 + rem) (8 - rem) (firstWalk counts (8 - rem))
+        (cumWalk counts (8 - rem)) (p / 2 ^ rem)
+      ≡ huffDecodeBits counts syms rest 8 8
+        (firstWalk counts 8) (cumWalk counts 8) p
+  skip_rem_eq counts syms p zero rest hlen hsum256 hrem hp hno =
+    let hbits : widthBits zero (p % 2 ^ zero) ++ rest ≡ rest = refl in
+    let hfuel : 8 + zero ≡ 8 = add-zero 8 in
+    let hlen0 : 8 - zero ≡ 8 = sub-zero 8 in
+    let hfirst : firstWalk counts (8 - zero) ≡ firstWalk counts 8 =
+      ap (λ z. firstWalk counts z) hlen0 in
+    let hval : cumWalk counts (8 - zero) ≡ cumWalk counts 8 =
+      ap (λ z. cumWalk counts z) hlen0 in
+    let hcode : p / 2 ^ zero ≡ p = div-one p in
+    huffDecodeBits_congr counts syms
+      (widthBits zero (p % 2 ^ zero) ++ rest) rest
+      (8 + zero) 8 (8 - zero) 8
+      (firstWalk counts (8 - zero)) (firstWalk counts 8)
+      (cumWalk counts (8 - zero)) (cumWalk counts 8)
+      (p / 2 ^ zero) p
+      hbits hfuel hlen0 hfirst hval hcode
+  skip_rem_eq counts syms p (suc m) rest hlen hsum256 hrem hp hno =
+    let hm8 : m < 8 = omega only hrem in
+    let hi : 8 - suc m < 8 = omega only hm8 in
+    let hstepRaw = huffSkipStep counts syms p rest (8 - suc m)
+      hlen hsum256 hi hp hno in
+    let hEqRem : 8 - (8 - suc m) ≡ suc m = omega only hm8 in
+    let hEqFuelL : 16 - (8 - suc m) ≡ 8 + suc m = omega only hrem in
+    let hbitsL : widthBits (8 - (8 - suc m)) (p % 2 ^ (8 - (8 - suc m))) ++ rest
+        ≡ widthBits (suc m) (p % 2 ^ (suc m)) ++ rest =
+      ap (λ z. widthBits z (p % 2 ^ z) ++ rest) hEqRem in
+    let hcodeL : p / 2 ^ (8 - (8 - suc m)) ≡ p / 2 ^ (suc m) =
+      ap (λ z. p / 2 ^ z) hEqRem in
+    let hstepL : huffDecodeBits counts syms
+          (widthBits (8 - (8 - suc m)) (p % 2 ^ (8 - (8 - suc m))) ++ rest)
+          (16 - (8 - suc m)) (8 - suc m)
+          (firstWalk counts (8 - suc m)) (cumWalk counts (8 - suc m))
+          (p / 2 ^ (8 - (8 - suc m)))
+        ≡ huffDecodeBits counts syms
+          (widthBits (suc m) (p % 2 ^ (suc m)) ++ rest)
+          (8 + suc m) (8 - suc m)
+          (firstWalk counts (8 - suc m)) (cumWalk counts (8 - suc m))
+          (p / 2 ^ (suc m)) =
+      huffDecodeBits_congr counts syms
+        (widthBits (8 - (8 - suc m)) (p % 2 ^ (8 - (8 - suc m))) ++ rest)
+        (widthBits (suc m) (p % 2 ^ (suc m)) ++ rest)
+        (16 - (8 - suc m)) (8 + suc m)
+        (8 - suc m) (8 - suc m)
+        (firstWalk counts (8 - suc m)) (firstWalk counts (8 - suc m))
+        (cumWalk counts (8 - suc m)) (cumWalk counts (8 - suc m))
+        (p / 2 ^ (8 - (8 - suc m))) (p / 2 ^ (suc m))
+        hbitsL hEqFuelL refl refl refl hcodeL in
+    let hstep = sym hstepL ∙ hstepRaw in
+    let hEqRi : 7 - (8 - suc m) ≡ m = omega only hm8 in
+    let hEqFuelR : 16 - suc (8 - suc m) ≡ 8 + m = omega only hrem in
+    let hEqLenR : suc (8 - suc m) ≡ 8 - m = omega only hm8 in
+    let hbitsR : widthBits (7 - (8 - suc m)) (p % 2 ^ (7 - (8 - suc m))) ++ rest
+        ≡ widthBits m (p % 2 ^ m) ++ rest =
+      ap (λ z. widthBits z (p % 2 ^ z) ++ rest) hEqRi in
+    let hfirstR : firstWalk counts (suc (8 - suc m)) ≡ firstWalk counts (8 - m) =
+      ap (λ z. firstWalk counts z) hEqLenR in
+    let hvalR : cumWalk counts (suc (8 - suc m)) ≡ cumWalk counts (8 - m) =
+      ap (λ z. cumWalk counts z) hEqLenR in
+    let hcodeR : p / 2 ^ (7 - (8 - suc m)) ≡ p / 2 ^ m =
+      ap (λ z. p / 2 ^ z) hEqRi in
+    let hconv : huffDecodeBits counts syms
+          (widthBits (7 - (8 - suc m)) (p % 2 ^ (7 - (8 - suc m))) ++ rest)
+          (16 - suc (8 - suc m)) (suc (8 - suc m))
+          (firstWalk counts (suc (8 - suc m)))
+          (cumWalk counts (suc (8 - suc m))) (p / 2 ^ (7 - (8 - suc m)))
+        ≡ huffDecodeBits counts syms
+          (widthBits m (p % 2 ^ m) ++ rest)
+          (8 + m) (8 - m) (firstWalk counts (8 - m))
+          (cumWalk counts (8 - m)) (p / 2 ^ m) =
+      huffDecodeBits_congr counts syms
+        (widthBits (7 - (8 - suc m)) (p % 2 ^ (7 - (8 - suc m))) ++ rest)
+        (widthBits m (p % 2 ^ m) ++ rest)
+        (16 - suc (8 - suc m)) (8 + m)
+        (suc (8 - suc m)) (8 - m)
+        (firstWalk counts (suc (8 - suc m))) (firstWalk counts (8 - m))
+        (cumWalk counts (suc (8 - suc m))) (cumWalk counts (8 - m))
+        (p / 2 ^ (7 - (8 - suc m))) (p / 2 ^ m)
+        hbitsR hEqFuelR hEqLenR hfirstR hvalR hcodeR in
+    let ih = skip_rem_eq counts syms p m rest hlen hsum256
+        (omega only hrem) hp hno in
+    hstep ∙ hconv ∙ ih
+
+mod _ where
+  unfolding huffDecodeBits
+  pub skip_prefix8_eq : (counts syms : List ℕ) (p : ℕ) (rest : List ℕ)
+    → length counts ≡ 16 → sumCounts counts ≤ 256 → p < 256
+    → ((k : ℕ) → k < sumCounts counts → canonHitF counts p k ≡ false)
+    → huffDecodeBits counts syms (widthBits 8 p ++ rest) 16 0 0 0 0
+      ≡ huffDecodeBits counts syms rest 8 8
+          (firstWalk counts 8) (cumWalk counts 8) p
+  skip_prefix8_eq counts syms p rest hlen hsum256 hp hno =
+    let hpow8 : 2 ^ 8 ≡ 256 = refl in
+    let hp8 : p < 2 ^ 8 = subst (λ z. p < z) (sym hpow8) hp in
+    let hmod : p % 2 ^ 8 ≡ p = mod-eq_of_lt hp8 in
+    let hdiv : p / 2 ^ 8 ≡ 0 = div-eq_of_lt hp8 in
+    let hbits : widthBits 8 p ++ rest
+        ≡ widthBits 8 (p % 2 ^ 8) ++ rest =
+      ap (λ z. widthBits 8 z ++ rest) (sym hmod) in
+    let hfirst0 : firstWalk counts 0 ≡ 0 = refl in
+    let hcum0 : cumWalk counts 0 ≡ 0 = refl in
+    let hinit : huffDecodeBits counts syms (widthBits 8 p ++ rest) 16 0 0 0 0
+        ≡ huffDecodeBits counts syms (widthBits 8 (p % 2 ^ 8) ++ rest)
+            16 0 (firstWalk counts 0) (cumWalk counts 0) (p / 2 ^ 8) =
+      huffDecodeBits_congr counts syms
+        (widthBits 8 p ++ rest) (widthBits 8 (p % 2 ^ 8) ++ rest)
+        16 16 0 0 0 (firstWalk counts 0) 0 (cumWalk counts 0) 0 (p / 2 ^ 8)
+        hbits refl refl (sym hfirst0) (sym hcum0) (sym hdiv) in
+    let hskip = skip_rem_eq counts syms p 8 rest hlen hsum256
+        (omega only) hp hno in
+    hinit ∙ hskip
+
+-- ---- Zero-LUT 8-bit skip from an already-filled state ---------------------
+-- Once the fill reached 8 bits, a zero 8-bit LUT entry sends the top-level
+-- model to its long-code fallback; the canonical walk skips the first 8 bits
+-- by `skip_prefix8_eq` and the loop model matches the remainder by
+-- `fb_decode_loop_eq`.  This gives the general zero-LUT tail equality for
+-- arbitrary >=8-bit inputs, without a canonical-code assumption.
+
+mod _ where
+  unfolding fbFastDecodeM fbShortGuard fbLongM fbLoop0M fbPfx fbLutLen
+    fbLutSym fbLutEntry fbMapOpt fbTail fbDecodeLoopM fbReadState
+    fbReadShift fbReadBuf2
+  pub fb_fast_zero_from8 : (counts syms bs : List ℕ) (n : ℕ) (rest : List ℕ)
+      (p f8 : FBState)
+    → length counts ≡ 16 → sumCounts counts ≡ n → n ≤ 256
+    → length syms ≡ n
+    → p.0.0 ≤ length bs → p.1 ≤ 32 → p.0.1 < 2 ^ p.1
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → f8 ≡ fbFillM 3 bs p.0.0 p.0.1 p.1 8
+    → 8 ≤ f8.1 → f8.0.0 ≤ length bs → f8.1 ≤ 32 → f8.0.1 < 2 ^ f8.1
+    → get_or (decLutTable counts syms n) (fbPfx f8) 0 ≡ 0
+    → fbTail bs f8 ≡ widthBits 8 (fbPfx f8) ++ rest
+    → fbMapOpt bs (fbFastDecodeM counts syms bs p)
+      ≡ huffDecodeBits counts syms rest 8 8
+          (firstWalk counts 8) (cumWalk counts 8) (fbPfx f8)
+  fb_fast_zero_from8 counts syms bs n rest p f8 hlen hsumN hn256 hsymLen
+      hple hnb hbuf hbytes hfill hge8 hple8 hnb8 hbuf8 hnoLut htail8 =
+    let pfx = fbPfx f8 in
+    let hleb8 : leb 8 f8.1 ≡ true =
+      (leb-eq-true_iff 8 f8.1).1 hge8 in
+    let hltPfx : ltb pfx 256 ≡ true =
+      (ltb-eq-true_iff pfx 256).1 (fb_pfx_lt f8) in
+    let hEntry0 : fbLutEntry counts syms (length syms) f8 ≡ 0 =
+      subst (λ z. get_or (decLutTable counts syms z) pfx 0 ≡ 0)
+        (sym hsymLen) hnoLut in
+    let hLen0 : fbLutLen counts syms (length syms) f8 ≡ 0 =
+      ap (λ e. e / 256) hEntry0 in
+    let hGuardF : fbShortGuard counts syms f8 ≡ false = rw hLen0 refl in
+    let hModel : fbFastDecodeM counts syms bs p
+        ≡ fbLongM counts syms bs f8 =
+      rw (sym hfill, hleb8, hltPfx, hGuardF) refl in
+    let f16 = fbFillM 3 bs f8.0.0 f8.0.1 f8.1 16 in
+    let hw16 : 16 ≤ 24 = omega in
+    let hb16 = fbFillM_bounds 3 bs f8.0.0 f8.0.1 f8.1 16
+      hple8 hnb8 hw16 hbuf8 hbytes in
+    let hmono : f8.1 ≤ f16.1 =
+      fbFillM_nbits_ge 3 bs f8.0.0 f8.0.1 f8.1 16 in
+    let hge16 : 8 ≤ f16.1 = le_trans hge8 hmono in
+    let hleb16 : leb 8 f16.1 ≡ true =
+      (leb-eq-true_iff 8 f16.1).1 hge16 in
+    let hLongEval : fbLongM counts syms bs f8
+        ≡ fbDecodeLoopM counts syms bs 8 8
+            (firstWalk counts 8) (cumWalk counts 8) pfx
+            (fbReadState f16 8) =
+      rw hleb16 refl in
+    let fR = fbReadState f16 8 in
+    let hposR : fR.0.0 ≤ length bs = hb16.0 in
+    let hnbR : fR.1 ≤ 32 = omega only hb16.1 in
+    let shR = f16.1 - 8 in
+    let hmaskR : fbReadBuf2 f16 8 ≡ f16.0.1 % 2 ^ shR =
+      fb_read_buf2_eq_sub1 f16 8
+        ∙ bit_and-two-pow-sub-one shR f16.0.1 in
+    let hbufR : fR.0.1 < 2 ^ fR.1 =
+      subst (λ z. z < 2 ^ shR) (sym hmaskR)
+        (mod-lt f16.0.1 (two-pow-pos shR)) in
+    let hcons16 = fb_state_consume_tail bs f16 8 hge16 hb16.2 in
+    let htf16 : fbTail bs f16 ≡ widthBits 8 pfx ++ rest =
+      fbFillM_tail 3 bs f8.0.0 f8.0.1 f8.1 16 hple8 hnb8 hw16 hbuf8 hbytes
+      ∙ htail8 in
+    let hdrop : drop 8 (fbTail bs f16) ≡ rest =
+      let hd1 : drop 8 (fbTail bs f16) ≡ drop 8 (widthBits 8 pfx ++ rest) =
+        ap (λ T. drop 8 T) htf16 in
+      let hlenW : length (widthBits 8 pfx) ≡ 8 = widthBits_len 8 pfx in
+      let hleW : 8 ≤ length (widthBits 8 pfx) =
+        subst (λ z. 8 ≤ z) (sym hlenW) (le_refl 8) in
+      let hgeW : length (widthBits 8 pfx) ≤ 8 =
+        subst (λ z. z ≤ 8) (sym hlenW) (le_refl 8) in
+      let hnil : drop 8 (widthBits 8 pfx) ≡ [] =
+        drop_of_length-le (widthBits 8 pfx) hgeW in
+      let hdropNil : [] ++ rest ≡ rest = refl in
+      let hdropTail : drop 8 (widthBits 8 pfx) ++ rest ≡ rest =
+        subst (λ z. z ++ rest ≡ rest) (sym hnil) hdropNil in
+      let hdrop1 : drop 8 (widthBits 8 pfx ++ rest) ≡ rest =
+        drop-append_of_le 8 (widthBits 8 pfx) rest hleW ∙ hdropTail in
+      hd1 ∙ hdrop1 in
+    let hTailR : fbTail bs fR ≡ rest = hcons16.2 ∙ hdrop in
+    let hdisj16 = fbFillM_3_tail_disj bs f8 16 hw16 in
+    let hdisjR : (length (fbTail bs fR) ≡ fR.1) ⊎ (fR.1 ≥ 8) =
+      elim hdisj16 [
+        | inl hlenEq ↦
+            let hdropL : length (fbTail bs fR)
+                ≡ length (fbTail bs f16) - 8 =
+              ap length hcons16.2 ∙ length-drop 8 (fbTail bs f16) in
+            let heq : length (fbTail bs fR) ≡ fR.1 =
+              omega only (hdropL, hlenEq) in
+            inl heq
+        | inr hge16a ↦ inr (omega only hge16a)
+      ] in
+    let hloop = fb_decode_loop_eq counts syms bs 8 8
+      (firstWalk counts 8) (cumWalk counts 8) pfx fR
+      hposR hnbR hbufR hbytes (omega only) hdisjR in
+    let hSpecAfter : huffDecodeBits counts syms (fbTail bs fR) 8 8
+          (firstWalk counts 8) (cumWalk counts 8) pfx
+        ≡ huffDecodeBits counts syms rest 8 8
+          (firstWalk counts 8) (cumWalk counts 8) pfx =
+      ap (λ L. huffDecodeBits counts syms L 8 8
+          (firstWalk counts 8) (cumWalk counts 8) pfx) hTailR in
+    let hMap : fbMapOpt bs (fbFastDecodeM counts syms bs p)
+        ≡ fbMapOpt bs (fbDecodeLoopM counts syms bs 8 8
+            (firstWalk counts 8) (cumWalk counts 8) pfx fR) =
+      ap (λ o. fbMapOpt bs o) (hModel ∙ hLongEval) in
+    hMap ∙ hloop ∙ hSpecAfter
+
+mod _ where
+  unfolding fbFastDecodeM fbTail fbFillM fbStepState
+  pub fb_fast_decode_zero_lut_eq : (counts syms bs : List ℕ) (n : ℕ)
+      (rest : List ℕ) (p : FBState)
+    → length counts ≡ 16 → sumCounts counts ≡ n → n ≤ 256
+    → length syms ≡ n
+    → p.0.0 ≤ length bs → p.1 ≤ 32 → p.0.1 < 2 ^ p.1
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → 8 ≤ (fbFillM 3 bs p.0.0 p.0.1 p.1 8).1
+    → get_or (decLutTable counts syms n)
+        (fbPfx (fbFillM 3 bs p.0.0 p.0.1 p.1 8)) 0 ≡ 0
+    → fbTail bs p
+        ≡ widthBits 8 (fbPfx (fbFillM 3 bs p.0.0 p.0.1 p.1 8)) ++ rest
+    → fbMapOpt bs (fbFastDecodeM counts syms bs p)
+      ≡ huffDecodeBits counts syms (fbTail bs p) 16 0 0 0 0
+  fb_fast_decode_zero_lut_eq counts syms bs n rest p hlen hsumN hn256 hsymLen
+      hple hnb hbuf hbytes hge8 hnoLut htailInit =
+    let f8 = fbFillM 3 bs p.0.0 p.0.1 p.1 8 in
+    let hw24 : 8 ≤ 24 = omega in
+    let hb8 = fbFillM_bounds 3 bs p.0.0 p.0.1 p.1 8
+      hple hnb hw24 hbuf hbytes in
+    let htf : fbTail bs f8 ≡ fbTail bs p =
+      fbFillM_tail 3 bs p.0.0 p.0.1 p.1 8 hple hnb hw24 hbuf hbytes in
+    let pfx = fbPfx f8 in
+    let htail8 : fbTail bs f8 ≡ widthBits 8 pfx ++ rest = htf ∙ htailInit in
+    let hModelEq : fbMapOpt bs (fbFastDecodeM counts syms bs p)
+        ≡ huffDecodeBits counts syms rest 8 8
+            (firstWalk counts 8) (cumWalk counts 8) pfx =
+      fb_fast_zero_from8 counts syms bs n rest p f8 hlen hsumN hn256 hsymLen
+        hple hnb hbuf hbytes refl hge8 hb8.0 hb8.1 hb8.2 hnoLut htail8 in
+    let hpPfx : pfx < 256 = fb_pfx_lt f8 in
+    let hsum256 : sumCounts counts ≤ 256 = omega only (hsumN, hn256) in
+    let hnoHitN : (k : ℕ) → k < n → canonHitF counts pfx k ≡ false =
+      zero_lut_no_hit counts syms n pfx hlen hsumN hsum256 hsymLen hpPfx hnoLut in
+    let hnoHit : (k : ℕ) → k < sumCounts counts → canonHitF counts pfx k ≡ false =
+      λ k hk. hnoHitN k (subst (λ z. k < z) hsumN hk) in
+    let hskip : huffDecodeBits counts syms (widthBits 8 pfx ++ rest)
+          16 0 0 0 0
+        ≡ huffDecodeBits counts syms rest 8 8
+            (firstWalk counts 8) (cumWalk counts 8) pfx =
+      skip_prefix8_eq counts syms pfx rest hlen hsum256 hpPfx hnoHit in
+    let hSpecInit : huffDecodeBits counts syms (fbTail bs p) 16 0 0 0 0
+        ≡ huffDecodeBits counts syms (widthBits 8 pfx ++ rest) 16 0 0 0 0 =
+      ap (λ L. huffDecodeBits counts syms L 16 0 0 0 0) htailInit in
+    hModelEq ∙ sym (hSpecInit ∙ hskip)
