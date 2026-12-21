@@ -1100,6 +1100,10 @@ Flags multichannel hashes: 512 `ef217870...`, 30MP `b1264ecc...`, gallery
 - Remaining gap is effectively closed: total outputs are within +14 B / -135 B
   / -777 B of reference (<=0.0017%), and the remaining difference is locked-core
   offset spelling plus input-map pixel variance, not JPEG encoding.
+  **Correction (§17):** the +6 B XMP delta is not a `%g`-6 spelling issue but a
+  metadata value difference (`0.015625` vs reference v2.0.2 `1e-7`); §17
+  resolves it bake-locally so multichannel XMP now matches reference byte-for-
+  byte and total deltas are only the input-map pixel variance (+8/-141/-783 B).
 ## 16. Final reproducible bake refresh on master `4717a8b` (branch `benchfinal`, 2026-12-21)
 
 HEAD `4717a8b` (= `origin/master` at run time; includes encfast9 #169,
@@ -1142,3 +1146,77 @@ outputs `benchfinal/bake_out_{512,30mp,gallery}/{ours,ref}.jpg`.
 - Caveat: reference is BestQuality two-pass, preserves SDR base and may use
   multiple threads; ours pinned one core; only existing fixtures/settings
   exercised (`--scale 1`, default multichannel, q90/gm-q90 flags as §13).
+
+## 17. Reference v2.0.2 offset metadata parity (branch `bakexmp`, base `01831f4`, 2026-12-21)
+
+### 17.1 Diagnosis: semantic value difference, not XMP spelling
+
+The +6 B residual in §15 was **not** a `%g`-6 formatting issue: the reference
+binary (`libultrahdr-rs` vendored libultrahdr v2.0.2, `lib/include/ultrahdr/
+gainmapmath.h`) defines `kSdrOffset = kHdrOffset = 1e-7f`, so its secondary XMP
+writes `hdrgm:OffsetSDR="1e-07"` / `OffsetHDR="1e-07"` via `%g`-6 (5 chars
+each).  The locked core `src/genmeta.rt` `meta_two_pass_from_extremes` follows
+the locked newer libultrahdr e9d95e2 spec (`specs/GenMeta.antt` `gmkSdrOffsetF =
+gmkHdrOffsetF = 0.015625 = 1/64`; `notes/api-pipeline.md` §5.1), so it emitted
+`0.015625` (8 chars each): +3 chars x 2 offsets = +6 B.  This is a metadata
+**value** difference; printing `1e-07` while keeping internal metadata
+`0.015625` would make XMP and ISO metadata disagree, so that spoof was rejected.
+
+### 17.2 Bake-local resolution (locked core untouched)
+
+- `bake/src/main.rt`: added `kRefOffsetF: f32 = 1e-7` and `with_ref_offsets`,
+  applied only in the default multichannel `prepare_two_pass_multi_f` path
+  immediately after `meta_two_pass_from_extremes`.  This mirrors the reference
+  v2.0.2 metadata offsets and makes them consistent with the already bake-local
+  v2.0.2 `compute_gain_fast` offsets (`1e-7`).  XMP and ISO fractions now
+  genuinely serialize `1e-7`; `validate_meta_real`/`real_to_frac`/g6/finalize
+  paths unchanged.
+- No locked files changed: `SPEC.md`, `SPEC.lock.md`, `specs/*`, `proofs/*`,
+  `src/genmeta.rt`, `src/xmpwrite.rt`, `src/encasm.rt`, `src/encfinalize.rt`
+  untouched.  The core `meta_two_pass_from_extremes` contract remains 1/64;
+  bake is the out-of-scope benchmark CLI (SPEC §0.2) that mirrors v2.0.2.
+- Scalar `--multichannel=false` path uses one-pass metadata offsets 0 and is
+  unchanged (`006997c6...`, 417,277 B; flags scalar `c3801090...`, 203,802 B).
+- Old-vs-new bakesize2 byte audit: only metadata bytes change.  In the primary
+  stream only the XMP `Item:Length` digits and MPF secondary-size/offset fields
+  differ; in the secondary JPEG only the XMP offset attributes, the ISO APP2
+  offset-fraction bytes, and the dependent segment length differ; the secondary
+  SOS+entropy tail is byte-identical between old and new (`==` verified for all
+  three pairs).
+
+### 17.3 Final sizes / XMP / ISO / validity
+
+| pair | §15 bytes | final bytes | ref bytes | final/ref | delta | secondary ours/ref | gain-map delta | XMP delta |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 512 synthetic | 822,854 | **822,848** | 822,840 | 1.0000097x | +8 | 548,111 / 548,103 | +8 | **0** |
+| 30MP derived | 45,931,547 | **45,931,541** | 45,931,682 | 0.9999969x | -141 | 33,364,618 / 33,364,759 | -141 | **0** |
+| gallery | 59,441,805 | **59,441,799** | 59,442,582 | 0.9999868x | -783 | 49,757,433 / 49,758,216 | -783 | **0** |
+
+- Secondary gain-map XMP packet is **byte-identical to reference** (`==`
+  verified) on all three pairs, including `GainMapMin/Max`, `Gamma`,
+  `OffsetSDR="1e-07"`, `OffsetHDR="1e-07"`, `HDRCapacityMin/Max`,
+  `Version="1.0"` and `BaseRenditionIsHDR="False"`; all parsed hdrgm attributes
+  equal reference.  Primary XMP differs only in `Item:Length` decimal (same
+  digit width; follows the gain-map secondary size, which differs by input-map
+  pixel variance).  Secondary ISO APP2 metadata now matches reference
+  byte-for-byte on 30MP/gallery; on 512 the offset fractions now match
+  reference, leaving the pre-existing 8-byte `GainMapMin/Max` rationalization
+  difference from underlying boost floats (max_boost 7704.684 vs ref 7704.689).
+- `bake_cli check` all three: `probe_stage=0`, `decode_ok=true`, bytes match,
+  checksums now 114,913,664 / 10,910,292,907 / 8,662,596,318 (reference outputs
+  check: 114,913,538 / 10,910,326,950 / 8,662,596,780; difference is decoded
+  gain-map pixel variance), meta max_boost 7704.684 / 2369.471 / 25.089,
+  cap_max 4.926 / 4.926 / 4.925.  Reference rebake of our final outputs exits 0
+  (832,382 / 54,553,853 / 59,856,626 B).  Positional auto-detect 512 equals
+  explicit (`cmp` identical).
+- Final multichannel hashes: 512
+  `a95610de0f1c20247c5089237524e9454f158049313e3ff80fb1e60d0116e8d2`;
+  30MP `d43977c417d41f2fad455d64fbdbaf5c5cb65c251bf4c058f4c6c6c996d3cf2f`;
+  gallery `cdfc73b23efd6f73eff0896d175859ee64322b7da7cf2673d2bec337fc4b3d73`.
+  Flags multichannel `--scale 4 --base-q 90 --gm-q 90 --target-peak 1600`:
+  512 293,094 B `e46d4870...` checksum 92,422,872; 30MP 12,948,050 B
+  `d03bab4f...` checksum 9,633,360,344; gallery 10,412,276 B `ffcdb89e...`
+  checksum 8,252,002,376; all `decode_ok=true` (each 6 B smaller than §15 from
+  the same XMP offset fix).
+- Build `bazel build //bake:bake_cli //:uhdr --jobs=1` (systemd-run scope, full
+  verdict) green; no proof/spec changes.

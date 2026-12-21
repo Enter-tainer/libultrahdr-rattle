@@ -33,26 +33,27 @@
 //!      stores per-channel log2 `computeGain` (v2.0.2 offsets 1e-7, dark clamp
 //!      2.3, fast table log2); XMP merges channels; calibration uses
 //!      FLT_MIN/FLT_MAX sentinels and [-14.3, 15.6] clamp; pass 2 affine-maps
-//!      stored gains (gamma 1).  The provided SDR JPEG bytes become the base;
-//!      if the base lacks ICC, the reference Display P3 sRGB ICC APP2 payload
-//!      is synthesized.  Single channel (`--multichannel=false`) preserves the
-//!      original one-pass byte pipeline (`prepare_one_pass_fast` +
-//!      `encode_jpeg_gray_fast` + re-encoded 4:2:0 primary) and its hashes.
+//!      stored gains (gamma 1).  The v2.0.2 reference metadata offsets
+//!      (`1e-7`, same as computeGain) are applied bake-locally to the stage
+//!      metadata (`with_ref_offsets`), leaving the locked core newer-libultrahdr
+//!      `1/64` `meta_two_pass_from_extremes` contract untouched.  The provided
+//!      SDR JPEG bytes become the base; if the base lacks ICC, the reference
+//!      Display P3 sRGB ICC APP2 payload is synthesized.  Single channel
+//!      (`--multichannel=false`) keeps the original one-pass byte pipeline
+//!      (`prepare_one_pass_fast` + `encode_jpeg_gray_fast` + re-encoded 4:2:0
+//!      primary) and its hashes.
 //!   6. RGB multichannel gain maps are encoded as 3-component 4:4:4 JPEG
 //!      (`encode_color_jpeg_exact`, libjpeg-fixed RGB->YCbCr + trailing-EOB AC
-//!      tail) with the reference COM marker inserted after
-//!      JFIF; `finalize_encode(primary, gainmap, stage)` -> XMP+ISO JPEGR.
+//!      tail) with the reference COM comment; multichannel finalize uses
+//!      `finalize_encode_g6` (C++ `%g`-6 XMP renderer) -> XMP+ISO JPEGR.
 //!
 //! Honest scope/parity differences versus the reference CLI:
 //!   * base JPEG preserves SDR bytes incl. ICC/EXIF/APP13/DRI/sampling;
 //!     ICC APP2 is synthesized identically (614-byte P3 payload) when absent;
 //!   * secondary gain map has JFIF + the reference 72-byte COM segment;
-//!   * secondary/primary XMP packets use the proved float renderer, so
-//!     metadata floats render with more digits than C++ `%g`-6 (same values,
-//!     packet 10-11 bytes longer);
-//!   * our pure q100 4:4:4 RGB gain-map JPEG encoder is ~0.1% (512) / ~2.6%
-//!     (30MP/gallery) larger than reference libjpeg-turbo at the same map
-//!     bytes (FDCT/coefficient rounding differences visible at q100);
+//!   * multichannel XMP hdrgm attributes (including OffsetSDR/OffsetHDR
+//!     `1e-07`) and gain-map JPEG bytes match reference; output size differs
+//!     only by input gain-map pixel variance;
 //!   * malformed MPF/gain-map-missing "UltraHDR" inputs are diagnosed with an
 //!     error; pure decoders support baseline DRI intervals.
 //!
@@ -1231,6 +1232,28 @@ fn compute_gain_fast(sdr_nits: f32, hdr_nits: f32, logtab: &[f32]) -> f32 {
     gain
 }
 
+/// Reference libultrahdr v2.0.2 metadata offsets (`kSdrOffset = kHdrOffset =
+/// 1e-7f` in the vendored reference `gainmapmath.h`).  The locked core
+/// `meta_two_pass_from_extremes` implements newer libultrahdr (e9d95e2)
+/// offsets `kSdrOffset = 1/64 = 0.015625`; the bake CLI mirrors the v2.0.2
+/// reference, whose `computeGain` already uses 1e-7 in `compute_gain_fast`,
+/// so its final metadata carries the same reference offsets.  This is a
+/// bake-local post-derivation only: core contracts/specs are untouched.
+const kRefOffsetF: f32 = 1e-7;
+
+fn with_ref_offsets(meta: GainMapMetaReal) -> GainMapMetaReal {
+    GainMapMetaReal {
+        max_content_boost: meta.max_content_boost,
+        min_content_boost: meta.min_content_boost,
+        gamma: meta.gamma,
+        offset_sdr: (kRefOffsetF, kRefOffsetF, kRefOffsetF),
+        offset_hdr: (kRefOffsetF, kRefOffsetF, kRefOffsetF),
+        hdr_capacity_max: meta.hdr_capacity_max,
+        hdr_capacity_min: meta.hdr_capacity_min,
+        use_base_cg: meta.use_base_cg,
+    }
+}
+
 /// Eight channel-1 sRGB-grid indices `grid_idx(clamp(g_u - g_v), 1023)` with
 /// vector clamp/multiply and scalar final float->int conversion.
 fn g_idx8(gu: [f32; 8], gv: [f32; 8]) -> [u32; 8] {
@@ -1876,12 +1899,12 @@ fn prepare_two_pass_multi_f(
     let flt_max: f32 = 3.4028234663852886e38;
     let mmin: f32 = fmin_step(fmin_step(mn0, mn1), mn2);
     let mmax: f32 = fmax_step(fmax_step(mx0, mx1), mx2);
-    let meta = meta_two_pass_from_extremes(
+    let meta = with_ref_offsets(meta_two_pass_from_extremes(
         true, true,
         mn0, mn1, mn2, mx0, mx1, mx2,
         flt_min, flt_max,
         1.0, target, target, true,
-    );
+    ));
     if validate_meta_real(&meta) != 0 {
         return None;
     }
