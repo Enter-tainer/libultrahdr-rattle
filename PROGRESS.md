@@ -97,12 +97,29 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   arbitrary >=8-bit tails with a zero 8-bit LUT entry, including
   non-canonical/None and symbol-index-out-of-range tails; Q20 binary32
   per-operation rounding bounds `mul_err`/`add_err` and exact rational values
-  of all nine forward coefficients (`val_kYRF` ... `val_kCrBF`).  Remaining:
-  nonzero LUT entry failing the short guard and general no-match/None tails
-  whose entry is not zero, `huff_decode_fb_wide` runtime model (wide LUT
-  entry semantics/refill24 bridge), the composed Q20 row error bound (observed
-  worst-case binary32 mismatch ~130/2^20 Cb, 60 Cr, 108 Y) and chroma
-  tie-side lemma, hence `fill_blocks_color_420` per-block equality.
+  of all nine forward coefficients (`val_kYRF` ... `val_kCrBF`).  New in
+  fastproof15: arbitrary >=8-bit `huff_decode_fb_fast` tail equality is now
+  complete for the canonical decode LUT with both zero and nonzero entries
+  (`canon_hit_at_some`, `fb_state_split_tail`, `fb_short_scan_ne_eq`,
+  `fb_fast_decode_ge8_lut_eq`, `fb_fast_decode_large_tail_lut_eq`); a nonzero
+  canonical `decLutTable` entry is a `decEntry l sym` with `1 <= l <= 8`, so
+  its short guard always holds when >=8 bits are pending (the malformed
+  nonzero-entry failing-guard path cannot occur for the canonical table).
+  The 16-bit wide decode-LUT semantics model is proved in JpegFast
+  (`decValid16`, `wBase`/`wCount`, `fillWideRunM`/`fillWideLutM`/
+  `wideLutTable`, run get/length lemmas, `fillWideLutM_split`,
+  `fillWideLutM_unique_hit`, `wide_lut_table_len`, `wide_block_bounds` and
+  `wide_lut_entry` for every prefix in a canonical code's 16-bit block via
+  `canon_range_disjoint16`).  Remaining exact gaps: the `huff_decode_fb_wide`
+  runtime control-flow model plus `refill24` and `huff_decode_long_walk`
+  fallback bridges; and Q20-vs-binary32 byte equality (composed row error
+  bound + chroma tie-side lemma, hence `fill_blocks_color_420` per-block
+  equality).  Exhaustive 2^24 testing (not machine-checked) gives worst Q20-vs-
+  binary32 value gaps 108/2^20 Y, 130 Cb, 60 Cr, with Q20 Cb/Cr bytes matching
+  the scalar chain on all triples and Y's 6803 mismatches all inside the
+  near-half guard; Cb/Cr Q20 fractions are at exact half only when r=g and
+  otherwise at distance >=1136/2^20 from half, a suggested tie-side proof route
+  not yet formalized.
 - **Known blockers / deferred**: `fmt_g6` formal ensures blocked by core `rounded_word` None arm
   (`notes/fmtg6-core-blocker.md`); `fraction_to_float` ExpFinite only conditional on
   `MetaRangeBound126`; codec shim is the 6-axiom FFI trust boundary; HEIF/AVIF deferred
