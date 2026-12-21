@@ -3,6 +3,25 @@
 Locked spec: `SPEC.md` (sha256 in `SPEC.lock.md`, tag `spec-lock-v1`).
 Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, `notes/api-pipeline.md`.
 
+## Planar5 status (2026-12-21, base `01831f4`)
+
+- Amendment 008: unified `shim_jpeg_encode`/`jpeg_encode` optional luma
+  sampling selector (`h_samp`,`v_samp`; `(0,0)` preserves amendment 006
+  defaults; RGB888 fmt 11 all six pairs byte-equal to existing RGB samp entry;
+  planar/444 explicit matching selector; invalid/mismatch status 3), and
+  padded gray400 decode extended to standard 3-component YCbCr sources via
+  full-resolution luma component extraction (`//` probe: libjpeg raw gray on
+  3comp writes 3 native planes; luma extraction equals packed gray).
+- Axiom count unchanged: 22 shim foreign axioms + 2 logic = 24 lines in
+  `codecshim_verify.verdict.axioms`; `SPEC.md`/`SPEC.lock.md` unchanged.
+- `verify/planardiff` expands with 576 unified RGB selector checks (+576
+  strided), 576 unified planar selector checks, 576 3-component padded gray
+  checks, and 3-component unified packed gray decode; driver exits 0 with
+  `tolerance_bad=0`.  `//:uhdr`, `codecshim_verify`, `planardiff`,
+  `colordiff`, `bench_dev` green.  Details:
+  `amendments/008-unified-sampling-selector-gray3.md`,
+  `notes/planar-diff-report.md`.
+
 ## Planar4 status (2026-12-21, base `4717a8b`)
 
 - Amendments 004–007 cover planar YCbCr raw_data_in/out, padded gray400

@@ -434,3 +434,37 @@ logic axioms = 24 axiom lines).
   parity totals 1542 pure / 1158 C.  `//bench:bench_dev` now declares
   `cc_deps = []` and builds.  Colordiff rerun remains exit 0 (refreshed stale
   summary: pure 444 vs libjpeg444 exact 96/96).
+
+## Unified sampling selector / 3-component gray (branch `planar5`, base `01831f4`)
+
+`SPEC.md`/`SPEC.lock.md` unchanged; `amendments/008-unified-sampling-selector-gray3.md`
+records the additive contract changes.  No new foreign function, so 22 shim
+foreign axioms + 2 logic axioms = 24 axiom lines in
+`codecshim_verify.verdict.axioms`; `//:uhdr` stays a proved library.
+
+- `shim_jpeg_encode(fmt,width,height,quality,h_samp,v_samp,y,u,v,icc,com,`
+  `y_stride,u_stride,v_stride,out,out_len)` (+ `jpeg_encode` wrapper): optional
+  luma sampling selector.  `(0,0)` keeps the amendment 006 defaults exactly;
+  RGB888 (`11`) accepts `(1,1)/(2,2)/(2,1)/(1,2)/(4,1)/(4,2)` with chroma 1x1
+  (byte-identical to `shim_jpeg_encode_rgb888_samp` incl. byte row stride);
+  YCbCr444 (`6`) accepts only `(1,1)`; planar raw `1/7/8/9/10` accept the
+  matching pair (mismatch status 3); RGBA/gray require `(0,0)`; partial/other
+  pairs status 3.  Existing per-format shims/wrappers preserved.
+- `shim_jpeg_decode_gray_planar`: extended to standard 3-component YCbCr
+  sources by decoding `raw_data_out` with `JCS_YCbCr` and extracting the
+  full-resolution luma component 0 as the padded gray plane
+  (`out_fmt=2,num_components=1`), discarding chroma into freed per-call
+  scratch.  Probe: libjpeg-turbo 2.1.5 raw_data_out with
+  `out_color_space=JCS_GRAYSCALE` on 3-component YCbCr still emits all three
+  native component planes (no conversion), while packed grayscale scanline
+  decode equals luma (component 0) byte-exact; RGB-color-space / non-full-res
+  luma / non-1x1 chroma / unsupported sampling / malformed sources remain
+  status 1.  1-component gray behavior unchanged.
+- `verify/planardiff`: 576 unified RGB selector checks and 576 strided plus
+  576 unified planar selector checks (`bad3=1056`, `cap4=96`, `short3=96`);
+  576 3-component padded gray checks (`real_exact=576 pad_exact=576
+  pad_maxdiff=36 pad_bound=576`, stride/bad3/cap4 576 each); unified packed
+  gray on 3-component stream adds one decode per case.  Driver exits 0,
+  `tolerance_bad=0`; summary refreshed.  `//:uhdr`, `codecshim_verify`,
+  `planardiff`, `colordiff`, `//bench:bench_dev` build green.  Codec parity
+  remains pinned-build differential evidence; no pixel-identity theorem.
