@@ -306,7 +306,8 @@ unsafe extern "C" {
                 (dims.new.width ≥ 1) × (dims.new.width ≤ 8192)
                 × (dims.new.height ≥ 1) × (dims.new.height ≤ 8192)
                 × (dims.new.num_components ≡ 3)
-                × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7)
+                × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7
+                   ⊎ dims.new.out_fmt ≡ 8 ⊎ dims.new.out_fmt ≡ 9 ⊎ dims.new.out_fmt ≡ 10)
                 × (dims.new.y_bytes ≤ length y.old)
                 × (dims.new.u_bytes ≤ length u.old)
                 × (dims.new.v_bytes ≤ length v.old)
@@ -316,7 +317,119 @@ unsafe extern "C" {
                 ((length y.old < dims.new.y_bytes)
                  ⊎ (length u.old < dims.new.u_bytes)
                  ⊎ (length v.old < dims.new.v_bytes))
-                × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7)
+                × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7
+                   ⊎ dims.new.out_fmt ≡ 8 ⊎ dims.new.out_fmt ≡ 9 ⊎ dims.new.out_fmt ≡ 10)
+        };
+
+    /// Real libjpeg-turbo decode to packed 24bpp RGB888 (`JCS_RGB`; grayscale
+    /// sources expanded to RGB).  `dims` receives {width, height, source
+    /// num_components, out_fmt=11}; `out_written` is the byte count (required
+    /// capacity on status 4).
+    #[total]
+    pub safe fn shim_jpeg_decode_rgb888(
+        input: &[u8],
+        dims: &mut JpegDecodeDims,
+        out: &mut [u8],
+        out_written: &mut u32,
+    ) -> u32
+        requires { 2 ≤ length input.now }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 →
+                (out_written.new ≤ length out.old)
+                × (dims.new.width ≥ 1) × (dims.new.width ≤ 8192)
+                × (dims.new.height ≥ 1) × (dims.new.height ≤ 8192)
+                × (dims.new.num_components ≡ 1 ⊎ dims.new.num_components ≡ 3)
+                × (dims.new.out_fmt ≡ 11)
+        }
+        ensures need {
+            result ≡ 4 →
+                (length out.old < out_written.new) × (dims.new.out_fmt ≡ 11)
+        };
+
+    /// Real libjpeg-turbo packed RGB888 (3 bytes/pixel, `JCS_RGB`) -> baseline
+    /// JPEG encode.  `out_len` receives bytes written (0) or required capacity
+    /// > out cap (4); writes never leave `out.old`.
+    #[total]
+    pub safe fn shim_jpeg_encode_rgb888(
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        quality: u32,
+        out: &mut [u8],
+        out_len: &mut usize,
+    ) -> u32
+        requires {
+            1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+            × quality ≤ 100 × 3 * width * height ≤ length rgb.now
+        }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+        }
+        ensures need {
+            result ≡ 4 → length out.old < out_len.new
+        };
+
+    /// Real libjpeg-turbo padded 1-component grayscale plane (`raw_data_in`,
+    /// stride ≥ align8(width), rows align8(height)) -> baseline grayscale
+    /// encode; C validates padded coverage and returns 3 when short.
+    #[total]
+    pub safe fn shim_jpeg_encode_gray_planar(
+        gray: &[u8],
+        width: u32,
+        height: u32,
+        quality: u32,
+        stride: u32,
+        out: &mut [u8],
+        out_len: &mut usize,
+    ) -> u32
+        requires {
+            1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+            × quality ≤ 100 × width * height ≤ length gray.now
+        }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+        }
+        ensures need {
+            result ≡ 4 → length out.old < out_len.new
+        };
+
+    /// Real libjpeg-turbo padded planar YCbCr `raw_data_in` encode with
+    /// caller-selected luma sampling pair (2,2)/(2,1)/(1,2)/(4,1)/(4,2),
+    /// chroma 1x1, and per-plane row strides ≥ padded plane widths.  C
+    /// validates sampling, padded coverage and strides, returning 3 on short
+    /// planes/invalid parameters.
+    #[total]
+    pub safe fn shim_jpeg_encode_ycbcr_samp(
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        width: u32,
+        height: u32,
+        quality: u32,
+        h_samp: u32,
+        v_samp: u32,
+        y_stride: u32,
+        u_stride: u32,
+        v_stride: u32,
+        out: &mut [u8],
+        out_len: &mut usize,
+    ) -> u32
+        requires {
+            1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+            × quality ≤ 100
+            × width * height ≤ length y.now
+            × width * height ≤ length u.now
+            × width * height ≤ length v.now
+        }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+        }
+        ensures need {
+            result ≡ 4 → length out.old < out_len.new
         };
 
     /// Real libjpeg-turbo RGBA8888 encode with optional ICC APP2 ICC_PROFILE
@@ -768,7 +881,8 @@ pub fn jpeg_decode_ycbcr_planar(
             (dims.new.width ≥ 1) × (dims.new.width ≤ 8192)
             × (dims.new.height ≥ 1) × (dims.new.height ≤ 8192)
             × (dims.new.num_components ≡ 3)
-            × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7)
+            × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7
+               ⊎ dims.new.out_fmt ≡ 8 ⊎ dims.new.out_fmt ≡ 9 ⊎ dims.new.out_fmt ≡ 10)
             × (dims.new.y_bytes ≤ length y.old)
             × (dims.new.u_bytes ≤ length u.old)
             × (dims.new.v_bytes ≤ length v.old)
@@ -778,7 +892,8 @@ pub fn jpeg_decode_ycbcr_planar(
             ((length y.old < dims.new.y_bytes)
              ⊎ (length u.old < dims.new.u_bytes)
              ⊎ (length v.old < dims.new.v_bytes))
-            × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7)
+            × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7
+               ⊎ dims.new.out_fmt ≡ 8 ⊎ dims.new.out_fmt ≡ 9 ⊎ dims.new.out_fmt ≡ 10)
     }
 {
     shim_jpeg_decode_ycbcr_planar(input, dims, y, u, v)
@@ -847,4 +962,125 @@ pub fn jpeg_read_com(input: &[u8], out: &mut [u8], out_len: &mut u32) -> u32
     }
 {
     shim_jpeg_read_com(input, out, out_len)
+}
+
+/// Proved wrapper around the libjpeg-turbo RGB888 decoder.  Status/dims/
+/// capacity facts are conditional on the foreign `shim_jpeg_decode_rgb888`
+/// axiom; `out_fmt=11` is 24bppRGB888.
+#[total]
+pub fn jpeg_decode_rgb(
+    input: &[u8],
+    dims: &mut JpegDecodeDims,
+    out: &mut [u8],
+    out_written: &mut u32,
+) -> u32
+    requires { 2 ≤ length input.now }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 →
+            (out_written.new ≤ length out.old)
+            × (dims.new.width ≥ 1) × (dims.new.width ≤ 8192)
+            × (dims.new.height ≥ 1) × (dims.new.height ≤ 8192)
+            × (dims.new.num_components ≡ 1 ⊎ dims.new.num_components ≡ 3)
+            × (dims.new.out_fmt ≡ 11)
+    }
+    ensures need {
+        result ≡ 4 →
+            (length out.old < out_written.new) × (dims.new.out_fmt ≡ 11)
+    }
+{
+    shim_jpeg_decode_rgb888(input, dims, out, out_written)
+}
+
+/// Proved wrapper around the libjpeg-turbo RGB888 -> baseline JPEG encoder.
+/// Status/capacity facts are conditional on the foreign
+/// `shim_jpeg_encode_rgb888` axiom.
+#[total]
+pub fn jpeg_encode_rgb(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    quality: u32,
+    out: &mut [u8],
+    out_len: &mut usize,
+) -> u32
+    requires {
+        1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+        × quality ≤ 100 × 3 * width * height ≤ length rgb.now
+    }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+    }
+    ensures need {
+        result ≡ 4 → length out.old < out_len.new
+    }
+{
+    shim_jpeg_encode_rgb888(rgb, width, height, quality, out, out_len)
+}
+
+/// Proved wrapper around the libjpeg-turbo padded planar grayscale plane
+/// encoder.  C validates padded coverage (`stride ≥ align8(width)`, rows
+/// `align8(height)`), returning status 3 when short.
+#[total]
+pub fn jpeg_encode_gray_planar(
+    gray: &[u8],
+    width: u32,
+    height: u32,
+    quality: u32,
+    stride: u32,
+    out: &mut [u8],
+    out_len: &mut usize,
+) -> u32
+    requires {
+        1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+        × quality ≤ 100 × width * height ≤ length gray.now
+    }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+    }
+    ensures need {
+        result ≡ 4 → length out.old < out_len.new
+    }
+{
+    shim_jpeg_encode_gray_planar(gray, width, height, quality, stride, out, out_len)
+}
+
+/// Proved wrapper around the libjpeg-turbo padded planar YCbCr encoder with
+/// caller-selected luma sampling and optional stride padding.  C validates
+/// sampling, padded geometry and strides, returning status 3 when invalid.
+#[total]
+pub fn jpeg_encode_ycbcr_samp(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    width: u32,
+    height: u32,
+    quality: u32,
+    h_samp: u32,
+    v_samp: u32,
+    y_stride: u32,
+    u_stride: u32,
+    v_stride: u32,
+    out: &mut [u8],
+    out_len: &mut usize,
+) -> u32
+    requires {
+        1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+        × quality ≤ 100
+        × width * height ≤ length y.now
+        × width * height ≤ length u.now
+        × width * height ≤ length v.now
+    }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+    }
+    ensures need {
+        result ≡ 4 → length out.old < out_len.new
+    }
+{
+    shim_jpeg_encode_ycbcr_samp(y, u, v, width, height, quality, h_samp, v_samp,
+                                y_stride, u_stride, v_stride, out, out_len)
 }

@@ -331,3 +331,53 @@ pure `parse_basic_jpeg` 484/484 and C marker probe vs libjpeg 196/196; metadata
 4/4 ok with 24-byte ICC, 70,000-byte 2-chunk ICC, and COM (9/33 bytes) exact
 readback plus status-4 capacity probes.  Details in
 `notes/planar-diff-report.md`.
+
+
+## Planar sampling / RGB888 / library ICC-COM addendum (branch `planar2`, base `dd498d7`)
+
+Extends the same FFI boundary under `amendments/005-planar-sampling-rgb.md`
+(`SPEC.md`/`SPEC.lock.md` unchanged; specs/proofs extended for the pure
+library scan and planar ratio vocabulary).
+
+### New C / Rattle exports and changes
+
+- `shim_jpeg_decode_ycbcr_planar` now also accepts 4:4:0 (`out_fmt=8`),
+  4:1:1 (`out_fmt=9`) and 4:1:0 (`out_fmt=10`) sources in addition to
+  420/422/444; the Rattle axiom's out_fmt set is widened accordingly.
+- `shim_jpeg_encode_ycbcr_samp` (+ `jpeg_encode_ycbcr_samp` wrapper): padded
+  `raw_data_in` encode with luma sampling `(h,v) ∈ {(2,2),(2,1),(1,2),(4,1),
+  (4,2)}`, chroma 1x1, and explicit per-plane row strides (allows stride
+  padding beyond the padded width); C validates sampling/strides/lengths.
+- `shim_jpeg_encode_gray_planar` (+ wrapper): padded `raw_data_in` 1-component
+  gray400 plane encode (stride ≥ align8(w), rows align8(h)); 400 decode stays
+  the existing `jpeg_decode_gray8` (`out_fmt=2`) path.
+- `shim_jpeg_encode_rgb888` / `shim_jpeg_decode_rgb888` (+ `jpeg_encode_rgb`/
+  `jpeg_decode_rgb` wrappers): packed 24bpp RGB888 (`JCS_RGB`) encode/decode;
+  decode reports `JpegDecodeDims.out_fmt=11`.
+- `shim_jpeg_read_com` now walks libjpeg's saved-marker list (oldest-first/file
+  order) to the **last** `JPEG_COM` marker, correcting the amendment 004 note;
+  multi-COM fixtures verify last-COM selection on both shim and pure paths.
+- Pure library `jpegseg::scan_icc_com` (proved `#[total]`) replaces the
+  driver's private marker scanner: APP2 ICC_PROFILE reassembly + last-COM scan
+  with exact specs in `specs/JpegSeg.antt` and termination sizes in
+  `proofs/Invariants.antt`.  `specs/JpegColorDec.antt` adds `yccRatioOk`
+  (`{1..4}×{1..4}`); `decode_color_jpeg_ycc` widened accordingly for 411/410.
+
+### Verified differential results (real run, exits 0)
+
+96 colour cases: A420/A444 exact 96/96 each; new S422/S440/S411/S410 each
+encode/pure/cmp/exact 96/96 with diff=0; stride-padded variant 96/96
+byte-identical; RGB888 encode=RGBA-encode 96/96 and decode=RGBA/pure RGB
+channels 96/96; gray400 padded encode 96/96, probe 96/96, pure vs shim gray
+decode exact 96/96 (maxdiff 36), capacity/short probes 96/96.  Header parity
+966/966 pure and 582/582 C-marker; metadata 4/4 (ICC 70 KiB 2 chunks exact);
+multi-COM 2/2 exact (`last COM` selected).  `tolerance_bad=0`.
+
+### Honest scope
+
+Still not wired: unified amendment-001 `uhdr_jpeg_encode`/`uhdr_jpeg_decode`;
+caller-selectable planar decode output strides; dedicated raw_data_out gray
+padded plane API; exhaustive malformed ICC/COM permutation corpus.  All codec
+parity remains pinned-build test-level; shim memory/ABI/linkage trust remains
+unchanged (18 shim foreign axioms = 14 existing + 4 new).
+

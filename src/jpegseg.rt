@@ -20,6 +20,7 @@ ghost {
     sosCompsAt, sosCompsAtFrom,
     app0JfifSegment, app0DefaultSegment, parseApp0At, kApp0Length,
     comSegment, parseComAt, app2IccSegment, parseApp2IccAt,
+    metaSkipFill, iccComFinal, iccNextTotal, iccChunkOk, scanIccCom, scanIccComStream,
     kStdLumQuant, kStdChromQuant, kStdLumDqtSegment, kStdChromDqtSegment,
     kStdLumDcBits, kStdLumDcVals, kStdLumAcBits, kStdLumAcVals,
     kStdChromDcBits, kStdChromDcVals, kStdChromAcBits, kStdChromAcVals,
@@ -773,6 +774,156 @@ pub fn parse_app2_icc_at(
     }
     let profile = take_vec(bytes, pos + 18, l - 16);
     Some((byte_at(bytes, pos + 16), byte_at(bytes, pos + 17), profile, pos + 2 + l))
+}
+
+// ---- ICC/COM header-marker scan (reassembly + last COM) ------------------
+
+/// Fuel-bounded FF fill skip matching `metaSkipFill`.
+#[total]
+fn meta_skip_fill(fuel: usize, bytes: &[u8], pos: usize) -> usize
+    requires { pos ≤ length bytes.now }
+    ensures { result ≡ metaSkipFill fuel bytes.now pos }
+{
+    if fuel == 0 {
+        return pos;
+    }
+    if pos >= bytes.len() {
+        return pos;
+    }
+    if byte_at(bytes, pos) == 0xFF {
+        return meta_skip_fill(fuel - 1, bytes, pos + 1);
+    }
+    pos
+}
+
+/// Build the final 6-tuple with the chunk-count equality folded into `ok`.
+#[total]
+fn finish_icc_com(
+    icc: Vec<u8>,
+    chunks: usize,
+    total: usize,
+    comP: Vec<u8>,
+    cc: usize,
+    ok: bool,
+) -> (Vec<u8>, usize, usize, Vec<u8>, usize, bool)
+    ensures { result ≡ iccComFinal icc chunks total comP cc ok }
+{
+    let okf: bool = if ok { chunks == total } else { false };
+    (icc, chunks, total, comP, cc, okf)
+}
+
+#[total]
+fn icc_next_total(total: usize, ctotal: u8) -> usize
+    ensures { result ≡ iccNextTotal total ctotal }
+{
+    if total == 0 { ctotal as usize } else { total }
+}
+
+#[total]
+fn icc_chunk_ok(okv: bool, chunks: usize, total: usize, seq: u8, ctotal: u8) -> bool
+    requires { chunks < 2 ^ 64 - 1 }
+    ensures { result ≡ okv && iccChunkOk chunks total seq ctotal }
+{
+    okv && seq != 0 && ctotal != 0 && seq <= ctotal
+        && (if total == 0 { true } else { total == ctotal as usize })
+        && (seq as usize) == chunks + 1
+}
+
+/// Header-marker walk from `pos` before SOS/EOI, reassembling APP2
+/// ICC_PROFILE chunks in sequence order and keeping the last COM payload.
+/// Fuel bounds the recursive walk (one unit per marker).
+#[total]
+fn scan_icc_com_from(
+    fuel: usize,
+    bytes: &[u8],
+    pos: usize,
+    icc: Vec<u8>,
+    chunks: usize,
+    total: usize,
+    comP: Vec<u8>,
+    cc: usize,
+    ok: bool,
+) -> (Vec<u8>, usize, usize, Vec<u8>, usize, bool)
+    requires { pos ≤ length bytes.now }
+    requires { chunks + cc + fuel < 2 ^ 64 }
+    ensures { result ≡ scanIccCom fuel bytes.now pos icc chunks total comP cc ok }
+{
+    if fuel == 0 {
+        return finish_icc_com(icc, chunks, total, comP, cc, ok);
+    }
+    if bytes.len() - pos < 2 {
+        return finish_icc_com(icc, chunks, total, comP, cc, false);
+    }
+    if byte_at(bytes, pos) != 0xFF {
+        return finish_icc_com(icc, chunks, total, comP, cc, false);
+    }
+    let p1 = meta_skip_fill(bytes.len(), bytes, pos);
+    if p1 >= bytes.len() {
+        return finish_icc_com(icc, chunks, total, comP, cc, false);
+    }
+    if p1 == 0 {
+        return finish_icc_com(icc, chunks, total, comP, cc, false);
+    }
+    let marker = byte_at(bytes, p1);
+    let p2 = p1 + 1;
+    if marker == 0xDA || marker == 0xD9 {
+        return finish_icc_com(icc, chunks, total, comP, cc, ok);
+    }
+    if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+        return scan_icc_com_from(fuel - 1, bytes, p2, icc, chunks, total,
+                                 comP, cc, ok);
+    }
+    if bytes.len() - p2 < 2 {
+        return finish_icc_com(icc, chunks, total, comP, cc, false);
+    }
+    let seg = rd16_be(bytes, p2) as usize;
+    if seg < 2 {
+        return finish_icc_com(icc, chunks, total, comP, cc, false);
+    }
+    if seg > bytes.len() - p2 {
+        return finish_icc_com(icc, chunks, total, comP, cc, false);
+    }
+    let next = p2 + seg;
+    if marker == 0xE2 {
+        if let Some((seq, ctotal, payload, nxt)) = parse_app2_icc_at(bytes, pos) {
+            let total3: usize = icc_next_total(total, ctotal);
+            let ok3: bool = icc_chunk_ok(ok, chunks, total, seq, ctotal);
+            let mut icc2 = icc;
+            icc2.extend_from_bytes(&payload);
+            return scan_icc_com_from(fuel - 1, bytes, nxt, icc2, chunks + 1,
+                                     total3, comP, cc, ok3);
+        } else {
+            return scan_icc_com_from(fuel - 1, bytes, next, icc, chunks, total,
+                                     comP, cc, ok);
+        }
+    }
+    if marker == 0xFE {
+        if let Some((payload, nxt)) = parse_com_at(bytes, pos) {
+            return scan_icc_com_from(fuel - 1, bytes, nxt, icc, chunks, total,
+                                     payload, cc + 1, ok);
+        } else {
+            return scan_icc_com_from(fuel - 1, bytes, next, icc, chunks, total,
+                                     comP, cc, false);
+        }
+    }
+    scan_icc_com_from(fuel - 1, bytes, next, icc, chunks, total, comP, cc, ok)
+}
+
+/// Proved whole-stream ICC/COM scan entry: returns (icc_profile_bytes,
+/// icc_chunk_count, icc_declared_total, last_com_payload, com_count, ok).
+/// Malformed marker structure or inconsistent ICC chunk sequence sets
+/// ok=false; non-SOI input returns all-empty with ok=false.
+#[total]
+pub fn scan_icc_com(bytes: &[u8]) -> (Vec<u8>, usize, usize, Vec<u8>, usize, bool)
+    ensures { result ≡ scanIccComStream bytes.now }
+{
+    if bytes.len() < 2 {
+        return (Vec::new(), 0, 0, Vec::new(), 0, false);
+    }
+    if byte_at(bytes, 0) != 0xFF || byte_at(bytes, 1) != 0xD8 {
+        return (Vec::new(), 0, 0, Vec::new(), 0, false);
+    }
+    scan_icc_com_from(bytes.len(), bytes, 2, Vec::new(), 0, 0, Vec::new(), 0, true)
 }
 
 // ---- Annex K standard tables ----
