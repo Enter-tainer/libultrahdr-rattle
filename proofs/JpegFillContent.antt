@@ -5,15 +5,47 @@
 --     plus loop-i init/preserved/returns content invariant (Invariants.antt).
 --   * chroma4_avg / chroma4_avg_level / chroma4_avg_dup_level: SIMD lane
 --     extraction against wrapped u32/i32 average models.
---
--- Remaining (not yet proved here; source contracts still length-only):
+-- Proved in `proofs/JpegFillFastContent.antt`:
 --   * ycbcr8_row_fast_only: lane levels and near-bitmask from from_le_bytes
---     and lane arithmetic (ycbcr8_row_simd content, upper helpers).
---   * fill_quadrant_color_420_fix_rows/interior/edge,
---     fill_band_color_420_interior, fill_blocks_color_420_interior/edge,
---     fill_blocks_color_420: loop/array content invariants tying Vec/[i32;64]
---     contents and branch outputs to fillYBlockModel/fillChromaBModel/
---     fillChromaRModel.
+--     and lane arithmetic against fillRowYLevelAt/fillRowBLevelAt/
+--     fillRowRLevelAt/fillRowNearBitAt (source ensures now added).
+--
+-- Remaining (source contracts still length-only; exact content formulas):
+--   * fill_quadrant_color_420_fix_rows (mask row_mask): for k < 64,
+--       get_elem? yb.new k ≡ some (cond (fillMaskPairSet row_mask (k / 16))
+--         (colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8))
+--         (get_or yb.old k 0)).
+--     and, for cbb/crb cell k with fillQuadCellIn coff k,
+--       value = cond (fillMaskPairSet row_mask (fillQuadCellCy coff k))
+--         (fillChromaAtPixelF rgba w h 1/2 (px0 + 2 * fillQuadCellCx coff k)
+--           (py0 + 2 * fillQuadCellCy coff k))
+--         (get_or cbb.old/crb.old k 0);
+--     cells outside the quadrant keep cbb.old/crb.old.
+--   * fill_quadrant_color_420_interior: yb.new ≡ fillQuadYBlockM (px0,py0);
+--     cbb.new/crb.new pointwise = cond (fillQuadCellIn coff k)
+--       (fillQuadChromaBModel/fillQuadChromaRModel (px0,py0)
+--         (fillQuadCellCy coff k) (fillQuadCellCx coff k))
+--       (get_or cbb.old/crb.old k 0).
+--   * fill_quadrant_color_420_edge: yb.new ≡ fillEdgeYBlockM (px0,py0);
+--     cbb.new/crb.new pointwise = cond (fillQuadCellIn coff k)
+--       (fillEdgeQuadChromaBModel/fillEdgeQuadChromaRModel (px0,py0)
+--         (fillQuadCellCy coff k) (fillQuadCellCx coff k))
+--       (get_or cbb.old/crb.old k 0).
+--   * fill_band_color_420_interior: yb_l.new ≡ fillQuadYBlockM (x0,py0),
+--     yb_r.new ≡ fillQuadYBlockM (x0+8,py0); cbb.new/crb.new pointwise =
+--     cond (fillBandCellIn coff_l k)
+--       (fillInteriorChromaBModel/fillInteriorChromaRModel rgba w h x0 y0 k)
+--       (get_or cbb.old/crb.old k 0).
+--   * fill_blocks_color_420_interior: yb0..yb3 new ≡ the four quadrant
+--     fillQuadYBlockM lists in raster order; cbb/crb ≡ fillInteriorChromaB/RBlockM.
+--   * fill_blocks_color_420_edge: yb0..yb3 new ≡ the four edge quadrant
+--     fillEdgeYBlockM lists; cbb/crb ≡ fillEdgeChromaB/RBlockM.
+--   * fill_blocks_color_420: same six outputs with model equalities
+--     fillYBlockModel (qx,qy quadrants) and fillChromaBModel/fillChromaRModel.
+--   Blocked by: no Vec/array content abstraction tying a slice store
+--     (`store_row8_i32`/`store4_i32`/`store_levels8_i32`/`store4_levels_i32`
+--     on a sub-slice of JIBlock32) or direct element writes to the whole
+--     `&mut [i32;64]` model, nor loop-prefix update lemmas for those writes.
 -- Source-level content invariant proofs for the 4:2:0 fill helper leaves.
 from RattleGenerated.Prelude use ThisTarget
 mod JpegFillContent ⦃this_target : ThisTarget⦄ where
