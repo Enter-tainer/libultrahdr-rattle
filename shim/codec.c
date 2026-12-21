@@ -1228,6 +1228,21 @@ static uint32_t shim_encode_kernel(ShimEncodeKind kind,
         ctx->cinfo.input_components = 3;
         ctx->cinfo.in_color_space = JCS_RGB;
         jpeg_set_defaults(&ctx->cinfo);
+        if (raw_h_samp != 0 || raw_v_samp != 0) {
+            /* Caller-selected packed-RGB scanline sampling: libjpeg still
+             * performs RGB->YCbCr conversion and chroma downsampling. */
+            if (ctx->cinfo.comp_info == NULL) {
+                shim_encode_cleanup(ctx);
+                *out_len = 0;
+                return SHIM_CODEC_ERROR;
+            }
+            ctx->cinfo.comp_info[0].h_samp_factor = (int)raw_h_samp;
+            ctx->cinfo.comp_info[0].v_samp_factor = (int)raw_v_samp;
+            ctx->cinfo.comp_info[1].h_samp_factor = 1;
+            ctx->cinfo.comp_info[1].v_samp_factor = 1;
+            ctx->cinfo.comp_info[2].h_samp_factor = 1;
+            ctx->cinfo.comp_info[2].v_samp_factor = 1;
+        }
     } else if (kind == SHIM_ENC_GRAY || kind == SHIM_ENC_GRAYRAW) {
         ctx->cinfo.input_components = 1;
         ctx->cinfo.in_color_space = JCS_GRAYSCALE;
@@ -1478,6 +1493,54 @@ uint32_t shim_jpeg_encode_rgb888(const uint8_t *rgb, size_t len,
     return shim_encode_kernel(SHIM_ENC_RGB, rgb, NULL, NULL, width, height,
                               quality, 0, 0, 0, 0, 0, NULL, 0, NULL, 0,
                               out, out_cap, out_len);
+}
+
+/* Encode packed RGB888 (3 bytes/pixel, JCS_RGB scanline path) with an
+ * explicit luma sampling pair and caller row stride.  libjpeg performs the
+ * RGB->YCbCr conversion and chroma downsampling; raw_data_in is NOT used
+ * (raw_data_in bypasses color conversion and only carries native JPEG
+ * component planes).  Sampling pair (h_samp,v_samp) is one of
+ * (1,1)/(2,2)/(2,1)/(1,2)/(4,1)/(4,2) with chroma 1x1.  `stride` is the RGB
+ * row stride in BYTES: 0 selects tight 3*width, otherwise it must be at least
+ * 3*width; the input slice must cover height*stride bytes.  Status semantics
+ * match shim_jpeg_encode_rgb888; status 3 on invalid dims/quality/sampling/
+ * stride or short input. */
+uint32_t shim_jpeg_encode_rgb888_samp(const uint8_t *rgb, size_t len,
+                                      uint32_t width, uint32_t height,
+                                      uint32_t quality,
+                                      uint32_t h_samp, uint32_t v_samp,
+                                      uint32_t stride,
+                                      uint8_t *out, size_t out_cap,
+                                      size_t *out_len) {
+    if (out_len == NULL) {
+        return SHIM_INVALID_PARAM;
+    }
+    *out_len = 0;
+    if (rgb == NULL || out == NULL) {
+        return SHIM_INVALID_PARAM;
+    }
+    if (width < 1 || width > SHIM_MAX_DIM || height < 1 || height > SHIM_MAX_DIM
+        || quality > 100) {
+        return SHIM_INVALID_PARAM;
+    }
+    int samp_ok = (h_samp == 1 && v_samp == 1)
+        || (h_samp == 2 && v_samp == 2) || (h_samp == 2 && v_samp == 1)
+        || (h_samp == 1 && v_samp == 2) || (h_samp == 4 && v_samp == 1)
+        || (h_samp == 4 && v_samp == 2);
+    if (!samp_ok) {
+        return SHIM_INVALID_PARAM;
+    }
+    uint64_t tight = (uint64_t)3 * (uint64_t)width;
+    uint64_t rs64 = stride ? (uint64_t)stride : tight;
+    if (rs64 < tight || (uint64_t)height * rs64 > (uint64_t)SIZE_MAX) {
+        return SHIM_INVALID_PARAM;
+    }
+    if (len < (size_t)((uint64_t)height * rs64)) {
+        return SHIM_INVALID_PARAM;
+    }
+    return shim_encode_kernel(SHIM_ENC_RGB, rgb, NULL, NULL, width, height,
+                              quality, h_samp, v_samp, (size_t)rs64, 0, 0,
+                              NULL, 0, NULL, 0, out, out_cap, out_len);
 }
 
 /* Encode packed 1-channel grayscale (1 byte/pixel) to a baseline grayscale

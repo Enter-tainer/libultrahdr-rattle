@@ -48,7 +48,13 @@ qfactor, iccBuffer, iccSize)` (`lib/src/jpegencoderhelper.h:57-76`,
   (3 components, `raw_data_in = TRUE`), RGB888 is `JCS_RGB` (3 components,
   scanline input) (`160-196`). `jpeg_set_defaults`, `jpeg_set_quality(q, TRUE)`
   (standard luminance/chrominance tables scaled for baseline), `cinfo.dct_method =
-  JDCT_ISLOW`, sampling factors written per format (`187-198`).
+  JDCT_ISLOW`, sampling factors written per format (`187-198`).  Note the
+  RGB888 entry in `sample_factors` is all 1x1 (4:4:4).  Libjpeg raw mode
+  (`raw_data_in`/`raw_data_out`) bypasses RGB<->YCbCr conversion and carries
+  native JPEG component planes only; a literal RGB888 planar raw API therefore
+  does not exist.  The shim exposes packed RGB888 scanline encode with
+  selectable luma sampling via `shim_jpeg_encode_rgb888_samp` (amendment 007),
+  with `(1,1)` matching libultrahdr's gain-map path.
 - ICC is written as an APP2 marker (`jpeg_write_marker` at `203-204`); gain-map
   JPEGs also get a COM comment `"Source: google libuhdr v%s, Coder: libjpeg
   v%d, Attrib: GainMap Image"` (`206-211`). Format `24bppRGB888` is encoded as

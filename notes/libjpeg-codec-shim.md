@@ -410,3 +410,27 @@ foreign axioms + 2 logic axioms = 23 axiom lines).
   strided decode checks, 96 padded gray plane checks (all/byte-exact with
   padding sentinel checks); driver exits 0, `tolerance_bad=0`.  Codec parity
   remains pinned-build test-level; C memory/ABI/linkage remain trusted.
+
+## RGB888 sampling / raw-mode semantics addendum (branch `planar4`, base `4717a8b`)
+
+`SPEC.md`/`SPEC.lock.md` unchanged; `amendments/007-rgb888-sampling-raw-semantics.md`
+records the new contract and raw-mode semantics (22 shim foreign axioms + 2
+logic axioms = 24 axiom lines).
+
+- `shim_jpeg_encode_rgb888_samp` (+ `jpeg_encode_rgb_samp` wrapper): packed
+  RGB888 `JCS_RGB` scanline encode with caller-selected luma sampling
+  `(1,1)/(2,2)/(2,1)/(1,2)/(4,1)/(4,2)`, chroma 1x1, byte row stride
+  (`0` = tight `3*width`), status `{0,1,3,4}`; C validates sampling/stride/
+  slice coverage.  `(1,1)` matches libultrahdr's RGB888 gain-map sampling;
+  existing `jpeg_encode_rgb` / unified fmt `11` stay default 4:2:0.
+- Raw-mode investigation: libjpeg-turbo 2.1.5 accepts `JCS_RGB` tags with
+  `raw_data_in`/`raw_data_out` but skips RGB<->YCbCr conversion, supplying
+  native JPEG component planes; no literal RGB888 planar raw API is defined.
+- `verify/planardiff` adds 576 RGB888 sampling streams (encode/stride/header,
+  packed RGB/RGBA and pure decode, raw planar vs pure ycc exact for all six
+  samplings, unified packed strided decode, status probes), and full padded
+  gray region parity vs edge-clamped input (`pad_maxdiff=36`, `pad_bound=96`)
+  with exhaustive pixel counts.  Driver exits 0, `tolerance_bad=0`; header
+  parity totals 1542 pure / 1158 C.  `//bench:bench_dev` now declares
+  `cc_deps = []` and builds.  Colordiff rerun remains exit 0 (refreshed stale
+  summary: pure 444 vs libjpeg444 exact 96/96).

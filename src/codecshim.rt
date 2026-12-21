@@ -57,6 +57,10 @@
 //!   uhdr::codecshim::shim_jpeg_decode_gray_planar — padded raw gray400 plane decode
 //!                                                (out_fmt=2, num_components=1); on 0
 //!                                                y_bytes ≤ y cap; on 4 y cap short.
+//!   uhdr::codecshim::shim_jpeg_encode_rgb888_samp — packed RGB888 scanline encode
+//!                                                with explicit luma sampling and row
+//!                                                stride; status ∈ {0,1,3,4}; on 0
+//!                                                4 ≤ out_len ≤ cap; on 4 out_len > cap.
 //! Every other proof remains pure Rattle (conditional on these axioms); header
 //! field validation is proved by `jpeg_header_ok`/`jpegProbeDimsOk` over the
 //! raw values the shim returns.
@@ -368,6 +372,37 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         quality: u32,
+        out: &mut [u8],
+        out_len: &mut usize,
+    ) -> u32
+        requires {
+            1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+            × quality ≤ 100 × 3 * width * height ≤ length rgb.now
+        }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+        }
+        ensures need {
+            result ≡ 4 → length out.old < out_len.new
+        };
+
+    /// Real libjpeg-turbo packed RGB888 (3 bytes/pixel, `JCS_RGB` scanline
+    /// path) -> baseline JPEG encode with explicit luma sampling pair
+    /// (1,1)/(2,2)/(2,1)/(1,2)/(4,1)/(4,2) and chroma 1x1.  `stride` is the
+    /// RGB row stride in bytes (0 = tight 3*width; otherwise ≥ 3*width) and
+    /// the input slice must cover height*stride.  C validates sampling/stride/
+    /// coverage, returning status 3 when invalid or short; libjpeg performs
+    /// RGB->YCbCr conversion and downsampling (no raw_data_in).
+    #[total]
+    pub safe fn shim_jpeg_encode_rgb888_samp(
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        quality: u32,
+        h_samp: u32,
+        v_samp: u32,
+        stride: u32,
         out: &mut [u8],
         out_len: &mut usize,
     ) -> u32
@@ -1128,6 +1163,39 @@ pub fn jpeg_encode_rgb(
     }
 {
     shim_jpeg_encode_rgb888(rgb, width, height, quality, out, out_len)
+}
+
+/// Proved wrapper around the libjpeg-turbo packed RGB888 scanline encoder
+/// with explicit luma sampling pair and optional row stride.  `stride` is a
+/// byte stride (0 selects tight 3*width); C validates sampling/stride/slice
+/// coverage, returning status 3 when invalid or short.  Status/capacity
+/// facts are conditional on the foreign `shim_jpeg_encode_rgb888_samp` axiom.
+#[total]
+pub fn jpeg_encode_rgb_samp(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    quality: u32,
+    h_samp: u32,
+    v_samp: u32,
+    stride: u32,
+    out: &mut [u8],
+    out_len: &mut usize,
+) -> u32
+    requires {
+        1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+        × quality ≤ 100 × 3 * width * height ≤ length rgb.now
+    }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+    }
+    ensures need {
+        result ≡ 4 → length out.old < out_len.new
+    }
+{
+    shim_jpeg_encode_rgb888_samp(rgb, width, height, quality, h_samp, v_samp,
+                                 stride, out, out_len)
 }
 
 /// Proved wrapper around the libjpeg-turbo padded planar grayscale plane
