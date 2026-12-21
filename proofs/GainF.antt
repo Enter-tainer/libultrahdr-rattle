@@ -1,20 +1,65 @@
 from RattleGenerated.Prelude use ThisTarget
 mod GainF ⦃this_target : ThisTarget⦄ where
 
+from RattleGenerated.Prelude use ℕ, inl, inr
+from Prim.Native.Nat use suc, zero
+from RattleIntegers.Integer use ℤ, pos, negsuc
+from std.Bool use Bool, true, false, cond, false≢true
+
 from Rattle.uhdr.crate.needs use
     gain-encode_gain-returns-goal,
     gain-compute_gain_log2-returns-goal,
     gain-affine_map_gain-returns-goal,
     gain-encode_gain_scaled_pre-returns-goal,
-    gain-encode_gain_scaled_pre_fast-returns-goal
+    gain-encode_gain_scaled_pre_fast-returns-goal,
+    gain-encode_gain_with_pre_fast-returns-goal
 from Rattle.uhdr.specs.GainF use
     kZeroF, kHalfF, kOneF, kTwoPoint3F, k255F, kThreshF,
     encodeGainPre, computeGainRatioF, affineMapPre, clip01F, clip255F,
-    applyGainWithFactorF, displayBoostF, EncodeGainScaledOut, EncodeGainOut
+    applyGainWithFactorF, displayBoostF, EncodeGainScaledOut, EncodeGainOut,
+    EncodeGainPreF
 from RattleIeee.Bits use of_bits
 from RattleIeee.Float use binary32
-from std.Path use refl, ◌≡◌, ◌∙◌
-from RattleIeee.Arithmetic use mul
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from RattleIeee.Arithmetic use mul, sub, div
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits
+from Rattle.core.specs.Numbers.Elementary use
+    powf, Near32, Gives as ElemGives, Outcome, a_nan, exactly, near,
+    one_of, zero_of, extreme, is_odd, signed
+from Rattle.core.specs.Numbers.Elementary.Functions use pow as funcPow, ln
+from Rattle.core.specs.Lemmas.Numbers.Elementary.LogConstants use exp-ln
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Basics use zero_exponent, val-negative, size_pos
+from reals.Analysis.Exp use exp
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete
+from RattleFloats.Rounds use RoundsWithin, Within, bit, round_rat, real
+from RattleFloats.Value use val
+from RattleFloats.Proofs.RoundRat use round_rat-val, round_rat-neg
+from RattleFloats.Proofs.Results use RoundsWithin-of_Close
+from RattleFloats.Proofs.Real use abs_le, ℝ_algebra
+from RattleFloats.Proofs.FloatOps use val-zero
+from RattleFloats.Solve.Real use atom, follows, lin, of_≡, ◌&◌
+from reals.Solver.Order use abs_nonneg
+use reals.Solver.Order as Ord
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use rat, 𝟘, 𝟙, neg, ◌*◌ as mulR
+from reals.Field.RatField use ℚ_field
+from reals.Field.FieldLaws use mul_comm, mul-one, ≤_refl
+from reals.Field.Solve use algebra
+from reals.Solver.Ring use rat-neg
+from reals.Rational.Rat use ℚ, 𝟘 as ℚ𝟘, 𝟙 as ℚ𝟙, ◌<◌ as ◌<ℚ◌, computes
+from reals.Rational.RatLaws use ℚ_algebra
+from RattleFloats.Proofs.Real use rat_reflects
+from RattleFloats.Proofs.RoundRat use round_rat-val, round_rat-neg, same_val
+from RattleFloats.Proofs.Compare use eq_iff
+from RattleFloats.Proofs.Fractions use //_pos
+from Rattle.core.specs.Traits.Cmp use float_eq
+from RattleTyping.Scalars use InRange
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Fits use with_sign-fits, fits_widens
+from RattleTriples.Tests use T
+use RattleFloats.Ieee as F
+from RattleIeee.Float use Float, fin, inf, nan, is_nan, canonical_nan
 
 pub gain-encode_gain-returns {𝓁} : gain-encode_gain-returns-goal {𝓁}
 gain-encode_gain-returns known = grind
@@ -24,6 +69,183 @@ gain-compute_gain_log2-returns known = grind
 
 pub gain-affine_map_gain-returns {𝓁} : gain-affine_map_gain-returns-goal {𝓁}
 gain-affine_map_gain-returns known = grind
+
+-- ---- gamma == 1.0 powf identity lemma -------------------------------------
+
+-- `powf(x, 1.0f)` is exactly `x` for every binary32 float (special cases keep
+-- NaN/sign/infinity/zero; finite nonzero is `near (real x)` and a binary32
+-- float is its own nearest rounding), hence `Near32 (powf x kOneF) x`.
+
+pub test_val_kOne : val kOneF ≡ ℚ𝟙
+unfolding val computes kOneF
+test_val_kOne = refl
+
+pub funcPow_one : (q : ℚ) → ℚ𝟘 <ℚ q → funcPow q (𝟙 {R = ℝ}) ≡ rat {R = ℝ} q
+unfolding funcPow
+funcPow_one q positive =
+  ap exp (mul_comm (𝟙 {R = ℝ}) (ln q) ∙ mul-one (ln q)) ∙ exp-ln q positive
+
+pub round_fin32 :
+    (s : Bool) (m : ℕ) (e : ℤ)
+    → T (fits binary32 (fin s (suc m) e))
+    → round_rat binary32 (val (fin s (suc m) e)) ≡ fin s (suc m) e
+round_fin32 false m e fit =
+  round_rat-val binary32 (fin false (suc m) e) fit (size_pos m e)
+round_fin32 true m e fit =
+  let base = fin false (suc m) e in
+  ap (round_rat binary32) (val-negative (suc m) e)
+  ∙ round_rat-neg binary32 _ (λ none.
+      size_pos m e (rat_reflects _ _ (lin (of_≡ (ap (λ z. rat {R = ℝ} z) none))
+        (reify atom) unfold follows in tt)))
+  ∙ ap F.neg (round_rat-val binary32 base
+      (with_sign-fits binary32 false (fin true (suc m) e) fit) (size_pos m e))
+
+pub rounds_fin32 :
+    (s : Bool) (m : ℕ) (e : ℤ)
+    → T (fits binary32 (fin s (suc m) e))
+    → RoundsWithin binary32 52 (real (fin s (suc m) e)) (fin s (suc m) e)
+rounds_fin32 s m e fit =
+  let x = fin s (suc m) e in
+  let rq : round_rat binary32 (val x) ≡ x = round_fin32 s m e fit in
+  let same : rat {R = ℝ} (val x) ≡ real x = refl in
+  let facts = of_≡ same & abs_nonneg ℝ_algebra (real x) in
+  RoundsWithin-of_Close binary32 52 (bit 52) (real x) (val x) x (sym rq)
+    (abs_le _ _ (lin facts (reify atom) unfold follows in tt)
+      (lin facts (reify atom) unfold follows in tt))
+    (Ord.≤_refl ℚ_algebra (bit 52))
+
+pub powf_one_near32 :
+    (x : Float) → T (fits binary32 x) → Near32 (powf x kOneF) x
+unfolding Near32 ElemGives powf kOneF is_odd extreme zero_of one_of
+    signed cond is_nan computes neg val ℚ_field
+powf_one_near32 (nan s q p) fit = refl
+powf_one_near32 (inf false) fit = refl
+powf_one_near32 (inf true) fit = refl
+powf_one_near32 (fin false zero e) fit =
+  ap (λ z. fin false 0 z) (zero_exponent false e (fits_widens (fin false 0 e) fit))
+powf_one_near32 (fin true zero e) fit =
+  ap (λ z. fin true 0 z) (zero_exponent true e (fits_widens (fin true 0 e) fit))
+powf_one_near32 (fin false (suc zero) (pos zero)) fit = refl
+powf_one_near32 (fin false (suc zero) (pos (suc j))) fit =
+  let q = val (fin false (suc zero) (pos (suc j))) in
+  let valOne : val kOneF ≡ ℚ𝟙 = test_val_kOne in
+  let oneR : real kOneF ≡ 𝟙 {R = ℝ} =
+    ap (λ z. rat {R = ℝ} z) valOne ∙ refl in
+  let powEq : funcPow q (real kOneF) ≡ real (fin false (suc zero) (pos (suc j))) =
+    ap (λ y. funcPow q y) oneR ∙ funcPow_one q (size_pos zero (pos (suc j))) in
+  let per = rounds_fin32 false zero (pos (suc j)) fit in
+  subst (λ y. RoundsWithin binary32 52 y (fin false (suc zero) (pos (suc j))))
+    (sym powEq) per
+powf_one_near32 (fin false (suc zero) (negsuc j)) fit =
+  let q = val (fin false (suc zero) (negsuc j)) in
+  let valOne : val kOneF ≡ ℚ𝟙 = test_val_kOne in
+  let oneR : real kOneF ≡ 𝟙 {R = ℝ} =
+    ap (λ z. rat {R = ℝ} z) valOne ∙ refl in
+  let powEq : funcPow q (real kOneF) ≡ real (fin false (suc zero) (negsuc j)) =
+    ap (λ y. funcPow q y) oneR ∙ funcPow_one q (size_pos zero (negsuc j)) in
+  let per = rounds_fin32 false zero (negsuc j) fit in
+  subst (λ y. RoundsWithin binary32 52 y (fin false (suc zero) (negsuc j)))
+    (sym powEq) per
+powf_one_near32 (fin false (suc (suc m)) e) fit =
+  let q = val (fin false (suc (suc m)) e) in
+  let valOne : val kOneF ≡ ℚ𝟙 = test_val_kOne in
+  let oneR : real kOneF ≡ 𝟙 {R = ℝ} =
+    ap (λ z. rat {R = ℝ} z) valOne ∙ refl in
+  let powEq : funcPow q (real kOneF) ≡ rat {R = ℝ} q =
+    ap (λ y. funcPow q y) oneR ∙ funcPow_one q (size_pos (suc m) e) in
+  let per = rounds_fin32 false (suc m) e fit in
+  subst (λ y. RoundsWithin binary32 52 y (fin false (suc (suc m)) e))
+    (sym powEq) per
+powf_one_near32 (fin true (suc m) e) fit =
+  let q = val (fin false (suc m) e) in
+  let valOne : val kOneF ≡ ℚ𝟙 = test_val_kOne in
+  let oneR : real kOneF ≡ 𝟙 {R = ℝ} =
+    ap (λ z. rat {R = ℝ} z) valOne ∙ refl in
+  let sizeEq : funcPow q (real kOneF) ≡ rat {R = ℝ} q =
+    ap (λ y. funcPow q y) oneR ∙ funcPow_one q (size_pos m e) in
+  let negEq : neg (rat {R = ℝ} q) ≡ rat {R = ℝ} (neg q) =
+    sym (rat-neg (algebra ℝ) q) in
+  let valEq : rat {R = ℝ} (neg q) ≡ real (fin true (suc m) e) =
+    sym (ap (λ z. rat {R = ℝ} z) (val-negative (suc m) e)) in
+  let powEqN : neg (funcPow q (real kOneF)) ≡ real (fin true (suc m) e) =
+    ap neg sizeEq ∙ negEq ∙ valEq in
+  let per = rounds_fin32 true m e fit in
+  subst (λ y. RoundsWithin binary32 52 y (fin true (suc m) e))
+    (sym powEqN) per
+
+pub kOne_fits : T (fits binary32 kOneF)
+unfolding fits computes kOneF
+kOne_fits = tt
+
+pub eq_one_eq :
+    (g : Float) → T (fits binary32 g) → (float_eq g kOneF ≡ true) → g ≡ kOneF
+unfolding float_eq kOneF computes
+eq_one_eq (nan s q p) fit test = absurd (subst T (sym test) tt)
+eq_one_eq (inf false) fit test = absurd (subst T (sym test) tt)
+eq_one_eq (inf true) fit test = absurd (subst T (sym test) tt)
+eq_one_eq (fin s m e) fit test =
+  let testT : T (float_eq (fin s m e) kOneF) = subst T (sym test) tt in
+  let valEq : val (fin s m e) ≡ val kOneF = (eq_iff (fin s m e) kOneF tt tt).0 testT in
+  let valEq1 : val (fin s m e) ≡ ℚ𝟙 = valEq ∙ test_val_kOne in
+  let positive : ℚ𝟘 <ℚ val (fin s m e) =
+    subst (λ q. ℚ𝟘 <ℚ q) (sym valEq1) (//_pos 1 1 omega omega) in
+  same_val binary32 (fin s m e) kOneF fit kOne_fits positive valEq
+
+pub powf_canon_nan_near :
+    (s : Bool) (q : Bool) (p : ℕ) → Near32 (powf canonical_nan kOneF) (nan s q p)
+unfolding Near32 ElemGives powf kOneF canonical_nan is_nan computes
+powf_canon_nan_near s q p = refl
+
+pub powf_one_forget :
+    (x d : Float) → forget_nan_bits x ≡ d → T (fits binary32 x)
+    → Near32 (powf d kOneF) x
+powf_one_forget (nan s q p) d eq fit =
+  subst (λ z. Near32 (powf z kOneF) (nan s q p)) eq
+    (powf_canon_nan_near s q p)
+powf_one_forget (inf s) d eq fit =
+  subst (λ z. Near32 (powf z kOneF) (inf s)) eq
+    (powf_one_near32 (inf s) fit)
+powf_one_forget (fin s m e) d eq fit =
+  subst (λ z. Near32 (powf z kOneF) (fin s m e)) eq
+    (powf_one_near32 (fin s m e) fit)
+
+-- ---- encode_gain_with_pre_fast with gamma == 1.0 powf bypass ----------------
+
+pub gain-encode_gain_with_pre_fast-returns {𝓁} :
+    gain-encode_gain_with_pre_fast-returns-goal {𝓁}
+unfolding EncodeGainOut EncodeGainPreF
+gain-encode_gain_with_pre_fast-returns known =
+  elim known.if-gamma-eq.branch [
+    | inl way ↦
+        let lg = known.log2_f32-log_gain.result in
+        let gn = known.div_raw-gn.result in
+        let fitGamma : T (fits binary32 known.args.gamma) = known.ranges.gamma.0 in
+        let fitGn : T (fits binary32 gn) = known.div_raw-gn.range.0 in
+        let gammaEq : known.args.gamma ≡ kOneF =
+          eq_one_eq known.args.gamma fitGamma way.if-gamma-eq.is in
+        let diffEq : known.canon_f32-diff.result
+            ≡ sub binary32 lg known.args.pre.now.log_min =
+          known.canon_f32-diff.ensures.value ∙ known.sub_raw.ensures.value in
+        let spanEq : known.args.pre.now.span
+            ≡ sub binary32 known.args.pre.now.log_max known.args.pre.now.log_min =
+          known.requires.2 in
+        let exprDiv : Float =
+          div binary32 (sub binary32 lg known.args.pre.now.log_min)
+            (sub binary32 known.args.pre.now.log_max known.args.pre.now.log_min) in
+        let gnExpr : forget_nan_bits gn ≡ exprDiv =
+          known.div_raw-gn.ensures.value
+          ∙ ap (λ z. div binary32 z known.args.pre.now.span) diffEq
+          ∙ ap (λ z. div binary32 (sub binary32 lg known.args.pre.now.log_min) z) spanEq in
+        let base : Near32 (powf exprDiv kOneF) gn =
+          powf_one_forget gn exprDiv gnExpr fitGn in
+        let byGamma : Near32 (powf exprDiv known.args.gamma) gn =
+          subst (λ g. Near32 (powf exprDiv g) gn) (sym gammaEq) base in
+        let byResult : Near32 (powf exprDiv known.args.gamma) known.if-gamma-eq.value =
+          subst (λ r. Near32 (powf exprDiv known.args.gamma) r)
+            (sym way.value-is) byGamma in
+        grind
+    | inr way ↦ grind
+  ]
 
 -- ---- Concrete binary32 vectors (refl checks of the spec arithmetic) --------
 

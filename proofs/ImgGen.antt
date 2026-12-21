@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod ImgGen ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌-◌, Bool, true, false
+from RattleGenerated.Prelude use ℕ, List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌-◌, Bool, true, false, cond, ◌||◌
 from Prim.Native.Nat use suc, zero, ◌+◌, ◌*◌, ◌/◌, ◌≤◌, ◌<◌, ◌^◌
 from RattleLanguage.Target use address_space
 from native.List use length, length-append
@@ -30,7 +30,15 @@ from Rattle.uhdr.specs.ImgGen use
     GenMultiChannelByteOut, GenMultiPixelByteOut,
     GenMultiRowOut, GenMultiRowAppendOut, GenMultiMapOut, GenMultiMapAppendOut,
     sampleRgba8888ColorF, mapWidthF, mapHeightF, mapCountF, quantByteF
-from Rattle.uhdr.specs.GainFlow use GenerateGainEncodedOut
+from Rattle.uhdr.specs.GainFlow use
+    GenerateGainEncodedOut, GenerateGainChannelEncodedOut,
+    gainLumaF, gainLumaNitsF, maxChannelF, kSdrWhiteNitsF
+from Rattle.uhdr.specs.ColorF use srgbLuminanceF
+from Rattle.core.specs.Numbers.F64.Plain use greatest
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits
+from RattleIeee.Arithmetic use mul
+from RattleIeee.Compare use lt
+from RattleIeee.Float use is_nan
 from Rattle.uhdr.types use color-Color as Color32
 from RattleIeee.Float use Float, binary32, inf
 from RattleIeee.Bits use of_bits
@@ -170,29 +178,55 @@ GenMultiMapOut_length sdr hdr width s mw y (suc n) minB maxB gamma hdrFactor out
     ∙ ap (λ a. a * 3) (add_comm mw (mw * n) ∙ sym (mul-suc mw n)) in
   rw outEq eLen
 
+-- ---- monoColour luma bridge for the direct multi-channel fast path --------
+
+-- max-channel luma of a monochrome colour equals its channel value.
+pub cond_same : (b : Bool) (v : Float) → cond b v v ≡ v
+cond_same true v = refl
+cond_same false v = refl
+
+pub greatest_same : (v : Float) → greatest v v ≡ v
+unfolding greatest
+greatest_same v = cond_same (lt v v || is_nan v) v
+
+pub mono_max : (v : Float) → maxChannelF v v v ≡ v
+unfolding maxChannelF
+mono_max v = ap (λ z. greatest v z) (greatest_same v) ∙ greatest_same v
+
+pub mul_forget_nan : (x y : Float)
+    → mul binary32 x y ≡ mul binary32 (forget_nan_bits x) y
+unfolding mul forget_nan_bits
+mul_forget_nan x y = grind
+
+pub mono_luma_nits : (v factor : Float)
+    → gainLumaNitsF (monoColorF v) false factor ≡ mul binary32 v factor
+unfolding gainLumaNitsF gainLumaF monoColorF maxChannelF greatest
+mono_luma_nits v factor =
+  let m1 : greatest v (greatest v v) ≡ v = mono_max v in
+  ap (λ z. mul binary32 (forget_nan_bits z) factor) m1
+    ∙ sym (mul_forget_nan v factor)
+
 pub imggen-gen_multi_channel-returns {𝓁} :
     imggen-gen_multi_channel-returns-goal {𝓁}
 imggen-gen_multi_channel-returns known =
-  let s : Float = known.generate_gain_encoded_scalar_pre_fast-scaled.result in
-  let c1 : known.mono_color.result ≡ monoColorF known.args.sdr_ch =
-    known.mono_color.ensures.value in
-  let c2 : known.mono_color-2.result ≡ monoColorF known.args.hdr_ch =
-    known.mono_color-2.ensures.value in
-  let g0 : GenerateGainEncodedOut known.mono_color.result
-      known.mono_color-2.result false known.args.min_b known.args.max_b
-      known.args.gamma known.args.hdr_nits s =
-    known.generate_gain_encoded_scalar_pre_fast-scaled.ensures.value in
-  let g1 : GenerateGainEncodedOut (monoColorF known.args.sdr_ch)
-      known.mono_color-2.result false known.args.min_b known.args.max_b
-      known.args.gamma known.args.hdr_nits s =
-    subst (λ c. GenerateGainEncodedOut c known.mono_color-2.result false
-        known.args.min_b known.args.max_b known.args.gamma known.args.hdr_nits s) c1 g0 in
+  let scaled : Float = known.generate_gain_encoded_channel_pre_fast-scaled.result in
+  let (ys, yh, ysEq, yhEq, enc) =
+    known.generate_gain_encoded_channel_pre_fast-scaled.ensures.value in
+  let ls : gainLumaNitsF (monoColorF known.args.sdr_ch) false kSdrWhiteNitsF
+      ≡ mul binary32 known.args.sdr_ch kSdrWhiteNitsF =
+    mono_luma_nits known.args.sdr_ch kSdrWhiteNitsF in
+  let lh : gainLumaNitsF (monoColorF known.args.hdr_ch) false known.args.hdr_nits
+      ≡ mul binary32 known.args.hdr_ch known.args.hdr_nits =
+    mono_luma_nits known.args.hdr_ch known.args.hdr_nits in
+  let ysG : ys ≡ gainLumaNitsF (monoColorF known.args.sdr_ch) false kSdrWhiteNitsF =
+    ysEq ∙ sym ls in
+  let yhG : yh ≡ gainLumaNitsF (monoColorF known.args.hdr_ch) false known.args.hdr_nits =
+    yhEq ∙ sym lh in
   let g2 : GenerateGainEncodedOut (monoColorF known.args.sdr_ch)
       (monoColorF known.args.hdr_ch) false known.args.min_b known.args.max_b
-      known.args.gamma known.args.hdr_nits s =
-    subst (λ c. GenerateGainEncodedOut (monoColorF known.args.sdr_ch) c false
-        known.args.min_b known.args.max_b known.args.gamma known.args.hdr_nits s) c2 g1 in
-  (s, g2, known.cast_u8.ensures.value)
+      known.args.gamma known.args.hdr_nits scaled =
+    (ys, yh, ysG, yhG, enc) in
+  (scaled, g2, known.cast_u8.ensures.value)
 
 pub imggen-gen_multi_row-returns {𝓁} :
     imggen-gen_multi_row-returns-goal {𝓁}
