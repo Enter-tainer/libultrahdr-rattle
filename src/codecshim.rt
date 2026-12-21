@@ -42,9 +42,21 @@
 //!                                                MCU layout); on 0 4 ≤ out_len ≤ cap;
 //!                                                on 4 out_len > cap.
 //!   uhdr::codecshim::shim_jpeg_decode_ycbcr_planar — status ∈ {0,1,3,4}, requires len ≥ 2;
-//!                                                on 0 dims valid/out_fmt ∈ {1,6,7},
+//!                                                on 0 dims valid/out_fmt ∈ {1,6,7,8,9,10},
 //!                                                y/u/v bytes ≤ each plane cap; on 4 a
-//!                                                plane cap is short of its bytes.
+//!                                                plane cap is short of its bytes.  dims
+//!                                                y/u/v_stride prefilled nonzero request
+//!                                                padded row strides; 0 selects tight.
+//!   uhdr::codecshim::shim_jpeg_encode          — unified fmt dispatch (RGBA/RGB/gray/
+//!                                                planar YCbCr), status ∈ {0,1,3,4}; on 0
+//!                                                4 ≤ out_len ≤ cap; on 4 out_len > cap.
+//!   uhdr::codecshim::shim_jpeg_decode          — unified out_fmt dispatch (RGBA/RGB/
+//!                                                gray/planar YCbCr) with optional output
+//!                                                row strides; on 0 dims bytes ≤ slices;
+//!                                                on 4 a slice is short of dims bytes.
+//!   uhdr::codecshim::shim_jpeg_decode_gray_planar — padded raw gray400 plane decode
+//!                                                (out_fmt=2, num_components=1); on 0
+//!                                                y_bytes ≤ y cap; on 4 y cap short.
 //! Every other proof remains pure Rattle (conditional on these axioms); header
 //! field validation is proved by `jpeg_header_ok`/`jpegProbeDimsOk` over the
 //! raw values the shim returns.
@@ -490,6 +502,102 @@ unsafe extern "C" {
         ensures need {
             result ≡ 4 → length out.old < out_len.new
         };
+
+    /// Unified JPEG encoder dispatch over `fmt` raw codes (3 RGBA8888, 11
+    /// RGB888, 2 gray8/400, 6 YCbCr444, 1/7/8/9/10 planar YCbCr raw sampling)
+    /// with optional per-format row strides (0 = tight), optional ICC/COM
+    /// markers.  C validates format/strides/slice coverage/params and returns
+    /// 3 when invalid; status/capacity facts match the per-format encoders.
+    #[total]
+    pub safe fn shim_jpeg_encode(
+        fmt: u32,
+        width: u32,
+        height: u32,
+        quality: u32,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        icc: &[u8],
+        com: &[u8],
+        y_stride: u32,
+        u_stride: u32,
+        v_stride: u32,
+        out: &mut [u8],
+        out_len: &mut usize,
+    ) -> u32
+        requires {
+            1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+            × quality ≤ 100
+        }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+        }
+        ensures need {
+            result ≡ 4 → length out.old < out_len.new
+        };
+
+    /// Unified JPEG decoder dispatch over `out_fmt` raw codes (3 RGBA8888,
+    /// 11 RGB888, 2 gray8, 1/6/7/8/9/10 planar YCbCr matching source
+    /// sampling).  `dims` receives JpegPlanarDims geometry/format/capacity;
+    /// prefilled y/u/v_stride are optional caller row strides (0 = tight).
+    /// Packed outputs fill only y (u/v bytes stay 0); planar fills all three.
+    #[total]
+    pub safe fn shim_jpeg_decode(
+        input: &[u8],
+        out_fmt: u32,
+        dims: &mut JpegPlanarDims,
+        y: &mut [u8],
+        u: &mut [u8],
+        v: &mut [u8],
+    ) -> u32
+        requires { 2 ≤ length input.now }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 →
+                (dims.new.width ≥ 1) × (dims.new.width ≤ 8192)
+                × (dims.new.height ≥ 1) × (dims.new.height ≤ 8192)
+                × (dims.new.num_components ≡ 1 ⊎ dims.new.num_components ≡ 3)
+                × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 2 ⊎ dims.new.out_fmt ≡ 3
+                   ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7 ⊎ dims.new.out_fmt ≡ 8
+                   ⊎ dims.new.out_fmt ≡ 9 ⊎ dims.new.out_fmt ≡ 10 ⊎ dims.new.out_fmt ≡ 11)
+                × (dims.new.y_bytes ≤ length y.old)
+                × (dims.new.u_bytes ≤ length u.old)
+                × (dims.new.v_bytes ≤ length v.old)
+        }
+        ensures need {
+            result ≡ 4 →
+                ((length y.old < dims.new.y_bytes)
+                 ⊎ (length u.old < dims.new.u_bytes)
+                 ⊎ (length v.old < dims.new.v_bytes))
+                × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 2 ⊎ dims.new.out_fmt ≡ 3
+                   ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7 ⊎ dims.new.out_fmt ≡ 8
+                   ⊎ dims.new.out_fmt ≡ 9 ⊎ dims.new.out_fmt ≡ 10 ⊎ dims.new.out_fmt ≡ 11)
+        };
+
+    /// Raw_data_out padded gray400 plane decode for 1-component grayscale
+    /// sources; `out_fmt=2`, `num_components=1`.  `dims->y_stride` prefilled
+    /// nonzero is a requested row stride (0 = tight align8(width)); rows are
+    /// align8(height), y_bytes = stride*rows.  3-component sources return 1.
+    #[total]
+    pub safe fn shim_jpeg_decode_gray_planar(
+        input: &[u8],
+        dims: &mut JpegPlanarDims,
+        y: &mut [u8],
+    ) -> u32
+        requires { 2 ≤ length input.now }
+        ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+        ensures ok {
+            result ≡ 0 →
+                (dims.new.width ≥ 1) × (dims.new.width ≤ 8192)
+                × (dims.new.height ≥ 1) × (dims.new.height ≤ 8192)
+                × (dims.new.num_components ≡ 1) × (dims.new.out_fmt ≡ 2)
+                × (dims.new.y_bytes ≤ length y.old)
+        }
+        ensures need {
+            result ≡ 4 →
+                (length y.old < dims.new.y_bytes) × (dims.new.out_fmt ≡ 2)
+        };
 }
 
 /// Proved scalar check over raw probe fields (subset of `jpeg_header_ok`).
@@ -862,10 +970,13 @@ pub fn jpeg_encode_ycbcr420(
     shim_jpeg_encode_ycbcr420(y, u, v, width, height, quality, out, out_len)
 }
 
-/// Proved wrapper around the libjpeg-turbo raw_data_out planar YCbCr decoder.
+// Proved wrapper around the libjpeg-turbo raw_data_out planar YCbCr decoder.
 /// Geometry/status/plane-capacity facts are conditional on the foreign
-/// `shim_jpeg_decode_ycbcr_planar` axiom; `out_fmt` is 1 (420), 7 (422) or
-/// 6 (444) and `*_bytes` are the per-plane required/written byte counts.
+/// `shim_jpeg_decode_ycbcr_planar` axiom; `out_fmt` is 1 (420), 7 (422), 6
+/// (444), 8 (440), 9 (411) or 10 (410).  Prefilled nonzero dims.y/u/v_stride
+/// request padded output row strides (0 = tight); status 3 rejects a stride
+/// below libjpeg's tight block width.  `*_bytes` are per-plane required/written
+/// spans (`stride*rows`); padding between rows is not written.
 #[total]
 pub fn jpeg_decode_ycbcr_planar(
     input: &[u8],
@@ -1083,4 +1194,114 @@ pub fn jpeg_encode_ycbcr_samp(
 {
     shim_jpeg_encode_ycbcr_samp(y, u, v, width, height, quality, h_samp, v_samp,
                                 y_stride, u_stride, v_stride, out, out_len)
+}
+
+/// Proved wrapper around the unified libjpeg-turbo encoder dispatch.  `fmt`
+/// raw codes: 3 RGBA8888, 11 RGB888, 2 gray8/400, 6 YCbCr444, 1/7/8/9/10
+/// planar YCbCr raw sampling; optional row strides and ICC/COM marker slices
+/// are validated by C (status 3 on invalid format/stride/coverage).  On
+/// status 0, `out_len` is in 4..=out.len() and the first `out_len` bytes are
+/// the encoded JPEG; on status 4 `out_len` is required capacity.  Bounds/
+/// status facts are conditional on the foreign `shim_jpeg_encode` axiom.
+#[total]
+pub fn jpeg_encode(
+    fmt: u32,
+    width: u32,
+    height: u32,
+    quality: u32,
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    icc: &[u8],
+    com: &[u8],
+    y_stride: u32,
+    u_stride: u32,
+    v_stride: u32,
+    out: &mut [u8],
+    out_len: &mut usize,
+) -> u32
+    requires {
+        1 ≤ width × width ≤ 8192 × 1 ≤ height × height ≤ 8192
+        × quality ≤ 100
+    }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 → (4 ≤ out_len.new) × (out_len.new ≤ length out.old)
+    }
+    ensures need {
+        result ≡ 4 → length out.old < out_len.new
+    }
+{
+    shim_jpeg_encode(fmt, width, height, quality, y, u, v, icc, com,
+                     y_stride, u_stride, v_stride, out, out_len)
+}
+
+/// Proved wrapper around the unified libjpeg-turbo decoder dispatch.  Raw
+/// `out_fmt` codes: 3 RGBA8888, 11 RGB888, 2 gray8, 1/6/7/8/9/10 planar
+/// YCbCr matching source sampling.  `dims` receives JpegPlanarDims geometry,
+/// format and required/written plane bytes; prefilled y/u/v_stride are
+/// optional caller row strides (0 = tight).  Status/dims/capacity facts are
+/// conditional on the foreign `shim_jpeg_decode` axiom.
+#[total]
+pub fn jpeg_decode(
+    input: &[u8],
+    out_fmt: u32,
+    dims: &mut JpegPlanarDims,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+) -> u32
+    requires { 2 ≤ length input.now }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 →
+            (dims.new.width ≥ 1) × (dims.new.width ≤ 8192)
+            × (dims.new.height ≥ 1) × (dims.new.height ≤ 8192)
+            × (dims.new.num_components ≡ 1 ⊎ dims.new.num_components ≡ 3)
+            × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 2 ⊎ dims.new.out_fmt ≡ 3
+               ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7 ⊎ dims.new.out_fmt ≡ 8
+               ⊎ dims.new.out_fmt ≡ 9 ⊎ dims.new.out_fmt ≡ 10 ⊎ dims.new.out_fmt ≡ 11)
+            × (dims.new.y_bytes ≤ length y.old)
+            × (dims.new.u_bytes ≤ length u.old)
+            × (dims.new.v_bytes ≤ length v.old)
+    }
+    ensures need {
+        result ≡ 4 →
+            ((length y.old < dims.new.y_bytes)
+             ⊎ (length u.old < dims.new.u_bytes)
+             ⊎ (length v.old < dims.new.v_bytes))
+            × (dims.new.out_fmt ≡ 1 ⊎ dims.new.out_fmt ≡ 2 ⊎ dims.new.out_fmt ≡ 3
+               ⊎ dims.new.out_fmt ≡ 6 ⊎ dims.new.out_fmt ≡ 7 ⊎ dims.new.out_fmt ≡ 8
+               ⊎ dims.new.out_fmt ≡ 9 ⊎ dims.new.out_fmt ≡ 10 ⊎ dims.new.out_fmt ≡ 11)
+    }
+{
+    shim_jpeg_decode(input, out_fmt, dims, y, u, v)
+}
+
+/// Proved wrapper around the raw_data_out padded gray400 plane decoder.
+/// Status 0 means the padded gray plane was filled with `y_bytes <= y.len()`;
+/// status 4 means `y.len() < y_bytes` (required capacity in dims); status 3
+/// covers invalid stride/args and status 1 non-grayscale/malformed sources.
+/// Conditional on the foreign `shim_jpeg_decode_gray_planar` axiom.
+#[total]
+pub fn jpeg_decode_gray_planar(
+    input: &[u8],
+    dims: &mut JpegPlanarDims,
+    y: &mut [u8],
+) -> u32
+    requires { 2 ≤ length input.now }
+    ensures { result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3 ⊎ result ≡ 4 }
+    ensures ok {
+        result ≡ 0 →
+            (dims.new.width ≥ 1) × (dims.new.width ≤ 8192)
+            × (dims.new.height ≥ 1) × (dims.new.height ≤ 8192)
+            × (dims.new.num_components ≡ 1) × (dims.new.out_fmt ≡ 2)
+            × (dims.new.y_bytes ≤ length y.old)
+    }
+    ensures need {
+        result ≡ 4 →
+            (length y.old < dims.new.y_bytes) × (dims.new.out_fmt ≡ 2)
+    }
+{
+    shim_jpeg_decode_gray_planar(input, dims, y)
 }
