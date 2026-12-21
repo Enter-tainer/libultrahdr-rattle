@@ -61,9 +61,25 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   `fb_short_guard_true`, `fbFillM_nbits_ge`, `scanCanonV_none`).  Q20 lane
   model facts: `q20_wsub_ge`/`q20_wsub_lt` (wrapped 32-bit differences),
   `q20_near_eq` (unsigned near guard equals the closed 524192..524384 range on
-  20-bit fractions), `q20_coeff_sums`; general-tail `None` equality, Q20 byte
-  equality vs binary32, `huff_decode_fb_wide`, `fill_blocks_color_420` block
-  equality and runtime Vec lifts remain open.
+  20-bit fractions), `q20_coeff_sums`.
+  New in fastproof12: general below-8/empty tail equality
+  (`fb_fast_decode_below8_eq`, `fb_fast_decode_small_tail_eq`,
+  `fb_fast_decode_empty_none`) covering the truncated/short-input `None` (and
+  early-Some) branch with no canonical assumption; Q20 wrapped-term collapse
+  (`q20_wmul_mod`, `q20_shl_sub_mod`, `q20_wsum2/3`), exact luma linear row
+  `q20_rowY_linear`, rounded-byte identity/range (`q20_y_rounded_byte`,
+  `q20_y_rounded_range`), and chroma unrolled wrapped forms
+  (`q20_rowB_unrolled`, `q20_rowR_unrolled`); runtime store/loop models
+  `storeRgbaM` (guard `satSub3`, `storeRgbaM_guard_eq`, length
+  `storeRgbaM_len`, exact elements `storeRgbaM_elems`, untouched-before) and
+  `writeRow444M_len` for the row-store loop length contract.  Remaining:
+  arbitrary >=8-bit non-canonical/zero-LUT-tail equality for
+  `huff_decode_fb_fast`, `huff_decode_fb_wide` runtime model (wide LUT entry
+  semantics/refill24 bridge), Q20 signed chroma byte extraction plus bounded
+  Q20-vs-binary32 rounding separation / chroma byte equality and hence
+  `fill_blocks_color_420` block equality, and the full generated runtime Vec
+  contract answers for render_rows_444/440/422/420 and store_rgba (beyond the
+  store/row-loop length & element models).
 - **Known blockers / deferred**: `fmt_g6` formal ensures blocked by core `rounded_word` None arm
   (`notes/fmtg6-core-blocker.md`); `fraction_to_float` ExpFinite only conditional on
   `MetaRangeBound126`; codec shim is the 6-axiom FFI trust boundary; HEIF/AVIF deferred

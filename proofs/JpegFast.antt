@@ -173,28 +173,56 @@
 --    guard equals the closed range `524192 <= frac <= 524384` on 20-bit
 --    fractions, and `q20_coeff_sums` records the exact Q20 coefficient row
 --    sums (`313524+615514+119538 = 2^20`, two's-complement constants).
+--    New in fastproof12: `q20_wmul_mod`/`q20_shl_sub_mod`/`q20_wsum2`/
+--    `q20_wsum3` collapse wrapped multiply/shift/add terms modulo 2^32.
+--    `q20_rowY_linear` proves the luma row is the nonnegative natural
+--    weighted sum `313524*r + 615514*g + 119538*b` (no 32-bit wrap on bytes),
+--    `q20_y_rounded_byte` identifies its half-up rounded byte with
+--    `(q20SumY+524288)/2^20`, and `q20_y_rounded_range` bounds it to 0..255.
+--    `q20_rowB_unrolled`/`q20_rowR_unrolled` prove the chroma rows equal
+--    their exact wrapped linear expressions modulo 2^32.
+--  * General below-8/empty decode tails: `fb_fast_decode_below8_eq` proves
+--    the no-peek loop-from-0 branch equals `huffDecodeBits` for every tail
+--    when fill stops below 8 bits (Some or None, no canonical assumption);
+--    `fb_fast_decode_small_tail_eq` derives it from `length (fbTail bs p) < 8`
+--    via `fbTail_nbits_le_len`, and `fb_fast_decode_empty_none` gives the
+--    exact `None` equality on an empty tail.
+--  * Runtime store/loop length & element models: `satSub3`/`storeRgbaM`
+--    mirror `store_rgba`'s `idx < out.len().saturating_sub(3)` guard and four
+--    ordered `set` updates; `storeRgbaM_guard_eq` matches `n-3` when `3 <= n`,
+--    `storeRgbaM_len` preserves length, `storeRgbaM_elems` gives the exact
+--    r/g/b/255 values at `idx..idx+3`, `storeRgbaM_untouched_before` keeps
+--    earlier bytes fixed, and `writeRow444M_len` lifts length preservation
+--    through the guarded row-store loop over x.
 --
 -- Remaining exact goals (honest partial):
---  * `huff_decode_fb_fast` general-tail equality: canonical short/long `Some`
---    paths are proved, but a fully input-parametric equality covering arbitrary
---    non-canonical/truncated tails (both walks returning `None`, or symbol index
---    out of range) is not yet proved.  `huff_decode_fb_wide` has no model yet
---    (its 16-bit LUT overlay `build_wide_lut` semantics need a separate proof
---    module to avoid import cycles).
+--  * `huff_decode_fb_fast` general-tail equality beyond short/empty tails and
+--    canonical short/long `Some`: for arbitrary >=8-bit tails with a zero
+--    8-bit LUT entry, the spec walk must be shown to survive its first 8 bits
+--    in the `firstWalk counts 8`/`cumWalk counts 8` state; arbitrary
+--    non-canonical/no-match tails returning `None` (and symbol index out of
+--    range) remain open.  `huff_decode_fb_wide` has no runtime model yet: its
+--    one-pass 16-bit `build_wide_lut` fill semantics, `wide_lut_entry`/
+--    prefix-free table theorem, and `refill24`/`huff_decode_long_walk` bridge
+--    need a separate proof module to avoid import cycles.
 --  * fill_blocks_color_420 fast quadrant fill vs old per-component block spec
 --    (#94).  The structural part (quadrant origins and chroma-cell offsets,
 --    box average `(b00+b01+b10+b11+2)/4` and level shift) is model-level; the
 --    blocker is that each row converts with `ycbcr8_row_simd` whose Q20
---    integer byte equality with `rgbToYcbcrF`/`rgb_to_ycbcr_fast` is only
---    empirically verified over 2^24 RGB triples.  The Q20 guard predicate and
---    coefficient-sum arithmetic are proved here, but the signed fixed-point
---    floor/rounding vs binary32 product/addition rounding (and the per-lane
---    swizzle byte extraction) is not yet proved, so block/model equality is
---    not derived.
---  * contract-lift: the render/store/cast lemmas above are byte-list/
---    arithmetic models; lifting them (and the 422/420 models) through the
---    runtime Vec mutation/checked-index contracts of render_rows_444/440/422/
---    420 and store_rgba is left as the contract-lift step.
+--    integer byte equality with `rgbToYcbcrF`/`rgb_to_ycbcr_fast` is not yet
+--    proved.  Beyond the Y exact natural linear/rounded-byte/range facts and
+--    the chroma wrapped-linear row forms proved here, the remaining
+--    arithmetic gap is (a) the signed 32-bit cast/arithmetic-shift/min-clamp
+--    of `q20RowB`/`q20RowR` to final Cb/Cr bytes, and (b) proving the Q20
+--    rounded result differs from the binary32 chain by less than the
+--    `96/2^20` near guard (Y) so outside the guard the floor/round byte
+--    matches `fastRoundU8F`/`rgbToYcbcrF`, plus chroma byte equality despite
+--    no chroma guard.  Block/model equality is therefore not yet derived.
+--  * contract-lift beyond the store/loop length & element models proved here:
+--    the generated runtime Vec mutation/checked-index contract answers for
+--    render_rows_444/440/422/420 and store_rgba (in_bounds/overflow goals and
+--    per-pixel element equality through the full row renderers, including the
+--    422/420 upsample buffers and SIMD block stores) remain open.
 
 from RattleGenerated.Prelude use ThisTarget
 mod JpegFast ⦃this_target : ThisTarget⦄ where
@@ -224,6 +252,7 @@ from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_an
 from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
     ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
 from native.Decide use dec_le, dec_lt
+from native.Nat use mod-mul-mod, mul-mod-mod, mul-mod
 from native.Nat use lt_of_not-le, le-div_iff_mul-le, div-eq_of_lt-le, div-eq_of_lt, div-le_of_le-mul, div-lt_iff_lt-mul, mul-lt-mul_of_pos_left, mul-lt-mul_of_pos_right, eq-zero-or-pos, zero-mul
 from std.List use append-nil, append_assoc
 from Rattle.uhdr.specs.JpegBits use bwPutBits, bwPushBit
@@ -2042,6 +2071,187 @@ rows444_fast_eq plane0 pw0 ph0 plane1 pw1 ph1 plane2 pw2 ph2
       ≡ rows444Old plane0 pw0 plane1 pw1 plane2 pw2 width height y (suc m) =
     ap (λ l. row444Old plane0 pw0 plane1 pw1 plane2 pw2 y 0 width ++ l) ih in
   h1 ∙ h2
+
+-- ---- Runtime store_rgba guarded-write model --------------------------------
+-- `store_rgba` guards the four consecutive RGBA writes with
+-- `idx < out.len().saturating_sub(3)` and preserves the output length.  The
+-- model below mirrors that guard with `satSub3`, applies the four in-bounds
+-- `set` updates in order, and proves length preservation plus the exact
+-- element projections at `idx .. idx+3`.
+
+abbrev satSub3 : ℕ → ℕ
+satSub3 n = cond (ltb n 3) 0 (n - 3)
+
+abbrev storeRgbaM : (out : List ℕ) (idx r g b : ℕ) → List ℕ
+storeRgbaM out idx r g b =
+  cond (ltb idx (satSub3 (length out)))
+    (set (set (set (set out idx r) (idx + 1) g) (idx + 2) b) (idx + 3) 255)
+    out
+
+mod _ where
+  unfolding satSub3
+  satSub3_sub : (n : ℕ) → 3 ≤ n → satSub3 n ≡ n - 3
+  satSub3_sub n h3 =
+    let hlt : ltb n 3 ≡ false = (ltb-eq-false_iff n 3).1 (omega only h3) in
+    rw hlt refl
+
+mod _ where
+  unfolding satSub3
+  pub storeRgbaM_guard_eq : (n idx : ℕ) → 3 ≤ n
+    → ltb idx (satSub3 n) ≡ ltb idx (n - 3)
+  storeRgbaM_guard_eq n idx h3 =
+    rw (satSub3_sub n h3) refl
+
+mod _ where
+  unfolding storeRgbaM satSub3
+  pub storeRgbaM_len : (out : List ℕ) (idx r g b : ℕ)
+    → length (storeRgbaM out idx r g b) ≡ length out
+  storeRgbaM_len out idx r g b =
+    let n = length out in
+    let c = ltb idx (satSub3 n) in
+    let s1 = set out idx r in
+    let s2 = set s1 (idx + 1) g in
+    let s3 = set s2 (idx + 2) b in
+    let s4 = set s3 (idx + 3) 255 in
+    let hchain : length s4 ≡ n =
+      length-set s3 (idx + 3) 255
+      ∙ length-set s2 (idx + 2) b
+      ∙ length-set s1 (idx + 1) g
+      ∙ length-set out idx r in
+    (elim c as (λ k. (c ≡ k) → length (storeRgbaM out idx r g b) ≡ n) [
+      | true ↦ λ hk. rw hk hchain
+      | false ↦ λ hk. rw hk refl
+    ]) refl
+
+mod _ where
+  unfolding satSub3
+  storeRgbaM_guard_bound : (n idx : ℕ)
+    → ltb idx (satSub3 n) ≡ true → idx + 3 < n
+  storeRgbaM_guard_bound n idx hg =
+    let hlt : idx < satSub3 n = (ltb-eq-true_iff idx (satSub3 n)).0 hg in
+    elim (dec_le 3 n) [
+      | yes h3 ↦
+          let hs : satSub3 n ≡ n - 3 = satSub3_sub n h3 in
+          omega only (hlt, hs)
+      | no hno ↦
+          let hlt3 : n < 3 = omega only hno in
+          let hltb : ltb n 3 ≡ true = (ltb-eq-true_iff n 3).1 (omega only hlt3) in
+          let hs0 : satSub3 n ≡ 0 = rw hltb refl in
+          absurd (omega only (hlt, hs0))
+    ]
+
+mod _ where
+  unfolding storeRgbaM satSub3
+  pub storeRgbaM_elems : (out : List ℕ) (idx r g b : ℕ)
+    → ltb idx (satSub3 (length out)) ≡ true
+    → (get_or (storeRgbaM out idx r g b) idx 0 ≡ r)
+      × (get_or (storeRgbaM out idx r g b) (idx + 1) 0 ≡ g)
+      × (get_or (storeRgbaM out idx r g b) (idx + 2) 0 ≡ b)
+      × (get_or (storeRgbaM out idx r g b) (idx + 3) 0 ≡ 255)
+  storeRgbaM_elems out idx r g b hg =
+    let n = length out in
+    let s1 = set out idx r in
+    let s2 = set s1 (idx + 1) g in
+    let s3 = set s2 (idx + 2) b in
+    let s4 = set s3 (idx + 3) 255 in
+    let hbnd : idx + 3 < n = storeRgbaM_guard_bound n idx hg in
+    let hL1 : length s1 ≡ n = length-set out idx r in
+    let hL2 : length s2 ≡ n = length-set s1 (idx + 1) g ∙ hL1 in
+    let hL3 : length s3 ≡ n = length-set s2 (idx + 2) b ∙ hL2 in
+    let hlt0 : idx < length out = omega only hbnd in
+    let hlt1 : idx + 1 < length s1 = omega only (hbnd, hL1) in
+    let hlt2 : idx + 2 < length s2 = omega only (hbnd, hL2) in
+    let hlt3 : idx + 3 < length s3 = omega only (hbnd, hL3) in
+    let hv0 : get_or s4 idx 0 ≡ get_or s3 idx 0 =
+      get_or-set-ne s3 (idx + 3) idx 255 0 (omega only) in
+    let hv1 : get_or s3 idx 0 ≡ get_or s2 idx 0 =
+      get_or-set-ne s2 (idx + 2) idx b 0 (omega only) in
+    let hv2 : get_or s2 idx 0 ≡ get_or s1 idx 0 =
+      get_or-set-ne s1 (idx + 1) idx g 0 (omega only) in
+    let hv3 : get_or s1 idx 0 ≡ r =
+      get_or-set_same out idx r 0 hlt0 in
+    let he0 : get_or s4 idx 0 ≡ r = hv0 ∙ hv1 ∙ hv2 ∙ hv3 in
+    let hw0 : get_or s4 (idx + 1) 0 ≡ get_or s3 (idx + 1) 0 =
+      get_or-set-ne s3 (idx + 3) (idx + 1) 255 0 (omega only) in
+    let hw1 : get_or s3 (idx + 1) 0 ≡ get_or s2 (idx + 1) 0 =
+      get_or-set-ne s2 (idx + 2) (idx + 1) b 0 (omega only) in
+    let hw2 : get_or s2 (idx + 1) 0 ≡ g =
+      get_or-set_same s1 (idx + 1) g 0 hlt1 in
+    let he1 : get_or s4 (idx + 1) 0 ≡ g = hw0 ∙ hw1 ∙ hw2 in
+    let hx0 : get_or s4 (idx + 2) 0 ≡ get_or s3 (idx + 2) 0 =
+      get_or-set-ne s3 (idx + 3) (idx + 2) 255 0 (omega only) in
+    let hx1 : get_or s3 (idx + 2) 0 ≡ b =
+      get_or-set_same s2 (idx + 2) b 0 hlt2 in
+    let he2 : get_or s4 (idx + 2) 0 ≡ b = hx0 ∙ hx1 in
+    let hy0 : get_or s4 (idx + 3) 0 ≡ 255 =
+      get_or-set_same s3 (idx + 3) 255 0 hlt3 in
+    let eModel : storeRgbaM out idx r g b ≡ s4 =
+      let hc : ltb idx (satSub3 n) ≡ true = hg in
+      rw hc refl in
+    (subst (λ L. get_or L idx 0 ≡ r) (sym eModel) he0,
+     subst (λ L. get_or L (idx + 1) 0 ≡ g) (sym eModel) he1,
+     subst (λ L. get_or L (idx + 2) 0 ≡ b) (sym eModel) he2,
+     subst (λ L. get_or L (idx + 3) 0 ≡ 255) (sym eModel) hy0)
+
+mod _ where
+  unfolding storeRgbaM satSub3
+  pub storeRgbaM_untouched_before : (out : List ℕ) (idx r g b j : ℕ)
+    → ltb idx (satSub3 (length out)) ≡ true
+    → j + 3 < idx
+    → get_or (storeRgbaM out idx r g b) j 0 ≡ get_or out j 0
+  storeRgbaM_untouched_before out idx r g b j hg hlt =
+    let n = length out in
+    let s1 = set out idx r in
+    let s2 = set s1 (idx + 1) g in
+    let s3 = set s2 (idx + 2) b in
+    let s4 = set s3 (idx + 3) 255 in
+    let eModel : storeRgbaM out idx r g b ≡ s4 = rw hg refl in
+    let h1 : get_or s4 j 0 ≡ get_or s3 j 0 =
+      get_or-set-ne s3 (idx + 3) j 255 0 (omega only hlt) in
+    let h2 : get_or s3 j 0 ≡ get_or s2 j 0 =
+      get_or-set-ne s2 (idx + 2) j b 0 (omega only hlt) in
+    let h3 : get_or s2 j 0 ≡ get_or s1 j 0 =
+      get_or-set-ne s1 (idx + 1) j g 0 (omega only hlt) in
+    let h4 : get_or s1 j 0 ≡ get_or out j 0 =
+      get_or-set-ne out idx j r 0 (omega only hlt) in
+    subst (λ L. get_or L j 0 ≡ get_or out j 0) (sym eModel)
+      (h1 ∙ h2 ∙ h3 ∙ h4)
+
+-- Loop-length model for the guarded row-store loop shape shared by the fast
+-- renderers (e.g. render_rows_444's `for x in 0..width`): each step writes one
+-- four-byte RGBA pixel through `storeRgbaM`, and the list length is invariant.
+
+abbrev writeRow444M : (out : List ℕ) (oi : ℕ)
+  → (plane0 plane1 plane2 : List ℕ) (row0 row1 row2 x rem : ℕ) → List ℕ
+writeRow444M out oi plane0 plane1 plane2 row0 row1 row2 x zero = out
+writeRow444M out oi plane0 plane1 plane2 row0 row1 row2 x (suc m) =
+  let yy = get_or plane0 (row0 + x) 0 in
+  let cb = get_or plane1 (row1 + x) 0 in
+  let cr = get_or plane2 (row2 + x) 0 in
+  let rv = yccRInt yy cb cr in
+  let gv = yccGInt yy cb cr in
+  let bv = yccBInt yy cb cr in
+  let out1 = storeRgbaM out (oi + x * 4) rv gv bv in
+  writeRow444M out1 oi plane0 plane1 plane2 row0 row1 row2 (x + 1) m
+
+mod _ where
+  unfolding writeRow444M storeRgbaM satSub3
+  pub writeRow444M_len : (out : List ℕ) (oi : ℕ)
+    → (plane0 plane1 plane2 : List ℕ) (row0 row1 row2 x rem : ℕ)
+    → length (writeRow444M out oi plane0 plane1 plane2 row0 row1 row2 x rem)
+      ≡ length out
+  writeRow444M_len out oi plane0 plane1 plane2 row0 row1 row2 x zero = refl
+  writeRow444M_len out oi plane0 plane1 plane2 row0 row1 row2 x (suc m) =
+    let yy = get_or plane0 (row0 + x) 0 in
+    let cb = get_or plane1 (row1 + x) 0 in
+    let cr = get_or plane2 (row2 + x) 0 in
+    let out1 = storeRgbaM out (oi + x * 4)
+      (yccRInt yy cb cr) (yccGInt yy cb cr) (yccBInt yy cb cr) in
+    let hstep : length out1 ≡ length out = storeRgbaM_len out (oi + x * 4)
+      (yccRInt yy cb cr) (yccGInt yy cb cr) (yccBInt yy cb cr) in
+    let ih = writeRow444M_len out1 oi plane0 plane1 plane2 row0 row1 row2
+      (x + 1) m in
+    ih ∙ hstep
 
 -- Every rendered 4:4:4 pixel store offset is inside the pre-sized output.
 pub store_rgba_offset_lt : (width height y x : ℕ)
@@ -10577,6 +10787,85 @@ mod _ where
           ≡ some (sv, rest)) (sym ht) hCanBits in
     hGoalSome ∙ sym hBits
 
+-- ---- General below-8 fill tails (short/truncated input) -------------------
+-- When the 8-bit fill stops below 8 pending bits the top-level model takes
+-- the loop-from-0 branch with no LUT peek.  The loop equality
+-- `fb_decode_loop_eq` is fully general in the tail, so this branch matches
+-- `huffDecodeBits` for every output (Some on an early short canonical match or
+-- None on exhausted/no match) -- no canonical-code assumption is needed.
+
+mod _ where
+  unfolding fbFastDecodeM fbShortGuard fbLongM fbLoop0M fbPfx fbLutLen
+    fbLutSym fbLutEntry fbMapOpt fbTail fbDecodeLoopM fbReadState
+  pub fb_fast_decode_below8_eq : (counts syms bs : List ℕ) (p : FBState)
+    → p.0.0 ≤ length bs → p.1 ≤ 32 → p.0.1 < 2 ^ p.1
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → (fbFillM 3 bs p.0.0 p.0.1 p.1 8).1 < 8
+    → fbMapOpt bs (fbFastDecodeM counts syms bs p)
+      ≡ huffDecodeBits counts syms (fbTail bs p) 16 0 0 0 0
+  fb_fast_decode_below8_eq counts syms bs p hple hnb hbuf hbytes hlt8 =
+    let f8 = fbFillM 3 bs p.0.0 p.0.1 p.1 8 in
+    let hw24 : 8 ≤ 24 = omega in
+    let hb8 = fbFillM_bounds 3 bs p.0.0 p.0.1 p.1 8
+      hple hnb hw24 hbuf hbytes in
+    let htf : fbTail bs f8 ≡ fbTail bs p =
+      fbFillM_tail 3 bs p.0.0 p.0.1 p.1 8 hple hnb hw24 hbuf hbytes in
+    let hlebF : leb 8 f8.1 ≡ false =
+      (leb-eq-false_iff 8 f8.1).1 hlt8 in
+    let hModel : fbFastDecodeM counts syms bs p ≡ fbLoop0M counts syms bs f8 =
+      rw hlebF refl in
+    let hd8 = fbFillM_3_tail_disj bs p 8 hw24 in
+    let hdisj : (length (fbTail bs f8) ≡ f8.1) ⊎ (f8.1 ≥ 16) =
+      elim hd8 [
+        | inl h ↦ inl h
+        | inr hge ↦ absurd (omega only (hge, hlt8))
+      ] in
+    let hloop = fb_decode_loop_eq counts syms bs 16 0 0 0 0 f8
+      hb8.0 hb8.1 hb8.2 hbytes (omega only) hdisj in
+    let hGoal : fbMapOpt bs (fbFastDecodeM counts syms bs p)
+        ≡ huffDecodeBits counts syms (fbTail bs f8) 16 0 0 0 0 =
+      ap (λ o. fbMapOpt bs o) hModel ∙ hloop in
+    subst (λ L. fbMapOpt bs (fbFastDecodeM counts syms bs p)
+        ≡ huffDecodeBits counts syms L 16 0 0 0 0) htf hGoal
+
+mod _ where
+  unfolding fbFastDecodeM fbTail fbFillM fbStepState
+  pub fb_fast_decode_small_tail_eq : (counts syms bs : List ℕ) (p : FBState)
+    → p.0.0 ≤ length bs → p.1 ≤ 32 → p.0.1 < 2 ^ p.1
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → length (fbTail bs p) < 8
+    → fbMapOpt bs (fbFastDecodeM counts syms bs p)
+      ≡ huffDecodeBits counts syms (fbTail bs p) 16 0 0 0 0
+  fb_fast_decode_small_tail_eq counts syms bs p hple hnb hbuf hbytes hltTail =
+    let f8 = fbFillM 3 bs p.0.0 p.0.1 p.1 8 in
+    let hw24 : 8 ≤ 24 = omega in
+    let htf : fbTail bs f8 ≡ fbTail bs p =
+      fbFillM_tail 3 bs p.0.0 p.0.1 p.1 8 hple hnb hw24 hbuf hbytes in
+    let hge : f8.1 ≤ length (fbTail bs f8) =
+      fbTail_nbits_le_len bs f8 in
+    let hlenEq : length (fbTail bs f8) ≡ length (fbTail bs p) =
+      ap length htf in
+    let hlt8 : f8.1 < 8 = omega only (hge, hlenEq, hltTail) in
+    fb_fast_decode_below8_eq counts syms bs p hple hnb hbuf hbytes hlt8
+
+mod _ where
+  unfolding fbFastDecodeM fbTail
+  pub fb_fast_decode_empty_none : (counts syms bs : List ℕ) (p : FBState)
+    → p.0.0 ≤ length bs → p.1 ≤ 32 → p.0.1 < 2 ^ p.1
+    → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → fbTail bs p ≡ []
+    → fbMapOpt bs (fbFastDecodeM counts syms bs p) ≡ none
+  fb_fast_decode_empty_none counts syms bs p hple hnb hbuf hbytes hnil =
+    let hlen0 : length (fbTail bs p) ≡ 0 = ap length hnil in
+    let hlen : length (fbTail bs p) < 8 = omega only (hlen0) in
+    let heq = fb_fast_decode_small_tail_eq counts syms bs p
+      hple hnb hbuf hbytes hlen in
+    let hspec : huffDecodeBits counts syms (fbTail bs p) 16 0 0 0 0
+        ≡ huffDecodeBits counts syms [] 16 0 0 0 0 =
+      ap (λ L. huffDecodeBits counts syms L 16 0 0 0 0) hnil in
+    let hnone : huffDecodeBits counts syms [] 16 0 0 0 0 ≡ none = refl in
+    heq ∙ hspec ∙ hnone
+
 mod _ where
   -- Join the top-level model equality to the narrow reader spec walk over a
   -- `BitReader` whose concatenated tail equals the FastBits tail.
@@ -10741,4 +11030,175 @@ mod _ where
     × (4294790363 ≡ 2 ^ 32 - 176933)
     × (4294882034 ≡ 2 ^ 32 - 85262)
   q20_coeff_sums = (omega, omega, omega)
+
+-- The wrapped weighted-row forms collapse to plain linear sums modulo 2^32;
+-- for the nonnegative luma row no wrap occurs and the exact natural formula
+-- below is the fixed-point value the byte rounding acts on.
+
+mod _ where
+  unfolding q20Sub wmul
+  q20_wmul_mod : (a b k : ℕ)
+    → wmul (q20Sub a b) k ≡ (k * (a + 2 ^ 32 - b)) % 2 ^ 32
+  q20_wmul_mod a b k =
+    let M = 2 ^ 32 in
+    let x = a + M - b in
+    let hcomm : ((x % M) * k) % M ≡ (k * (x % M)) % M =
+      ap (λ z. z % M) (mul_comm (x % M) k) in
+    let hmm : (k * (x % M)) % M ≡ (k * x) % M = mul-mod-mod k x M in
+    hcomm ∙ hmm
+
+mod _ where
+  unfolding wadd
+  q20_wsum3 : (A B C : ℕ)
+    → wadd (wadd (A % 2 ^ 32) (B % 2 ^ 32)) (C % 2 ^ 32)
+      ≡ ((A + B) + C) % 2 ^ 32
+  q20_wsum3 A B C =
+    let M = 2 ^ 32 in
+    let hABa : ((A % M + B % M) % M) ≡ ((A + B % M) % M) =
+      mod-add-mod A M (B % M) in
+    let hABb : ((A + B % M) % M) ≡ ((A + B) % M) =
+      let h1 : ((B % M + A) % M) ≡ ((B + A) % M) = mod-add-mod B M A in
+      let hreord : ((A + B % M) % M) ≡ ((B % M + A) % M) =
+        ap (λ z. z % M) (add_comm A (B % M)) in
+      let hsum : ((B + A) % M) ≡ ((A + B) % M) =
+        ap (λ z. z % M) (add_comm B A) in
+      hreord ∙ h1 ∙ hsum in
+    let hAB : wadd (A % M) (B % M) ≡ (A + B) % M = hABa ∙ hABb in
+    let hstep1 : wadd (wadd (A % M) (B % M)) (C % M)
+        ≡ wadd ((A + B) % M) (C % M) =
+      ap (λ z. wadd z (C % M)) hAB in
+    let hstep2 : wadd ((A + B) % M) (C % M)
+        ≡ (((A + B) + C) % M) =
+      let h1 : (((A + B) % M + C % M) % M) ≡ (((A + B) + C % M) % M) =
+        mod-add-mod (A + B) M (C % M) in
+      let h2 : (((A + B) + C % M) % M) ≡ (((A + B) + C) % M) =
+        let hc1 : ((C % M + (A + B)) % M) ≡ ((C + (A + B)) % M) =
+          mod-add-mod C M (A + B) in
+        let hreord : (((A + B) + C % M) % M)
+            ≡ ((C % M + (A + B)) % M) =
+          ap (λ z. z % M) (add_comm (A + B) (C % M)) in
+        let hsum : ((C + (A + B)) % M) ≡ (((A + B) + C) % M) =
+          ap (λ z. z % M) (add_comm C (A + B)) in
+        hreord ∙ hc1 ∙ hsum in
+      h1 ∙ h2 in
+    let hstep3 : (((A + B) + C) % M) ≡ (((A + B) + C) % M) = refl in
+    hstep1 ∙ hstep2 ∙ hstep3
+
+abbrev q20SumY : (r g b : ℕ) → ℕ
+q20SumY r g b = r * 313524 + g * 615514 + b * 119538
+
+mod _ where
+  unfolding q20RowY q20Shl q20Sub wmul wadd q20SumY
+  pub q20_rowY_linear : (r g b : ℕ)
+    → r < 256 → g < 256 → b < 256
+    → q20RowY r g b ≡ q20SumY r g b
+  q20_rowY_linear r g b hr hg hb =
+    let M = 2 ^ 32 in
+    let A = g * 2 ^ 20 in
+    let B = 313524 * (r + M - g) in
+    let C = 119538 * (b + M - g) in
+    let hB : wmul (q20Sub r g) 313524 ≡ B % M =
+      q20_wmul_mod r g 313524 in
+    let hC : wmul (q20Sub b g) 119538 ≡ C % M =
+      q20_wmul_mod b g 119538 in
+    let hA : q20Shl g 20 ≡ A % M = refl in
+    let hLHS : q20RowY r g b ≡ wadd (wadd (A % M) (B % M)) (C % M) =
+      rw (hA, hB, hC) refl in
+    let hsumEq : ((A + B) + C) ≡ q20SumY r g b + M * 433062 =
+      omega only (hr, hg, hb) in
+    let hwsum = q20_wsum3 A B C in
+    let hmod : ((A + B) + C) % M ≡ (q20SumY r g b + M * 433062) % M =
+      ap (λ z. z % M) hsumEq in
+    let hstrip : (q20SumY r g b + M * 433062) % M ≡ q20SumY r g b % M =
+      let hre : q20SumY r g b + M * 433062
+          ≡ q20SumY r g b + 433062 * M = ap (λ z. q20SumY r g b + z) (mul_comm M 433062) in
+      rw hre (add-mul-mod_self_right (q20SumY r g b) 433062 M) in
+    let hlt : q20SumY r g b < M = omega only (hr, hg, hb) in
+    let hmodEq : q20SumY r g b % M ≡ q20SumY r g b = mod-eq_of_lt hlt in
+    hLHS ∙ hwsum ∙ hmod ∙ hstrip ∙ hmodEq
+
+mod _ where
+  unfolding q20Shl q20Sub
+  q20_shl_sub_mod : (a b n : ℕ)
+    → q20Shl (q20Sub a b) n ≡ (2 ^ n * (a + 2 ^ 32 - b)) % 2 ^ 32
+  q20_shl_sub_mod a b n =
+    let M = 2 ^ 32 in
+    let x = a + M - b in
+    let hcomm : ((x % M) * 2 ^ n) % M ≡ ((2 ^ n) * (x % M)) % M =
+      ap (λ z. z % M) (mul_comm (x % M) (2 ^ n)) in
+    let hmm : ((2 ^ n) * (x % M)) % M ≡ ((2 ^ n) * x) % M =
+      mul-mod-mod (2 ^ n) x M in
+    hcomm ∙ hmm
+
+mod _ where
+  unfolding wadd
+  q20_wsum2 : (A B : ℕ)
+    → wadd (A % 2 ^ 32) (B % 2 ^ 32) ≡ (A + B) % 2 ^ 32
+  q20_wsum2 A B =
+    let M = 2 ^ 32 in
+    let h1 : ((A % M + B % M) % M) ≡ ((A + B % M) % M) =
+      mod-add-mod A M (B % M) in
+    let h2 : ((A + B % M) % M) ≡ ((A + B) % M) =
+      let hc1 : ((B % M + A) % M) ≡ ((B + A) % M) = mod-add-mod B M A in
+      let hreord : ((A + B % M) % M) ≡ ((B % M + A) % M) =
+        ap (λ z. z % M) (add_comm A (B % M)) in
+      let hsum : ((B + A) % M) ≡ ((A + B) % M) =
+        ap (λ z. z % M) (add_comm B A) in
+      hreord ∙ hc1 ∙ hsum in
+    h1 ∙ h2
+
+mod _ where
+  unfolding q20RowB q20RowR q20Sub q20Shl wmul wadd
+  pub q20_rowB_unrolled : (r g b : ℕ)
+    → q20RowB r g b
+      ≡ (4294790363 * (r + 2 ^ 32 - g) + 2 ^ 19 * (b + 2 ^ 32 - g))
+        % 2 ^ 32
+  q20_rowB_unrolled r g b =
+    let M = 2 ^ 32 in
+    let A = 4294790363 * (r + M - g) in
+    let B = 2 ^ 19 * (b + M - g) in
+    let hA : wmul (q20Sub r g) 4294790363 ≡ A % M =
+      q20_wmul_mod r g 4294790363 in
+    let hB : q20Shl (q20Sub b g) 19 ≡ B % M =
+      q20_shl_sub_mod b g 19 in
+    rw (hA, hB) (q20_wsum2 A B)
+
+  pub q20_rowR_unrolled : (r g b : ℕ)
+    → q20RowR r g b
+      ≡ (2 ^ 19 * (r + 2 ^ 32 - g) + 4294882034 * (b + 2 ^ 32 - g))
+        % 2 ^ 32
+  q20_rowR_unrolled r g b =
+    let M = 2 ^ 32 in
+    let A = 2 ^ 19 * (r + M - g) in
+    let B = 4294882034 * (b + M - g) in
+    let hA : q20Shl (q20Sub r g) 19 ≡ A % M =
+      q20_shl_sub_mod r g 19 in
+    let hB : wmul (q20Sub b g) 4294882034 ≡ B % M =
+      q20_wmul_mod b g 4294882034 in
+    rw (hA, hB) (q20_wsum2 A B)
+
+mod _ where
+  unfolding q20RowY q20SumY
+  pub q20_y_rounded_byte : (r g b : ℕ)
+    → r < 256 → g < 256 → b < 256
+    → (q20RowY r g b + 524288) / 2 ^ 20
+      ≡ (q20SumY r g b + 524288) / 2 ^ 20
+  q20_y_rounded_byte r g b hr hg hb =
+    ap (λ z. (z + 524288) / 2 ^ 20) (q20_rowY_linear r g b hr hg hb)
+
+mod _ where
+  unfolding q20SumY
+  pub q20_y_rounded_range : (r g b : ℕ)
+    → r < 256 → g < 256 → b < 256
+    → (q20SumY r g b + 524288) / 2 ^ 20 < 256
+      × 0 ≤ (q20SumY r g b + 524288) / 2 ^ 20
+  q20_y_rounded_range r g b hr hg hb =
+    let M = 2 ^ 20 in
+    let S = q20SumY r g b in
+    let hSle : S ≤ 255 * M = omega only (hr, hg, hb) in
+    let hlt : S + 524288 < 256 * M = omega only (hSle) in
+    let hpos : 0 < M = two-pow-pos 20 in
+    let hq : (S + 524288) / M < 256 =
+      (div-lt_iff_lt-mul {k = M} {x = S + 524288} {y = 256} hpos).1 hlt in
+    (hq, omega)
 
