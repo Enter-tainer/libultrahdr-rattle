@@ -16,7 +16,9 @@ from std.Option use Option, none, some
 from native.Bool use eqb, leb, ltb
 from std.Path use ◌≡◌
 from RattleGenerated.Prelude use ⊤
-from RattleIeee.Float use Float
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Arithmetic use add
+from RattleIeee.Convert use of_int
 from RattleIntegers.Integer use ℤ, pos, magnitude, ltb_ℤ, leb_ℤ, eqb_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from Rattle.uhdr.types use
     jpegseg-SofComp as SofComp, jpegseg-SosComp as SosComp
@@ -29,6 +31,11 @@ from Rattle.uhdr.specs.JpegSeg use
     sof0Segment, sosSegment, kJpegZigzag, zigzagToNatural
 from Rattle.uhdr.specs.JpegColor use
     quantCoeffF, rgbToYcbcrF
+from Rattle.uhdr.specs.JpegColor use kYRF, kYGF, kYBF, kCbRF, kCbGF, kCbBF,
+    kCrRF, kCrGF, kCrBF, k128F, kHalfF, rowF
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i32
 from Rattle.uhdr.specs.JpegIfdct use ifdctF
 from Rattle.uhdr.specs.JpegGrayEnc use
     qualityScale, quantEntry, scaledLumFrom, scaledLum, levelShiftZ,
@@ -121,6 +128,28 @@ colorChromaIfdctCoeffsF rgba w h comp cx0 cy0 =
 -- Number of 16x16 MCUs spanning `n` pixels at 4:2:0.
 abbrev pub mcuCount420F : ℕ → ℕ
 mcuCount420F n = (n + 15) / 16
+
+-- ---- Fast RGB->YCbCr binary32 model and i32 lane level model -----------------
+-- The fast RGB->YCbCr chain uses the same binary32 operations as `JpegColor`
+-- with the saturating cast applied directly after `+0.5` (JpegFast proves its
+-- byte equality with `rgbToYcbcrF` for all byte inputs).
+
+abbrev pub fastRoundU8F : Float → ℕ
+fastRoundU8F x = float_as_unsigned 8 (add binary32 x kHalfF)
+
+abbrev pub fastRgbChainF : (r g b : ℕ) → ℕ × ℕ × ℕ
+fastRgbChainF r g b =
+  let rf = of_int binary32 (pos r) in
+  let gf = of_int binary32 (pos g) in
+  let bf = of_int binary32 (pos b) in
+  ( fastRoundU8F (rowF kYRF kYGF kYBF rf gf bf),
+    fastRoundU8F (add binary32 (rowF kCbRF kCbGF kCbBF rf gf bf) k128F),
+    fastRoundU8F (add binary32 (rowF kCrRF kCrGF kCrBF rf gf bf) k128F))
+
+-- Level-shifted i32 lane obtained by a u32 -> i32 cast then subtracting 128
+-- in i32 wrapping arithmetic (the `store_row8_i32`/`store4_i32` store model).
+abbrev pub i32ByteLevel : ℕ → ℤ
+i32ByteLevel n = wrap i32 (wrap i32 (pos n) -ℤ pos 128)
 
 -- ---- Header bytes ----------------------------------------------------------
 

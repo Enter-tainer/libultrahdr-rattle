@@ -50,7 +50,8 @@ ghost {
     colorChannelAtF, colorSampleAtF, colorHeaderF,
     colorChroma420AtF, colorChroma420SampleF, colorChromaBlockZ420F,
     colorSofCompY420, colorSofCompCb420, colorSofCompCr420,
-    colorHeader420F, mcuCount420F,
+    colorHeader420F, mcuCount420F, i32ByteLevel,
+    fastRgbChainF, fastRoundU8F,
     colorEncPreOk, ColorEncSomeOut, ColorEncOut
 };
 ghost {
@@ -61,7 +62,8 @@ ghost {
     app0DefaultSegment, dqtSegmentZigzag, dhtSegment, sof0Segment, sosSegment
 };
 ghost { from Rattle.uhdr.specs.JpegDct use kZeroF };
-ghost { from Rattle.uhdr.specs.JpegColor use levelShiftF };
+ghost { from Rattle.uhdr.specs.JpegIfdct use buildZ };
+ghost { from Rattle.uhdr.specs.JpegColor use levelShiftF, rgbToYcbcrF };
 ghost { from native.List use get_or };
 
 use crate::jpegseg::{
@@ -105,6 +107,7 @@ const k_half_f: f32 = 0.5;
 #[total]
 #[inline(always)]
 fn round_u8_fast(x: MaybeNan<f32>) -> u8
+    ensures { result ≡ fastRoundU8F x }
 {
     let r: u8 = FloatCast::cast(x + MaybeNan::<f32>::new(k_half_f));
     r
@@ -116,6 +119,11 @@ fn round_u8_fast(x: MaybeNan<f32>) -> u8
 #[total]
 #[inline(always)]
 fn rgb_to_ycbcr_fast(r: u8, g: u8, b: u8) -> (u8, u8, u8)
+    ensures {
+        (result.0 ≡ (fastRgbChainF r g b).0)
+      × (result.1 ≡ (fastRgbChainF r g b).1)
+      × (result.2 ≡ (fastRgbChainF r g b).2)
+    }
 {
     let rf: MaybeNan<f32> = FloatCast::cast(r);
     let gf: MaybeNan<f32> = FloatCast::cast(g);
@@ -263,6 +271,10 @@ fn store4_i64(dst: &mut [i64], vals: u32x4)
 #[inline(always)]
 fn store_row8_i32(dst: &mut [i32], vals: u32x8)
     requires { 8 ≤ length dst.old }
+    ensures {
+        dst.new ≡ buildZ (λ k. i32ByteLevel (get_or vals k 0)) 8
+            ++ drop 8 dst.old
+    }
 {
     let levels: i32x8 = vals.cast::<i32>() - i32x8::splat(128i32);
     levels.copy_to_slice(dst);
@@ -274,6 +286,10 @@ fn store_row8_i32(dst: &mut [i32], vals: u32x8)
 #[inline(always)]
 fn store4_i32(dst: &mut [i32], vals: u32x4)
     requires { 4 ≤ length dst.old }
+    ensures {
+        dst.new ≡ buildZ (λ k. i32ByteLevel (get_or vals k 0)) 4
+            ++ drop 4 dst.old
+    }
 {
     let levels: i32x4 = vals.cast::<i32>() - i32x4::splat(128i32);
     levels.copy_to_slice(dst)
@@ -298,6 +314,7 @@ fn chroma4_avg(a: u32x8, b: u32x8) -> u32x4
 #[inline(always)]
 fn store_levels8_i32(dst: &mut [i32], vals: i32x8)
     requires { 8 ≤ length dst.old }
+    ensures { dst.new ≡ vals ++ drop 8 dst.old }
 {
     vals.copy_to_slice(dst);
 }
@@ -307,6 +324,7 @@ fn store_levels8_i32(dst: &mut [i32], vals: i32x8)
 #[inline(always)]
 fn store4_levels_i32(dst: &mut [i32], vals: i32x4)
     requires { 4 ≤ length dst.old }
+    ensures { dst.new ≡ vals ++ drop 4 dst.old }
 {
     vals.copy_to_slice(dst);
 }
@@ -509,6 +527,21 @@ fn pixel_ycbcr_at(
 ) -> (u8, u8, u8)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
+    ensures {
+        let base = (clampX y height * width + clampX x width) * 4 in
+        (result.0 ≡ (fastRgbChainF
+            (get_or rgba.now base 0)
+            (get_or rgba.now (base + 1) 0)
+            (get_or rgba.now (base + 2) 0)).0)
+      × (result.1 ≡ (fastRgbChainF
+            (get_or rgba.now base 0)
+            (get_or rgba.now (base + 1) 0)
+            (get_or rgba.now (base + 2) 0)).1)
+      × (result.2 ≡ (fastRgbChainF
+            (get_or rgba.now base 0)
+            (get_or rgba.now (base + 1) 0)
+            (get_or rgba.now (base + 2) 0)).2)
+    }
 {
     let sx: usize = if x < width { x } else { width - 1 };
     let sy: usize = if y < height { y } else { height - 1 };
@@ -706,6 +739,7 @@ fn fill_quadrant_color_420_fix_rows(
     requires { length rgba.now ≡ width * height * 4 }
     requires { px0 + 8 ≤ width × py0 + 8 ≤ height }
     requires { coff ≤ 36 }
+    ensures { length yb.new ≡ 64 × length cbb.new ≡ 64 × length crb.new ≡ 64 }
 {
     let mut cy: usize = 0;
     while cy < 4 {
@@ -748,6 +782,7 @@ fn fill_quadrant_color_420_interior(
     requires { length rgba.now ≡ width * height * 4 }
     requires { px0 + 8 ≤ width × py0 + 8 ≤ height }
     requires { coff ≤ 36 }
+    ensures { length yb.new ≡ 64 × length cbb.new ≡ 64 × length crb.new ≡ 64 }
 {
     let mut near_bits: u64 = 0u64;
     let mut cy: usize = 0;
@@ -791,6 +826,7 @@ fn fill_quadrant_color_420_edge(
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { coff ≤ 36 }
+    ensures { length yb.new ≡ 64 × length cbb.new ≡ 64 × length crb.new ≡ 64 }
 {
     let mut cy: usize = 0;
     while cy < 4 {
@@ -847,6 +883,7 @@ fn fill_band_color_420_interior(
     requires { length rgba.now ≡ width * height * 4 }
     requires { x0 + 16 ≤ width × py0 + 8 ≤ height }
     requires { coff_l ≤ 32 }
+    ensures { length yb_l.new ≡ 64 × length yb_r.new ≡ 64 × length cbb.new ≡ 64 × length crb.new ≡ 64 }
 {
     let coff_r: usize = coff_l + 4;
     let mut near_l: u64 = 0u64;
@@ -908,6 +945,7 @@ fn fill_blocks_color_420_interior(
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { x0 + 16 ≤ width × y0 + 16 ≤ height }
+    ensures { length yb0.new ≡ 64 × length yb1.new ≡ 64 × length yb2.new ≡ 64 × length yb3.new ≡ 64 × length cbb.new ≡ 64 × length crb.new ≡ 64 }
 {
     fill_band_color_420_interior(
         rgba, width, height, x0, y0, yb0, yb1, cbb, crb, 0,
@@ -929,6 +967,7 @@ fn fill_blocks_color_420_edge(
 ) -> ()
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
+    ensures { length yb0.new ≡ 64 × length yb1.new ≡ 64 × length yb2.new ≡ 64 × length yb3.new ≡ 64 × length cbb.new ≡ 64 × length crb.new ≡ 64 }
 {
     fill_quadrant_color_420_edge(
         rgba, width, height, x0, y0, yb0, cbb, crb, 0,
@@ -956,6 +995,7 @@ fn fill_blocks_color_420(
 ) -> ()
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
+    ensures { length yb0.new ≡ 64 × length yb1.new ≡ 64 × length yb2.new ≡ 64 × length yb3.new ≡ 64 × length cbb.new ≡ 64 × length crb.new ≡ 64 }
 {
     if let Some(xe) = x0.checked_add(16) {
         if let Some(ye) = y0.checked_add(16) {

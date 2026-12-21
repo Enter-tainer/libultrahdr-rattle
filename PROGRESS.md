@@ -3,6 +3,30 @@
 Locked spec: `SPEC.md` (sha256 in `SPEC.lock.md`, tag `spec-lock-v1`).
 Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, `notes/api-pipeline.md`.
 
+## Fill420 source-lift partial status (2026-12-21, branch `fill420lift`, base bd740ee)
+
+- Source-level partial lift added (no axioms, no weakened contracts):
+  * `specs/JpegColorEnc.antt`: `fastRoundU8F`, `fastRgbChainF` and
+    `i32ByteLevel` spec models.
+  * `src/jpegcolorenc.rt` ensures:
+    `round_u8_fast` -> `fastRoundU8F`, `rgb_to_ycbcr_fast` -> `fastRgbChainF`
+    triple, `pixel_ycbcr_at` -> `fastRgbChainF` triple at clamped raw RGBA
+    bytes, `store_row8_i32`/`store4_i32` -> `buildZ` of `i32ByteLevel` over
+    the stored prefix plus untouched tail, `store_levels8_i32`/
+    `store4_levels_i32` -> vector lanes plus untouched tail, and structural
+    length preservation (`64`) on all 420 fill helpers plus top-level
+    `fill_blocks_color_420`.
+  * `proofs/JpegFill420Lift.antt` proves these store/pixel goals
+    (`wrap` lane simplification, list equality from lane reads, `get_or`/slice
+    bridge; `pixel_ycbcr_at` four-branch clamp proof).
+- Exact remaining blocker: upper-helper loop/array content invariants tying
+  concrete `Vec`/`[i32; 64]` stores and SIMD lane extraction of the interior
+  fast path (and edge helper chroma cell partial writes) through
+  `fillYBlockModel`/`fillChromaBModel`/`fillChromaRModel` remain open; the
+  existing `proofs/JpegFill420.antt` model-to-scalar equality is closed and
+  the leaf `fastRgbChainF`/`i32ByteLevel` models now connect directly to it.
+- `bazel run //:uhdr.dev` green; full `bazel build //:uhdr` green (jobs=1).
+
 ## Fill420 structural model status (2026-12-21, branch `fill420proof`)
 
 - `proofs/JpegFill420.antt` closes the structural block-fill model equality:
