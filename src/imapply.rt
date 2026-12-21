@@ -58,7 +58,8 @@ ghost {
         GainPreMetaOut, GainFactorArgs,
         BlockCanonOut, BlockBilinearOut, BlockGainPowfOut, BlockGainFactorOut,
         BlockApplyFactorOut, BlockClampLinearOut, BlockQuantScaleOut,
-        BlockRowOut, BlockGamutOut, BlockApplyQuantOut, BlockClampQuantOut, BlockWordsOut,
+        BlockRowOut, BlockGamutOut, BlockApplyQuantOut, BlockApplyQuantBytesOut,
+        BlockClampQuantOut, BlockWordsOut,
         RowTapsOut, BlockXGeomOut, BlockPixelWordOut,
         BlockBilinearVertOut, bilinearVertF,
         HRowValF, HRowSegOut, HRowAppendOut, HTableAppendOut, HTableOut, BlockInClip,
@@ -488,6 +489,29 @@ fn apply_quant8(
     let clipped = is_hi.select(top, out);
     let cl = is_neg.select(zero, clipped);
     let scaled = cl * f32x8::splat(f32::from_bits(1132396544));
+    let biased = scaled + f32x8::splat(f32::from_bits(1056964608));
+    let hi = f32x8::splat(f32::from_bits(1132396544));
+    let lo = f32x8::splat(f32::from_bits(0));
+    let is_big = biased.simd_lt(hi);
+    let least = is_big.select(biased, hi);
+    let is_pos = least.simd_gt(lo);
+    is_pos.select(least, lo)
+}
+
+/// Eight apply-factor + 255-scale quantisation clips without the linear clamp:
+/// the lanes are the raw `quantScaledF k255F` values (inside the [0,255] cast
+/// clip); the u8 bytes are proved equal to the clamped path's bytes.
+#[total]
+#[inline(always)]
+fn apply_quant8_bytes(
+    ec: f32x8, f: f32x8, off_sdr: f32, off_hdr: f32,
+) -> f32x8
+    ensures {
+        BlockApplyQuantBytesOut (floats ec) (floats f) off_sdr off_hdr (floats result)
+    }
+{
+    let out = apply_factor8_raw(ec, f, off_sdr, off_hdr);
+    let scaled = out * f32x8::splat(f32::from_bits(1132396544));
     let biased = scaled + f32x8::splat(f32::from_bits(1056964608));
     let hi = f32x8::splat(f32::from_bits(1132396544));
     let lo = f32x8::splat(f32::from_bits(0));
@@ -1489,9 +1513,9 @@ fn apply_block8_ht(
     let v_lb = f32x8::from_array(a_lb);
     let out_words: [u32; 8] = if src_cg == dst_cg {
         cast_words8(
-            apply_quant8(v_lr, fv, pre.off_sdr, pre.off_hdr),
-            apply_quant8(v_lg, fv, pre.off_sdr, pre.off_hdr),
-            apply_quant8(v_lb, fv, pre.off_sdr, pre.off_hdr),
+            apply_quant8_bytes(v_lr, fv, pre.off_sdr, pre.off_hdr),
+            apply_quant8_bytes(v_lg, fv, pre.off_sdr, pre.off_hdr),
+            apply_quant8_bytes(v_lb, fv, pre.off_sdr, pre.off_hdr),
         )
     } else {
         let rv = apply_factor8_raw(v_lr, fv, pre.off_sdr, pre.off_hdr);
