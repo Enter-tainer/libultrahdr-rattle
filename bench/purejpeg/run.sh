@@ -96,6 +96,13 @@ for pure, shim, shimc, libjpeg in order:
     row(shimc, "C shim", "c")
     row(libjpeg, "C libjpeg", "c")
     print()
+    if pure == "dec_color_pure":
+        row("dec_color_pure_fill", "Rattle O3", "o3")
+        row("dec_color_pure_grad", "Rattle O3", "o3")
+        row("dec_color_pure_grad_lj", "Rattle O3", "o3")
+        row("dec_color_shim_grad", "Rattle O3", "o3")
+        row("dec_color_shim_grad", "C shim", "c")
+        print()
     if pure == "enc_color_pure":
         row("enc_color420_pure", "Rattle O3", "o3")
         row("enc_color420_pure", "Rattle dev", "dev")

@@ -24,6 +24,8 @@ a C++ libultrahdr v2.0.2 baseline.
   lines report the timed warmup call (`enc_pure`, `enc_pure_444`,
   `enc_prepare`, `enc_color_pure`, `enc_color_pure420`, `enc_gray_pure`,
   `enc_finalize`) for warm-vs-repeated analysis.
+- `bench/purepipeline/gen422.c` - small libjpeg encoder generating the 512x512
+  q90 4:2:2 gradient/dense-fill fixtures used by the new 422 decoder lines.
 - `bench.cpp` - C++ libultrahdr baseline (static `libuhdr.a` v2.0.2, g++ -O3):
   encodes the same gradient (HDR intent packed as 32bppRGBA1010102/HLG since
   the C++ API rejects RGBA8888 HDR intent) and decodes that stream with the
@@ -127,6 +129,51 @@ k_ac_info -> fast_len/shifted) plus fixed FDCT/quant/fill; fill fixtures show
 `verify/purerun` (420 2942/2983, 444 3123/3117, exact 1024/884,
 guards_ok=true) are unchanged; `bazel build //:uhdr` full theorem+typing is
 green (300.5 s) with no proof or axiom edits.
+
+## Decode pass 8 fixture reconciliation, 422 coverage and results (2026-12-21)
+
+The harness now also times **both fixtures for 420/444/422** in one binary so
+pipeline and shim comparisons use identical fixture bytes (and, for 422, the
+exact same libjpeg-encoded JPEG stream for pure and shim).  `run.sh` builds
+`gen422.c` and generates 512x512 q90 4:2:2 gradient/fill fixtures, passing
+their paths as optional argv to the Rattle binary:
+
+- 420 gradient `dec_color_pure420` (pure 213046 B JPEGR) / dense fill
+  `dec_color_pure420_fill` (105748 B), with shim `dec_color_shim` /
+  `dec_color_shim_fill` on the same source images (shim gradient JPEGR primary
+  212694 B; fill 422 etc. generated separately).
+- 444 gradient `dec_color_pure` (401157 B) / dense `dec_color_pure_fill`
+  (206127 B).
+- 422 gradient `dec_color_pure422_grad` (273470 B libjpeg JPEG, same bytes for
+  `dec_color_shim422_grad`) and dense `dec_color_pure422_fill` (111217 B, same
+  bytes for `dec_color_shim422_fill`).  There is no pure 422 encoder variant,
+  so no 422 pipeline E2E line; component decode is compared directly.
+
+Clean 15 interleaved pinned-core (core 9) before/after on this harness (host
+load high; before/after alternate, paired ratios primary; unchanged shim
+control lines flat 0.996-1.006; all `chk`/lengths identical).  Raw:
+`/home/mgt/.hermes/cache/scratch/decfast8/final_ab_15_raw.json`.
+
+| Line | Before med | After med | Paired ratio B/A | Change |
+|---|---:|---:|---:|---:|
+| `dec_pure` (420 E2E) | 13.896 ns/px (3.643 ms) | 12.630 ns/px (3.311 ms) | 1.1105 | **-9.6%** |
+| `dec_pure_444` | 23.9 ns/px (6.27 ms) | 21.5 ns/px (5.64 ms) | 1.1068 | **-9.8%** |
+| `dec_color_pure420` (420 grad) | 2.596 ms | 2.242 ms | 1.1587 | **-13.7%** |
+| `dec_color_pure420_fill` (420 dense) | 0.760 ms | 0.718 ms | 1.0522 | **-5.5%** |
+| `dec_color_pure` (444 grad) | 5.186 ms | 4.604 ms | 1.1213 | **-11.2%** |
+| `dec_color_pure_fill` (444 dense) | 1.699 ms | 1.636 ms | 1.0420 | **-3.7%** |
+| `dec_color_pure422_grad` (422 grad) | 3.826 ms | 3.415 ms | 1.1186 | **-10.8%** |
+| `dec_color_pure422_fill` (422 dense) | 1.298 ms | 1.283 ms | 1.0098 | **-1.2%** |
+
+No ratio regressed on either fixture.  Gradient 4:2:0 has ~43 nonzero AC
+coefficients/block (~270k AC symbols/image, 98% code length ≤8) vs dense fill
+~6.7 coefficients/block (~47k symbols, 38% code length >8 / 34% length 16);
+pass 8 keeps a left-aligned AC bit buffer, adds split len/sym tables, and a
+10-bit combined code+magnitude L1 lookup (93% of gradient symbols resolved
+in one lookup).  Full details, proofs, stage breakdown and remaining work:
+`notes/dec420-pass8-report.md`.  The older fill-only standalone `bench/purejpeg`
+decoder lines remain valid for the dense fixture; the pipeline harness above
+now carries the matched gradient+fill pairs for 420/422/444.
 
 Prior measurement on master `b5fbaea` (2026-12-20, 15 interleaved pinned-core
 rounds on a clean-ish host load ~2-3; includes #136/#138 encfast3/4, #135

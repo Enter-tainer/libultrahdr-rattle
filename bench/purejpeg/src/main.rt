@@ -223,6 +223,43 @@ fn main() -> u8 {
         PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
     );
 
+    // ---- decode colour on the pure-encoded fill fixture ----
+    // Same stream bytes as pipeline COMP dec_color_pure420_fill.
+    let fill_pure = match encode_color_jpeg_420(&rgba, W, H, Q) {
+        Some(v) => v,
+        None => {
+            println!("ERR fill_pure encode returned None");
+            return 1;
+        }
+    };
+    let mut wfp = match decode_color_jpeg(&fill_pure) {
+        Some(img) => img.pixels.len(),
+        None => {
+            println!("ERR dec_color_pure_fill warm returned None");
+            return 1;
+        }
+    };
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_color_jpeg(&fill_pure) {
+            Some(img) => {
+                chk += sample_rgba(&img.pixels);
+                len_sum += img.pixels.len();
+            }
+            None => {
+                println!("ERR dec_color_pure_fill returned None");
+                return 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL dec_color_pure_fill px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, wfp, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
     // ---- encode gray q90, pure ----
     let warmg = match encode_jpeg_gray_pure(&gray, W, H, Q) {
         Some(v) => v.len(),
@@ -398,6 +435,112 @@ fn main() -> u8 {
     println!(
         "KERNEL enc_color420_pure_grad px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
         PX, ITERS, warmc420grad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- decode colour on the pipeline gradient fixture ----
+    // Both pure and shim decoders consume identical streams: the pure 4:2:0
+    // gradient JPEG (matching pipeline COMP dec_color_pure420 bytes) and the
+    // libjpeg-encoded 4:2:0 gradient JPEG (matching the pipeline shim stream
+    // source).  This replaces the old fill-only decoder comparison with
+    // matched fixture/stream pairs.
+    let grad_pure = match encode_color_jpeg_420(&grad, W, H, Q) {
+        Some(v) => v,
+        None => {
+            println!("ERR grad_pure encode returned None");
+            return 1;
+        }
+    };
+    let mut gbuf = vec![0u8; CAP];
+    let mut gl: usize = 0;
+    let genc = jpeg_encode_rgba(&grad, W as u32, H as u32, Q, gbuf.as_mut_slice(), &mut gl);
+    if genc != 0 || gl < 4 {
+        println!("ERR grad_lj encode code={} len={}", genc, gl);
+        return 1;
+    }
+    let grad_lj = gbuf[..gl].to_vec();
+
+    let mut wg = match decode_color_jpeg(&grad_pure) {
+        Some(img) => img.pixels.len(),
+        None => {
+            println!("ERR dec_color_pure_grad warm returned None");
+            return 1;
+        }
+    };
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_color_jpeg(&grad_pure) {
+            Some(img) => {
+                chk += sample_rgba(&img.pixels);
+                len_sum += img.pixels.len();
+            }
+            None => {
+                println!("ERR dec_color_pure_grad returned None");
+                return 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL dec_color_pure_grad px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, wg, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    let mut wgl = match decode_color_jpeg(&grad_lj) {
+        Some(img) => img.pixels.len(),
+        None => {
+            println!("ERR dec_color_pure_grad_lj warm returned None");
+            return 1;
+        }
+    };
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match decode_color_jpeg(&grad_lj) {
+            Some(img) => {
+                chk += sample_rgba(&img.pixels);
+                len_sum += img.pixels.len();
+            }
+            None => {
+                println!("ERR dec_color_pure_grad_lj returned None");
+                return 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL dec_color_pure_grad_lj px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, wgl, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    let mut gout = vec![0u8; PX * 4];
+    let mut gdims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+    let mut gwritten: u32 = 0;
+    let gcode2 = jpeg_decode_rgba(&grad_lj, &mut gdims, gout.as_mut_slice(), &mut gwritten);
+    if gcode2 != 0 || gwritten as usize != PX * 4 {
+        println!("ERR dec_color_shim_grad warm code={} written={}", gcode2, gwritten);
+        return 1;
+    }
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        gdims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+        gwritten = 0;
+        let code = jpeg_decode_rgba(&grad_lj, &mut gdims, gout.as_mut_slice(), &mut gwritten);
+        if code != 0 || gwritten as usize != PX * 4 {
+            bad += 1;
+        }
+        chk += sample_rgba(&gout);
+        len_sum += gwritten as usize;
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL dec_color_shim_grad px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
     );
 
     // ---- encode color (RGBA q90 -> libjpeg 4:2:0), shim ----

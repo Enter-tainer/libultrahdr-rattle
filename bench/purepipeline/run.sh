@@ -29,11 +29,23 @@ g++ -O3 -std=c++17 \
     "$DIR/bench.cpp" "$LIBDIR/libuhdr.a" \
     -L/usr/lib/x86_64-linux-gnu -l:libjpeg.so.8 -lpthread -lm -o "$CPPBIN"
 
+GEN422=${GEN422:-/home/mgt/.hermes/cache/scratch/purepipeline_gen422}
+gcc -O2 -I "$ROOT/third_party/jpeg/include" "$DIR/gen422.c" \
+    -L/usr/lib/x86_64-linux-gnu -l:libjpeg.so.8 -lm -o "$GEN422"
+FIX422DIR=$(dirname "$RAW")
+FIX422G="$FIX422DIR/422_grad.jpg"
+FIX422D="$FIX422DIR/422_fill.jpg"
+"$GEN422" "$FIX422G" "$FIX422D"
+
 O3="$ROOT/bazel-bin/bench/purepipeline/purepipeline_perf"
 
 emit() {
     local tag=$1 exe=$2 round=$3
-    taskset -c "$CORE" "$exe" | sed "s/^/RUN $round TAG $tag /" >> "$RAW"
+    if [[ "$exe" == "$O3" ]]; then
+        taskset -c "$CORE" "$exe" "$FIX422G" "$FIX422D" | sed "s/^/RUN $round TAG $tag /" >> "$RAW"
+    else
+        taskset -c "$CORE" "$exe" | sed "s/^/RUN $round TAG $tag /" >> "$RAW"
+    fi
 }
 
 for r in $(seq 1 "$ROUNDS"); do
@@ -88,8 +100,9 @@ blds = {"o3": "Rattle O3", "c": "C++ libultrahdr"}
 for name in [
     "enc_prepare", "enc_imggen", "enc_color_pure", "enc_color_pure420", "enc_color_pure_fill", "enc_color_pure420_fill", "enc_gray_pure", "enc_finalize",
     "enc_color_shim", "enc_gray_shim",
-    "dec_probe", "dec_color_pure", "dec_color_pure420", "dec_gray_pure", "dec_apply",
-    "dec_color_shim", "dec_gray_shim",
+    "dec_probe", "dec_color_pure", "dec_color_pure420", "dec_color_pure420_fill", "dec_color_pure_fill",
+    "dec_color_pure422_grad", "dec_color_pure422_fill", "dec_gray_pure", "dec_apply",
+    "dec_color_shim", "dec_color_shim_fill", "dec_color_shim422_grad", "dec_color_shim422_fill", "dec_gray_shim",
 ]:
     for tag in ["o3", "c"]:
         vals = comp.get((tag, name))
