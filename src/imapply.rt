@@ -53,7 +53,7 @@ ghost {
         ApplyPixelWordOut, ApplyRowOut, ApplyMapOut,
         ApplyRowAppendOut, ApplyMapAppendOut,
         SrgbLutOut, SrgbLutAppendOut, NormLutOut, NormLutAppendOut,
-        SrgbWordOut, GainGeomOut, GainRowGeomArgs, GainRowOut, GainRowPreOut,
+        SrgbWordOut, GainGeomOut, GainRowGeomArgs, GainRowOut, GainRowPreOut, XGeomArgs,
         XGeomOut, XTableOut, XTableAppendOut,
         GainPreMetaOut, GainFactorArgs,
         BlockCanonOut, BlockBilinearOut, BlockGainPowfOut, BlockGainFactorOut,
@@ -237,28 +237,36 @@ fn bilinear_coord_fast(xf: f32, scale: f32, max_f: f32) -> f32
     out
 }
 
-/// Bilinear fraction `coord - (float)idx` with one canonicalisation.
+/// Bilinear fraction `coord - (float)idx` on bounded coordinate / index
+/// inputs; raw bits equal the canonical model value (no NaN branch needed).
 #[total]
 fn bilinear_frac_fast(coord: f32, idx: u32) -> f32
+    requires coord_ok { AbsBounded 4294967296 coord }
     ensures { result ≡ bilinearFracF coord idx }
 {
     let idxf = u32_to_f32(idx);
-    canon_f32(sub_raw(coord, idxf))
+    sub_raw(coord, idxf)
 }
 
-/// Bilinear channel combination with raw arithmetic and one final
-/// canonicalisation.
+/// Bilinear channel combination on bounded taps and fractions with raw
+/// arithmetic (no NaN branch needed).
 #[total]
 fn bilinear_channel_fast(
     s00: f32, s10: f32, s01: f32, s11: f32, fx: f32, fy: f32,
 ) -> f32
+    requires s00_ok { Bounded 1 s00 }
+    requires s10_ok { Bounded 1 s10 }
+    requires s01_ok { Bounded 1 s01 }
+    requires s11_ok { Bounded 1 s11 }
+    requires fx_ok { AbsBounded kFracAbsBound fx }
+    requires fy_ok { AbsBounded kFracAbsBound fy }
     ensures { result ≡ bilinearChannelF s00 s10 s01 s11 fx fy }
 {
     let one_minus_fx = sub_raw(1.0, fx);
     let top = add_raw(mul_raw(s00, one_minus_fx), mul_raw(s10, fx));
     let bottom = add_raw(mul_raw(s01, one_minus_fx), mul_raw(s11, fx));
     let out = add_raw(mul_raw(top, sub_raw(1.0, fy)), mul_raw(bottom, fy));
-    canon_f32(out)
+    out
 }
 
 /// Horizontal bilinear blend `s00*(1-fx)+s10*fx` on finite inputs with raw
@@ -888,9 +896,11 @@ fn make_row_geom(
     y: usize, width: usize, height: usize, gm_w: usize, gm_h: usize,
     geom: &GainGeom,
 ) -> GainRowGeom
-    requires { 0 < gm_h }
-    requires { gm_h < 4294967296 }
-    requires { y < 4294967296 }
+    requires gm_h_pos { 0 < gm_h }
+    requires gm_h_lt { gm_h < 4294967296 }
+    requires height_pos { 0 < height }
+    requires height_lt { height < 4294967296 }
+    requires y_lt { y < 4294967296 }
     requires { gm_w * gm_h < 18446744073709551616 }
     requires geom_ok {
         GainGeomOut width height gm_w gm_h
@@ -918,10 +928,15 @@ struct XGeom {
 }
 
 #[total]
-fn make_x_geom(x: usize, gm_w: usize, geom: &GainGeom) -> XGeom
-    requires { 0 < gm_w }
-    requires { gm_w < 4294967296 }
-    requires { x < 4294967296 }
+fn make_x_geom(x: usize, width: usize, gm_w: usize, geom: &GainGeom) -> XGeom
+    requires gm_w_pos { 0 < gm_w }
+    requires gm_w_lt { gm_w < 4294967296 }
+    requires width_pos { 0 < width }
+    requires width_lt { width < 4294967296 }
+    requires x_lt { x < 4294967296 }
+    requires xgeom_args {
+        XGeomArgs width gm_w geom.now.sx geom.now.max_xf
+    }
     ensures {
         XGeomOut x gm_w geom.now.sx geom.now.max_xf result.x0 result.x1 result.fx
     }
@@ -944,7 +959,11 @@ fn fill_x_table(
     requires { idx + rem ≡ width }
     requires { 0 < gm_w }
     requires { gm_w < 4294967296 }
+    requires { 0 < width }
     requires { width < 4294967296 }
+    requires xgeom_args {
+        XGeomArgs width gm_w geom.now.sx geom.now.max_xf
+    }
     ensures {
         XTableAppendOut gm_w geom.now.sx geom.now.max_xf idx rem
             out0.old out1.old outf.old out0.new out1.new outf.new
@@ -956,7 +975,7 @@ fn fill_x_table(
     if rem == 0 {
         return;
     }
-    let g = make_x_geom(idx, gm_w, geom);
+    let g = make_x_geom(idx, width, gm_w, geom);
     out0.push(g.x0);
     out1.push(g.x1);
     outf.push(g.fx);
@@ -1107,11 +1126,17 @@ fn sample_gain_row(
     x0: usize, x1: usize, fx: f32, nlut: &[f32],
 ) -> f32
     requires gm_w_pos { 0 < gm_w }
-    requires { gm_w < 4294967296 }
+    requires gm_w_lt { gm_w < 4294967296 }
     requires gm_h_pos { 0 < gm_h }
-    requires { gm_h < 4294967296 }
-    requires { x < 4294967296 }
-    requires { y < 4294967296 }
+    requires gm_h_lt { gm_h < 4294967296 }
+    requires width_pos { 0 < width }
+    requires width_lt { width < 4294967296 }
+    requires height_pos { 0 < height }
+    requires height_lt { height < 4294967296 }
+    requires x_lt { x < 4294967296 }
+    requires y_lt { y < 4294967296 }
+    requires x_lt_width { x < width }
+    requires y_lt_height { y < height }
     requires { gm_w * gm_h < 18446744073709551616 }
     requires gm_cover { gm_w * gm_h ≤ length gm.now }
     requires { 256 ≤ length nlut.now }
