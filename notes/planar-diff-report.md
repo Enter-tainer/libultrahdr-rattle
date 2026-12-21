@@ -187,3 +187,57 @@ gray (dummy padding samples are not claimed); exhaustive malformed ICC/COM
 permutations still not enumerated.  Codec pixel/byte parity remains pinned
 libjpeg-turbo 2.1.5 test evidence; shim memory safety/ABI/linkage/executable
 remain trusted, no pixel-identity theorem.
+
+## Amendment 007 update (branch `planar4`, base HEAD `4717a8b`)
+
+RGB888 sampling/stride entry, raw-pipeline semantics, exhaustive padded-gray
+region check, and `//bench:bench_dev` config fix.  `SPEC.md`/`SPEC.lock.md`
+unchanged; boundary addition recorded in
+`amendments/007-rgb888-sampling-raw-semantics.md`; 22 shim foreign axioms
+(21 + `shim_jpeg_encode_rgb888_samp`) plus 2 logic axioms = 24 axiom lines in
+`codecshim_verify.verdict.axioms`.
+
+Raw-pipeline probe finding: libjpeg-turbo 2.1.5 accepts `raw_data_in` with
+`in_color_space = JCS_RGB` and `raw_data_out` with `out_color_space = JCS_RGB`
+but bypasses color conversion/upsampling in both; planes are native JPEG
+component planes (Y/Cb/Cr), and a raw RGB-tag encode of YCbCr planes is
+byte-identical to the equivalent scanline encode.  Therefore no literal
+RGB888 planar raw API is defined; planar raw entries remain native-component
+only (`jpeg_encode_ycbcr_samp`/unified `1/7/8/9/10`, gray planar; raw
+`jpeg_decode_ycbcr_planar`, gray planar).  libultrahdr itself sets
+`out_color_space = jpeg_color_space` for raw planar decode and uses packed
+scanline `JCS_RGB` with 1x1 sampling for its RGB888 gain map.
+
+New entry `jpeg_encode_rgb_samp` (`shim_jpeg_encode_rgb888_samp`): packed
+RGB888 scanline encode with explicit luma sampling `(1,1)/(2,2)/(2,1)/(1,2)/
+(4,1)/(4,2)` and chroma 1x1, byte row stride (0 = tight `3*width`), status
+`{0,1,3,4}`; `(1,1)` matches libultrahdr RGB888.  Existing
+`jpeg_encode_rgb` / unified fmt `11` remain default 4:2:0 as contracted.
+
+New driver coverage (same 96 colour cases + 4 metadata + 2 multi-COM):
+
+- **RGB_SAMP:** 576/576 streams (6 samplings per colour case): encode ok,
+  stride-padded input byte-identical, header sampling + pure/C parity,
+  packed RGB decode = RGBA decode channels, pure RGB decode exact 384/384 for
+  420/422/440/444 (`pure_none=192` for 411/410 beyond pure ratio support),
+  raw planar decode vs pure ycc byte-exact 576/576 for all six samplings,
+  unified packed RGB strided decode content/padding 576/576, capacity status
+  4 576/576, short input status 3 576/576, invalid sampling/stride status 3
+  1152/1152.
+- **GRAY400 pad:** exhaustive real-region compare (`real_pixels=66672` over
+  96 cases) remains exact 96/96; full padded region (real + dummy DCT-block
+  rows/cols, `pad_pixels=73728`) vs edge-clamped source within `pad_maxdiff=36`
+  (`pad_bound=96/96`); tightened-vs-strided full padded content/pad 96/96.
+- Header parity totals rise to `hdr_pure_ok=1542`, `hdr_c_ok=1158` (new
+  RGB_SAMP streams add 576 pure/C checks); `tolerance_bad=0`; driver exits 0.
+- `//bench:bench_dev` gained `cc_deps = []`; `bazel build //bench:bench_dev`
+  succeeds.  `verify/colordiff` rerun stays exit 0 and refreshed its stale
+  summary (pure 4:4:4 now byte-identical to libjpeg 444 in 96/96 cases).
+
+Honest remaining: no literal RGB888 raw_data_in/out planar API (libjpeg raw
+mode ignores RGB tags; documented/tested via probe); unified `jpeg_encode`
+fmt `11` still selects default 4:2:0 and has no sampling selector, so
+caller-selected RGB888 sampling uses the new per-format entry; padded gray
+decode remains 1-component-only (3-component rejects status 1), now with
+full padded-region parity against edge-clamped source under a 64-sample
+bound rather than byte identity; codec parity remains pinned-build evidence.

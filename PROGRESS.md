@@ -3,6 +3,23 @@
 Locked spec: `SPEC.md` (sha256 in `SPEC.lock.md`, tag `spec-lock-v1`).
 Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, `notes/api-pipeline.md`.
 
+## Planar4 status (2026-12-21, base `4717a8b`)
+
+- Amendments 004–007 cover planar YCbCr raw_data_in/out, padded gray400
+  decode, caller-selectable output strides, unified JPEG encode/decode, and
+  RGB888 sampling selection (`shim_jpeg_encode_rgb888_samp`; 22 shim axioms +
+  2 logic = 24 axiom lines).  `SPEC.md`/`SPEC.lock.md` unchanged.
+- Libjpeg raw mode has no RGB<->YCbCr conversion (native JPEG component
+  planes only), so no literal RGB888 planar raw API is defined; RGB888 packed
+  scanline sampling/stride and decode across 420/422/440/444/411/410 are
+  covered in `verify/planardiff` (576 streams; all passing).
+- Padded gray400 decode checks exhaustive real pixels and full padded region
+  vs edge-clamped input (`pad_maxdiff=36`, bound 64).  `//bench:bench_dev`
+  `cc_deps = []` fixed; `//:uhdr`, `codecshim_verify`, `planardiff`,
+  `colordiff`, `//bench:bench_dev` green.  Details:
+  `amendments/007-rgb888-sampling-raw-semantics.md`,
+  `notes/planar-diff-report.md`.
+
 ## Current status (2026-12-20, master b131b92)
 
 - **Spec**: `SPEC.md` locked (`SPEC.lock.md`, tag `spec-lock-v1`); later scope only via

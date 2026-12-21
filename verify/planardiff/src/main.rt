@@ -27,7 +27,7 @@ use uhdr::codeciface::{JpegDecodeDims, JpegHeaderInfo, JpegPlanarDims};
 use uhdr::codecshim::{
     jpeg_decode, jpeg_decode_gray, jpeg_decode_gray_planar, jpeg_decode_rgb,
     jpeg_decode_rgba, jpeg_decode_ycbcr_planar, jpeg_encode, jpeg_encode_gray,
-    jpeg_encode_gray_planar, jpeg_encode_rgb, jpeg_encode_rgba, jpeg_encode_rgba_meta,
+    jpeg_encode_gray_planar, jpeg_encode_rgb, jpeg_encode_rgb_samp, jpeg_encode_rgba, jpeg_encode_rgba_meta,
     jpeg_encode_ycbcr420, jpeg_encode_ycbcr444, jpeg_encode_ycbcr_samp,
     jpeg_probe_libjpeg, jpeg_read_com, jpeg_read_icc,
 };
@@ -115,6 +115,21 @@ struct Totals {
     rgb_pure_exact: u64,
     rgb_enc_cap4: u64,
     rgb_dec_cap4: u64,
+    rgb_samp_enc_ok: u64,
+    rgb_samp_stride_ok: u64,
+    rgb_samp_hdr_ok: u64,
+    rgb_samp_dec_ok: u64,
+    rgb_samp_dec_eq: u64,
+    rgb_samp_pure_ok: u64,
+    rgb_samp_pure_exact: u64,
+    rgb_samp_pure_none: u64,
+    rgb_samp_ycc_ok: u64,
+    rgb_samp_ycc_exact: u64,
+    rgb_samp_uni_stride_ok: u64,
+    rgb_samp_uni_stride_pad: u64,
+    rgb_samp_cap4: u64,
+    rgb_samp_short3: u64,
+    rgb_samp_bad3: u64,
     gray_enc_ok: u64,
     gray_probe_ok: u64,
     gray_pure_ok: u64,
@@ -151,6 +166,10 @@ struct Totals {
     pstride_cap4: u64,
     graypad_ok: u64,
     graypad_exact: u64,
+    graypad_real_pixels: u64,
+    graypad_pad_pixels: u64,
+    graypad_pad_maxdiff: u64,
+    graypad_pad_bound: u64,
     graypad_stride_ok: u64,
     graypad_stride_content: u64,
     graypad_stride_pad: u64,
@@ -185,7 +204,13 @@ fn empty_totals() -> Totals {
         s410_enc_ok: 0, s410_pure_ok: 0, s410_cmp: 0, s410_exact: 0, s410_diff: 0,
         stride_ok: 0, stride_exact: 0, stride_cap4: 0, samp_short3: 0, planar_dec_cap4: 0,
         rgb_enc_ok: 0, rgb_enc_eq_rgba: 0, rgb_dec_ok: 0, rgb_dec_eq_rgba: 0,
-        rgb_pure_ok: 0, rgb_pure_exact: 0, rgb_enc_cap4: 0, rgb_dec_cap4: 0,
+        rgb_pure_ok: 0, rgb_pure_exact: 0,        rgb_enc_cap4: 0, rgb_dec_cap4: 0,
+        rgb_samp_enc_ok: 0, rgb_samp_stride_ok: 0, rgb_samp_hdr_ok: 0,
+        rgb_samp_dec_ok: 0, rgb_samp_dec_eq: 0,
+        rgb_samp_pure_ok: 0, rgb_samp_pure_exact: 0, rgb_samp_pure_none: 0,
+        rgb_samp_ycc_ok: 0, rgb_samp_ycc_exact: 0,
+        rgb_samp_uni_stride_ok: 0, rgb_samp_uni_stride_pad: 0,
+        rgb_samp_cap4: 0, rgb_samp_short3: 0, rgb_samp_bad3: 0,
         gray_enc_ok: 0, gray_probe_ok: 0, gray_pure_ok: 0, gray_shim_ok: 0,
         gray_exact: 0, gray_maxdiff: 0, gray_cap4: 0, gray_dec_cap4: 0, gray_short3: 0,
         multi_com_cases: 0, multi_com_ok: 0, multi_com_exact: 0,
@@ -197,7 +222,8 @@ fn empty_totals() -> Totals {
         uni_planar_stride_pad: 0,
         pstride_ok: 0, pstride_content: 0, pstride_pad: 0,
         pstride_bad3: 0, pstride_cap4: 0,
-        graypad_ok: 0, graypad_exact: 0, graypad_stride_ok: 0,
+        graypad_ok: 0, graypad_exact: 0, graypad_real_pixels: 0,
+        graypad_pad_pixels: 0, graypad_pad_maxdiff: 0, graypad_pad_bound: 0, graypad_stride_ok: 0,
         graypad_stride_content: 0, graypad_stride_pad: 0,
         graypad_bad3: 0, graypad_cap4: 0, graypad_reject3: 0,
         uni_meta_ok: 0, uni_meta_same: 0,
@@ -934,6 +960,189 @@ fn check_rgb_case(t: &mut Totals, rgba: &[u8], w: usize, h: usize, q: u32,
         let cc = jpeg_decode_rgb(j420, &mut d2, &mut small[..], &mut nw);
         if cc == 4 && d2.out_fmt == 11 && nw as usize > 8 { t.rgb_dec_cap4 += 1; } else { t.tolerance_bad += 1; }
     }
+    check_rgb_samp_case(t, &rgb[..], w, h, q);
+}
+
+// Packed RGB888 scanline encode with all six luma samplings + row stride, and
+// decode/raw-planar/unified parity for every resulting stream.  Covers the
+// libultrahdr RGB888 gain-map 1x1 (4:4:4) profile plus 420/422/440/411/410.
+fn check_rgb_samp_case(t: &mut Totals, rgb: &[u8], w: usize, h: usize, q: u32) {
+    let n = w * h;
+    let shs = [1usize, 2, 2, 1, 4, 4];
+    let svs = [1usize, 2, 1, 2, 1, 2];
+    for si in 0..6usize {
+        let hs = shs[si];
+        let vs = svs[si];
+        let mut buf: Vec<u8> = vec![0u8; 65536];
+        let mut len: usize = 0;
+        let ec = jpeg_encode_rgb_samp(rgb, w as u32, h as u32, q,
+                                      hs as u32, vs as u32, 0,
+                                      &mut buf[..], &mut len);
+        if ec == 0 && len >= 4 && len <= 65536 {
+            t.rgb_samp_enc_ok += 1;
+            let stream = &buf[..len];
+            // Stride-padded RGB input (16 extra bytes per row) must yield identical JPEG.
+            let rs = 3 * w + 16;
+            let mut rp: Vec<u8> = vec![0u8; rs * h];
+            for r in 0..h {
+                for c in 0..3 * w {
+                    rp[r * rs + c] = rgb[r * 3 * w + c];
+                }
+            }
+            let mut sbuf: Vec<u8> = vec![0u8; 65536];
+            let mut slen: usize = 0;
+            let sc = jpeg_encode_rgb_samp(&rp[..], w as u32, h as u32, q,
+                                          hs as u32, vs as u32, rs as u32,
+                                          &mut sbuf[..], &mut slen);
+            if sc == 0 && slen == len {
+                let mut same = true;
+                for i in 0..len { if sbuf[i] != buf[i] { same = false; break; } }
+                if same { t.rgb_samp_stride_ok += 1; } else { t.tolerance_bad += 1; }
+            } else { t.tolerance_bad += 1; }
+            // Header sampling parity with requested luma factors + pure/C headers.
+            let mut samp_probe_ok = false;
+            match jpeg_probe_libjpeg(stream) {
+                Some(pr) => {
+                    if pr.max_h_samp == hs as u32 && pr.max_v_samp == vs as u32
+                        && pr.h_samp[0] == hs as u32 && pr.v_samp[0] == vs as u32
+                        && pr.h_samp[1] == 1 && pr.v_samp[1] == 1
+                        && pr.h_samp[2] == 1 && pr.v_samp[2] == 1 {
+                        samp_probe_ok = true;
+                    }
+                }
+                None => {}
+            }
+            let ph = pure_header_matches(stream);
+            let ch = c_header_matches(stream);
+            if samp_probe_ok && ph { t.rgb_samp_hdr_ok += 1; } else { t.tolerance_bad += 1; }
+            if ph { t.hdr_pure_ok += 1; } else { t.tolerance_bad += 1; }
+            if ch { t.hdr_c_ok += 1; } else { t.tolerance_bad += 1; }
+            // Packed RGB decode vs RGBA decode RGB channels.
+            let mut rdim = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+            let mut rout: Vec<u8> = vec![0u8; 65536];
+            let mut rw: u32 = 0;
+            let dc = jpeg_decode_rgb(stream, &mut rdim, &mut rout[..], &mut rw);
+            let r_ok = dc == 0 && rdim.width == w as u32 && rdim.height == h as u32
+                && rdim.num_components == 3 && rdim.out_fmt == 11 && rw as usize == 3 * n;
+            if r_ok { t.rgb_samp_dec_ok += 1; } else { t.tolerance_bad += 1; }
+            if r_ok {
+                let mut adim = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+                let mut aout: Vec<u8> = vec![0u8; 65536];
+                let mut aw: u32 = 0;
+                let da = jpeg_decode_rgba(stream, &mut adim, &mut aout[..], &mut aw);
+                if da == 0 && aw as usize == 4 * n {
+                    let mut same = true;
+                    for p in 0..n {
+                        if rout[p * 3] != aout[p * 4] || rout[p * 3 + 1] != aout[p * 4 + 1]
+                            || rout[p * 3 + 2] != aout[p * 4 + 2]
+                        { same = false; break; }
+                    }
+                    if same { t.rgb_samp_dec_eq += 1; } else { t.tolerance_bad += 1; }
+                } else { t.tolerance_bad += 1; }
+            }
+            // Pure packed RGB decode parity where pure decoder supports ratio (<=2).
+            match decode_color_jpeg(stream) {
+                Some(ci) => {
+                    t.rgb_samp_pure_ok += 1;
+                    if r_ok && ci.width == w && ci.height == h && ci.pixels.len() == 4 * n {
+                        let mut same = true;
+                        for p in 0..n {
+                            if rout[p * 3] != ci.pixels[p * 4]
+                                || rout[p * 3 + 1] != ci.pixels[p * 4 + 1]
+                                || rout[p * 3 + 2] != ci.pixels[p * 4 + 2] {
+                                same = false; break;
+                            }
+                        }
+                        if same { t.rgb_samp_pure_exact += 1; } else { t.tolerance_bad += 1; }
+                    } else { t.tolerance_bad += 1; }
+                }
+                None => {
+                    if hs >= 4 { t.rgb_samp_pure_none += 1; }
+                    else { t.tolerance_bad += 1; }
+                }
+            }
+            // Raw planar decode of the RGB-encoded stream matches pure ycc planes.
+            let want_fmt: u32 = if hs == 1 && vs == 1 { 6 }
+                else if hs == 2 && vs == 2 { 1 }
+                else if hs == 2 && vs == 1 { 7 }
+                else if hs == 1 && vs == 2 { 8 }
+                else if hs == 4 && vs == 1 { 9 } else { 10 };
+            let (pdc, pdims, psy, psu, psv) = decode_planar_call(stream);
+            let p_ok = pdc == 0 && pdims.width == w as u32 && pdims.height == h as u32
+                && pdims.num_components == 3 && pdims.out_fmt == want_fmt;
+            match decode_color_jpeg_ycc(stream) {
+                Some(ycc) => {
+                    let (planes, ex, _d) = cmp_planar(&pdims, &psy[..], &psu[..], &psv[..], &ycc);
+                    if p_ok && planes == 3 { t.rgb_samp_ycc_ok += 1; } else { t.tolerance_bad += 1; }
+                    if p_ok && planes == 3 && ex { t.rgb_samp_ycc_exact += 1; }
+                    else { t.tolerance_bad += 1; }
+                }
+                None => { t.tolerance_bad += 1; }
+            }
+            // Unified packed RGB decode with caller-selected row stride.
+            let tight = 3 * w;
+            let reqs = tight + 16;
+            let bytes = reqs * h;
+            let mut ud = zero_dims();
+            ud.y_stride = reqs as u32;
+            let mut uo: Vec<u8> = vec![165u8; bytes];
+            let mut eu: Vec<u8> = Vec::new();
+            let mut ev: Vec<u8> = Vec::new();
+            let uc = jpeg_decode(stream, 11, &mut ud, &mut uo[..], &mut eu[..], &mut ev[..]);
+            let u_ok = uc == 0 && ud.width == w as u32 && ud.height == h as u32
+                && ud.num_components == 3 && ud.out_fmt == 11
+                && ud.y_stride == reqs as u32 && ud.y_rows == h as u32
+                && ud.y_bytes == bytes as u32 && ud.u_bytes == 0 && ud.v_bytes == 0;
+            if u_ok {
+                t.rgb_samp_uni_stride_ok += 1;
+                let mut csame = r_ok;
+                let mut psame = true;
+                if csame {
+                    for r in 0..h {
+                        for c in 0..tight {
+                            if uo[r * reqs + c] != rout[r * tight + c] { csame = false; break; }
+                        }
+                        for c in tight..reqs {
+                            if uo[r * reqs + c] != 165u8 { psame = false; break; }
+                        }
+                    }
+                }
+                if !csame { t.tolerance_bad += 1; }
+                if psame { t.rgb_samp_uni_stride_pad += 1; } else { t.tolerance_bad += 1; }
+            } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+        // Capacity status 4, short tight input status 3, bad sampling/stride status 3.
+        {
+            let mut small: Vec<u8> = vec![0u8; 8];
+            let mut need: usize = 0;
+            let cap = jpeg_encode_rgb_samp(rgb, w as u32, h as u32, q,
+                                           hs as u32, vs as u32, 0,
+                                           &mut small[..], &mut need);
+            if cap == 4 && need > 8 { t.rgb_samp_cap4 += 1; } else { t.tolerance_bad += 1; }
+        }
+        {
+            let sl = if rgb.len() > 0 { rgb.len() - 1 } else { 0 };
+            let mut tiny: Vec<u8> = vec![0u8; 65536];
+            let mut tlen: usize = 0;
+            let sc3 = jpeg_encode_rgb_samp(&rgb[..sl], w as u32, h as u32, q,
+                                           hs as u32, vs as u32, 0,
+                                           &mut tiny[..], &mut tlen);
+            if sc3 == 3 { t.rgb_samp_short3 += 1; } else { t.tolerance_bad += 1; }
+        }
+        {
+            let mut tiny: Vec<u8> = vec![0u8; 65536];
+            let mut tlen: usize = 0;
+            let b1 = jpeg_encode_rgb_samp(rgb, w as u32, h as u32, q, 3, 1, 0,
+                                          &mut tiny[..], &mut tlen);
+            if b1 == 3 { t.rgb_samp_bad3 += 1; } else { t.tolerance_bad += 1; }
+            let bs = (3 * w - 1) as u32;
+            let mut tlen2: usize = 0;
+            let b2 = jpeg_encode_rgb_samp(rgb, w as u32, h as u32, q,
+                                          hs as u32, vs as u32, bs,
+                                          &mut tiny[..], &mut tlen2);
+            if b2 == 3 { t.rgb_samp_bad3 += 1; } else { t.tolerance_bad += 1; }
+        }
+    }
 }
 
 fn check_gray_case(t: &mut Totals, rgba: &[u8], w: usize, h: usize, q: u32) {
@@ -1039,6 +1248,8 @@ fn check_gray_case(t: &mut Totals, rgba: &[u8], w: usize, h: usize, q: u32) {
             && gd.u_bytes == 0 && gd.v_bytes == 0;
         if gok {
             t.graypad_ok += 1;
+            t.graypad_real_pixels += (w * h) as u64;
+            t.graypad_pad_pixels += (padw * padh) as u64;
             let mut same = shim_ok;
             if same {
                 for r in 0..h {
@@ -1048,6 +1259,21 @@ fn check_gray_case(t: &mut Totals, rgba: &[u8], w: usize, h: usize, q: u32) {
                 }
             }
             if same { t.graypad_exact += 1; } else { t.tolerance_bad += 1; }
+            // Full padded region (real + dummy DCT-block padding rows/cols) vs
+            // the edge-clamped source plane used for raw_data_in encode.
+            if gpad.len() == padw * padh {
+                let mut pdmax: u64 = 0;
+                for r in 0..padh {
+                    for c in 0..padw {
+                        let a = gpbuf[r * padw + c] as u64;
+                        let b = gpad[r * padw + c] as u64;
+                        let d = if a >= b { a - b } else { b - a };
+                        if d > pdmax { pdmax = d; }
+                    }
+                }
+                if pdmax > t.graypad_pad_maxdiff { t.graypad_pad_maxdiff = pdmax; }
+                if pdmax <= 64 { t.graypad_pad_bound += 1; } else { t.tolerance_bad += 1; }
+            } else { t.tolerance_bad += 1; }
         } else { t.tolerance_bad += 1; }
         let reqs = stride + 16;
         let bytes = reqs * rows;
@@ -1606,6 +1832,13 @@ fn main() -> u8 {
     println!("SUMMARY rgb enc_ok={} enc_eq_rgba={} dec_ok={} dec_eq_rgba={} pure_ok={} pure_exact={} enc_cap4={} dec_cap4={}",
              t.rgb_enc_ok, t.rgb_enc_eq_rgba, t.rgb_dec_ok, t.rgb_dec_eq_rgba,
              t.rgb_pure_ok, t.rgb_pure_exact, t.rgb_enc_cap4, t.rgb_dec_cap4);
+    println!("SUMMARY rgb_samp cases={} enc_ok={} stride_ok={} hdr_ok={} dec_ok={} dec_eq={} pure_ok={} pure_exact={} pure_none={} ycc_ok={} ycc_exact={} uni_stride_ok={} uni_stride_pad={} cap4={} short3={} bad3={}",
+             t.total * 6, t.rgb_samp_enc_ok, t.rgb_samp_stride_ok, t.rgb_samp_hdr_ok,
+             t.rgb_samp_dec_ok, t.rgb_samp_dec_eq,
+             t.rgb_samp_pure_ok, t.rgb_samp_pure_exact, t.rgb_samp_pure_none,
+             t.rgb_samp_ycc_ok, t.rgb_samp_ycc_exact,
+             t.rgb_samp_uni_stride_ok, t.rgb_samp_uni_stride_pad,
+             t.rgb_samp_cap4, t.rgb_samp_short3, t.rgb_samp_bad3);
     println!("SUMMARY gray enc_ok={} probe_ok={} pure_ok={} shim_ok={} exact={} maxdiff={} cap4={} dec_cap4={} short3={}",
              t.gray_enc_ok, t.gray_probe_ok, t.gray_pure_ok, t.gray_shim_ok,
              t.gray_exact, t.gray_maxdiff, t.gray_cap4, t.gray_dec_cap4, t.gray_short3);
@@ -1632,8 +1865,10 @@ fn main() -> u8 {
              t.pstride_ok, t.pstride_content, t.pstride_pad, t.pstride_bad3,
              t.pstride_cap4, t.uni_planar_stride_ok,
              t.uni_planar_stride_content, t.uni_planar_stride_pad);
-    println!("SUMMARY graypad ok={} exact={} stride_ok={} stride_content={} stride_pad={} bad3={} cap4={} reject={}",
-             t.graypad_ok, t.graypad_exact, t.graypad_stride_ok,
+    println!("SUMMARY graypad ok={} exact={} real_pixels={} pad_pixels={} pad_maxdiff={} pad_bound={} stride_ok={} stride_content={} stride_pad={} bad3={} cap4={} reject={}",
+             t.graypad_ok, t.graypad_exact, t.graypad_real_pixels,
+             t.graypad_pad_pixels, t.graypad_pad_maxdiff, t.graypad_pad_bound,
+             t.graypad_stride_ok,
              t.graypad_stride_content, t.graypad_stride_pad,
              t.graypad_bad3, t.graypad_cap4, t.graypad_reject3);
 
@@ -1654,6 +1889,14 @@ fn main() -> u8 {
         && t.rgb_dec_ok == t.total && t.rgb_dec_eq_rgba == t.total
         && t.rgb_pure_ok == t.total && t.rgb_pure_exact == t.total
         && t.rgb_enc_cap4 == t.total && t.rgb_dec_cap4 == t.total
+        && t.rgb_samp_enc_ok == t.total * 6 && t.rgb_samp_stride_ok == t.total * 6
+        && t.rgb_samp_hdr_ok == t.total * 6 && t.rgb_samp_dec_ok == t.total * 6
+        && t.rgb_samp_dec_eq == t.total * 6 && t.rgb_samp_pure_ok == t.total * 4
+        && t.rgb_samp_pure_exact == t.total * 4 && t.rgb_samp_pure_none == t.total * 2
+        && t.rgb_samp_ycc_ok == t.total * 6 && t.rgb_samp_ycc_exact == t.total * 6
+        && t.rgb_samp_uni_stride_ok == t.total * 6 && t.rgb_samp_uni_stride_pad == t.total * 6
+        && t.rgb_samp_cap4 == t.total * 6 && t.rgb_samp_short3 == t.total * 6
+        && t.rgb_samp_bad3 == t.total * 12
         && t.gray_enc_ok == t.total && t.gray_probe_ok == t.total
         && t.gray_pure_ok == t.total && t.gray_shim_ok == t.total
         && t.gray_exact == t.total && t.gray_maxdiff <= 64
@@ -1685,6 +1928,9 @@ fn main() -> u8 {
         && t.pstride_pad == t.total * 6 && t.pstride_bad3 == t.total * 6
         && t.pstride_cap4 == t.total * 6
         && t.graypad_ok == t.total && t.graypad_exact == t.total
+        && t.graypad_real_pixels >= t.total as u64
+        && t.graypad_pad_pixels >= t.graypad_real_pixels
+        && t.graypad_pad_bound == t.total && t.graypad_pad_maxdiff <= 64
         && t.graypad_stride_ok == t.total && t.graypad_stride_content == t.total
         && t.graypad_stride_pad == t.total && t.graypad_bad3 == t.total
         && t.graypad_cap4 == t.total && t.graypad_reject3 == t.total;
