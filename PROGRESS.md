@@ -362,18 +362,31 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   average scalar bridges; loop invariant in `proofs/Invariants.antt` now
   tracks cbb/crb conditionally.  `maskPair_eq_nearPair` bridges packed near
   bitmask pairs to `fillNearPairFlag`.
-- Remaining exact seam (honest partial): upper helper source contracts
+- `proofs/JpegFillUpperContent.antt` (new): edge-quadrant inner/outer loop
+  content invariants for `fill_quadrant_color_420_edge` are now fully proved
+  without axioms: `loop-cx-init`, `loop-cx-preserved` (four `yb` set writes,
+  two `cbb`/`crb` entries, nested cy/cx condition step lemmas, wrapping-add
+  plain rewrites under `px0,py0 < 65536`) and `loop-cy-init`,
+  `loop-cy-preserved` (inner-final-to-outer-next prefix transfer with
+  `fillEdgeYCond_four`/`fillEdgeCellCond_four`). Supporting helpers include
+  `pixel_edge0/1/2`, `edge_y_written`/`edge_chroma_written`, index div/mod
+  split lemmas, `ycond_step_other`, `cellcond_step_other`, `cellcond_step_ci`,
+  `cellcond_four`, `ltb_succ_iff`/`ltb_false_succ`.
+- Remaining exact seam (honest partial): upper helper **source contracts**
   (`fill_quadrant_color_420_interior`, `fill_band_color_420_interior`,
   `fill_quadrant_color_420_edge`, `fill_blocks_color_420_interior/edge`,
-  `fill_blocks_color_420`) remain length-only.  Needs: (1) partial-content
-  prefix specs + loop invariants for interior/band fast writes, including the
-  8-wide band chroma row splice and `fillChromaAvgLevelCell ≡
-  fillChromaAvgBAt` (wrapped i32 add from Q20 clamp bounds) plus row-level to
-  `fillPix*LevelAt` equality; (2) nested cy/cx prefix invariants and direct
-  array set update lemmas for edge quadrant `yb[i] = ...` writes; (3) assembly
-  of quadrant/band outputs into the six block models and checked_add(16) vs
-  `fillInteriorBool` branch lemma (plus `x0,y0 < 65536` side condition so
-  wrapping_add matches plain +).  No axioms or weakened contracts.
+  `fill_blocks_color_420`) still remain length-only.  Despite the edge loop
+  invariant content being proved, its source ensures and the assembly into
+  the six block models are still to wire.  Needs: (1) partial-content prefix
+  specs + loop invariants for interior/band fast writes, including the 8-wide
+  band chroma row splice and `fillChromaAvgLevelCell ≡ fillChromaAvgBAt`
+  (wrapped i32 add from Q20 clamp bounds) plus row-level to
+  `fillPix*LevelAt` equality; (2) edge source ensures (loop-invariant exit
+  case) and `yb[i] = ...` direct-write source-level content wiring; (3)
+  assembly of quadrant/band outputs into the six block models and
+  checked_add(16) vs `fillInteriorBool` branch lemma (plus `x0,y0 < 65536`
+  side condition so wrapping_add matches plain +).  No axioms or weakened
+  contracts.
 
 ## Notes on tooling
 - `bazel run //:uhdr.dev` = fast check; `bazel build //:uhdr` = verdict.
