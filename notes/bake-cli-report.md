@@ -1366,3 +1366,100 @@ were correct; the remaining difference was these input extrema.
   ~2.2-3.0x range within host load.
 - Build: `bazel build //:uhdr //bake:bake_cli --jobs=1` (systemd-run scope)
   green, 252.5 s, full theorem+typing verdict; no proof/spec changes.
+
+## 20. Exact gain-map pixel parity via binary64 PQ grids and log2 (branch `bake512variance`, base `bd740ee`, 2026-12-21)
+
+### 20.1 Diagnosis: two bake-local float-precision mismatches, not JPEG entropy
+
+Byte-level comparison of the §19 512 output (822,848 B,
+`5cffbea6e3c3bc38cf1b689e5e088e2dd8b5876622fbf507390c05bc6b438e80`) against
+reference (`5db6d1f134446b0b508323dde960ff416597903ab19fcf9cb7fb7a1fa16d1a93`,
+822,840 B) showed the +8 B was gain-map pixel variance, not encoder or metadata:
+secondary JPEG 548,111 vs 548,103; entropy 546,733 vs 546,725; coded bits
+4,369,356 vs 4,369,106 (+250 bits; byte stuffing accounts for the rest of the
+packed byte delta).  DCT coefficient diffs were 1,742 across the 3 components
+(all ±1): Y 600, Cb 504, Cr 638.  Decoded RGB map differed on 4,388/786,432
+samples (max 4) across 2,126 pixels.
+
+Intermediate comparison against reference libultrahdr v2.0.2 isolated two
+float-precision mismatches in the bake-local mirror:
+
+1. **HDR render PQ LUT grids used f32 `powf`, reference uses binary64 `pow`.**
+   Our SDR YCbCr planes (Y/Cb/Cr) and HDR-primary YCbCr raw decode are
+   bit-identical to reference `JpegDecoderHelper` (`DECODE_TO_YCBCR_CS`,
+   JDCT_ISLOW) on `sdr.jpg` and `hdr_src.jpg` primary, and `srgbInvOetfLUT`
+   (1,024 entries) is bit-identical.  But `build_pq_oetf_grid` used the locked
+   core f32 `pq_oetf` chain, whereas C++ `pqOetf(float)` calls unqualified
+   `pow(...)`: its float operands promote to double, so the inner pow, rational
+   arithmetic and outer pow all run in binary64 before the cast to float.
+   65,016/65,536 table entries differed (max abs 1.36e-5, ~228 ulp), causing
+   834/786,432 decoded 10-bit PQ codes in `render_hdr_pq_gamma_f32` to differ
+   ±1 (R 238, G 336, B 260).  `pqInvOetfLUT` f32 chain likewise differed on
+   4/4,096 entries (indices 16, 2251, 2336, 2892); C++ also computes each pow
+   in binary64 and casts back to float.
+2. **`computeGain` log2 used the f32 1024-segment table, reference promotes
+   to double.**  C++ `log2(float)` promotes to double and casts the result
+   back to float; bake used `log2_fast` per pixel (and f32 `r.log2()` at
+   extrema).  After fixing both PQ grids, 512 shrank to 822,843 (+3 B, sha
+   `aaf90aa17a2df77a0cab575803f7b5fe4fa39a162c9949d9b0e5439a1afd1964`):
+   secondary 548,106 vs 548,103; entropy 546,728 vs 546,725; bits 4,369,094 vs
+   4,369,106; Y coefficients now identical, with only 32 ±1 diffs (Cb 20,
+   Cr 12) in two 8×8 blocks (indices 4041/4073, last row y=504..511, x=72..79
+   and x=328..335; decoded map 74 samples/46 pixels).  Those were gain-log2
+   ulp differences flipping affine bytes near rounding thresholds.
+
+### 20.2 Bake-local resolution (locked core/spec untouched)
+
+- `bake/src/main.rt`: added `pq_oetf_ref_f64` / `build_pq_oetf_grid_ref`
+  (binary64 inner pow → double rational → double outer pow → float) and
+  `pq_inv_oetf_ref_f64` / `build_pq_inv_grid_ref` (binary64 pow cast to float
+  around the f32 max/sub/mul/div), used for the multichannel grids.
+- Added `log2_ref_exact(x) = (x as f64).log2() as f32` and used it in
+  `compute_gain_fast`, `compute_gain_ratio_fast`, `compute_gain_ratio8`,
+  `compute_gain8` and `exact_extreme_gain`.
+- No locked files changed: `SPEC.md`, `SPEC.lock.md`, `specs/*`, `proofs/*`,
+  `src/transfer.rt`, `src/genmeta.rt`, `src/encfinalize.rt` untouched; only
+  the unproved `//bake:bake_cli` source was modified.  Scalar
+  `--multichannel=false` path unchanged.
+
+### 20.3 Results / verification
+
+| pair | §19 bytes | final bytes | ref bytes | delta | final sha256 |
+|---|---:|---:|---:|---:|---|
+| 512 synthetic | 822,848 | **822,840** | 822,840 | **0** | `5db6d1f1...` |
+| 30MP derived | 45,931,541 | **45,931,682** | 45,931,682 | **0** | `5d128c42...` |
+| real gallery | 59,441,799 | **59,442,582** | 59,442,582 | **0** | `7e62274a...` |
+
+- All three outputs are **byte-identical** to the reference outputs (`cmp`
+  verified; full SHA256 matches `5db6d1f134446b0b508323dde960ff416597903ab19fcf9cb7fb7a1fa16d1a93`,
+  `5d128c42cd5bf80f830c0dcf685c389a647738f7fec83c51672f95ce1aded162`,
+  `7e62274a6bde835f4ec0553c105c2b5130351ee8e4a52834c45a3f7082a7a5ce`).
+  Primary/secondary/XMP/ISO and entropy-coded scans all match reference.
+- `bake_cli check` all three: `probe_stage=0`, bytes match, `decode_ok=true`;
+  checksums 114,913,538 / 10,910,326,950 / 8,662,596,780 (now exactly the
+  reference output checksums from §17); meta max_boost 7704.689 / 2369.471 /
+  25.089, cap_max 4.926 / 4.926 / 4.925.
+- Flags outputs (`--scale 4 --base-q 90 --gm-q 90 --target-peak 1600`) also
+  now match reference byte-for-byte: 512 293,093 B
+  `5f6abfdabf410364d42527e9f1f9e2b2637a14bc7ccac3608a09cdac7f4baa81`;
+  30MP 12,948,055 B
+  `32b54463a158d1c70a7bcfb21e70dbe1ae448aee201101e0d809c48e5e279f23`;
+  gallery 10,412,266 B
+  `1b7f02c2989d1795ba8fcb79ba65a2540a56fecf370ae246e59b06cf47d87aba`
+  (all equal reference sizes/hashes; supersede §19's 293,094 / 12,948,050 /
+  10,412,276 B flags outputs).
+- Scalar path hashes unchanged: 512 417,277 B
+  `006997c6c6ad8c54d64628b5029dede780b7b532d82e902e89ee7d2167cbd6e3`;
+  flags scalar 203,802 B
+  `c3801090d9895997c5eb24a9621a5fa709075e8810551d8d273d4a5143322f7d`.
+- Positional auto-detect 512 equals explicit (`cmp` identical); reference
+  rebake of our final outputs exits 0 (832,374 / 54,554,336 / 59,858,115 B).
+- Build: `bazel build //:uhdr //bake:bake_cli --jobs=1` (systemd-run scope)
+  green, full theorem+typing verdict; no proof/spec changes.
+- Speed, pinned core 5 interleaved `bake/bench.py` explicit (host shared with
+  sibling proof builds): 512 15 rounds ours min/med **26.16 / 26.68** ms vs
+  ref 56.34 / 56.60 ms = **2.121x** med (2.154x min); 30MP 5 rounds
+  **1983.27 / 1991.83** vs 5438.51 / 5455.04 = **2.739x** (2.742x); gallery
+  3 rounds **1760.26 / 1768.81** vs 5421.41 / 5433.45 = **3.072x** (3.080x).
+  Versus §19 ours med 25.29 / 1896.71 / 1790.37 ms: +5.5% / +5.0% / -1.2% from
+  exact binary64 log2 per pixel; remains 2.1-3.1x faster than reference.
