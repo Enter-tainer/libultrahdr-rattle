@@ -1,0 +1,769 @@
+-- Content proof for the fast-only Q20 RGB->YCbCr row converter.
+-- Proves the lane levels and near-lane bitmask against the exact Q20 models
+-- `fillRowYLevelAt`/`fillRowBLevelAt`/`fillRowRLevelAt`/`fillRowNearBitAt`:
+--   * from_le_bytes lane extraction through little-endian byte decomposition;
+--   * wrapped u32 row arithmetic (Q20 Y/Cb/Cr rows) and signed i32 casts;
+--   * Y/Cb/Cr rounded level and 127 clamp, and the unsigned near guard bitmask.
+from RattleGenerated.Prelude use ThisTarget
+mod JpegFillFastContent ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, cond, not,
+    ◌&&◌, ◌||◌, inl, inr, ◌⊎◌, ◌≢◌
+from Prim.Native.Nat use
+    zero, suc, min, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and
+from RattleIntegers.Integer use
+    pos, neg_ℤ, negsuc, floor_div, modulo, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌, leb_ℤ, ltb_ℤ
+from std.Bool use cond, not
+from std.Path use refl, sym, ap, ap₂, subst, ◌∙◌
+from std.Option use some, none
+from std.List use List, map, zip_with, append-nil, append_assoc
+from native.List use
+    get_or, get_elem?, get_elem?-eq-get_or, length, length-drop, length-take,
+    take, drop, take_of_length-le, take-take, drop-take, drop-drop,
+    get_or-replicate, get_or-map_of_lt, replicate, length-replicate, length-zip_with
+from native.Bool use leb, ltb, ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff
+from native.Nat use mod-eq_of_lt, mod-lt, min-eq_left
+from native.Decide use dec_lt
+from native.Bits use test_bit, bit_and-two-pow-sub-one
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Int use signed, Fits, least, greatest
+from Rattle.core.specs.Numbers.Simd use
+    u32 as laneU32, i32 as laneI32, unsigned as laneUnsigned, signed as laneSigned,
+    bools, HasBytes
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, test_bit-bitmask, length-bools
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.core.specs.Lemmas.Auto use auto
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use width, from_bits, to_bits
+from RattleChecker.Goals.EachItem {0} use EachItem
+from Rattle.uhdr.specs.JpegFill use
+    fillRowYLevelAt, fillRowBLevelAt, fillRowRLevelAt, fillRowNearBitAt,
+    fillRowR, fillRowG, fillRowB,
+    fillQ20Sub, fillQ20Shl, fillQ20Near, fillQ20SumY,
+    fillQ20RowY, fillQ20RowB, fillQ20RowR,
+    fillQ20YLevel, fillQ20BLevel, fillQ20RLevel,
+    fillQ20BClampLevel, fillQ20RClampLevel,
+    fillQ20BExact, fillQ20RExact
+from Rattle.uhdr.specs.JpegBits use wadd, wmul
+from Rattle.uhdr.specs.ImApply use le32BytesF
+from Rattle.uhdr.specs.JpegColorEnc use fastRgbChainF
+from Rattle.uhdr.crate.proofs.JpegFast use
+    q20RowY, q20RowB, q20RowR, q20SumY, q20Sub, q20Shl, q20Near,
+    q20BExact, q20RExact,
+    q20_rowY_linear, q20_rowB_signed, q20_rowR_signed,
+    q20_rowB_unrolled, q20_rowR_unrolled,
+    q20BExact_bounds, q20RExact_bounds
+from Rattle.uhdr.crate.proofs.ImApply use le32_little_eq
+from Rattle.uhdr.crate.proofs.XmpParse use sliceBetween_eq
+from Rattle.uhdr.crate.needs use jpegcolorenc-ycbcr8_row_fast_only-returns-goal
+
+pub ruleset default_tactic = (auto, get_or-zip_with)
+
+-- ---- Basic list and byte helpers ------------------------------------------
+
+pub cond_bool_true {𝓁} : {A : Type 𝓁} → (x y : A) {b : Bool}
+    → b ≡ true → cond b x y ≡ x
+cond_bool_true x y e = ap (λ q. cond q x y) e
+
+pub take4_at : (bs : List ℕ) (i : ℕ) → i + 4 ≤ length bs
+    → take 4 (drop i bs) ≡ [ get_or bs i 0, get_or bs (i + 1) 0,
+                             get_or bs (i + 2) 0, get_or bs (i + 3) 0 ]
+take4_at bs i h =
+  let b0 = get_or bs i 0 in
+  let b1 = get_or bs (i + 1) 0 in
+  let b2 = get_or bs (i + 2) 0 in
+  let b3 = get_or bs (i + 3) 0 in
+  let h0 : drop i bs ≡ b0 ∷ drop (suc i) bs =
+    drop_at bs i (get_elem?-eq-get_or bs 0 (omega only (h))) in
+  let h1raw : drop (suc i) bs
+      ≡ get_or bs (suc i) 0 ∷ drop (suc (suc i)) bs =
+    drop_at bs (suc i) (get_elem?-eq-get_or bs 0 (omega only (h))) in
+  let e1 : get_or bs (suc i) 0 ≡ b1 =
+    ap (λ j. get_or bs j 0) (omega only) in
+  let h1 : drop (suc i) bs ≡ b1 ∷ drop (suc (suc i)) bs =
+    h1raw ∙ ap₂ (λ x y. x ∷ y) e1 refl in
+  let h2raw : drop (suc (suc i)) bs
+      ≡ get_or bs (suc (suc i)) 0 ∷ drop (suc (suc (suc i))) bs =
+    drop_at bs (suc (suc i)) (get_elem?-eq-get_or bs 0 (omega only (h))) in
+  let e2 : get_or bs (suc (suc i)) 0 ≡ b2 =
+    ap (λ j. get_or bs j 0) (omega only) in
+  let h2 : drop (suc (suc i)) bs ≡ b2 ∷ drop (suc (suc (suc i))) bs =
+    h2raw ∙ ap₂ (λ x y. x ∷ y) e2 refl in
+  let h3raw : drop (suc (suc (suc i))) bs
+      ≡ get_or bs (suc (suc (suc i))) 0 ∷ drop (suc (suc (suc (suc i)))) bs =
+    drop_at bs (suc (suc (suc i))) (get_elem?-eq-get_or bs 0 (omega only (h))) in
+  let e3 : get_or bs (suc (suc (suc i))) 0 ≡ b3 =
+    ap (λ j. get_or bs j 0) (omega only) in
+  let h3 : drop (suc (suc (suc i))) bs
+      ≡ b3 ∷ drop (suc (suc (suc (suc i)))) bs =
+    h3raw ∙ ap₂ (λ x y. x ∷ y) e3 refl in
+  let chain : drop i bs ≡ b0 ∷ b1 ∷ b2 ∷ b3 ∷ drop (suc (suc (suc (suc i)))) bs =
+    h0 ∙ ap (λ l. b0 ∷ l) h1
+       ∙ ap (λ l. b0 ∷ b1 ∷ l) h2
+       ∙ ap (λ l. b0 ∷ b1 ∷ b2 ∷ l) h3 in
+  ap (take 4) chain ∙ refl
+
+pub byte_at_lt : (l : List ℕ) (i : ℕ)
+    → EachItem ℕ (λ item. item < 2 ^ 8) l → i < length l
+    → get_or l i 0 < 256
+byte_at_lt l i each hi =
+  let h : get_or l i 0 < 2 ^ 8 =
+    each i (get_or l i 0) (get_elem?-eq-get_or l 0 hi) in
+  subst (λ z. get_or l i 0 < z) (omega only) h
+
+pub bitand255 : (n : ℕ) → bit_and n 255 ≡ n % 256
+bitand255 n =
+  let h = bit_and-two-pow-sub-one 8 n in
+  grind only (h)
+
+pub bitand20 : (n : ℕ) → bit_and n 1048575 ≡ n % 1048576
+bitand20 n =
+  let h = bit_and-two-pow-sub-one 20 n in
+  grind only (h)
+
+pub le32_elements : (w a b c d : ℕ) → [ a, b, c, d ] ≡ le32BytesF w
+    → (bit_and w 255 ≡ a)
+    × (bit_and (w / 2 ^ 8) 255 ≡ b)
+    × (bit_and (w / 2 ^ 16) 255 ≡ c)
+unfolding le32BytesF
+le32_elements w a b c d h =
+  (grind only (h), grind only (h), grind only (h))
+
+-- ---- Lane arithmetic definitions -------------------------------------------
+
+pub splat_lane : (x : ℕ) (n : ℕ) (r : List ℕ) (k : ℕ)
+    → r ≡ replicate n x → k < n → get_or r k 0 ≡ x
+splat_lane x n r k is hk =
+  ap (λ l. get_or l k 0) is ∙ get_or-replicate x 0 n (grind only hk)
+
+pub i32_splat_lane : (x : ℤ) (n : ℕ) (r : List ℤ) (k : ℕ)
+    → r ≡ replicate n x → k < n → get_or r k (pos 0) ≡ x
+i32_splat_lane x n r k is hk =
+  ap (λ l. get_or l k (pos 0)) is ∙ get_or-replicate x (pos 0) n (grind only hk)
+
+pub u32_zip_lane : (f : ℕ → ℕ → ℕ) (a b r : List ℕ) (k : ℕ)
+    → r ≡ zip_with f a b → length a ≡ 8 → length b ≡ 8 → k < 8
+    → get_or r k 0 ≡ f (get_or a k 0) (get_or b k 0)
+u32_zip_lane f a b r k is la lb hk =
+  ap (λ l. get_or l k 0) is
+  ∙ get_or-zip_with f a b k 0 0 0 (grind only (la, hk)) (grind only (lb, hk))
+
+pub i32_zip_lane : (f : ℤ → ℤ → ℤ) (a b r : List ℤ) (k : ℕ)
+    → r ≡ zip_with f a b → length a ≡ 8 → length b ≡ 8 → k < 8
+    → get_or r k (pos 0) ≡ f (get_or a k (pos 0)) (get_or b k (pos 0))
+i32_zip_lane f a b r k is la lb hk =
+  ap (λ l. get_or l k (pos 0)) is
+  ∙ get_or-zip_with f a b k (pos 0) (pos 0) (pos 0)
+      (grind only (la, hk)) (grind only (lb, hk))
+
+pub bool_zip_lane : (f : ℕ → ℕ → Bool) (a b : List ℕ) (r : List Bool) (k : ℕ)
+    → r ≡ zip_with f a b → length a ≡ 8 → length b ≡ 8 → k < 8
+    → get_or r k false ≡ f (get_or a k 0) (get_or b k 0)
+bool_zip_lane f a b r k is la lb hk =
+  ap (λ l. get_or l k false) is
+  ∙ get_or-zip_with f a b k 0 0 false (grind only (la, hk)) (grind only (lb, hk))
+
+pub map_i32_lane : (f : ℕ → ℤ) (a : List ℕ) (r : List ℤ) (k : ℕ)
+    → r ≡ map f a → length a ≡ 8 → k < 8
+    → get_or r k (pos 0) ≡ f (get_or a k 0)
+map_i32_lane f a r k is la hk =
+  ap (λ l. get_or l k (pos 0)) is
+  ∙ get_or-map_of_lt a 0 (pos 0) k f (grind only (la, hk))
+
+pub laneU32_and_def : (x y : ℕ) → laneU32.and x y ≡ bit_and x y
+unfolding laneU32 laneUnsigned
+laneU32_and_def x y = refl
+
+pub laneU32_le_def : (x y : ℕ) → laneU32.le x y ≡ leb x y
+unfolding laneU32 laneUnsigned
+laneU32_le_def x y = refl
+
+pub laneU32_add_def : (x y : ℕ) → laneU32.add x y ≡ (x + y) % 2 ^ 32
+unfolding laneU32 laneUnsigned
+laneU32_add_def x y = refl
+
+pub laneU32_mul_def : (x y : ℕ) → laneU32.mul x y ≡ (x * y) % 2 ^ 32
+unfolding laneU32 laneUnsigned
+laneU32_mul_def x y = refl
+
+pub laneU32_sub_def : (x y : ℕ) → laneU32.sub x y ≡ (x + 2 ^ 32 - y) % 2 ^ 32
+unfolding laneU32 laneUnsigned
+laneU32_sub_def x y = refl
+
+pub laneU32_shl_const : (x n : ℕ) → n < 32
+    → laneU32.shl x n ≡ x * 2 ^ n % 2 ^ 32
+unfolding laneU32 laneUnsigned
+laneU32_shl_const x n hn =
+  ap (λ z. x * 2 ^ z % 2 ^ 32) (mod-eq_of_lt hn)
+
+pub laneU32_shr_const : (x n : ℕ) → n < 32
+    → laneU32.shr x n ≡ x / 2 ^ n
+unfolding laneU32 laneUnsigned
+laneU32_shr_const x n hn =
+  ap (λ z. x / 2 ^ z) (mod-eq_of_lt hn)
+
+pub laneI32_add_def : (x y : ℤ) → laneI32.add x y ≡ wrap i32 (x +ℤ y)
+unfolding laneI32 laneSigned
+laneI32_add_def x y = refl
+
+pub laneI32_shr_pos : (x : ℤ) (n : ℕ) → n < 32
+    → laneI32.shr x (pos n) ≡ floor_div x (2 ^ n)
+unfolding laneI32 laneSigned width
+laneI32_shr_pos x n hn = grind only (hn)
+
+pub laneI32_min_def : (x y : ℤ) → laneI32.min x y ≡ cond (ltb_ℤ y x) y x
+unfolding laneI32 laneSigned
+laneI32_min_def x y = refl
+
+pub clamp_cond_eq : (x : ℤ) →
+    cond (ltb_ℤ (pos 127) x) (pos 127) x
+    ≡ cond (leb_ℤ x (pos 127)) x (pos 127)
+clamp_cond_eq x = grind only
+
+-- ---- Numeric bridges and casts --------------------------------------------
+
+pub fillQ20RowY_q20 : (r g b : ℕ) → fillQ20RowY r g b ≡ q20RowY r g b
+unfolding fillQ20RowY fillQ20Shl fillQ20Sub q20RowY q20Shl q20Sub
+fillQ20RowY_q20 r g b = refl
+
+pub fillQ20RowB_q20 : (r g b : ℕ) → fillQ20RowB r g b ≡ q20RowB r g b
+unfolding fillQ20RowB fillQ20Shl fillQ20Sub q20RowB q20Shl q20Sub
+fillQ20RowB_q20 r g b = refl
+
+pub fillQ20RowR_q20 : (r g b : ℕ) → fillQ20RowR r g b ≡ q20RowR r g b
+unfolding fillQ20RowR fillQ20Shl fillQ20Sub q20RowR q20Shl q20Sub
+fillQ20RowR_q20 r g b = refl
+
+pub fillQ20SumY_q20 : (r g b : ℕ) → fillQ20SumY r g b ≡ q20SumY r g b
+unfolding fillQ20SumY q20SumY
+fillQ20SumY_q20 r g b = refl
+
+pub fillQ20BExact_q20 : (r g b : ℕ) → fillQ20BExact r g b ≡ q20BExact r g b
+unfolding fillQ20BExact q20BExact
+fillQ20BExact_q20 r g b = refl
+
+pub fillQ20RExact_q20 : (r g b : ℕ) → fillQ20RExact r g b ≡ q20RExact r g b
+unfolding fillQ20RExact q20RExact
+fillQ20RExact_q20 r g b = refl
+
+pub wrap_i32_fits : (z : ℤ) → Fits 32 z → wrap i32 z ≡ z
+unfolding wrap from_bits to_bits Fits least greatest
+wrap_i32_fits (pos n) h = grind only (h)
+wrap_i32_fits (negsuc n) h = grind only (h)
+
+pub fits_pos_lt31 : (n : ℕ) → n < 2 ^ 31 → Fits 32 (pos n)
+unfolding Fits least greatest
+fits_pos_lt31 n hn = grind only (hn)
+
+pub fits_pos_sub_mid : (n : ℕ) → n < 2 ^ 31
+    → Fits 32 (pos n -ℤ pos 133693440)
+unfolding Fits least greatest
+fits_pos_sub_mid n hn = grind only (hn)
+
+pub fits_add_524288 : (z : ℤ)
+    → (neg_ℤ (pos 133693440) ≤ℤ z) × (z ≤ℤ pos 133693440)
+    → Fits 32 (z +ℤ pos 524288)
+unfolding Fits least greatest
+fits_add_524288 z h = grind only (h)
+
+pub wrap_i32_pos_signed : (n : ℕ) → n < 2 ^ 32
+    → wrap i32 (pos n) ≡ signed 32 n
+unfolding wrap from_bits to_bits signed
+wrap_i32_pos_signed n hn =
+  elim (dec_lt n (2 ^ 31)) [
+  | yes hlt ↦ grind only (hlt, hn)
+  | no hge ↦ grind only (hge, hn)
+  ]
+
+-- ---- The fast-only row conversion content proof ---------------------------
+
+pub jpegcolorenc-ycbcr8_row_fast_only-returns {𝓁} :
+    jpegcolorenc-ycbcr8_row_fast_only-returns-goal {𝓁}
+unfolding fillRowYLevelAt fillRowBLevelAt fillRowRLevelAt fillRowNearBitAt
+  fillRowR fillRowG fillRowB
+  fillQ20YLevel fillQ20BClampLevel fillQ20RClampLevel
+  fillQ20BLevel fillQ20RLevel fillQ20RowY fillQ20RowB fillQ20RowR fillQ20SumY
+  fillQ20Near
+  fillQ20Sub fillQ20Shl fillQ20BExact fillQ20RExact
+jpegcolorenc-ycbcr8_row_fast_only-returns known =
+  let rgba = known.args.rgba.now in
+  let base = known.args.base in
+  let raw = known.from_slice-raw.result in
+  let px = known.from_le_bytes-px.result in
+  let m8 = known.splat-m8.result in
+  let rvec = known.bitand-r.result in
+  let shr = known.shr.result in
+  let gvec = known.bitand-g.result in
+  let shr2 = known.shr-2.result in
+  let bvec = known.bitand-b.result in
+  let d_rg = known.sub-d_rg.result in
+  let d_bg = known.sub-d_bg.result in
+  let shl = known.shl.result in
+  let mul = known.mul.result in
+  let add = known.add.result in
+  let mul2 = known.mul-2.result in
+  let sy = known.add-sy.result in
+  let mul3 = known.mul-3.result in
+  let shl2 = known.shl-2.result in
+  let sb = known.add-sb.result in
+  let shl3 = known.shl-3.result in
+  let mul4 = known.mul-4.result in
+  let sr = known.add-sr.result in
+  let frac = known.bitand-frac.result in
+  let sub = known.sub.result in
+  let near_y = known.simd_le-near_y.result in
+  let near_bits = known.to_bitmask-near_bits.result in
+  let cast = known.cast.result in
+  let add2 = known.add-2.result in
+  let ylvl = known.shr-ylvl.result in
+  let cast2 = known.cast-2.result in
+  let add3 = known.add-3.result in
+  let shr3 = known.shr-3.result in
+  let cblvl = known.simd_min-cblvl.result in
+  let cast3 = known.cast-3.result in
+  let add4 = known.add-4.result in
+  let shr4 = known.shr-4.result in
+  let crlvl = known.simd_min-crlvl.result in
+  let idxEq : known.index.result.now ≡ drop base (take (base + 32) rgba) =
+    known.index.ensures.value in
+  let idxTake : known.index.result.now ≡ take 32 (drop base rgba) =
+    idxEq ∙ sliceBetween_eq rgba base 32 known.requires in
+  let rawEq0 : raw ≡ take 32 known.index.result.now =
+    known.from_slice-raw.ensures.value in
+  let rawMid : raw ≡ take 32 (take 32 (drop base rgba)) =
+    rawEq0 ∙ ap (take 32) idxTake in
+  let take32 : take 32 (take 32 (drop base rgba))
+      ≡ take 32 (drop base rgba) =
+    take-take 32 32 (drop base rgba) in
+  let rawEq : raw ≡ take 32 (drop base rgba) = rawMid ∙ take32 in
+  λ k hk.
+    let w = get_or px k 0 in
+    let b0 = get_or rgba (base + 4 * k) 0 in
+    let b1 = get_or rgba (base + 4 * k + 1) 0 in
+    let b2 = get_or rgba (base + 4 * k + 2) 0 in
+    let b3 = get_or rgba (base + 4 * k + 3) 0 in
+    let hb : HasBytes 4 8 px raw = known.from_le_bytes-px.ensures.value in
+    let hbK : take 4 (drop (4 * k) raw) ≡ little_endian 4 w =
+      hb k (grind only hk) in
+    let rawStep1 : take 4 (drop (4 * k) raw)
+        ≡ take 4 (drop (4 * k) (take 32 (drop base rgba))) =
+      ap (λ l. take 4 (drop (4 * k) l)) rawEq in
+    let dt : drop (4 * k) (take 32 (drop base rgba))
+        ≡ take (32 - 4 * k) (drop (4 * k) (drop base rgba)) =
+      drop-take (4 * k) 32 (drop base rgba) in
+    let rawStep2 : take 4 (drop (4 * k) (take 32 (drop base rgba)))
+        ≡ take 4 (take (32 - 4 * k) (drop (4 * k) (drop base rgba))) =
+      ap (take 4) dt in
+    let hmin : min 4 (32 - 4 * k) ≡ 4 =
+      min-eq_left {n = 4} {m = 32 - 4 * k} (omega only hk) in
+    let tt : take 4 (take (32 - 4 * k) (drop (4 * k) (drop base rgba)))
+        ≡ take 4 (drop (4 * k) (drop base rgba)) =
+      take-take 4 (32 - 4 * k) (drop (4 * k) (drop base rgba))
+      ∙ ap (λ z. take z (drop (4 * k) (drop base rgba))) hmin in
+    let dd : drop (4 * k) (drop base rgba)
+        ≡ drop (base + 4 * k) rgba =
+      drop-drop (4 * k) base rgba in
+    let rawStep3 : take 4 (drop (4 * k) (drop base rgba))
+        ≡ take 4 (drop (base + 4 * k) rgba) =
+      ap (take 4) dd in
+    let rawTake : take 4 (drop (4 * k) raw)
+        ≡ take 4 (drop (base + 4 * k) rgba) =
+      rawStep1 ∙ rawStep2 ∙ tt ∙ rawStep3 in
+    let t4 : take 4 (drop (base + 4 * k) rgba)
+        ≡ [ b0, b1, b2, b3 ] =
+      take4_at rgba (base + 4 * k)
+        (omega only (known.requires, hk)) in
+    let bytesEq : take 4 (drop (base + 4 * k) rgba)
+        ≡ le32BytesF w =
+      sym rawTake ∙ hbK ∙ le32_little_eq w in
+    let leList : [ b0, b1, b2, b3 ] ≡ le32BytesF w =
+      sym t4 ∙ bytesEq in
+    let els : (bit_and w 255 ≡ b0)
+        × (bit_and (w / 2 ^ 8) 255 ≡ b1)
+        × (bit_and (w / 2 ^ 16) 255 ≡ b2) =
+      le32_elements w b0 b1 b2 b3 leList in
+    let hb0 : b0 < 256 =
+      byte_at_lt rgba (base + 4 * k) known.ranges.rgba-items
+        (omega only (known.requires, hk)) in
+    let hb1 : b1 < 256 =
+      byte_at_lt rgba (base + 4 * k + 1) known.ranges.rgba-items
+        (omega only (known.requires, hk)) in
+    let hb2 : b2 < 256 =
+      byte_at_lt rgba (base + 4 * k + 2) known.ranges.rgba-items
+        (omega only (known.requires, hk)) in
+    -- r, g, b extraction lanes
+    let eR : rvec ≡ zip_with laneU32.and px m8 =
+      grind only (known.bitand-r.ensures.value) in
+    let mLane : get_or m8 k 0 ≡ 255 =
+      splat_lane 255 8 m8 k known.splat-m8.ensures.value hk in
+    let rEq : get_or rvec k 0 ≡ b0 =
+      u32_zip_lane laneU32.and px m8 rvec k eR
+        known.from_le_bytes-px.range-length known.splat-m8.range-length hk
+      ∙ ap₂ laneU32.and refl mLane
+      ∙ laneU32_and_def w 255
+      ∙ els.0 in
+    let eShr : shr ≡ zip_with laneU32.shr px known.splat.result =
+      grind only (known.shr.ensures.value) in
+    let a8 : get_or known.splat.result k 0 ≡ 8 =
+      splat_lane 8 8 known.splat.result k known.splat.ensures.value hk in
+    let shrLane : get_or shr k 0 ≡ w / 2 ^ 8 =
+      u32_zip_lane laneU32.shr px known.splat.result shr k eShr
+        known.from_le_bytes-px.range-length known.splat.range-length hk
+      ∙ ap₂ laneU32.shr refl a8
+      ∙ laneU32_shr_const w 8 (omega only) in
+    let eG : gvec ≡ zip_with laneU32.and shr m8 =
+      grind only (known.bitand-g.ensures.value) in
+    let gEq : get_or gvec k 0 ≡ b1 =
+      u32_zip_lane laneU32.and shr m8 gvec k eG
+        known.shr.range-length known.splat-m8.range-length hk
+      ∙ ap₂ laneU32.and shrLane mLane
+      ∙ laneU32_and_def (w / 2 ^ 8) 255
+      ∙ els.1 in
+    let eShr2 : shr2 ≡ zip_with laneU32.shr px known.splat-2.result =
+      grind only (known.shr-2.ensures.value) in
+    let a16 : get_or known.splat-2.result k 0 ≡ 16 =
+      splat_lane 16 8 known.splat-2.result k known.splat-2.ensures.value hk in
+    let shr2Lane : get_or shr2 k 0 ≡ w / 2 ^ 16 =
+      u32_zip_lane laneU32.shr px known.splat-2.result shr2 k eShr2
+        known.from_le_bytes-px.range-length known.splat-2.range-length hk
+      ∙ ap₂ laneU32.shr refl a16
+      ∙ laneU32_shr_const w 16 (omega only) in
+    let eB : bvec ≡ zip_with laneU32.and shr2 m8 =
+      grind only (known.bitand-b.ensures.value) in
+    let bEq : get_or bvec k 0 ≡ b2 =
+      u32_zip_lane laneU32.and shr2 m8 bvec k eB
+        known.shr-2.range-length known.splat-m8.range-length hk
+      ∙ ap₂ laneU32.and shr2Lane mLane
+      ∙ laneU32_and_def (w / 2 ^ 16) 255
+      ∙ els.2 in
+    -- Q20 rows
+    let eSubRG : d_rg ≡ zip_with laneU32.sub rvec gvec =
+      grind only (known.sub-d_rg.ensures.value) in
+    let drgLane : get_or d_rg k 0 ≡ fillQ20Sub b0 b1 =
+      u32_zip_lane laneU32.sub rvec gvec d_rg k eSubRG
+        known.bitand-r.range-length known.bitand-g.range-length hk
+      ∙ ap₂ laneU32.sub rEq gEq
+      ∙ laneU32_sub_def b0 b1 in
+    let eSubBG : d_bg ≡ zip_with laneU32.sub bvec gvec =
+      grind only (known.sub-d_bg.ensures.value) in
+    let dbgLane : get_or d_bg k 0 ≡ fillQ20Sub b2 b1 =
+      u32_zip_lane laneU32.sub bvec gvec d_bg k eSubBG
+        known.bitand-b.range-length known.bitand-g.range-length hk
+      ∙ ap₂ laneU32.sub bEq gEq
+      ∙ laneU32_sub_def b2 b1 in
+    let eShl : shl ≡ zip_with laneU32.shl gvec known.splat-3.result =
+      grind only (known.shl.ensures.value) in
+    let a20 : get_or known.splat-3.result k 0 ≡ 20 =
+      splat_lane 20 8 known.splat-3.result k known.splat-3.ensures.value hk in
+    let shlLane : get_or shl k 0 ≡ fillQ20Shl b1 20 =
+      u32_zip_lane laneU32.shl gvec known.splat-3.result shl k eShl
+        known.bitand-g.range-length known.splat-3.range-length hk
+      ∙ ap₂ laneU32.shl gEq a20
+      ∙ laneU32_shl_const b1 20 (omega only) in
+    let eMul : mul ≡ zip_with laneU32.mul d_rg known.splat-4.result =
+      grind only (known.mul.ensures.value) in
+    let a313 : get_or known.splat-4.result k 0 ≡ 313524 =
+      splat_lane 313524 8 known.splat-4.result k known.splat-4.ensures.value hk in
+    let mulLane : get_or mul k 0 ≡ wmul (fillQ20Sub b0 b1) 313524 =
+      u32_zip_lane laneU32.mul d_rg known.splat-4.result mul k eMul
+        known.sub-d_rg.range-length known.splat-4.range-length hk
+      ∙ ap₂ laneU32.mul drgLane a313
+      ∙ laneU32_mul_def (fillQ20Sub b0 b1) 313524 in
+    let eAdd : add ≡ zip_with laneU32.add shl mul =
+      grind only (known.add.ensures.value) in
+    let addLane : get_or add k 0
+        ≡ wadd (fillQ20Shl b1 20) (wmul (fillQ20Sub b0 b1) 313524) =
+      u32_zip_lane laneU32.add shl mul add k eAdd
+        known.shl.range-length known.mul.range-length hk
+      ∙ ap₂ laneU32.add shlLane mulLane
+      ∙ laneU32_add_def _ _ in
+    let eMul2 : mul2 ≡ zip_with laneU32.mul d_bg known.splat-5.result =
+      grind only (known.mul-2.ensures.value) in
+    let a119 : get_or known.splat-5.result k 0 ≡ 119538 =
+      splat_lane 119538 8 known.splat-5.result k known.splat-5.ensures.value hk in
+    let mul2Lane : get_or mul2 k 0 ≡ wmul (fillQ20Sub b2 b1) 119538 =
+      u32_zip_lane laneU32.mul d_bg known.splat-5.result mul2 k eMul2
+        known.sub-d_bg.range-length known.splat-5.range-length hk
+      ∙ ap₂ laneU32.mul dbgLane a119
+      ∙ laneU32_mul_def (fillQ20Sub b2 b1) 119538 in
+    let eAddSy : sy ≡ zip_with laneU32.add add mul2 =
+      grind only (known.add-sy.ensures.value) in
+    let syLane : get_or sy k 0 ≡ fillQ20RowY b0 b1 b2 =
+      u32_zip_lane laneU32.add add mul2 sy k eAddSy
+        known.add.range-length known.mul-2.range-length hk
+      ∙ ap₂ laneU32.add addLane mul2Lane
+      ∙ laneU32_add_def _ _ in
+    let sySum : get_or sy k 0 ≡ fillQ20SumY b0 b1 b2 =
+      syLane ∙ fillQ20RowY_q20 b0 b1 b2
+        ∙ q20_rowY_linear b0 b1 b2 hb0 hb1 hb2
+        ∙ sym (fillQ20SumY_q20 b0 b1 b2) in
+    let sumYle : fillQ20SumY b0 b1 b2 ≤ 267386880 =
+      let hq : q20SumY b0 b1 b2 ≤ 267386880 = omega only (hb0, hb1, hb2) in
+      subst (λ z. z ≤ 267386880) (sym (fillQ20SumY_q20 b0 b1 b2)) hq in
+    let rowSum : fillQ20RowY b0 b1 b2 ≡ fillQ20SumY b0 b1 b2 =
+      fillQ20RowY_q20 b0 b1 b2 ∙ q20_rowY_linear b0 b1 b2 hb0 hb1 hb2
+        ∙ sym (fillQ20SumY_q20 b0 b1 b2) in
+    let rowYlt31 : fillQ20RowY b0 b1 b2 < 2 ^ 31 =
+      subst (λ z. z < 2 ^ 31) (sym rowSum) (omega only (sumYle)) in
+    let rowYlt32 : fillQ20RowY b0 b1 b2 < 2 ^ 32 = omega only (rowYlt31) in
+    let eMul3 : mul3 ≡ zip_with laneU32.mul d_rg known.splat-6.result =
+      grind only (known.mul-3.ensures.value) in
+    let a429 : get_or known.splat-6.result k 0 ≡ 4294790363 =
+      splat_lane 4294790363 8 known.splat-6.result k known.splat-6.ensures.value hk in
+    let mul3Lane : get_or mul3 k 0 ≡ wmul (fillQ20Sub b0 b1) 4294790363 =
+      u32_zip_lane laneU32.mul d_rg known.splat-6.result mul3 k eMul3
+        known.sub-d_rg.range-length known.splat-6.range-length hk
+      ∙ ap₂ laneU32.mul drgLane a429
+      ∙ laneU32_mul_def (fillQ20Sub b0 b1) 4294790363 in
+    let eShl2 : shl2 ≡ zip_with laneU32.shl d_bg known.splat-7.result =
+      grind only (known.shl-2.ensures.value) in
+    let a19 : get_or known.splat-7.result k 0 ≡ 19 =
+      splat_lane 19 8 known.splat-7.result k known.splat-7.ensures.value hk in
+    let shl2Lane : get_or shl2 k 0 ≡ fillQ20Shl (fillQ20Sub b2 b1) 19 =
+      u32_zip_lane laneU32.shl d_bg known.splat-7.result shl2 k eShl2
+        known.sub-d_bg.range-length known.splat-7.range-length hk
+      ∙ ap₂ laneU32.shl dbgLane a19
+      ∙ laneU32_shl_const (fillQ20Sub b2 b1) 19 (omega only) in
+    let eAddSb : sb ≡ zip_with laneU32.add mul3 shl2 =
+      grind only (known.add-sb.ensures.value) in
+    let sbLane : get_or sb k 0 ≡ fillQ20RowB b0 b1 b2 =
+      u32_zip_lane laneU32.add mul3 shl2 sb k eAddSb
+        known.mul-3.range-length known.shl-2.range-length hk
+      ∙ ap₂ laneU32.add mul3Lane shl2Lane
+      ∙ laneU32_add_def _ _ in
+    let eShl3 : shl3 ≡ zip_with laneU32.shl d_rg known.splat-8.result =
+      grind only (known.shl-3.ensures.value) in
+    let a19b : get_or known.splat-8.result k 0 ≡ 19 =
+      splat_lane 19 8 known.splat-8.result k known.splat-8.ensures.value hk in
+    let shl3Lane : get_or shl3 k 0 ≡ fillQ20Shl (fillQ20Sub b0 b1) 19 =
+      u32_zip_lane laneU32.shl d_rg known.splat-8.result shl3 k eShl3
+        known.sub-d_rg.range-length known.splat-8.range-length hk
+      ∙ ap₂ laneU32.shl drgLane a19b
+      ∙ laneU32_shl_const (fillQ20Sub b0 b1) 19 (omega only) in
+    let eMul4 : mul4 ≡ zip_with laneU32.mul d_bg known.splat-9.result =
+      grind only (known.mul-4.ensures.value) in
+    let a4298 : get_or known.splat-9.result k 0 ≡ 4294882034 =
+      splat_lane 4294882034 8 known.splat-9.result k known.splat-9.ensures.value hk in
+    let mul4Lane : get_or mul4 k 0 ≡ wmul (fillQ20Sub b2 b1) 4294882034 =
+      u32_zip_lane laneU32.mul d_bg known.splat-9.result mul4 k eMul4
+        known.sub-d_bg.range-length known.splat-9.range-length hk
+      ∙ ap₂ laneU32.mul dbgLane a4298
+      ∙ laneU32_mul_def (fillQ20Sub b2 b1) 4294882034 in
+    let eAddSr : sr ≡ zip_with laneU32.add shl3 mul4 =
+      grind only (known.add-sr.ensures.value) in
+    let srLane : get_or sr k 0 ≡ fillQ20RowR b0 b1 b2 =
+      u32_zip_lane laneU32.add shl3 mul4 sr k eAddSr
+        known.shl-3.range-length known.mul-4.range-length hk
+      ∙ ap₂ laneU32.add shl3Lane mul4Lane
+      ∙ laneU32_add_def _ _ in
+    -- near guard fraction and bitmask
+    let eFrac : frac ≡ zip_with laneU32.and sy known.splat-10.result =
+      grind only (known.bitand-frac.ensures.value) in
+    let a1048 : get_or known.splat-10.result k 0 ≡ 1048575 =
+      splat_lane 1048575 8 known.splat-10.result k known.splat-10.ensures.value hk in
+    let fracLane : get_or frac k 0 ≡ fillQ20SumY b0 b1 b2 % 1048576 =
+      u32_zip_lane laneU32.and sy known.splat-10.result frac k eFrac
+        known.add-sy.range-length known.splat-10.range-length hk
+      ∙ ap₂ laneU32.and refl a1048
+      ∙ laneU32_and_def (get_or sy k 0) 1048575
+      ∙ bitand20 (get_or sy k 0)
+      ∙ ap (λ z. z % 1048576) syLane
+      ∙ ap (λ z. z % 1048576)
+          (fillQ20RowY_q20 b0 b1 b2 ∙ q20_rowY_linear b0 b1 b2 hb0 hb1 hb2)
+      ∙ ap (λ z. z % 1048576) (sym (fillQ20SumY_q20 b0 b1 b2)) in
+    let eSub : sub ≡ zip_with laneU32.sub frac known.splat-lo_v.result =
+      grind only (known.sub.ensures.value) in
+    let aLo : get_or known.splat-lo_v.result k 0 ≡ 524288 - 96 =
+      splat_lane (524288 - 96) 8 known.splat-lo_v.result k
+        known.splat-lo_v.ensures.value hk in
+    let subLane : get_or sub k 0
+        ≡ fillQ20Sub (fillQ20SumY b0 b1 b2 % 1048576) 524192 =
+      u32_zip_lane laneU32.sub frac known.splat-lo_v.result sub k eSub
+        known.bitand-frac.range-length known.splat-lo_v.range-length hk
+      ∙ ap₂ laneU32.sub refl aLo
+      ∙ laneU32_sub_def (get_or frac k 0) (524288 - 96)
+      ∙ ap (λ x. (x + 2 ^ 32 - (524288 - 96)) % 2 ^ 32) fracLane
+      ∙ grind only in
+    let eLe : bools near_y ≡ zip_with laneU32.le sub known.splat-span.result =
+      grind only (known.simd_le-near_y.ensures.value) in
+    let aSpan : get_or known.splat-span.result k 0 ≡ 192 =
+      splat_lane 192 8 known.splat-span.result k known.splat-span.ensures.value hk in
+    let nearLane : get_or (bools near_y) k false
+        ≡ fillQ20Near (fillQ20SumY b0 b1 b2 % 1048576) =
+      bool_zip_lane laneU32.le sub known.splat-span.result (bools near_y) k eLe
+        known.sub.range-length known.splat-span.range-length hk
+      ∙ ap₂ laneU32.le refl aSpan
+      ∙ laneU32_le_def (get_or sub k 0) 192
+      ∙ ap (λ z. leb z 192) subLane in
+    let bitEq : test_bit near_bits k ≡ get_or (bools near_y) k false =
+      ap (λ z. test_bit z k) known.to_bitmask-near_bits.ensures.bits
+        ∙ test_bit-bitmask (bools near_y) k in
+    let nearEq : test_bit near_bits k ≡ fillRowNearBitAt rgba base k =
+      bitEq ∙ nearLane in
+    -- Y level lane
+    let eCast : cast ≡ map (λ x. wrap i32 (pos x)) sy =
+      grind only (known.cast.ensures.value) in
+    let castLane : get_or cast k (pos 0) ≡ pos (fillQ20RowY b0 b1 b2) =
+      map_i32_lane (λ x. wrap i32 (pos x)) sy cast k eCast
+        known.add-sy.range-length hk
+      ∙ ap (λ x. wrap i32 (pos x)) syLane
+      ∙ wrap_i32_fits (pos (fillQ20RowY b0 b1 b2))
+          (fits_pos_lt31 (fillQ20RowY b0 b1 b2) rowYlt31) in
+    let eBias : known.splat-bias_y.result
+        ≡ replicate 8 (neg_ℤ (pos 133693440)) =
+      known.splat-bias_y.ensures.value in
+    let biasLane : get_or known.splat-bias_y.result k (pos 0)
+        ≡ neg_ℤ (pos 133693440) =
+      i32_splat_lane (neg_ℤ (pos 133693440)) 8 known.splat-bias_y.result k eBias hk in
+    let eAdd2 : add2 ≡ zip_with laneI32.add cast known.splat-bias_y.result =
+      grind only (known.add-2.ensures.value) in
+    let add2Expr : ℤ = pos (fillQ20RowY b0 b1 b2) -ℤ pos 133693440 in
+    let add2Lane : get_or add2 k (pos 0) ≡ add2Expr =
+      i32_zip_lane laneI32.add cast known.splat-bias_y.result add2 k eAdd2
+        known.cast.range-length known.splat-bias_y.range-length hk
+      ∙ ap₂ laneI32.add castLane biasLane
+      ∙ laneI32_add_def (pos (fillQ20RowY b0 b1 b2)) (neg_ℤ (pos 133693440))
+      ∙ grind only
+      ∙ wrap_i32_fits add2Expr
+          (fits_pos_sub_mid (fillQ20RowY b0 b1 b2) rowYlt31) in
+    let eSh20 : known.splat-sh20.result ≡ replicate 8 (pos 20) =
+      known.splat-sh20.ensures.value in
+    let sh20Lane : get_or known.splat-sh20.result k (pos 0) ≡ pos 20 =
+      i32_splat_lane (pos 20) 8 known.splat-sh20.result k eSh20 hk in
+    let eShrY : ylvl ≡ zip_with laneI32.shr add2 known.splat-sh20.result =
+      grind only (known.shr-ylvl.ensures.value) in
+    let yLane : get_or ylvl k (pos 0)
+        ≡ floor_div (pos (fillQ20RowY b0 b1 b2) -ℤ pos 133693440) 1048576 =
+      i32_zip_lane laneI32.shr add2 known.splat-sh20.result ylvl k eShrY
+        known.add-2.range-length known.splat-sh20.range-length hk
+      ∙ ap₂ laneI32.shr add2Lane sh20Lane
+      ∙ laneI32_shr_pos add2Expr 20 (omega only)
+      ∙ grind only in
+    -- Cb level lane
+    let rowBmod : fillQ20RowB b0 b1 b2
+        ≡ (4294790363 * (b0 + 2 ^ 32 - b1) + 2 ^ 19 * (b2 + 2 ^ 32 - b1)) % 2 ^ 32 =
+      fillQ20RowB_q20 b0 b1 b2 ∙ q20_rowB_unrolled b0 b1 b2 in
+    let rowBlt32 : fillQ20RowB b0 b1 b2 < 2 ^ 32 =
+      let bigB = 4294790363 * (b0 + 2 ^ 32 - b1)
+        + 2 ^ 19 * (b2 + 2 ^ 32 - b1) in
+      let h : bigB % 2 ^ 32 < 2 ^ 32 = mod-lt bigB (omega only) in
+      subst (λ z. z < 2 ^ 32) (sym rowBmod) h in
+    let eCast2 : cast2 ≡ map (λ x. wrap i32 (pos x)) sb =
+      grind only (known.cast-2.ensures.value) in
+    let cast2Lane : get_or cast2 k (pos 0) ≡ fillQ20BExact b0 b1 b2 =
+      map_i32_lane (λ x. wrap i32 (pos x)) sb cast2 k eCast2
+        known.add-sb.range-length hk
+      ∙ ap (λ x. wrap i32 (pos x)) sbLane
+      ∙ wrap_i32_pos_signed (fillQ20RowB b0 b1 b2) rowBlt32
+      ∙ ap (signed 32) (fillQ20RowB_q20 b0 b1 b2)
+      ∙ q20_rowB_signed b0 b1 b2 hb0 hb1 hb2
+      ∙ sym (fillQ20BExact_q20 b0 b1 b2) in
+    let eHv : known.splat-hv.result ≡ replicate 8 (pos 524288) =
+      known.splat-hv.ensures.value in
+    let hvLane : get_or known.splat-hv.result k (pos 0) ≡ pos 524288 =
+      i32_splat_lane (pos 524288) 8 known.splat-hv.result k eHv hk in
+    let eAdd3 : add3 ≡ zip_with laneI32.add cast2 known.splat-hv.result =
+      grind only (known.add-3.ensures.value) in
+    let bBounds : (neg_ℤ (pos 133693440) ≤ℤ fillQ20BExact b0 b1 b2)
+        × (fillQ20BExact b0 b1 b2 ≤ℤ pos 133693440) =
+      let hq = q20BExact_bounds b0 b1 b2 hb0 hb1 hb2 in
+      (subst (λ z. neg_ℤ (pos 133693440) ≤ℤ z)
+          (fillQ20BExact_q20 b0 b1 b2) hq.0,
+       subst (λ z. z ≤ℤ pos 133693440)
+          (fillQ20BExact_q20 b0 b1 b2) hq.1) in
+    let add3Expr : ℤ = fillQ20BExact b0 b1 b2 +ℤ pos 524288 in
+    let add3Lane : get_or add3 k (pos 0) ≡ add3Expr =
+      i32_zip_lane laneI32.add cast2 known.splat-hv.result add3 k eAdd3
+        known.cast-2.range-length known.splat-hv.range-length hk
+      ∙ ap₂ laneI32.add cast2Lane hvLane
+      ∙ laneI32_add_def (fillQ20BExact b0 b1 b2) (pos 524288)
+      ∙ wrap_i32_fits add3Expr (fits_add_524288 (fillQ20BExact b0 b1 b2) bBounds) in
+    let eShr3 : shr3 ≡ zip_with laneI32.shr add3 known.splat-sh20.result =
+      grind only (known.shr-3.ensures.value) in
+    let shr3Lane : get_or shr3 k (pos 0) ≡ fillQ20BLevel b0 b1 b2 =
+      i32_zip_lane laneI32.shr add3 known.splat-sh20.result shr3 k eShr3
+        known.add-3.range-length known.splat-sh20.range-length hk
+      ∙ ap₂ laneI32.shr add3Lane sh20Lane
+      ∙ laneI32_shr_pos add3Expr 20 (omega only)
+      ∙ grind only in
+    let eMaxl : known.splat-maxl.result ≡ replicate 8 (pos 127) =
+      known.splat-maxl.ensures.value in
+    let maxlLane : get_or known.splat-maxl.result k (pos 0) ≡ pos 127 =
+      i32_splat_lane (pos 127) 8 known.splat-maxl.result k eMaxl hk in
+    let eMinB : cblvl ≡ zip_with laneI32.min shr3 known.splat-maxl.result =
+      grind only (known.simd_min-cblvl.ensures.value) in
+    let cbLane : get_or cblvl k (pos 0) ≡ fillQ20BClampLevel b0 b1 b2 =
+      i32_zip_lane laneI32.min shr3 known.splat-maxl.result cblvl k eMinB
+        known.shr-3.range-length known.splat-maxl.range-length hk
+      ∙ ap₂ laneI32.min refl maxlLane
+      ∙ laneI32_min_def (get_or shr3 k (pos 0)) (pos 127)
+      ∙ ap (λ z. cond (ltb_ℤ (pos 127) z) (pos 127) z) shr3Lane
+      ∙ clamp_cond_eq (fillQ20BLevel b0 b1 b2) in
+    -- Cr level lane
+    let rowRmod : fillQ20RowR b0 b1 b2
+        ≡ (2 ^ 19 * (b0 + 2 ^ 32 - b1) + 4294882034 * (b2 + 2 ^ 32 - b1)) % 2 ^ 32 =
+      fillQ20RowR_q20 b0 b1 b2 ∙ q20_rowR_unrolled b0 b1 b2 in
+    let rowRlt32 : fillQ20RowR b0 b1 b2 < 2 ^ 32 =
+      let bigR = 2 ^ 19 * (b0 + 2 ^ 32 - b1)
+        + 4294882034 * (b2 + 2 ^ 32 - b1) in
+      let h : bigR % 2 ^ 32 < 2 ^ 32 = mod-lt bigR (omega only) in
+      subst (λ z. z < 2 ^ 32) (sym rowRmod) h in
+    let eCast3 : cast3 ≡ map (λ x. wrap i32 (pos x)) sr =
+      grind only (known.cast-3.ensures.value) in
+    let cast3Lane : get_or cast3 k (pos 0) ≡ fillQ20RExact b0 b1 b2 =
+      map_i32_lane (λ x. wrap i32 (pos x)) sr cast3 k eCast3
+        known.add-sr.range-length hk
+      ∙ ap (λ x. wrap i32 (pos x)) srLane
+      ∙ wrap_i32_pos_signed (fillQ20RowR b0 b1 b2) rowRlt32
+      ∙ ap (signed 32) (fillQ20RowR_q20 b0 b1 b2)
+      ∙ q20_rowR_signed b0 b1 b2 hb0 hb1 hb2
+      ∙ sym (fillQ20RExact_q20 b0 b1 b2) in
+    let eAdd4 : add4 ≡ zip_with laneI32.add cast3 known.splat-hv.result =
+      grind only (known.add-4.ensures.value) in
+    let rBounds : (neg_ℤ (pos 133693440) ≤ℤ fillQ20RExact b0 b1 b2)
+        × (fillQ20RExact b0 b1 b2 ≤ℤ pos 133693440) =
+      let hq = q20RExact_bounds b0 b1 b2 hb0 hb1 hb2 in
+      (subst (λ z. neg_ℤ (pos 133693440) ≤ℤ z)
+          (fillQ20RExact_q20 b0 b1 b2) hq.0,
+       subst (λ z. z ≤ℤ pos 133693440)
+          (fillQ20RExact_q20 b0 b1 b2) hq.1) in
+    let add4Expr : ℤ = fillQ20RExact b0 b1 b2 +ℤ pos 524288 in
+    let add4Lane : get_or add4 k (pos 0) ≡ add4Expr =
+      i32_zip_lane laneI32.add cast3 known.splat-hv.result add4 k eAdd4
+        known.cast-3.range-length known.splat-hv.range-length hk
+      ∙ ap₂ laneI32.add cast3Lane hvLane
+      ∙ laneI32_add_def (fillQ20RExact b0 b1 b2) (pos 524288)
+      ∙ wrap_i32_fits add4Expr (fits_add_524288 (fillQ20RExact b0 b1 b2) rBounds) in
+    let eShr4 : shr4 ≡ zip_with laneI32.shr add4 known.splat-sh20.result =
+      grind only (known.shr-4.ensures.value) in
+    let shr4Lane : get_or shr4 k (pos 0) ≡ fillQ20RLevel b0 b1 b2 =
+      i32_zip_lane laneI32.shr add4 known.splat-sh20.result shr4 k eShr4
+        known.add-4.range-length known.splat-sh20.range-length hk
+      ∙ ap₂ laneI32.shr add4Lane sh20Lane
+      ∙ laneI32_shr_pos add4Expr 20 (omega only)
+      ∙ grind only in
+    let eMinR : crlvl ≡ zip_with laneI32.min shr4 known.splat-maxl.result =
+      grind only (known.simd_min-crlvl.ensures.value) in
+    let crLane : get_or crlvl k (pos 0) ≡ fillQ20RClampLevel b0 b1 b2 =
+      i32_zip_lane laneI32.min shr4 known.splat-maxl.result crlvl k eMinR
+        known.shr-4.range-length known.splat-maxl.range-length hk
+      ∙ ap₂ laneI32.min refl maxlLane
+      ∙ laneI32_min_def (get_or shr4 k (pos 0)) (pos 127)
+      ∙ ap (λ z. cond (ltb_ℤ (pos 127) z) (pos 127) z) shr4Lane
+      ∙ clamp_cond_eq (fillQ20RLevel b0 b1 b2) in
+    -- result element equalities
+    let hkY : k < length ylvl = subst (λ n. k < n)
+        (sym known.shr-ylvl.range-length) hk in
+    let hkB : k < length cblvl = subst (λ n. k < n)
+        (sym known.simd_min-cblvl.range-length) hk in
+    let hkR : k < length crlvl = subst (λ n. k < n)
+        (sym known.simd_min-crlvl.range-length) hk in
+    let outY : get_elem? ylvl k ≡ some (fillRowYLevelAt rgba base k) =
+      get_elem?-eq-get_or ylvl (pos 0) hkY ∙ ap some yLane in
+    let outB : get_elem? cblvl k ≡ some (fillRowBLevelAt rgba base k) =
+      get_elem?-eq-get_or cblvl (pos 0) hkB ∙ ap some cbLane in
+    let outR : get_elem? crlvl k ≡ some (fillRowRLevelAt rgba base k) =
+      get_elem?-eq-get_or crlvl (pos 0) hkR ∙ ap some crLane in
+    (outY, outB, outR, nearEq)

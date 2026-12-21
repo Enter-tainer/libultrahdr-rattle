@@ -3,6 +3,27 @@
 Locked spec: `SPEC.md` (sha256 in `SPEC.lock.md`, tag `spec-lock-v1`).
 Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, `notes/api-pipeline.md`.
 
+## 420 fill content invariants status (2026-12-21, branch `fillfull`, base 408ba1c)
+
+- `ycbcr8_row_fast_only` now has and proves its source content ensures in
+  `proofs/JpegFillFastContent.antt` (no axioms, no weakened contracts):
+  per-lane Y/Cb/Cr levels against `fillRowYLevelAt`/`fillRowBLevelAt`/
+  `fillRowRLevelAt` and per-lane near bitmask against `fillRowNearBitAt`,
+  via little-endian `from_le_bytes` extraction, wrapped Q20 u32 rows, signed
+  i32 casts, rounded shifts, 127 clamp and unsigned SIMD `simd_le`.
+- Upper 420 helpers (`fill_quadrant_color_420_fix_rows/interior/edge`,
+  `fill_band_color_420_interior`, `fill_blocks_color_420_interior/edge`,
+  top-level `fill_blocks_color_420`) still carry structural `length ≡ 64`
+  ensures only.  Exact pointwise content formulas tying their `yb/cbb/crb`
+  outputs to `fillYBlockModel`/`fillChromaBModel`/`fillChromaRModel` (and
+  `fillQuadCellIn`/`fillBandCellIn`/`fillMaskPairSet` predicates added in
+  `specs/JpegFill.antt`) are documented in `proofs/JpegFillContent.antt`.
+  Exact blocker: no Vec/array content abstraction linking a sub-slice store
+  (`store_row8_i32`/`store4_i32`/`store_levels8_i32`/`store4_levels_i32`) or
+  direct block-element write to the whole `&mut [i32;64]` model, and no
+  loop-prefix update lemmas for those writes.
+- `bazel run //:uhdr.dev` green; full `bazel build //:uhdr` green (jobs=1).
+
 ## Fill420 source-lift partial status (2026-12-21, branch `fill420lift`, base bd740ee)
 
 - Source-level partial lift added (no axioms, no weakened contracts):
