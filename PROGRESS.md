@@ -355,12 +355,25 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
 - `fill_quadrant_color_420_fix_rows`: proved Y-block exact pointwise content
   ensures (mask pair selection, fallback Z store, four `cy` pair rows; loop
   invariant `yb` content in `proofs/Invariants.antt`), with row-byte to
-  `colorSampleAtF` bridge.
-- Remaining: chroma clauses of `fill_quadrant_color_420_fix_rows`
-  (`fillChromaAtPixelF` at `(px0 + 2*fillQuadCellCx coff k, py0 + 2*fillQuadCellCy coff k)`
-  under `fillQuadCellIn coff k` and mask pair; needs `coff % 4 ≡ 0` alignment —
-  callers pass 0/4/32/36), then `fill_band_color_420_interior`, interior/edge
-  helpers, and top-level `fill_blocks_color_420`.
+  `colorSampleAtF` bridge.  Also proved conditional chroma ensures
+  (`coff % 4 ≡ 0`, no added preconditions; callers use 0/4/32/36) for both
+  cbb/crb: pointwise `fillFixChroma` content after four cell rows, with
+  alignment cell lemmas in `proofs/JpegVec.antt` and chroma-row/fallback
+  average scalar bridges; loop invariant in `proofs/Invariants.antt` now
+  tracks cbb/crb conditionally.  `maskPair_eq_nearPair` bridges packed near
+  bitmask pairs to `fillNearPairFlag`.
+- Remaining exact seam (honest partial): upper helper source contracts
+  (`fill_quadrant_color_420_interior`, `fill_band_color_420_interior`,
+  `fill_quadrant_color_420_edge`, `fill_blocks_color_420_interior/edge`,
+  `fill_blocks_color_420`) remain length-only.  Needs: (1) partial-content
+  prefix specs + loop invariants for interior/band fast writes, including the
+  8-wide band chroma row splice and `fillChromaAvgLevelCell ≡
+  fillChromaAvgBAt` (wrapped i32 add from Q20 clamp bounds) plus row-level to
+  `fillPix*LevelAt` equality; (2) nested cy/cx prefix invariants and direct
+  array set update lemmas for edge quadrant `yb[i] = ...` writes; (3) assembly
+  of quadrant/band outputs into the six block models and checked_add(16) vs
+  `fillInteriorBool` branch lemma (plus `x0,y0 < 65536` side condition so
+  wrapping_add matches plain +).  No axioms or weakened contracts.
 
 ## Notes on tooling
 - `bazel run //:uhdr.dev` = fast check; `bazel build //:uhdr` = verdict.

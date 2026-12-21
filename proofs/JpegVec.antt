@@ -8,21 +8,22 @@ from RattleGenerated.Prelude use ThisTarget
 mod JpegVec ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use
-    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌≢◌, Bool, true, false, cond, ⊤
-from Prim.Native.Nat use zero, suc, min, bit_and, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌≢◌, Bool, true, false, cond, ⊤, ◌⊎◌, inl, inr
+from Prim.Native.Nat use zero, suc, min, bit_and, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, ◌∣◌
 from RattleIntegers.Integer use pos, neg_ℤ, negative, positive_part, negative_part
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
 from RattleIeee.Float use Float, nan, inf, fin, binary32
 from RattleIeee.Arithmetic use add
 from RattleIeee.Convert use to_signed
 from RattleIntegers.Proofs.Integer use positive_part-negative
-from std.Bool use cond, not, ◌&&◌
+from std.Bool use cond, not, ◌&&◌, and-eq-true_iff
 from std.Option use some, none, some-injective
 from std.Path use refl, sym, ap, ap₂, subst, ◌∙◌
-from native.Bool use ltb, leb, eqb, ltb-eq-true_iff, ltb-eq-false_iff, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Bool use ltb, leb, eqb, ltb-eq-true_iff, ltb-eq-false_iff, eqb-eq-true_iff, eqb-eq-false_iff,
+    leb-eq-true_iff
 from native.Bits use bit_and-two-pow-sub-one, two-pow-pos
 from native.Nat use mul_comm, mul-one, one-mul, add_comm, add-mul, zero-add, div-eq_of_lt, div-eq_of_lt-le, mul-add-div_right, add-mul-mod_self_right, mod-eq_of_lt, mod_def, div-add-mod', le-div_iff_mul-le, mul-le-mul_left, mul-sub, mul-lt-mul_of_pos_right, add-mul, mul_comm
-from native.Nat use min-eq_left, min-eq_right
+from native.Nat use min-eq_left, min-eq_right, mod-mod_of_dvd, dvd-mul_right, mod_def, mod-lt, le_refl
 from native.Decide use dec_lt
 from native.List use
     get_or, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none,
@@ -529,3 +530,129 @@ succ_mul y w =
     ∙ add-mul 1 y w
     ∙ ap (λ z. z + y * w) (one-mul w)
     ∙ add_comm w (y * w)
+
+pub aligned_mod8 : (coff : ℕ) → coff % 4 ≡ 0
+    → (coff % 8 ≡ 0) ⊎ (coff % 8 ≡ 4)
+aligned_mod8 coff h4 =
+  let r = coff % 8 in
+  let hr4 : r % 4 ≡ coff % 4 =
+    mod-mod_of_dvd 4 {b = 8} coff (subst (λ z. 4 ∣ z) (omega only) (dvd-mul_right 4 2)) in
+  let hr0 : r % 4 ≡ 0 = hr4 ∙ h4 in
+  elim (dec_lt r 4) [
+  | yes hlt ↦
+      let hm : r % 4 ≡ r = mod-eq_of_lt {n = r} {m = 4} hlt in
+      inl (sym hm ∙ hr0)
+  | no hno ↦
+      let hge : 4 ≤ r = omega only hno in
+      let hlt : r < 8 = mod-lt coff (omega only) in
+      let hd : r / 4 ≡ 1 =
+        div-eq_of_lt-le {k = 1} 4 {m = r} (omega only hge) (omega only hlt) in
+      let hdsub : r - 4 * (r / 4) ≡ 0 = sym (mod_def r 4) ∙ hr0 in
+      let hval : r ≡ 4 =
+        let h2 : r - 4 ≡ 0 = sym (ap (λ z. r - 4 * z) hd) ∙ hdsub in
+        omega only (h2, hge) in
+      inr hval
+  ]
+
+pub aligned_div8_add : (coff cy j : ℕ)
+    → coff ≤ 36 → coff % 4 ≡ 0 → cy < 4 → j < 4
+    → (coff + cy * 8 + j) / 8 ≡ coff / 8 + cy
+aligned_div8_add coff cy j hcoff h4 hcy hj =
+  let q = coff / 8 in
+  let r = coff % 8 in
+  let hdec : q * 8 + r ≡ coff = div-add-mod' coff 8 in
+  let hrj : r + j < 8 =
+    elim (aligned_mod8 coff h4) [
+    | inl h0 ↦ omega only (hj, h0)
+    | inr h4r ↦ omega only (hj, h4r)
+    ] in
+  let hmid : q * 8 + r + cy * 8 + j ≡ (q + cy) * 8 + (r + j) =
+    omega only in
+  let hrew : coff + cy * 8 + j ≡ (q + cy) * 8 + (r + j) =
+    ap (λ z. z + cy * 8 + j) (sym hdec) ∙ hmid in
+  ap (λ z. z / 8) hrew
+    ∙ mul-add-div_right {m = 8} (omega only) (q + cy) (r + j)
+    ∙ ap (λ z. q + cy + z) (div-eq_of_lt {n = r + j} {m = 8} hrj)
+    ∙ omega only
+
+pub aligned_mod8_add : (coff cy j : ℕ)
+    → coff % 4 ≡ 0 → cy < 4 → j < 4
+    → (coff + cy * 8 + j) % 8 ≡ coff % 8 + j
+aligned_mod8_add coff cy j h4 hcy hj =
+  let q = coff / 8 in
+  let r = coff % 8 in
+  let hdec : q * 8 + r ≡ coff = div-add-mod' coff 8 in
+  let hrj : r + j < 8 =
+    elim (aligned_mod8 coff h4) [
+    | inl h0 ↦ omega only (hj, h0)
+    | inr h4r ↦ omega only (hj, h4r)
+    ] in
+  let hmid : q * 8 + r + cy * 8 + j ≡ (r + j) + (q + cy) * 8 =
+    omega only in
+  let hrew : coff + cy * 8 + j ≡ (r + j) + (q + cy) * 8 =
+    ap (λ z. z + cy * 8 + j) (sym hdec) ∙ hmid in
+  ap (λ z. z % 8) hrew
+    ∙ add-mul-mod_self_right (r + j) (q + cy) 8
+    ∙ mod-eq_of_lt {n = r + j} {m = 8} hrj
+
+pub aligned_cell_cy : (coff cy j : ℕ)
+    → coff ≤ 36 → coff % 4 ≡ 0 → cy < 4 → j < 4
+    → fillQuadCellCy coff (coff + cy * 8 + j) ≡ cy
+unfolding fillQuadCellCy
+aligned_cell_cy coff cy j hcoff h4 hcy hj =
+  ap (λ z. z - coff / 8) (aligned_div8_add coff cy j hcoff h4 hcy hj)
+    ∙ omega only
+
+pub aligned_cell_cx : (coff cy j : ℕ)
+    → coff ≤ 36 → coff % 4 ≡ 0 → cy < 4 → j < 4
+    → fillQuadCellCx coff (coff + cy * 8 + j) ≡ j
+unfolding fillQuadCellCx
+aligned_cell_cx coff cy j hcoff h4 hcy hj =
+  ap (λ z. z - coff % 8) (aligned_mod8_add coff cy j h4 hcy hj)
+    ∙ omega only
+
+pub aligned_cell_in : (coff cy j : ℕ)
+    → coff ≤ 36 → coff % 4 ≡ 0 → cy < 4 → j < 4
+    → fillQuadCellIn coff (coff + cy * 8 + j) ≡ true
+unfolding fillQuadCellIn
+aligned_cell_in coff cy j hcoff h4 hcy hj =
+  let k = coff + cy * 8 + j in
+  let hd = aligned_div8_add coff cy j hcoff h4 hcy hj in
+  let hm = aligned_mod8_add coff cy j h4 hcy hj in
+  let hrj : coff % 8 + j < 8 =
+    elim (aligned_mod8 coff h4) [
+    | inl h0 ↦ omega only (hj, h0)
+    | inr h4r ↦ omega only (hj, h4r)
+    ] in
+  grind only (hd, hm, hcy, hj, hrj, hcoff)
+
+pub aligned_cell_form : (coff cy k : ℕ)
+    → coff ≤ 36 → coff % 4 ≡ 0 → cy < 4
+    → fillQuadCellIn coff k ≡ true
+    → fillQuadCellCy coff k ≡ cy
+    → (j : ℕ) × (j < 4) × (k ≡ coff + cy * 8 + j)
+unfolding fillQuadCellIn fillQuadCellCy
+aligned_cell_form coff cy k hcoff h4 hcy hin hcell =
+  let q = coff / 8 in
+  let r = coff % 8 in
+  let j = k % 8 - r in
+  let hpa = leb q (k / 8) && ltb (k / 8) (q + 4) in
+  let hpb = leb r (k % 8) && ltb (k % 8) (r + 4) in
+  let hqle : q ≤ k / 8 =
+    grind only (hin, and-eq-true_iff, leb-eq-true_iff) in
+  let hqlt : k / 8 < q + 4 =
+    grind only (hin, and-eq-true_iff, ltb-eq-true_iff) in
+  let hrle : r ≤ k % 8 =
+    grind only (hin, and-eq-true_iff, leb-eq-true_iff) in
+  let hrlt : k % 8 < r + 4 =
+    grind only (hin, and-eq-true_iff, ltb-eq-true_iff) in
+  let hjlt : j < 4 = omega only (hrle, hrlt) in
+  let hkdiv : k / 8 ≡ q + cy = omega only (hcell, hqle) in
+  let hkmod : k % 8 ≡ r + j = omega only (hrle) in
+  let hdecK : (k / 8) * 8 + k % 8 ≡ k = div-add-mod' k 8 in
+  let hdecC : q * 8 + r ≡ coff = div-add-mod' coff 8 in
+  let hk : k ≡ coff + cy * 8 + j =
+    sym hdecK
+      ∙ ap₂ (λ a b. a * 8 + b) hkdiv hkmod
+      ∙ omega only (sym hdecC) in
+  (j, hjlt, hk)
