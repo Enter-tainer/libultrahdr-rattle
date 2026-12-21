@@ -25,7 +25,8 @@
 
 use uhdr::codeciface::{JpegDecodeDims, JpegHeaderInfo, JpegPlanarDims};
 use uhdr::codecshim::{
-    jpeg_decode_gray, jpeg_decode_rgb, jpeg_decode_rgba, jpeg_decode_ycbcr_planar,
+    jpeg_decode, jpeg_decode_gray, jpeg_decode_gray_planar, jpeg_decode_rgb,
+    jpeg_decode_rgba, jpeg_decode_ycbcr_planar, jpeg_encode, jpeg_encode_gray,
     jpeg_encode_gray_planar, jpeg_encode_rgb, jpeg_encode_rgba, jpeg_encode_rgba_meta,
     jpeg_encode_ycbcr420, jpeg_encode_ycbcr444, jpeg_encode_ycbcr_samp,
     jpeg_probe_libjpeg, jpeg_read_com, jpeg_read_icc,
@@ -126,6 +127,38 @@ struct Totals {
     multi_com_cases: u64,
     multi_com_ok: u64,
     multi_com_exact: u64,
+    uni_enc_cases: u64,
+    uni_enc_ok: u64,
+    uni_enc_same: u64,
+    uni_enc_cap4: u64,
+    uni_enc_stride_ok: u64,
+    uni_bad3: u64,
+    uni_dec_cases: u64,
+    uni_dec_ok: u64,
+    uni_dec_same: u64,
+    uni_cap4: u64,
+    uni_mismatch3: u64,
+    uni_planar_cap4: u64,
+    uni_packed_stride_ok: u64,
+    uni_packed_stride_pad: u64,
+    uni_planar_stride_ok: u64,
+    uni_planar_stride_content: u64,
+    uni_planar_stride_pad: u64,
+    pstride_ok: u64,
+    pstride_content: u64,
+    pstride_pad: u64,
+    pstride_bad3: u64,
+    pstride_cap4: u64,
+    graypad_ok: u64,
+    graypad_exact: u64,
+    graypad_stride_ok: u64,
+    graypad_stride_content: u64,
+    graypad_stride_pad: u64,
+    graypad_bad3: u64,
+    graypad_cap4: u64,
+    graypad_reject3: u64,
+    uni_meta_ok: u64,
+    uni_meta_same: u64,
 }
 
 fn empty_totals() -> Totals {
@@ -156,6 +189,18 @@ fn empty_totals() -> Totals {
         gray_enc_ok: 0, gray_probe_ok: 0, gray_pure_ok: 0, gray_shim_ok: 0,
         gray_exact: 0, gray_maxdiff: 0, gray_cap4: 0, gray_dec_cap4: 0, gray_short3: 0,
         multi_com_cases: 0, multi_com_ok: 0, multi_com_exact: 0,
+        uni_enc_cases: 0, uni_enc_ok: 0, uni_enc_same: 0, uni_enc_cap4: 0,
+        uni_enc_stride_ok: 0, uni_bad3: 0, uni_dec_cases: 0, uni_dec_ok: 0, uni_dec_same: 0,
+        uni_cap4: 0, uni_mismatch3: 0, uni_planar_cap4: 0,
+        uni_packed_stride_ok: 0, uni_packed_stride_pad: 0,
+        uni_planar_stride_ok: 0, uni_planar_stride_content: 0,
+        uni_planar_stride_pad: 0,
+        pstride_ok: 0, pstride_content: 0, pstride_pad: 0,
+        pstride_bad3: 0, pstride_cap4: 0,
+        graypad_ok: 0, graypad_exact: 0, graypad_stride_ok: 0,
+        graypad_stride_content: 0, graypad_stride_pad: 0,
+        graypad_bad3: 0, graypad_cap4: 0, graypad_reject3: 0,
+        uni_meta_ok: 0, uni_meta_same: 0,
     }
 }
 
@@ -265,6 +310,214 @@ fn decode_planar_call(jpeg: &[u8]) -> (u32, JpegPlanarDims, Vec<u8>, Vec<u8>, Ve
     let mut v: Vec<u8> = vec![0u8; 65536];
     let code = jpeg_decode_ycbcr_planar(jpeg, &mut dims, &mut y[..], &mut u[..], &mut v[..]);
     (code, dims, y, u, v)
+}
+
+fn zero_dims() -> JpegPlanarDims {
+    JpegPlanarDims {
+        width: 0, height: 0, num_components: 0, out_fmt: 0,
+        y_stride: 0, y_rows: 0, u_stride: 0, u_rows: 0,
+        v_stride: 0, v_rows: 0, y_bytes: 0, u_bytes: 0, v_bytes: 0,
+    }
+}
+
+fn dims_same(a: &JpegPlanarDims, b: &JpegPlanarDims) -> bool {
+    a.width == b.width && a.height == b.height
+        && a.num_components == b.num_components && a.out_fmt == b.out_fmt
+        && a.y_stride == b.y_stride && a.y_rows == b.y_rows
+        && a.u_stride == b.u_stride && a.u_rows == b.u_rows
+        && a.v_stride == b.v_stride && a.v_rows == b.v_rows
+        && a.y_bytes == b.y_bytes && a.u_bytes == b.u_bytes
+        && a.v_bytes == b.v_bytes
+}
+
+// Unified planar decode (tight) compared with the per-format planar decode.
+fn check_uni_planar_tight(t: &mut Totals, stream: &[u8], fmt: u32,
+                          td: &JpegPlanarDims, sy: &[u8], su: &[u8], sv: &[u8]) {
+    t.uni_dec_cases += 1;
+    let mut d = zero_dims();
+    let mut y: Vec<u8> = vec![0u8; 65536];
+    let mut u: Vec<u8> = vec![0u8; 65536];
+    let mut v: Vec<u8> = vec![0u8; 65536];
+    let c = jpeg_decode(stream, fmt, &mut d, &mut y[..], &mut u[..], &mut v[..]);
+    if c == 0 && dims_same(&d, td) {
+        t.uni_dec_ok += 1;
+        let by = td.y_bytes as usize;
+        let bu = td.u_bytes as usize;
+        let bv = td.v_bytes as usize;
+        let mut same = by <= sy.len() && bu <= su.len() && bv <= sv.len() && by <= 65536 && bu <= 65536 && bv <= 65536;
+        if same {
+            for i in 0..by { if y[i] != sy[i] { same = false; break; } }
+            for i in 0..bu { if u[i] != su[i] { same = false; break; } }
+            for i in 0..bv { if v[i] != sv[i] { same = false; break; } }
+        }
+        if same { t.uni_dec_same += 1; } else { t.tolerance_bad += 1; }
+    } else { t.tolerance_bad += 1; }
+}
+
+// Unified packed decode (tight + caller-strided) compared with tight reference.
+fn check_uni_packed_decode(t: &mut Totals, stream: &[u8], fmt: u32,
+                           channels: usize, w: usize, h: usize, nc: u32, refbuf: &[u8]) {
+    t.uni_dec_cases += 1;
+    let tight = w * channels;
+    let need = tight * h;
+    let mut d = zero_dims();
+    let mut y: Vec<u8> = vec![0u8; 65536];
+    let mut eu: Vec<u8> = Vec::new();
+    let mut ev: Vec<u8> = Vec::new();
+    let c = jpeg_decode(stream, fmt, &mut d, &mut y[..], &mut eu[..], &mut ev[..]);
+    let dok = c == 0 && d.width == w as u32 && d.height == h as u32
+        && d.num_components == nc && d.out_fmt == fmt
+        && d.y_stride == tight as u32 && d.y_rows == h as u32
+        && d.y_bytes == need as u32 && d.u_bytes == 0 && d.v_bytes == 0;
+    if dok {
+        t.uni_dec_ok += 1;
+        let mut same = refbuf.len() >= need;
+        if same {
+            for i in 0..need { if y[i] != refbuf[i] { same = false; break; } }
+        }
+        if same { t.uni_dec_same += 1; } else { t.tolerance_bad += 1; }
+        // Caller-selected output row stride: tight rows preserved, padding untouched.
+        let reqs = tight + 16;
+        let bytes = reqs * h;
+        let mut sd = zero_dims();
+        sd.y_stride = reqs as u32;
+        let mut so: Vec<u8> = vec![165u8; bytes];
+        let mut eu2: Vec<u8> = Vec::new();
+        let mut ev2: Vec<u8> = Vec::new();
+        let sc = jpeg_decode(stream, fmt, &mut sd, &mut so[..], &mut eu2[..], &mut ev2[..]);
+        let sdim = sc == 0 && sd.width == w as u32 && sd.height == h as u32
+            && sd.num_components == nc && sd.out_fmt == fmt
+            && sd.y_stride == reqs as u32 && sd.y_rows == h as u32
+            && sd.y_bytes == bytes as u32 && sd.u_bytes == 0 && sd.v_bytes == 0;
+        if sdim {
+            let mut csame = true;
+            let mut psame = true;
+            for r in 0..h {
+                for c2 in 0..tight {
+                    if so[r * reqs + c2] != refbuf[r * tight + c2] { csame = false; break; }
+                }
+                for c2 in tight..reqs {
+                    if so[r * reqs + c2] != 165u8 { psame = false; break; }
+                }
+            }
+            if csame && psame {
+                t.uni_packed_stride_ok += 1;
+                t.uni_packed_stride_pad += 1;
+            } else {
+                if psame { t.uni_packed_stride_pad += 1; }
+                t.tolerance_bad += 1;
+            }
+        } else { t.tolerance_bad += 1; }
+    } else { t.tolerance_bad += 1; }
+}
+
+// Caller-selectable planar decode strides (per-format + unified) and probes.
+fn check_planar_stride(t: &mut Totals, stream: &[u8], fmt: u32,
+                       td: &JpegPlanarDims, sy: &[u8], su: &[u8], sv: &[u8]) {
+    let add = 16usize;
+    let ty = td.y_stride as usize;
+    let tu = td.u_stride as usize;
+    let tv = td.v_stride as usize;
+    let yr = td.y_rows as usize;
+    let ur = td.u_rows as usize;
+    let vr = td.v_rows as usize;
+    let reqy = ty + add;
+    let requ = tu + add;
+    let reqv = tv + add;
+    let by = reqy * yr;
+    let bu = requ * ur;
+    let bv = reqv * vr;
+    // Per-format planar decode with requested padded strides.
+    let mut sd = zero_dims();
+    sd.y_stride = reqy as u32;
+    sd.u_stride = requ as u32;
+    sd.v_stride = reqv as u32;
+    let mut y: Vec<u8> = vec![126u8; by];
+    let mut u: Vec<u8> = vec![126u8; bu];
+    let mut v: Vec<u8> = vec![126u8; bv];
+    let code = jpeg_decode_ycbcr_planar(stream, &mut sd, &mut y[..], &mut u[..], &mut v[..]);
+    let dok = code == 0 && sd.width == td.width && sd.height == td.height
+        && sd.num_components == 3 && sd.out_fmt == fmt
+        && sd.y_stride == reqy as u32 && sd.y_rows == yr as u32
+        && sd.u_stride == requ as u32 && sd.u_rows == ur as u32
+        && sd.v_stride == reqv as u32 && sd.v_rows == vr as u32
+        && sd.y_bytes == by as u32 && sd.u_bytes == bu as u32 && sd.v_bytes == bv as u32;
+    if dok {
+        t.pstride_ok += 1;
+        let mut csame = by <= 65536 && bu <= 65536 && bv <= 65536;
+        let mut psame = true;
+        if csame {
+            for r in 0..yr {
+                for c in 0..ty { if y[r * reqy + c] != sy[r * ty + c] { csame = false; break; } }
+                for c in ty..reqy { if y[r * reqy + c] != 126u8 { psame = false; break; } }
+            }
+            for r in 0..ur {
+                for c in 0..tu { if u[r * requ + c] != su[r * tu + c] { csame = false; break; } }
+                for c in tu..requ { if u[r * requ + c] != 126u8 { psame = false; break; } }
+            }
+            for r in 0..vr {
+                for c in 0..tv { if v[r * reqv + c] != sv[r * tv + c] { csame = false; break; } }
+                for c in tv..reqv { if v[r * reqv + c] != 126u8 { psame = false; break; } }
+            }
+        }
+        if csame { t.pstride_content += 1; } else { t.tolerance_bad += 1; }
+        if psame { t.pstride_pad += 1; } else { t.tolerance_bad += 1; }
+    } else { t.tolerance_bad += 1; }
+    // Unified planar decode with the same requested strides.
+    let mut ud = zero_dims();
+    ud.y_stride = reqy as u32;
+    ud.u_stride = requ as u32;
+    ud.v_stride = reqv as u32;
+    let mut uy: Vec<u8> = vec![126u8; by];
+    let mut uu: Vec<u8> = vec![126u8; bu];
+    let mut uv: Vec<u8> = vec![126u8; bv];
+    let ucode = jpeg_decode(stream, fmt, &mut ud, &mut uy[..], &mut uu[..], &mut uv[..]);
+    let udok = ucode == 0 && dims_same(&ud, &sd);
+    if udok {
+        t.uni_planar_stride_ok += 1;
+        let mut csame = by <= 65536 && bu <= 65536 && bv <= 65536;
+        let mut psame = true;
+        if csame {
+            for r in 0..yr {
+                for c in 0..ty { if uy[r * reqy + c] != sy[r * ty + c] { csame = false; break; } }
+                for c in ty..reqy { if uy[r * reqy + c] != 126u8 { psame = false; break; } }
+            }
+            for r in 0..ur {
+                for c in 0..tu { if uu[r * requ + c] != su[r * tu + c] { csame = false; break; } }
+                for c in tu..requ { if uu[r * requ + c] != 126u8 { psame = false; break; } }
+            }
+            for r in 0..vr {
+                for c in 0..tv { if uv[r * reqv + c] != sv[r * tv + c] { csame = false; break; } }
+                for c in tv..reqv { if uv[r * reqv + c] != 126u8 { psame = false; break; } }
+            }
+        }
+        if csame { t.uni_planar_stride_content += 1; } else { t.tolerance_bad += 1; }
+        if psame { t.uni_planar_stride_pad += 1; } else { t.tolerance_bad += 1; }
+    } else { t.tolerance_bad += 1; }
+    // Requested stride below tight block width -> status 3.
+    if ty > 1 {
+        let mut bd = zero_dims();
+        bd.y_stride = (ty - 1) as u32;
+        bd.u_stride = requ as u32;
+        bd.v_stride = reqv as u32;
+        let mut ty2: Vec<u8> = vec![0u8; 65536];
+        let mut tu2: Vec<u8> = vec![0u8; 65536];
+        let mut tv2: Vec<u8> = vec![0u8; 65536];
+        let bc = jpeg_decode_ycbcr_planar(stream, &mut bd, &mut ty2[..], &mut tu2[..], &mut tv2[..]);
+        if bc == 3 { t.pstride_bad3 += 1; } else { t.tolerance_bad += 1; }
+    } else { t.tolerance_bad += 1; }
+    // Strided capacity status 4.
+    let mut cd = zero_dims();
+    cd.y_stride = reqy as u32;
+    cd.u_stride = requ as u32;
+    cd.v_stride = reqv as u32;
+    let mut cy: Vec<u8> = vec![0u8; 4];
+    let mut cu: Vec<u8> = vec![0u8; 4];
+    let mut cv: Vec<u8> = vec![0u8; 4];
+    let cc = jpeg_decode_ycbcr_planar(stream, &mut cd, &mut cy[..], &mut cu[..], &mut cv[..]);
+    if cc == 4 && cd.out_fmt == fmt && cd.y_stride == reqy as u32 && cd.y_bytes > 4 {
+        t.pstride_cap4 += 1;
+    } else { t.tolerance_bad += 1; }
 }
 
 // Pure header parse vs libjpeg probe field parity on a complete stream.
@@ -479,6 +732,26 @@ fn check_samp_case(t: &mut Totals, rgba: &[u8], w: usize, h: usize, q: u32,
     let dok = dc == 0 && dims.width == w as u32 && dims.height == h as u32
         && dims.num_components == 3 && dims.out_fmt == pl.out_fmt;
     add_dec_ok(t, kind, dok);
+    // unified encode dispatch on the same padded planes must match per-format bytes
+    {
+        let mut ubuf: Vec<u8> = vec![0u8; 65536];
+        let mut ulen: usize = 0;
+        let uc = jpeg_encode(pl.out_fmt, w as u32, h as u32, q,
+                             &pl.y[..], &pl.u[..], &pl.v[..], &[], &[],
+                             pl.y_stride as u32, pl.c_stride as u32,
+                             pl.c_stride as u32, &mut ubuf[..], &mut ulen);
+        t.uni_enc_cases += 1;
+        if uc == 0 && ulen >= 4 && ulen <= 65536 {
+            t.uni_enc_ok += 1;
+            let mut usame = ulen == elen;
+            if usame {
+                for i in 0..ulen { if ubuf[i] != ebuf[i] { usame = false; break; } }
+            }
+            if usame { t.uni_enc_same += 1; } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+    }
+    check_uni_planar_tight(t, stream, pl.out_fmt, &dims, &sy[..], &su[..], &sv[..]);
+    check_planar_stride(t, stream, pl.out_fmt, &dims, &sy[..], &su[..], &sv[..]);
     let mut pure_ok = false;
     let mut cmp = false;
     let mut exact = false;
@@ -588,6 +861,19 @@ fn check_rgb_case(t: &mut Totals, rgba: &[u8], w: usize, h: usize, q: u32,
     let mut rbuf: Vec<u8> = vec![0u8; 65536];
     let mut rlen: usize = 0;
     let ec = jpeg_encode_rgb(&rgb[..], w as u32, h as u32, q, &mut rbuf[..], &mut rlen);
+    {
+        let mut ub: Vec<u8> = vec![0u8; 65536];
+        let mut ul: usize = 0;
+        let uc = jpeg_encode(11, w as u32, h as u32, q, &rgb[..], &[], &[], &[],
+                             &[], 0, 0, 0, &mut ub[..], &mut ul);
+        t.uni_enc_cases += 1;
+        if uc == 0 && ul >= 4 && ul <= 65536 {
+            t.uni_enc_ok += 1;
+            let mut same = ec == 0 && ul == rlen;
+            if same { for i in 0..ul { if ub[i] != rbuf[i] { same = false; break; } } }
+            if same { t.uni_enc_same += 1; } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+    }
     if ec == 0 && rlen >= 4 && rlen <= 65536 {
         t.rgb_enc_ok += 1;
         let mut same = rlen == len420;
@@ -633,6 +919,7 @@ fn check_rgb_case(t: &mut Totals, rgba: &[u8], w: usize, h: usize, q: u32,
             None => { t.tolerance_bad += 1; }
         }
     } else { t.tolerance_bad += 1; }
+    check_uni_packed_decode(t, j420, 11, 3, w, h, 3, &rout[..]);
     // capacity status 4 probes
     {
         let mut small: Vec<u8> = vec![0u8; 8];
@@ -676,6 +963,36 @@ fn check_gray_case(t: &mut Totals, rgba: &[u8], w: usize, h: usize, q: u32) {
     }
     t.gray_enc_ok += 1;
     let stream = &gbuf[..glen];
+    // Unified gray8 encode: padded plane with stride, and packed tight gray.
+    {
+        let mut ub: Vec<u8> = vec![0u8; 65536];
+        let mut ul: usize = 0;
+        let uc = jpeg_encode(2, w as u32, h as u32, q, &gpad[..], &[], &[],
+                             &[], &[], stride as u32, 0, 0, &mut ub[..], &mut ul);
+        t.uni_enc_cases += 1;
+        if uc == 0 && ul >= 4 && ul <= 65536 {
+            t.uni_enc_ok += 1;
+            let mut same = ul == glen;
+            if same { for i in 0..ul { if ub[i] != gbuf[i] { same = false; break; } } }
+            if same { t.uni_enc_same += 1; } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+    }
+    {
+        let mut gcbuf: Vec<u8> = vec![0u8; 65536];
+        let mut gclen: usize = 0;
+        let gce = jpeg_encode_gray(&gray[..], w as u32, h as u32, q, &mut gcbuf[..], &mut gclen);
+        let mut ub: Vec<u8> = vec![0u8; 65536];
+        let mut ul: usize = 0;
+        let uc = jpeg_encode(2, w as u32, h as u32, q, &gray[..], &[], &[],
+                             &[], &[], 0, 0, 0, &mut ub[..], &mut ul);
+        t.uni_enc_cases += 1;
+        if uc == 0 && ul >= 4 && ul <= 65536 {
+            t.uni_enc_ok += 1;
+            let mut same = gce == 0 && ul == gclen;
+            if same { for i in 0..ul { if ub[i] != gcbuf[i] { same = false; break; } } }
+            if same { t.uni_enc_same += 1; } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+    }
     if gray_header_matches(stream) { t.gray_probe_ok += 1; } else { t.tolerance_bad += 1; }
     let mut dims: JpegDecodeDims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
     let mut gout: Vec<u8> = vec![0u8; 65536];
@@ -684,6 +1001,7 @@ fn check_gray_case(t: &mut Totals, rgba: &[u8], w: usize, h: usize, q: u32) {
     let shim_ok = dc == 0 && dims.width == w as u32 && dims.height == h as u32
         && dims.num_components == 1 && dims.out_fmt == 2 && gw as usize == n;
     if shim_ok { t.gray_shim_ok += 1; } else { t.tolerance_bad += 1; }
+    check_uni_packed_decode(t, stream, 2, 1, w, h, 1, &gout[..]);
     match decode_jpeg_gray_pure(stream) {
         Some(gi) => {
             t.gray_pure_ok += 1;
@@ -706,6 +1024,71 @@ fn check_gray_case(t: &mut Totals, rgba: &[u8], w: usize, h: usize, q: u32) {
             }
         }
         None => { t.tolerance_bad += 1; }
+    }
+    // Padded raw_data_out gray400 plane decode + caller-selected stride.
+    {
+        let mut gd = zero_dims();
+        let mut gpbuf: Vec<u8> = vec![0u8; 65536];
+        let gc = jpeg_decode_gray_planar(stream, &mut gd, &mut gpbuf[..]);
+        let padw = gd.y_stride as usize;
+        let padh = gd.y_rows as usize;
+        let gok = gc == 0 && gd.width == w as u32 && gd.height == h as u32
+            && gd.num_components == 1 && gd.out_fmt == 2
+            && padw == stride && padh == rows
+            && gd.y_bytes == (stride * rows) as u32
+            && gd.u_bytes == 0 && gd.v_bytes == 0;
+        if gok {
+            t.graypad_ok += 1;
+            let mut same = shim_ok;
+            if same {
+                for r in 0..h {
+                    for c in 0..w {
+                        if gpbuf[r * padw + c] != gout[r * w + c] { same = false; break; }
+                    }
+                }
+            }
+            if same { t.graypad_exact += 1; } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+        let reqs = stride + 16;
+        let bytes = reqs * rows;
+        let mut sd = zero_dims();
+        sd.y_stride = reqs as u32;
+        let mut sbuf: Vec<u8> = vec![165u8; bytes];
+        let sc = jpeg_decode_gray_planar(stream, &mut sd, &mut sbuf[..]);
+        let sok = sc == 0 && sd.width == w as u32 && sd.height == h as u32
+            && sd.num_components == 1 && sd.out_fmt == 2
+            && sd.y_stride == reqs as u32 && sd.y_rows == rows as u32
+            && sd.y_bytes == bytes as u32 && sd.u_bytes == 0 && sd.v_bytes == 0;
+        if sok {
+            t.graypad_stride_ok += 1;
+            let mut csame = gok;
+            let mut psame = true;
+            if csame {
+                for r in 0..rows {
+                    for c in 0..stride {
+                        if sbuf[r * reqs + c] != gpbuf[r * stride + c] { csame = false; break; }
+                    }
+                    for c in stride..reqs {
+                        if sbuf[r * reqs + c] != 165u8 { psame = false; break; }
+                    }
+                }
+            }
+            if csame { t.graypad_stride_content += 1; } else { t.tolerance_bad += 1; }
+            if psame { t.graypad_stride_pad += 1; } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+        // requested stride below tight width -> status 3
+        let mut bd = zero_dims();
+        bd.y_stride = (stride - 1) as u32;
+        let mut bbuf: Vec<u8> = vec![0u8; 65536];
+        let bc = jpeg_decode_gray_planar(stream, &mut bd, &mut bbuf[..]);
+        if bc == 3 { t.graypad_bad3 += 1; } else { t.tolerance_bad += 1; }
+        // capacity status 4 on tiny y slice
+        let mut cd = zero_dims();
+        let mut cbuf: Vec<u8> = vec![0u8; 4];
+        let cc = jpeg_decode_gray_planar(stream, &mut cd, &mut cbuf[..]);
+        if cc == 4 && cd.out_fmt == 2 && cd.num_components == 1 && cd.y_bytes > 4 {
+            t.graypad_cap4 += 1;
+        } else { t.tolerance_bad += 1; }
     }
     // encode capacity 4 and short padded plane status 3
     {
@@ -743,11 +1126,50 @@ fn check_case(t: &mut Totals, id: usize, rgba: &[u8], w: usize, h: usize, pat: u
     t.enc_shim420_ok += 1;
     let j420 = &buf420[..len420];
 
+    // ---- Unified RGBA8888 encode/decode (tight and caller-strided encode) ----
+    {
+        let mut ub: Vec<u8> = vec![0u8; 65536];
+        let mut ul: usize = 0;
+        let uc = jpeg_encode(3, w as u32, h as u32, q, rgba, &[], &[], &[], &[],
+                             0, 0, 0, &mut ub[..], &mut ul);
+        t.uni_enc_cases += 1;
+        if uc == 0 && ul >= 4 && ul <= 65536 {
+            t.uni_enc_ok += 1;
+            let mut same = ul == len420;
+            if same { for i in 0..ul { if ub[i] != j420[i] { same = false; break; } } }
+            if same { t.uni_enc_same += 1; } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+        let rstride = 4 * w + 16;
+        let mut rp: Vec<u8> = vec![0u8; rstride * h];
+        for r in 0..h {
+            for c in 0..4 * w { rp[r * rstride + c] = rgba[r * 4 * w + c]; }
+        }
+        let mut sid: Vec<u8> = vec![0u8; 65536];
+        let mut sl: usize = 0;
+        let sc = jpeg_encode(3, w as u32, h as u32, q, &rp[..], &[], &[], &[], &[],
+                             rstride as u32, 0, 0, &mut sid[..], &mut sl);
+        if sc == 0 && sl == len420 {
+            let mut same = true;
+            for i in 0..sl { if sid[i] != j420[i] { same = false; break; } }
+            if same { t.uni_enc_stride_ok += 1; } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+    }
+    {
+        let mut rd = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+        let mut rout: Vec<u8> = vec![0u8; 65536];
+        let mut rw: u32 = 0;
+        let rc = jpeg_decode_rgba(j420, &mut rd, &mut rout[..], &mut rw);
+        if rc != 0 { t.tolerance_bad += 1; }
+        check_uni_packed_decode(t, j420, 3, 4, w, h, rd.num_components, &rout[..]);
+    }
+
     // ---- A420: shim 420 stream -> shim planar decode vs pure Ycc ----
     let (dc, dims, sy, su, sv) = decode_planar_call(j420);
     let p420_ok = dc == 0 && dims.width == w as u32 && dims.height == h as u32
         && dims.num_components == 3 && dims.out_fmt == 1;
     if p420_ok { t.dec_planar420_ok += 1; }
+    check_uni_planar_tight(t, j420, 1, &dims, &sy[..], &su[..], &sv[..]);
+    check_planar_stride(t, j420, 1, &dims, &sy[..], &su[..], &sv[..]);
     match decode_color_jpeg_ycc(j420) {
         Some(ycc) => {
             t.a420_pure_ok += 1;
@@ -774,10 +1196,26 @@ fn check_case(t: &mut Totals, id: usize, rgba: &[u8], w: usize, h: usize, pat: u
     if c444 != 0 || len444 < 4 || len444 > 65536 { t.tolerance_bad += 1; return; }
     t.enc_shim444_ok += 1;
     let j444 = &buf444[..len444];
+    {
+        let mut ub: Vec<u8> = vec![0u8; 65536];
+        let mut ul: usize = 0;
+        let uc = jpeg_encode(6, w as u32, h as u32, q,
+                             &yp[..], &up[..], &vp[..], &[], &[],
+                             0, 0, 0, &mut ub[..], &mut ul);
+        t.uni_enc_cases += 1;
+        if uc == 0 && ul >= 4 && ul <= 65536 {
+            t.uni_enc_ok += 1;
+            let mut same = ul == len444;
+            if same { for i in 0..ul { if ub[i] != j444[i] { same = false; break; } } }
+            if same { t.uni_enc_same += 1; } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+    }
     let (dc4, dims4, sy4, su4, sv4) = decode_planar_call(j444);
     let p444_ok = dc4 == 0 && dims4.width == w as u32 && dims4.height == h as u32
         && dims4.num_components == 3 && dims4.out_fmt == 6;
     if p444_ok { t.dec_planar444_ok += 1; }
+    check_uni_planar_tight(t, j444, 6, &dims4, &sy4[..], &su4[..], &sv4[..]);
+    check_planar_stride(t, j444, 6, &dims4, &sy4[..], &su4[..], &sv4[..]);
     match decode_color_jpeg_ycc(j444) {
         Some(ycc) => {
             t.a444_pure_ok += 1;
@@ -808,6 +1246,22 @@ fn check_case(t: &mut Totals, id: usize, rgba: &[u8], w: usize, h: usize, pat: u
                     let ec = jpeg_encode_ycbcr420(&ycc.y[..], &ycc.cb[..], &ycc.cr[..], w as u32, h as u32, q, &mut ebuf[..], &mut elen);
                     if ec == 0 && elen >= 4 && elen <= 65536 {
                         t.enc420_ok += 1;
+                        {
+                            let mut ub: Vec<u8> = vec![0u8; 65536];
+                            let mut ul: usize = 0;
+                            let uc = jpeg_encode(1, w as u32, h as u32, q,
+                                                 &ycc.y[..], &ycc.cb[..], &ycc.cr[..],
+                                                 &[], &[], ycc.stride_y as u32,
+                                                 ycc.stride_c as u32, ycc.stride_c as u32,
+                                                 &mut ub[..], &mut ul);
+                            t.uni_enc_cases += 1;
+                            if uc == 0 && ul >= 4 && ul <= 65536 {
+                                t.uni_enc_ok += 1;
+                                let mut same = ul == elen;
+                                if same { for i in 0..ul { if ub[i] != ebuf[i] { same = false; break; } } }
+                                if same { t.uni_enc_same += 1; } else { t.tolerance_bad += 1; }
+                            } else { t.tolerance_bad += 1; }
+                        }
                         let mut same = elen == len420;
                         if same {
                             for i in 0..elen { if ebuf[i] != j420[i] { same = false; break; } }
@@ -885,6 +1339,52 @@ fn check_case(t: &mut Totals, id: usize, rgba: &[u8], w: usize, h: usize, pat: u
         None => { t.unchecked += 1; }
     }
     // ---- Additional planar samplings (422/440/411/410) raw_data_in ----------
+    {
+        let mut o: Vec<u8> = vec![0u8; 65536];
+        let mut ol: usize = 0;
+        let c = jpeg_encode(99, w as u32, h as u32, q, rgba, &[], &[], &[], &[],
+                            0, 0, 0, &mut o[..], &mut ol);
+        if c == 3 { t.uni_bad3 += 1; } else { t.tolerance_bad += 1; }
+    }
+    {
+        let mut s: Vec<u8> = vec![0u8; 8];
+        let mut need: usize = 0;
+        let c = jpeg_encode(3, w as u32, h as u32, q, rgba, &[], &[], &[], &[],
+                            0, 0, 0, &mut s[..], &mut need);
+        if c == 4 && need > 8 { t.uni_enc_cap4 += 1; } else { t.tolerance_bad += 1; }
+    }
+    {
+        let mut s: Vec<u8> = vec![0u8; 8];
+        let mut d = zero_dims();
+        let mut eu: Vec<u8> = Vec::new();
+        let mut ev: Vec<u8> = Vec::new();
+        let c = jpeg_decode(j420, 3, &mut d, &mut s[..], &mut eu[..], &mut ev[..]);
+        if c == 4 && d.out_fmt == 3 && d.y_bytes > 8 { t.uni_cap4 += 1; } else { t.tolerance_bad += 1; }
+    }
+    {
+        let mut fy: Vec<u8> = vec![0u8; 4];
+        let mut fu: Vec<u8> = vec![0u8; 4];
+        let mut fv: Vec<u8> = vec![0u8; 4];
+        let mut d = zero_dims();
+        let c = jpeg_decode(j420, 1, &mut d, &mut fy[..], &mut fu[..], &mut fv[..]);
+        if c == 4 && d.out_fmt == 1 && (d.y_bytes > 4 || d.u_bytes > 4 || d.v_bytes > 4) {
+            t.uni_planar_cap4 += 1;
+        } else { t.tolerance_bad += 1; }
+    }
+    {
+        let mut oy: Vec<u8> = vec![0u8; 65536];
+        let mut ou: Vec<u8> = vec![0u8; 65536];
+        let mut ov: Vec<u8> = vec![0u8; 65536];
+        let mut d = zero_dims();
+        let c = jpeg_decode(j420, 7, &mut d, &mut oy[..], &mut ou[..], &mut ov[..]);
+        if c == 3 { t.uni_mismatch3 += 1; } else { t.tolerance_bad += 1; }
+    }
+    {
+        let mut d = zero_dims();
+        let mut oy: Vec<u8> = vec![0u8; 65536];
+        let c = jpeg_decode_gray_planar(j420, &mut d, &mut oy[..]);
+        if c == 1 { t.graypad_reject3 += 1; } else { t.tolerance_bad += 1; }
+    }
     check_samp_case(t, rgba, w, h, q, 2, 1, 0);
     check_samp_case(t, rgba, w, h, q, 1, 2, 1);
     check_samp_case(t, rgba, w, h, q, 4, 1, 2);
@@ -916,6 +1416,18 @@ fn check_meta_case(t: &mut Totals, id: usize, w: usize, h: usize, q: u32,
         return;
     }
     let jpeg = &out[..olen];
+    {
+        let mut uo: Vec<u8> = vec![0u8; 140000];
+        let mut ul: usize = 0;
+        let uc = jpeg_encode(3, w as u32, h as u32, q, &rgba[..], &[], &[],
+                             &icc[..], com, 0, 0, 0, &mut uo[..], &mut ul);
+        if uc == 0 && ul >= 4 && ul <= 140000 {
+            t.uni_meta_ok += 1;
+            let mut same = ul == olen;
+            if same { for i in 0..ul { if uo[i] != out[i] { same = false; break; } } }
+            if same { t.uni_meta_same += 1; } else { t.tolerance_bad += 1; }
+        } else { t.tolerance_bad += 1; }
+    }
     let meta = pure_scan_icc_com(jpeg);
     let mut ok = meta.ok;
     // ICC readback
@@ -1109,6 +1621,21 @@ fn main() -> u8 {
              t.icc_cap4_ok, t.com_cap4_ok, t.enc_cap4_ok);
     println!("SUMMARY multicom cases={} ok={} exact={}",
              t.multi_com_cases, t.multi_com_ok, t.multi_com_exact);
+    println!("SUMMARY unified enc cases={} ok={} same={} cap4={} stride={} bad3={} meta_ok={} meta_same={}",
+             t.uni_enc_cases, t.uni_enc_ok, t.uni_enc_same, t.uni_enc_cap4,
+             t.uni_enc_stride_ok, t.uni_bad3, t.uni_meta_ok, t.uni_meta_same);
+    println!("SUMMARY unified dec cases={} ok={} same={} cap4={} mismatch3={} planar_cap4={} packed_stride_ok={} packed_stride_pad={}",
+             t.uni_dec_cases, t.uni_dec_ok, t.uni_dec_same, t.uni_cap4,
+             t.uni_mismatch3, t.uni_planar_cap4, t.uni_packed_stride_ok,
+             t.uni_packed_stride_pad);
+    println!("SUMMARY planar stride ok={} content={} pad={} bad3={} cap4={} uni_ok={} uni_content={} uni_pad={}",
+             t.pstride_ok, t.pstride_content, t.pstride_pad, t.pstride_bad3,
+             t.pstride_cap4, t.uni_planar_stride_ok,
+             t.uni_planar_stride_content, t.uni_planar_stride_pad);
+    println!("SUMMARY graypad ok={} exact={} stride_ok={} stride_content={} stride_pad={} bad3={} cap4={} reject={}",
+             t.graypad_ok, t.graypad_exact, t.graypad_stride_ok,
+             t.graypad_stride_content, t.graypad_stride_pad,
+             t.graypad_bad3, t.graypad_cap4, t.graypad_reject3);
 
     let ok = t.total > 0 && t.unchecked == 0
         && t.enc_shim420_ok == t.total && t.enc_shim444_ok == t.total
@@ -1141,6 +1668,25 @@ fn main() -> u8 {
         && t.meta_cases == 4 && t.meta_ok == 4
         && t.icc_exact >= 2 && t.icc_multichunk >= 1 && t.com_exact >= 2
         && t.icc_cap4_ok >= 2 && t.com_cap4_ok >= 2 && t.enc_cap4_ok == 4
-        && t.multi_com_cases == 2 && t.multi_com_ok == 2 && t.multi_com_exact == 2;
+        && t.multi_com_cases == 2 && t.multi_com_ok == 2 && t.multi_com_exact == 2
+        && t.uni_enc_cases == t.total * 10 && t.uni_enc_ok == t.uni_enc_cases
+        && t.uni_enc_same == t.uni_enc_cases && t.uni_enc_cap4 == t.total
+        && t.uni_enc_stride_ok == t.total && t.uni_bad3 == t.total
+        && t.uni_meta_ok == 4 && t.uni_meta_same == 4
+        && t.uni_dec_cases == t.total * 9 && t.uni_dec_ok == t.uni_dec_cases
+        && t.uni_dec_same == t.uni_dec_cases && t.uni_cap4 == t.total
+        && t.uni_mismatch3 == t.total && t.uni_planar_cap4 == t.total
+        && t.uni_packed_stride_ok == t.total * 3
+        && t.uni_packed_stride_pad == t.total * 3
+        && t.uni_planar_stride_ok == t.total * 6
+        && t.uni_planar_stride_content == t.total * 6
+        && t.uni_planar_stride_pad == t.total * 6
+        && t.pstride_ok == t.total * 6 && t.pstride_content == t.total * 6
+        && t.pstride_pad == t.total * 6 && t.pstride_bad3 == t.total * 6
+        && t.pstride_cap4 == t.total * 6
+        && t.graypad_ok == t.total && t.graypad_exact == t.total
+        && t.graypad_stride_ok == t.total && t.graypad_stride_content == t.total
+        && t.graypad_stride_pad == t.total && t.graypad_bad3 == t.total
+        && t.graypad_cap4 == t.total && t.graypad_reject3 == t.total;
     if ok { 0 } else { 1 }
 }

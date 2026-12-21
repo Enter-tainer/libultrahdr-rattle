@@ -381,3 +381,32 @@ padded plane API; exhaustive malformed ICC/COM permutation corpus.  All codec
 parity remains pinned-build test-level; shim memory/ABI/linkage trust remains
 unchanged (18 shim foreign axioms = 14 existing + 4 new).
 
+
+## Unified entry, output strides, gray plane (branch `planar3`, base `55c00d7`)
+
+`SPEC.md`/`SPEC.lock.md` unchanged; `amendments/006-unified-stride-gray.md`
+records the three new shim contracts and same-verdict proof status (21 shim
+foreign axioms + 2 logic axioms = 23 axiom lines).
+
+- `shim_jpeg_encode(fmt,width,height,quality,y,u,v,icc,com,strides,out,out_len)`
+  (+ `jpeg_encode` wrapper): unified dispatch for RGBA8888 (3), RGB888 (11),
+  gray8/400 (2), YCbCr444 (6), and planar raw YCbCr 420/422/440/411/410
+  (1/7/8/9/10); explicit per-format strides (0 = tight), optional ICC/COM,
+  C validates fmt/stride/coverage with status 3.
+- `shim_jpeg_decode(input,out_fmt,dims,y,u,v)` (+ `jpeg_decode` wrapper):
+  unified packed RGBA8888/RGB888/gray8 and planar raw YCbCr decode into a
+  `JpegPlanarDims` record; prefilled nonzero `y/u/v_stride` select padded
+  output row strides (tight rows written, padding untouched), status 3 on
+  invalid stride/fmt or planar sampling mismatch, status 4 on capacity short.
+- `shim_jpeg_decode_ycbcr_planar` now honors prefilled `dims.y/u/v_stride` as
+  requested output strides (0 = existing tight layout; below tight width
+  returns status 3); `*_bytes = stride*rows`.
+- `shim_jpeg_decode_gray_planar(input,dims,y)`: raw_data_out padded gray400
+  plane decode for 1-component grayscale sources (`out_fmt=2`,
+  `num_components=1`, stride align8(w) or requested larger, rows align8(h),
+  u/v zero); 3-component source returns status 1.
+- Existing per-format shim functions/wrappers preserved.  `verify/planardiff`
+  extended: 960 unified encode checks, 864 unified decode checks, 576 planar
+  strided decode checks, 96 padded gray plane checks (all/byte-exact with
+  padding sentinel checks); driver exits 0, `tolerance_bad=0`.  Codec parity
+  remains pinned-build test-level; C memory/ABI/linkage remain trusted.

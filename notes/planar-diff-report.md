@@ -143,3 +143,47 @@ match.
 - All codec pixel/byte parity here is pinned-build differential evidence
   (libjpeg-turbo 2.1.5 / libjpeg.so.8), not a Rattle theorem; foreign shim
   memory safety, ABI layout, linkage and the final executable remain trusted.
+
+## Amendment 006 update (branch `planar3`, base HEAD `55c00d7`)
+
+Unified entry + selectable output strides + padded raw gray400 plane decode.
+`SPEC.md`/`SPEC.lock.md` unchanged; boundary additions recorded in
+`amendments/006-unified-stride-gray.md`; 21 shim foreign axioms (18 + 3) plus
+2 logic axioms = 23 axiom lines in `codecshim_verify.verdict.axioms`.
+
+New driver coverage (same 96 colour cases + 4 metadata + 2 multi-COM):
+
+- **UNIFIED ENCODE:** `jpeg_encode` dispatch for RGBA8888 (`3`), RGB888 (`11`),
+  gray8/400 (`2`, padded plane with stride and packed tight), YCbCr444 (`6`),
+  and planar raw 420/422/440/411/410 (`1/7/8/9/10`) with explicit/padded
+  strides.  Byte-identical to the per-format shim encode in 960/960 cases
+  (RGBA, 420 raw, 444, 4 sampling variants, RGB, 2 gray variants per colour
+  case); extra strided RGBA encode 96/96 byte-identical to tight; unified meta
+  (ICC/COM) encode 4/4 byte-identical to `jpeg_encode_rgba_meta`; invalid fmt
+  status 3 96/96; capacity status 4 96/96.
+- **UNIFIED DECODE:** `jpeg_decode` dispatch for RGBA8888, RGB888, gray8, and
+  planar YCbCr matching source sampling.  864/864 decode/dims/byte checks
+  (9 per colour case: 3 packed + 6 planar); packed caller-strided decode
+  288/288 with padding sentinels untouched; planar target/source sampling
+  mismatch status 3 96/96; packed and planar capacity status 4 96/96 each.
+- **PLANAR DECODE STRIDES:** `jpeg_decode_ycbcr_planar` and unified
+  `jpeg_decode` with prefilled per-plane row strides `tight+16` on all six
+  samplings: dims/bytes/content match tight decode 576/576, padding sentinel
+  untouched 576/576, stride below tight width status 3 576/576, strided
+  capacity status 4 576/576.
+- **GRAY400 PAD PLANE:** `jpeg_decode_gray_planar` on 1-component gray streams:
+  status/dims (`out_fmt=2, num_components=1`, stride align8(w), rows
+  align8(h)) 96/96; real width*height region exact vs packed gray decode 96/96;
+  caller-strided variant content/padding 96/96 each; invalid stride status 3
+  96/96; capacity status 4 96/96; 3-component source rejection status 1 96/96.
+- Existing coverage unchanged: A420/A444/S422/S440/S411/S410 exact 96/96,
+  RGB888, gray400, header parity 966/582, metadata 4/4, multi-COM 2/2,
+  `tolerance_bad=0`; driver exits 0.
+
+Honest remaining: no RGB888 raw_data_in/out subsampled planar API; padded gray
+decode is limited to 1-component grayscale sources (3-component rejects with
+status 1) and only the real width*height region is asserted against packed
+gray (dummy padding samples are not claimed); exhaustive malformed ICC/COM
+permutations still not enumerated.  Codec pixel/byte parity remains pinned
+libjpeg-turbo 2.1.5 test evidence; shim memory safety/ABI/linkage/executable
+remain trusted, no pixel-identity theorem.
