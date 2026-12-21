@@ -47,6 +47,7 @@ from Rattle.uhdr.specs.GainF use GainFactorOut, applyGainWithFactorF
 from Rattle.uhdr.specs.GainOut use outputLinearPreF, gamutConvertF
 from Rattle.uhdr.specs.PixWrF use quantU8f, pack8888F, quantScaledF, k255F
 from Rattle.uhdr.specs.ColorF use clampPixelFloatLinearF, rowF
+from Rattle.core.specs.Numbers.F64.Plain use least, greatest
 
 -- ---- Base RGBA8888 pixel at byte offset e as a Color ------------------------
 
@@ -305,6 +306,13 @@ BlockBilinearOut s00 s10 s01 s11 fxs fy result =
         bilinearChannelF (get_or s00 i kZeroF) (get_or s10 i kZeroF)
           (get_or s01 i kZeroF) (get_or s11 i kZeroF) (get_or fxs i kZeroF) fy
 
+-- NOTE (canon8 removal contract gap): `bilinearVertF` keeps caller-side
+-- `canon8` because `BlockBilinearVertOut` only constrains `floats result`.
+-- Proving the hardware value non-NaN needs finiteness/boundedness contracts:
+-- `HTableOut` rows `VIsFinite` and in [0,1] (from `HRowValF`/`normY8f` bounds)
+-- and `XTableOut` `fx` finite in [0,1] (from `bilinearCoordF`/`bilinearFracF`
+-- bounds); then `bilinearVertF` is non-NaN and `forget_eq_notnan` identifies
+-- the raw lane with the canonical lane. Those bounds are not yet in specs.
 abbrev pub bilinearVertF : (top bottom fy : Float) → Float
 bilinearVertF top bottom fy =
     add binary32 (mul binary32 top (sub binary32 kOneF fy)) (mul binary32 bottom fy)
@@ -370,6 +378,11 @@ RowTapsOut gm x0 x1 base0 base1 s00 s10 s01 s11 =
 
 -- ---- Horizontal gain-map table (one bilinear-top value per row/column) ------
 
+-- NOTE (canon_f32 branch in `bilinear_top_fast` / table prep): dropping the
+-- per-entry NaN canonicalisation needs `VIsFinite` + `0 ≤ val ≤ 1` for
+-- `normY8f` LUT entries (`NormLutOut`) and for `XTableOut` `fx`; then
+-- `bilinearTopF` is finite/non-NaN and the scalar `canon_bits` branch is dead.
+-- Neither bound is currently present in `NormLutOut` / `XTableOut`.
 abbrev pub HRowValF : (gm : List ℕ) → (gm_w r x0 x1 : ℕ) → (fx : Float) → Float
 HRowValF gm gm_w r x0 x1 fx =
     bilinearTopF
@@ -463,8 +476,24 @@ BlockGamutOut src dst rs gs bs ors ogs obs =
     × (get_or ogs i kZeroF ≡ (gamutConvertF src dst c).g)
     × (get_or obs i kZeroF ≡ (gamutConvertF src dst c).b)
 
+-- A lane already inside the [0,255] quantisation clip (so a bare truncation
+-- matches `float_as_unsigned 8`): the C++ clip order `max(0, min(x, 255))`.
+abbrev pub InClip : Float → Type 0
+InClip x = least (greatest x kZeroF) k255F ≡ x
+
+abbrev pub BlockInClip : (rs gs bs : List Float) → Type 0
+BlockInClip rs gs bs =
+    (i : ℕ) → i < 8 →
+      InClip (get_or rs i kZeroF)
+    × InClip (get_or gs i kZeroF)
+    × InClip (get_or bs i kZeroF)
+
 -- Per-lane applyGain factor then 255-scale quantisation clip
--- (`quantScaledF k255F`).
+-- (`quantScaledF k255F`). The linear clamp is redundant after `quantU8f`
+-- (the [0,255] clip subsumes it lane-wise), but dropping it in `apply_quant8`
+-- needs a value/monotonicity lemma relating `float_as_unsigned 8` on the two
+-- clipped values (incl. finite negative inputs and f32 overflow to -inf); so
+-- the clamp remains until that `quantU8f` clamp-absorption closure is proved.
 abbrev pub BlockApplyQuantOut :
     (ecs fs : List Float) → (offSdr offHdr : Float) → (res : List Float) → Type 0
 BlockApplyQuantOut ecs fs offSdr offHdr res =
