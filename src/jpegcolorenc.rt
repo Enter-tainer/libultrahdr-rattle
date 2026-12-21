@@ -64,7 +64,15 @@ ghost {
 ghost { from Rattle.uhdr.specs.JpegDct use kZeroF };
 ghost { from Rattle.uhdr.specs.JpegIfdct use buildZ };
 ghost { from Rattle.uhdr.specs.JpegColor use levelShiftF, rgbToYcbcrF };
-ghost { from native.List use get_or };
+ghost { from native.List use get_or, get_elem? };
+ghost { from std.Option use some };
+ghost { from native.Bits use test_bit };
+ghost {
+  from Rattle.uhdr.specs.JpegFill use
+    fillAvgU32Cell, fillChromaAvgLevelCell, fillChromaAvgDupLane,
+    fillRowYByteAt, fillRowBByteAt, fillRowRByteAt,
+    fillRowYLevelAt, fillRowBLevelAt, fillRowRLevelAt, fillRowNearBitAt
+};
 
 use crate::jpegseg::{
   SofComp, SosComp, std_lum_quant, std_chrom_quant,
@@ -150,6 +158,12 @@ fn rgb_to_ycbcr_fast(r: u8, g: u8, b: u8) -> (u8, u8, u8)
 #[inline(never)]
 fn ycbcr8_row_fallback(rgba: &[u8], base: usize) -> (u32x8, u32x8, u32x8)
     requires { base + 32 ≤ length rgba.now }
+    ensures {
+        (k : ℕ) → k < 8 →
+            (get_elem? result.0 k ≡ some (fillRowYByteAt rgba.now base k))
+          × (get_elem? result.1 k ≡ some (fillRowBByteAt rgba.now base k))
+          × (get_elem? result.2 k ≡ some (fillRowRByteAt rgba.now base k))
+    }
 {
     let mut ya: [u32; 8] = [0u32; 8];
     let mut cba: [u32; 8] = [0u32; 8];
@@ -300,6 +314,10 @@ fn store4_i32(dst: &mut [i32], vals: u32x4)
 #[total]
 #[inline(always)]
 fn chroma4_avg(a: u32x8, b: u32x8) -> u32x4
+    ensures {
+        (k : ℕ) → k < 4 →
+            get_elem? result k ≡ some (fillAvgU32Cell a b k)
+    }
 {
     let a_sw: u32x8 = simd_swizzle!(a, [1, 0, 3, 2, 5, 4, 7, 6]);
     let b_sw: u32x8 = simd_swizzle!(b, [1, 0, 3, 2, 5, 4, 7, 6]);
@@ -336,6 +354,10 @@ fn store4_levels_i32(dst: &mut [i32], vals: i32x4)
 #[total]
 #[inline(always)]
 fn chroma4_avg_dup_level(a: i32x8, b: i32x8) -> i32x8
+    ensures {
+        (k : ℕ) → k < 8 →
+            get_elem? result k ≡ some (fillChromaAvgDupLane a b k)
+    }
 {
     let ab: i32x8 = a + b;
     let ab_sw: i32x8 = simd_swizzle!(ab, [1, 0, 3, 2, 5, 4, 7, 6]);
@@ -350,6 +372,10 @@ fn chroma4_avg_dup_level(a: i32x8, b: i32x8) -> i32x8
 #[total]
 #[inline(always)]
 fn chroma4_avg_level(a: i32x8, b: i32x8) -> i32x4
+    ensures {
+        (k : ℕ) → k < 4 →
+            get_elem? result k ≡ some (fillChromaAvgLevelCell a b k)
+    }
 {
     let a_sw: i32x8 = simd_swizzle!(a, [1, 0, 3, 2, 5, 4, 7, 6]);
     let b_sw: i32x8 = simd_swizzle!(b, [1, 0, 3, 2, 5, 4, 7, 6]);

@@ -1,0 +1,419 @@
+-- Source-level content models for the 4:2:0 block-fill helpers
+-- (`src/jpegcolorenc.rt`).  These mirror the exact lane/array content that
+-- the fast fill helpers compute so that each helper's contract can state its
+-- output list contents, not only lengths.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length, get_or, get_elem?
+from std.Option use some, none
+from native.Bool use eqb, leb, ltb
+from std.Path use ◌≡◌
+from RattleIntegers.Integer use ℤ, pos, neg_ℤ, floor_div, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌, leb_ℤ, ltb_ℤ
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i32
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.uhdr.specs.JpegColor use rgbToYcbcrF
+from Rattle.uhdr.specs.JpegGrayEnc use clampX, levelShiftZ
+from Rattle.uhdr.specs.JpegColorEnc use
+    fastRgbChainF, fastRoundU8F, colorChannelAtF, colorSampleAtF,
+    colorChroma420SampleF
+from Rattle.uhdr.specs.JpegBits use wadd, wmul
+from Rattle.uhdr.specs.JpegIfdct use buildZ
+
+abbrev pub fillI32Add : ℤ → ℤ → ℤ
+fillI32Add x y = wrap i32 (x +ℤ y)
+
+-- ---- Q20 lane arithmetic model --------------------------------------------
+
+abbrev pub fillQ20Sub : ℕ → ℕ → ℕ
+fillQ20Sub a b = (a + 2 ^ 32 - b) % 2 ^ 32
+
+abbrev pub fillQ20Shl : ℕ → ℕ → ℕ
+fillQ20Shl x n = (x * 2 ^ n) % 2 ^ 32
+
+abbrev pub fillQ20Near : ℕ → Bool
+fillQ20Near frac = leb (fillQ20Sub frac 524192) 192
+
+abbrev pub fillQ20RowY : ℕ → ℕ → ℕ → ℕ
+fillQ20RowY r g b =
+  wadd (wadd (fillQ20Shl g 20) (wmul (fillQ20Sub r g) 313524))
+    (wmul (fillQ20Sub b g) 119538)
+
+abbrev pub fillQ20RowB : ℕ → ℕ → ℕ → ℕ
+fillQ20RowB r g b =
+  wadd (wmul (fillQ20Sub r g) 4294790363) (fillQ20Shl (fillQ20Sub b g) 19)
+
+abbrev pub fillQ20RowR : ℕ → ℕ → ℕ → ℕ
+fillQ20RowR r g b =
+  wadd (fillQ20Shl (fillQ20Sub r g) 19) (wmul (fillQ20Sub b g) 4294882034)
+
+abbrev pub fillQ20SumY : ℕ → ℕ → ℕ → ℕ
+fillQ20SumY r g b = r * 313524 + g * 615514 + b * 119538
+
+abbrev pub fillQ20BExact : ℕ → ℕ → ℕ → ℤ
+fillQ20BExact r g b =
+  (pos r -ℤ pos g) *ℤ neg_ℤ (pos 176933)
+  +ℤ (pos b -ℤ pos g) *ℤ pos 524288
+
+abbrev pub fillQ20RExact : ℕ → ℕ → ℕ → ℤ
+fillQ20RExact r g b =
+  (pos r -ℤ pos g) *ℤ pos 524288
+  +ℤ (pos b -ℤ pos g) *ℤ neg_ℤ (pos 85262)
+
+abbrev pub fillQ20YLevel : ℕ → ℕ → ℕ → ℤ
+fillQ20YLevel r g b =
+  floor_div (pos (fillQ20RowY r g b) -ℤ pos 133693440) 1048576
+
+abbrev pub fillQ20BLevel : ℕ → ℕ → ℕ → ℤ
+fillQ20BLevel r g b =
+  floor_div (fillQ20BExact r g b +ℤ pos 524288) (2 ^ 20)
+
+abbrev pub fillQ20RLevel : ℕ → ℕ → ℕ → ℤ
+fillQ20RLevel r g b =
+  floor_div (fillQ20RExact r g b +ℤ pos 524288) (2 ^ 20)
+
+abbrev pub fillQ20BClampLevel : ℕ → ℕ → ℕ → ℤ
+fillQ20BClampLevel r g b =
+  cond (leb_ℤ (fillQ20BLevel r g b) (pos 127))
+    (fillQ20BLevel r g b) (pos 127)
+
+abbrev pub fillQ20RClampLevel : ℕ → ℕ → ℕ → ℤ
+fillQ20RClampLevel r g b =
+  cond (leb_ℤ (fillQ20RLevel r g b) (pos 127))
+    (fillQ20RLevel r g b) (pos 127)
+
+-- ---- 8-pixel row and pixel lane content models ----------------------------
+
+abbrev pub fillRowR : List ℕ → ℕ → ℕ → ℕ
+fillRowR rgba base k = get_or rgba (base + 4 * k) 0
+
+abbrev pub fillRowG : List ℕ → ℕ → ℕ → ℕ
+fillRowG rgba base k = get_or rgba (base + 4 * k + 1) 0
+
+abbrev pub fillRowB : List ℕ → ℕ → ℕ → ℕ
+fillRowB rgba base k = get_or rgba (base + 4 * k + 2) 0
+
+abbrev pub fillRowYLevelAt : List ℕ → ℕ → ℕ → ℤ
+fillRowYLevelAt rgba base k =
+  fillQ20YLevel (fillRowR rgba base k) (fillRowG rgba base k)
+    (fillRowB rgba base k)
+
+abbrev pub fillRowBLevelAt : List ℕ → ℕ → ℕ → ℤ
+fillRowBLevelAt rgba base k =
+  fillQ20BClampLevel (fillRowR rgba base k) (fillRowG rgba base k)
+    (fillRowB rgba base k)
+
+abbrev pub fillRowRLevelAt : List ℕ → ℕ → ℕ → ℤ
+fillRowRLevelAt rgba base k =
+  fillQ20RClampLevel (fillRowR rgba base k) (fillRowG rgba base k)
+    (fillRowB rgba base k)
+
+abbrev pub fillRowNearBitAt : List ℕ → ℕ → ℕ → Bool
+fillRowNearBitAt rgba base k =
+  fillQ20Near (fillQ20SumY (fillRowR rgba base k) (fillRowG rgba base k)
+    (fillRowB rgba base k) % 1048576)
+
+abbrev pub fillRowYByteAt : List ℕ → ℕ → ℕ → ℕ
+fillRowYByteAt rgba base k =
+  (fastRgbChainF (fillRowR rgba base k) (fillRowG rgba base k)
+    (fillRowB rgba base k)).0
+
+abbrev pub fillRowBByteAt : List ℕ → ℕ → ℕ → ℕ
+fillRowBByteAt rgba base k =
+  (fastRgbChainF (fillRowR rgba base k) (fillRowG rgba base k)
+    (fillRowB rgba base k)).1
+
+abbrev pub fillRowRByteAt : List ℕ → ℕ → ℕ → ℕ
+fillRowRByteAt rgba base k =
+  (fastRgbChainF (fillRowR rgba base k) (fillRowG rgba base k)
+    (fillRowB rgba base k)).2
+
+abbrev pub fillNearRowFrom :
+    (rgba : List ℕ) → (w px0 py0 row lane n : ℕ) → Bool
+fillNearRowFrom rgba w px0 py0 row lane zero = false
+fillNearRowFrom rgba w px0 py0 row lane (suc m) =
+  cond (fillRowNearBitAt rgba (((py0 + row) * w + (px0 + lane)) * 4) 0) true
+    (fillNearRowFrom rgba w px0 py0 row (lane + 1) m)
+
+abbrev pub fillNearPairFlag : (rgba : List ℕ) → (w px0 py0 cy : ℕ) → Bool
+fillNearPairFlag rgba w px0 py0 cy =
+  fillNearRowFrom rgba w px0 py0 (2 * cy) 0 8
+  || fillNearRowFrom rgba w px0 py0 (2 * cy + 1) 0 8
+
+-- ---- Pixel-level Q20 and fast chroma cell models --------------------------
+
+abbrev pub fillPixR : List ℕ → ℕ → ℕ → ℕ → ℕ
+fillPixR rgba w x y = get_or rgba (4 * (y * w + x)) 0
+
+abbrev pub fillPixG : List ℕ → ℕ → ℕ → ℕ → ℕ
+fillPixG rgba w x y = get_or rgba (4 * (y * w + x) + 1) 0
+
+abbrev pub fillPixB : List ℕ → ℕ → ℕ → ℕ → ℕ
+fillPixB rgba w x y = get_or rgba (4 * (y * w + x) + 2) 0
+
+abbrev pub fillPixYLevelAt : List ℕ → ℕ → ℕ → ℕ → ℤ
+fillPixYLevelAt rgba w x y =
+  fillQ20YLevel (fillPixR rgba w x y) (fillPixG rgba w x y)
+    (fillPixB rgba w x y)
+
+abbrev pub fillPixBLevelAt : List ℕ → ℕ → ℕ → ℕ → ℤ
+fillPixBLevelAt rgba w x y =
+  fillQ20BClampLevel (fillPixR rgba w x y) (fillPixG rgba w x y)
+    (fillPixB rgba w x y)
+
+abbrev pub fillPixRLevelAt : List ℕ → ℕ → ℕ → ℕ → ℤ
+fillPixRLevelAt rgba w x y =
+  fillQ20RClampLevel (fillPixR rgba w x y) (fillPixG rgba w x y)
+    (fillPixB rgba w x y)
+
+abbrev pub fillPixNearBitAt : List ℕ → ℕ → ℕ → ℕ → Bool
+fillPixNearBitAt rgba w x y =
+  fillQ20Near (fillQ20SumY (fillPixR rgba w x y) (fillPixG rgba w x y)
+    (fillPixB rgba w x y) % 1048576)
+
+abbrev pub fillFastAvgLevel : (l00 l01 l10 l11 : ℤ) → ℤ
+fillFastAvgLevel l00 l01 l10 l11 =
+  floor_div (l00 +ℤ l01 +ℤ l10 +ℤ l11 +ℤ pos 2) 4
+
+abbrev pub fillChromaAvgBAt : List ℕ → ℕ → ℕ → ℕ → ℤ
+fillChromaAvgBAt rgba w x0 y0 =
+  fillFastAvgLevel (fillPixBLevelAt rgba w x0 y0)
+    (fillPixBLevelAt rgba w (x0 + 1) y0)
+    (fillPixBLevelAt rgba w x0 (y0 + 1))
+    (fillPixBLevelAt rgba w (x0 + 1) (y0 + 1))
+
+abbrev pub fillChromaAvgRAt : List ℕ → ℕ → ℕ → ℕ → ℤ
+fillChromaAvgRAt rgba w x0 y0 =
+  fillFastAvgLevel (fillPixRLevelAt rgba w x0 y0)
+    (fillPixRLevelAt rgba w (x0 + 1) y0)
+    (fillPixRLevelAt rgba w x0 (y0 + 1))
+    (fillPixRLevelAt rgba w (x0 + 1) (y0 + 1))
+
+abbrev pub fillChromaAvgCellB : List ℕ → ℕ → ℕ → ℕ → ℤ
+fillChromaAvgCellB rgba w base k =
+  fillFastAvgLevel (fillRowBLevelAt rgba base (2 * k))
+    (fillRowBLevelAt rgba base (2 * k + 1))
+    (fillRowBLevelAt rgba (base + 4 * w) (2 * k))
+    (fillRowBLevelAt rgba (base + 4 * w) (2 * k + 1))
+
+abbrev pub fillChromaAvgCellR : List ℕ → ℕ → ℕ → ℕ → ℤ
+fillChromaAvgCellR rgba w base k =
+  fillFastAvgLevel (fillRowRLevelAt rgba base (2 * k))
+    (fillRowRLevelAt rgba base (2 * k + 1))
+    (fillRowRLevelAt rgba (base + 4 * w) (2 * k))
+    (fillRowRLevelAt rgba (base + 4 * w) (2 * k + 1))
+
+-- ---- Chroma average SIMD lane models --------------------------------------
+
+abbrev pub fillAvgU32Cell : (a b : List ℕ) (k : ℕ) → ℕ
+fillAvgU32Cell a b k =
+  ((get_or a (2 * k) 0 + get_or a (2 * k + 1) 0
+    + get_or b (2 * k) 0 + get_or b (2 * k + 1) 0 + 2) % 2 ^ 32) / 4
+
+abbrev pub fillChromaAvgLevelCell : (a b : List ℤ) (k : ℕ) → ℤ
+fillChromaAvgLevelCell a b k =
+  let s0 = fillI32Add (get_or a (2 * k) (pos 0)) (get_or a (2 * k + 1) (pos 0)) in
+  let s1 = fillI32Add s0 (get_or b (2 * k) (pos 0)) in
+  let s2 = fillI32Add s1 (get_or b (2 * k + 1) (pos 0)) in
+  floor_div (fillI32Add s2 (pos 2)) 4
+
+abbrev pub fillChromaAvgDupLane : (a b : List ℤ) (k : ℕ) → ℤ
+fillChromaAvgDupLane a b k =
+  let p = k / 2 in
+  let ab0 = fillI32Add (get_or a (2 * p) (pos 0)) (get_or b (2 * p) (pos 0)) in
+  let ab1 = fillI32Add (get_or a (2 * p + 1) (pos 0)) (get_or b (2 * p + 1) (pos 0)) in
+  floor_div (fillI32Add (fillI32Add ab0 ab1) (pos 2)) 4
+
+-- ---- Clamped edge pixel models --------------------------------------------
+
+abbrev pub fillClampFastByte : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+fillClampFastByte rgba w h comp x y =
+  let sx = clampX x w in
+  let sy = clampX y h in
+  let r = fillPixR rgba w sx sy in
+  let g = fillPixG rgba w sx sy in
+  let b = fillPixB rgba w sx sy in
+  let ycb = fastRgbChainF r g b in
+  cond (eqb comp 0) ycb.0 (cond (eqb comp 1) ycb.1 ycb.2)
+
+abbrev pub fillEdgeYLevelAt : List ℕ → ℕ → ℕ → ℕ → ℕ → ℤ
+fillEdgeYLevelAt rgba w h x y =
+  pos (fillClampFastByte rgba w h 0 x y) -ℤ pos 128
+
+abbrev pub fillEdgeChromaLevelAt : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℤ
+fillEdgeChromaLevelAt rgba w h comp x0 y0 =
+  pos ((fillClampFastByte rgba w h comp x0 y0
+    + fillClampFastByte rgba w h comp (x0 + 1) y0
+    + fillClampFastByte rgba w h comp x0 (y0 + 1)
+    + fillClampFastByte rgba w h comp (x0 + 1) (y0 + 1) + 2) / 4)
+  -ℤ pos 128
+
+abbrev pub fillChromaAtPixelF : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℤ
+fillChromaAtPixelF rgba w h comp x0 y0 =
+  levelShiftZ ((colorChannelAtF rgba w h comp x0 y0
+    + colorChannelAtF rgba w h comp (x0 + 1) y0
+    + colorChannelAtF rgba w h comp x0 (y0 + 1)
+    + colorChannelAtF rgba w h comp (x0 + 1) (y0 + 1) + 2) / 4)
+
+-- ---- Block list models ----------------------------------------------------
+
+abbrev pub fillQuadYModel :
+    (rgba : List ℕ) → (w h px0 py0 ry cx : ℕ) → ℤ
+fillQuadYModel rgba w h px0 py0 ry cx =
+  cond (fillNearPairFlag rgba w px0 py0 (ry / 2))
+    (colorSampleAtF rgba w h 0 (px0 + cx) (py0 + ry))
+    (fillPixYLevelAt rgba w (px0 + cx) (py0 + ry))
+
+abbrev pub fillQuadChromaBModel :
+    (rgba : List ℕ) → (w h px0 py0 cy cx : ℕ) → ℤ
+fillQuadChromaBModel rgba w h px0 py0 cy cx =
+  cond (fillNearPairFlag rgba w px0 py0 cy)
+    (fillChromaAtPixelF rgba w h 1 (px0 + 2 * cx) (py0 + 2 * cy))
+    (fillChromaAvgBAt rgba w (px0 + 2 * cx) (py0 + 2 * cy))
+
+abbrev pub fillQuadChromaRModel :
+    (rgba : List ℕ) → (w h px0 py0 cy cx : ℕ) → ℤ
+fillQuadChromaRModel rgba w h px0 py0 cy cx =
+  cond (fillNearPairFlag rgba w px0 py0 cy)
+    (fillChromaAtPixelF rgba w h 2 (px0 + 2 * cx) (py0 + 2 * cy))
+    (fillChromaAvgRAt rgba w (px0 + 2 * cx) (py0 + 2 * cy))
+
+abbrev pub fillQuadYBlockM : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillQuadYBlockM rgba w h px0 py0 =
+  buildZ (λ k. fillQuadYModel rgba w h px0 py0 (k / 8) (k % 8)) 64
+
+abbrev pub fillQuadChromaBList : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillQuadChromaBList rgba w h px0 py0 =
+  buildZ (λ k. fillQuadChromaBModel rgba w h px0 py0 (k / 4) (k % 4)) 16
+
+abbrev pub fillQuadChromaRList : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillQuadChromaRList rgba w h px0 py0 =
+  buildZ (λ k. fillQuadChromaRModel rgba w h px0 py0 (k / 4) (k % 4)) 16
+
+abbrev pub fillBandChromaBList :
+    (rgba : List ℕ) → (w h x0 py0 : ℕ) → List ℤ
+fillBandChromaBList rgba w h x0 py0 =
+  buildZ (λ k.
+    let cx = k % 8 in
+    let cy = k / 8 in
+    cond (ltb cx 4)
+      (fillQuadChromaBModel rgba w h x0 py0 cy cx)
+      (fillQuadChromaBModel rgba w h (x0 + 8) py0 cy (cx - 4))) 32
+
+abbrev pub fillBandChromaRList :
+    (rgba : List ℕ) → (w h x0 py0 : ℕ) → List ℤ
+fillBandChromaRList rgba w h x0 py0 =
+  buildZ (λ k.
+    let cx = k % 8 in
+    let cy = k / 8 in
+    cond (ltb cx 4)
+      (fillQuadChromaRModel rgba w h x0 py0 cy cx)
+      (fillQuadChromaRModel rgba w h (x0 + 8) py0 cy (cx - 4))) 32
+
+abbrev pub fillInteriorChromaBModel :
+    (rgba : List ℕ) → (w h x0 y0 k : ℕ) → ℤ
+fillInteriorChromaBModel rgba w h x0 y0 k =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  fillQuadChromaBModel rgba w h (x0 + 8 * qx) (y0 + 8 * qy)
+    (gy % 4) (gx % 4)
+
+abbrev pub fillInteriorChromaRModel :
+    (rgba : List ℕ) → (w h x0 y0 k : ℕ) → ℤ
+fillInteriorChromaRModel rgba w h x0 y0 k =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  fillQuadChromaRModel rgba w h (x0 + 8 * qx) (y0 + 8 * qy)
+    (gy % 4) (gx % 4)
+
+abbrev pub fillEdgeQuadYModel :
+    (rgba : List ℕ) → (w h px0 py0 ry cx : ℕ) → ℤ
+fillEdgeQuadYModel rgba w h px0 py0 ry cx =
+  fillEdgeYLevelAt rgba w h (px0 + cx) (py0 + ry)
+
+abbrev pub fillEdgeQuadChromaBModel :
+    (rgba : List ℕ) → (w h px0 py0 cy cx : ℕ) → ℤ
+fillEdgeQuadChromaBModel rgba w h px0 py0 cy cx =
+  fillEdgeChromaLevelAt rgba w h 1 (px0 + 2 * cx) (py0 + 2 * cy)
+
+abbrev pub fillEdgeQuadChromaRModel :
+    (rgba : List ℕ) → (w h px0 py0 cy cx : ℕ) → ℤ
+fillEdgeQuadChromaRModel rgba w h px0 py0 cy cx =
+  fillEdgeChromaLevelAt rgba w h 2 (px0 + 2 * cx) (py0 + 2 * cy)
+
+abbrev pub fillEdgeYBlockM : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillEdgeYBlockM rgba w h px0 py0 =
+  buildZ (λ k. fillEdgeQuadYModel rgba w h px0 py0 (k / 8) (k % 8)) 64
+
+abbrev pub fillEdgeChromaBList : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillEdgeChromaBList rgba w h px0 py0 =
+  buildZ (λ k. fillEdgeQuadChromaBModel rgba w h px0 py0 (k / 4) (k % 4)) 16
+
+abbrev pub fillEdgeChromaRList : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillEdgeChromaRList rgba w h px0 py0 =
+  buildZ (λ k. fillEdgeQuadChromaRModel rgba w h px0 py0 (k / 4) (k % 4)) 16
+
+abbrev pub fillEdgeChromaBModel :
+    (rgba : List ℕ) → (w h x0 y0 k : ℕ) → ℤ
+fillEdgeChromaBModel rgba w h x0 y0 k =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  fillEdgeQuadChromaBModel rgba w h (x0 + 8 * qx) (y0 + 8 * qy)
+    (gy % 4) (gx % 4)
+
+abbrev pub fillEdgeChromaRModel :
+    (rgba : List ℕ) → (w h x0 y0 k : ℕ) → ℤ
+fillEdgeChromaRModel rgba w h x0 y0 k =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  fillEdgeQuadChromaRModel rgba w h (x0 + 8 * qx) (y0 + 8 * qy)
+    (gy % 4) (gx % 4)
+
+abbrev pub fillEdgeChromaBBlockM : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillEdgeChromaBBlockM rgba w h x0 y0 =
+  buildZ (λ k. fillEdgeChromaBModel rgba w h x0 y0 k) 64
+
+abbrev pub fillEdgeChromaRBlockM : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillEdgeChromaRBlockM rgba w h x0 y0 =
+  buildZ (λ k. fillEdgeChromaRModel rgba w h x0 y0 k) 64
+
+abbrev pub fillInteriorChromaBBlockM : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillInteriorChromaBBlockM rgba w h x0 y0 =
+  buildZ (λ k. fillInteriorChromaBModel rgba w h x0 y0 k) 64
+
+abbrev pub fillInteriorChromaRBlockM : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillInteriorChromaRBlockM rgba w h x0 y0 =
+  buildZ (λ k. fillInteriorChromaRModel rgba w h x0 y0 k) 64
+
+abbrev pub fillInteriorBool : (w h x0 y0 : ℕ) → Bool
+fillInteriorBool w h x0 y0 = leb (x0 + 16) w && leb (y0 + 16) h
+
+abbrev pub fillYBlockModel :
+    (rgba : List ℕ) → (w h x0 y0 qx qy : ℕ) → List ℤ
+fillYBlockModel rgba w h x0 y0 qx qy =
+  cond (fillInteriorBool w h x0 y0)
+    (fillQuadYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy))
+    (fillEdgeYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy))
+
+abbrev pub fillChromaBModel : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillChromaBModel rgba w h x0 y0 =
+  cond (fillInteriorBool w h x0 y0)
+    (fillInteriorChromaBBlockM rgba w h x0 y0)
+    (fillEdgeChromaBBlockM rgba w h x0 y0)
+
+abbrev pub fillChromaRModel : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℤ
+fillChromaRModel rgba w h x0 y0 =
+  cond (fillInteriorBool w h x0 y0)
+    (fillInteriorChromaRBlockM rgba w h x0 y0)
+    (fillEdgeChromaRBlockM rgba w h x0 y0)
