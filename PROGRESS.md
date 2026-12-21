@@ -3,6 +3,22 @@
 Locked spec: `SPEC.md` (sha256 in `SPEC.lock.md`, tag `spec-lock-v1`).
 Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, `notes/api-pipeline.md`.
 
+## Fill420 structural model status (2026-12-21, branch `fill420proof`)
+
+- `proofs/JpegFill420.antt` closes the structural block-fill model equality:
+  the fast `fill_blocks_color_420` interior band/quadrant model, edge quadrant
+  model, row-pair near guard fallback and chroma cell averaging are proved
+  equal to the scalar spec blocks (`colorBlockZF` for the four Y blocks,
+  `colorChromaBlockZ420F` for Cb/Cr) for every valid image geometry, even
+  `x0,y0 < 65536` MCU origin, using Q20 lane byte equality
+  (`q20B/R_byte_eq_all`, `q20Y_non_near_byte`), `q20_chroma_avg_eq` and
+  `rgb_fast_chain_eq_bytes`.
+- Exact remaining seam: the source `fill_blocks_color_420` function itself
+  still lacks an `ensures` contract tying its concrete `Vec`/`[i32;64]` stores
+  to the block-list model (source-to-model Vec contract lift); no axioms or
+  weakened contracts are used.  `bazel build //:uhdr` green with the module
+  compiled and checked in `proofs/Lib.antt`.
+
 ## Planar5 status (2026-12-21, base `01831f4`)
 
 - Amendment 008: unified `shim_jpeg_encode`/`jpeg_encode` optional luma
