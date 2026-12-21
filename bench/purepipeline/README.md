@@ -285,3 +285,52 @@ cpp_bytes=399974`.  `purerun_verify` passes (420 2942/2983, 444 3123/3117,
 exact 1024/884, guards_ok=true).  Raw/summary under
 `/home/mgt/.hermes/cache/scratch/bench5/`; `last_run_summary.txt` holds this
 run.
+
+## Final reproducible refresh on master `4717a8b` (branch `benchfinal`, 2026-12-21)
+
+15 interleaved pinned-core (core 5) rounds of O3 whole-program vs g++ `-O3`
+C++ (static `libuhdr.a` v2.0.2 from `bench5/uhdr-build`) and libjpeg shim
+drivers, all optional fixtures enabled: 422/440 gradient+dense
+(`genratios.c`) and real 420/444/422/440 (`genreal.c` from
+`REALSRC=/home/mgt/.hermes/cache/scratch/benchfinal/gallery-primary.jpg`).
+No harness changes in this task.  Host load ~14-13 with sibling work; raw
+`/home/mgt/.hermes/cache/scratch/benchfinal/purepipeline_raw.txt`, full
+discussion `notes/perf-plan.md` §23.  E2E ns/px min / med (med ms/img):
+
+| Pipeline | min / med ns/px | med ms | Comparator |
+|---|---:|---:|---|
+| `enc_pure` (420) | 7.691 / **7.998** | 2.097 | **0.972x shim** 8.229 (2.157 ms; shim moved +9.1% vs §22); **4.51x faster C++** 36.098 (9.463 ms) |
+| `enc_pure_444` | 11.760 / **12.143** | 3.183 | 1.476x slower shim; 2.97x faster C++ |
+| `enc_shim` | 7.764 / **8.229** | 2.157 | control |
+| `enc_cpp` | 34.992 / **36.098** | 9.463 | control |
+| `dec_pure` (420) | 10.509 / **10.719** | 2.810 | 1.062x slower shim 10.091 (2.645 ms); **6.62x faster C++** 70.943 (18.597 ms) |
+| `dec_pure_444` | 17.123 / **17.564** | 4.604 | 1.741x slower shim; 4.04x faster C++ |
+| `dec_shim` | 9.974 / **10.091** | 2.645 | control |
+| `dec_cpp` | 69.656 / **70.943** | 18.597 | control |
+
+vs §22: pure 420 encode flat (+0.2%), enc444 +2.2%, pure 420 decode +2.5%,
+dec444 +2.8%; C++ rose +7.7%/+4.8% and controls moved with host load, so
+same-session ratios are primary.  Components (med ms): `enc_prepare` 0.569
+(imggen 0.563), `enc_color_pure420` **1.318** (-5.9% vs §22 1.400; 1.092x
+shim colour, 62.9% of enc), `enc_color_pure` 444 gradient 2.407, dense fill
+0.638 / 1.076, `enc_gray_pure` 0.045, `enc_finalize` 0.061; `dec_color_pure420`
+2.062 (1.125x shim colour, 73.4% of dec), `dec_color_pure` 444 gradient 3.859,
+`dec_apply` 0.697 (24.8%), `dec_gray_pure` 0.049.
+
+Per-sampling / fixture decode component med ns/px (ms) and shim ratio:
+420 gradient 7.866 (2.062) 1.125x, dense 2.578 (0.676) 1.098x, real 7.136
+(1.871) 1.128x; 444 gradient 14.721 (3.859) 2.106x, dense 4.075 (1.068)
+1.736x, real 11.633 (3.050) 1.146x; 422 gradient 10.285 (2.696) 1.132x,
+dense 2.803 (0.735) 0.987x, real 8.715 (2.285) 1.150x; 440 gradient 9.768
+(2.561) 1.006x, dense 2.729 (0.715) 0.745x, real 8.638 (2.264) 1.040x.
+
+Stream bytes and checksums unchanged: 422/440 273470/111217 and
+268160/115250 B, real 420/444/422/440 177901/276354/209480/206252 B (all
+byte-identical to §22), 420/444 JPEGR 213046/401157 vs shim 212694, C++
+399974; all 52 pipeline keys have identical non-timing fields across all 15
+rounds and are byte-identical to `bench5/purepipeline_raw.txt`, `bad=0`
+everywhere.  `purerun_verify` passes (420 2942/2983, 444 3123/3117, exact
+1024/884, guards_ok=true); `//:uhdr` full theorem+typing build green
+(515.9 s, 314 actions).  Raw/summary under
+`/home/mgt/.hermes/cache/scratch/benchfinal/`; `last_run_summary.txt` holds
+this run.
