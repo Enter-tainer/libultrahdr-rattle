@@ -1,0 +1,57 @@
+-- Content model for replacing a range of an `i32` array (`Vec`/`[i32; 64]`)
+-- while preserving every element outside the range, and the row-loop prefix
+-- models for the 4:2:0 fill helpers.
+--
+-- This is the abstract link between the concrete store helpers
+-- (`store_row8_i32`/`store4_i32` on a sub-slice borrow) and the whole-block
+-- list models of `specs/JpegFill.antt`: a sub-slice borrow of `[start, end)`
+-- replaced with `part` makes the whole array read at `k` as `fillSpliceAt
+-- whole part start end k`.  `fillFixY`/`fillFixChroma` say what the first
+-- `cy` pairs of `fill_quadrant_color_420_fix_rows` have written so far.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌
+from RattleIntegers.Integer use ℤ, pos
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use Bool, cond, not, ◌&&◌
+from std.List use List, []
+from Rattle.uhdr.specs.JpegColorEnc use colorSampleAtF
+from Rattle.uhdr.specs.JpegFill use
+    fillMaskPairSet, fillQuadCellIn, fillQuadCellCy, fillQuadCellCx,
+    fillChromaAtPixelF
+
+-- Pointwise content of the whole list after replacing `[start, end)` by
+-- `part`: elements before `start` and at/after `end` keep `whole`, the
+-- elements in `[start, end)` read `part` at their offset `k - start`.
+abbrev pub fillSpliceAt :
+    (whole part : List ℤ) → (start end k : ℕ) → ℤ
+fillSpliceAt whole part start end k =
+  cond (ltb k start) (get_or whole k (pos 0))
+    (cond (ltb k end) (get_or part (k - start) (pos 0))
+      (get_or whole k (pos 0)))
+
+-- Partial Y-block content after `cy` row pairs of the quadrant fix loop:
+-- pair `k / 16 < cy` has the exact scalar sample if its mask pair is set,
+-- otherwise every element keeps the entry value `whole`.
+abbrev pub fillFixY :
+    (whole : List ℤ) (rgba : List ℕ) → (w h px0 py0 mask cy k : ℕ) → ℤ
+fillFixY whole rgba w h px0 py0 mask cy k =
+  cond (ltb (k / 16) cy)
+    (cond (fillMaskPairSet mask (k / 16))
+      (colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8))
+      (get_or whole k (pos 0)))
+    (get_or whole k (pos 0))
+
+-- Partial chroma cell content after `cy` rows of the quadrant fix loop: the
+-- cells of the quadrant in rows `< cy` have the exact scalar chroma sample
+-- if their mask pair is set, otherwise every cell keeps the entry value.
+abbrev pub fillFixChroma :
+    (whole : List ℤ) (rgba : List ℕ) →
+    (w h px0 py0 comp coff mask cy k : ℕ) → ℤ
+fillFixChroma whole rgba w h px0 py0 comp coff mask cy k =
+  cond (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) cy)
+    (cond (fillMaskPairSet mask (fillQuadCellCy coff k))
+      (fillChromaAtPixelF rgba w h comp
+        (px0 + 2 * fillQuadCellCx coff k) (py0 + 2 * fillQuadCellCy coff k))
+      (get_or whole k (pos 0)))
+    (get_or whole k (pos 0))

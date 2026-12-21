@@ -1,0 +1,531 @@
+-- Content abstraction linking a sub-slice store borrow to the whole array:
+-- a `&mut [i32; 64]` slice borrow at `[start, end)` whose new sub-slice has
+-- content `part` changes the whole array at `k` exactly as `fillSpliceAt`.
+-- `splice_get` below is the pointwise content lemma for any `LendsBetween`
+-- borrow (as the compiler gives at `yb[yi..yi+8]` / `cbb[ci..ci+4]`).
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegVec ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌≢◌, Bool, true, false, cond, ⊤
+from Prim.Native.Nat use zero, suc, min, bit_and, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use pos, neg_ℤ, negative, positive_part, negative_part
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from RattleIeee.Float use Float, nan, inf, fin, binary32
+from RattleIeee.Arithmetic use add
+from RattleIeee.Convert use to_signed
+from RattleIntegers.Proofs.Integer use positive_part-negative
+from std.Bool use cond, not, ◌&&◌
+from std.Option use some, none, some-injective
+from std.Path use refl, sym, ap, ap₂, subst, ◌∙◌
+from native.Bool use ltb, leb, eqb, ltb-eq-true_iff, ltb-eq-false_iff, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Bits use bit_and-two-pow-sub-one, two-pow-pos
+from native.Nat use mul_comm, mul-one, one-mul, add_comm, add-mul, zero-add, div-eq_of_lt, div-eq_of_lt-le, mul-add-div_right, add-mul-mod_self_right, mod-eq_of_lt, mod_def, div-add-mod', le-div_iff_mul-le, mul-le-mul_left, mul-sub, mul-lt-mul_of_pos_right, add-mul, mul_comm
+from native.Nat use min-eq_left, min-eq_right
+from native.Decide use dec_lt
+from native.List use
+    get_or, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none,
+    length, length-append, length-take, length-drop,
+    take, drop, take-take,
+    get_or-append, get_or-append_right, get_or-take, get_or-drop,
+    drop-length
+from Rattle.uhdr.specs.JpegIfdct use buildZ
+from Rattle.uhdr.crate.proofs.JpegIfdct use buildZ_len, buildZ_get
+from Rattle.uhdr.specs.JpegVec use fillSpliceAt, fillFixY, fillFixChroma
+from Rattle.uhdr.specs.JpegFill use fillMaskPairSet, fillQuadCellIn, fillQuadCellCy, fillQuadCellCx, fillChromaAtPixelF
+from Rattle.uhdr.specs.JpegColorEnc use colorSampleAtF, fastRoundU8F
+from Rattle.uhdr.specs.JpegColor use kHalfF
+from std.List use append-nil, append_assoc
+from Rattle.core.specs.Lemmas.Auto use auto
+
+pub ruleset default_tactic = auto
+
+pub cond_true_eq {𝓁} : {A : Type 𝓁} → (x y : A) → cond true x y ≡ x
+cond_true_eq x y = refl
+
+pub cond_false_eq {𝓁} : {A : Type 𝓁} → (x y : A) → cond false x y ≡ y
+cond_false_eq x y = refl
+
+pub cond_of_true {𝓁} : {A : Type 𝓁} → (x y : A) {b : Bool}
+    → b ≡ true → cond b x y ≡ x
+cond_of_true x y e = ap (λ q. cond q x y) e
+
+pub cond_of_false {𝓁} : {A : Type 𝓁} → (x y : A) {b : Bool}
+    → b ≡ false → cond b x y ≡ y
+cond_of_false x y e = ap (λ q. cond q x y) e
+
+pub splice_get : (whole newWhole part : List ℤ) (start end k : ℕ)
+    → start ≤ end → end ≤ length whole
+    → length part ≡ end - start
+    → k < length whole
+    → newWhole ≡ (take start (take end whole) ++ part) ++ drop end whole
+    → get_elem? newWhole k ≡ some (fillSpliceAt whole part start end k)
+splice_get whole newWhole part start end k hle hend hpart hk hnew =
+  let tk = take start (take end whole) in
+  let rest = drop end whole in
+  let htk : tk ≡ take start whole =
+    take-take start end whole
+      ∙ ap (λ z. take z whole) (min-eq_left hle) in
+  let hlenTk : length tk ≡ start =
+    ap length htk
+      ∙ length-take start whole
+      ∙ min-eq_left {n = start} {m = length whole} (omega only (hle, hend)) in
+  let hlenTkPart : length (tk ++ part) ≡ end =
+    length-append tk part
+      ∙ ap (λ z. z + length part) hlenTk
+      ∙ ap (λ z. start + z) hpart
+      ∙ omega only (hle) in
+  let hlenNew : length newWhole ≡ length whole =
+    ap length hnew
+      ∙ length-append (tk ++ part) rest
+      ∙ ap₂ (λ a b. a + b) hlenTkPart (length-drop end whole)
+      ∙ omega only (hle, hend) in
+  let hkNew : k < length newWhole = subst (λ z. k < z) (sym hlenNew) hk in
+  let hGet : get_elem? newWhole k
+      ≡ some (get_or newWhole k (pos 0)) =
+    get_elem?-eq-get_or newWhole (pos 0) hkNew in
+  let body : get_or newWhole k (pos 0)
+      ≡ fillSpliceAt whole part start end k =
+    elim (dec_lt k start) [
+    | yes hltStart ↦
+      let hltS : ltb k start ≡ true = (ltb-eq-true_iff k start).1 hltStart in
+      let hkAB : k < length (tk ++ part) = subst (λ z. k < z) (sym hlenTkPart)
+        (omega only (hltStart, hle)) in
+      let hkA : k < length tk = subst (λ z. k < z) (sym hlenTk) hltStart in
+      let e1 : get_or newWhole k (pos 0)
+          ≡ get_or ((tk ++ part) ++ rest) k (pos 0) =
+        ap (λ l. get_or l k (pos 0)) hnew in
+      let e2 : get_or ((tk ++ part) ++ rest) k (pos 0)
+          ≡ get_or (tk ++ part) k (pos 0) =
+        get_or-append (tk ++ part) rest (pos 0) k hkAB in
+      let e3 : get_or (tk ++ part) k (pos 0)
+          ≡ get_or tk k (pos 0) =
+        get_or-append tk part (pos 0) k hkA in
+      let e4 : get_or tk k (pos 0)
+          ≡ get_or (take end whole) k (pos 0) =
+        get_or-take start (take end whole) k (pos 0) hltStart in
+      let e5 : get_or (take end whole) k (pos 0)
+          ≡ get_or whole k (pos 0) =
+        get_or-take end whole k (pos 0) (omega only (hltStart, hle)) in
+      let hval : get_or newWhole k (pos 0) ≡ get_or whole k (pos 0) =
+        e1 ∙ e2 ∙ e3 ∙ e4 ∙ e5 in
+      let hcond : fillSpliceAt whole part start end k
+          ≡ get_or whole k (pos 0) =
+        cond_of_true (get_or whole k (pos 0))
+          (cond (ltb k end) (get_or part (k - start) (pos 0))
+            (get_or whole k (pos 0))) hltS in
+      hval ∙ sym hcond
+    | no hnltStart ↦
+      let hgeS : start ≤ k = omega only hnltStart in
+      let hFltS : ltb k start ≡ false =
+        (ltb-eq-false_iff k start).1 (omega only hnltStart) in
+      elim (dec_lt k end) [
+      | yes hltEnd ↦
+        let hltE : ltb k end ≡ true = (ltb-eq-true_iff k end).1 hltEnd in
+        let hkAB : k < length (tk ++ part) =
+          subst (λ z. k < z) (sym hlenTkPart) hltEnd in
+        let e1 : get_or newWhole k (pos 0)
+            ≡ get_or ((tk ++ part) ++ rest) k (pos 0) =
+          ap (λ l. get_or l k (pos 0)) hnew in
+        let e2 : get_or ((tk ++ part) ++ rest) k (pos 0)
+            ≡ get_or (tk ++ part) k (pos 0) =
+          get_or-append (tk ++ part) rest (pos 0) k hkAB in
+        let e3 : get_or (tk ++ part) k (pos 0)
+            ≡ get_or part (k - length tk) (pos 0) =
+          get_or-append_right tk part (pos 0) k
+            (subst (λ z. z ≤ k) (sym hlenTk) hgeS) in
+        let e4 : get_or part (k - length tk) (pos 0)
+            ≡ get_or part (k - start) (pos 0) =
+          ap (λ z. get_or part (k - z) (pos 0)) hlenTk in
+        let hval : get_or newWhole k (pos 0)
+            ≡ get_or part (k - start) (pos 0) =
+          e1 ∙ e2 ∙ e3 ∙ e4 in
+        let inner : cond (ltb k end) (get_or part (k - start) (pos 0))
+              (get_or whole k (pos 0))
+            ≡ get_or part (k - start) (pos 0) =
+          cond_of_true (get_or part (k - start) (pos 0))
+            (get_or whole k (pos 0)) hltE in
+        let hcond : fillSpliceAt whole part start end k
+            ≡ get_or part (k - start) (pos 0) =
+          cond_of_false (get_or whole k (pos 0))
+            (cond (ltb k end) (get_or part (k - start) (pos 0))
+              (get_or whole k (pos 0))) hFltS ∙ inner in
+        hval ∙ sym hcond
+      | no hnltEnd ↦
+        let hgeE : end ≤ k = omega only hnltEnd in
+        let hFltE : ltb k end ≡ false =
+          (ltb-eq-false_iff k end).1 (omega only hnltEnd) in
+        let e1 : get_or newWhole k (pos 0)
+            ≡ get_or ((tk ++ part) ++ rest) k (pos 0) =
+          ap (λ l. get_or l k (pos 0)) hnew in
+        let e2 : get_or ((tk ++ part) ++ rest) k (pos 0)
+            ≡ get_or rest (k - length (tk ++ part)) (pos 0) =
+          get_or-append_right (tk ++ part) rest (pos 0) k
+            (subst (λ z. z ≤ k) (sym hlenTkPart) hgeE) in
+        let e3 : get_or rest (k - length (tk ++ part)) (pos 0)
+            ≡ get_or rest (k - end) (pos 0) =
+          ap (λ z. get_or rest (k - z) (pos 0)) hlenTkPart in
+        let e4 : get_or rest (k - end) (pos 0)
+            ≡ get_or whole (end + (k - end)) (pos 0) =
+          get_or-drop end whole (k - end) (pos 0) in
+        let e5 : get_or whole (end + (k - end)) (pos 0)
+            ≡ get_or whole k (pos 0) =
+          ap (λ z. get_or whole z (pos 0)) (omega only (hgeE)) in
+        let hval : get_or newWhole k (pos 0) ≡ get_or whole k (pos 0) =
+          e1 ∙ e2 ∙ e3 ∙ e4 ∙ e5 in
+        let inner : cond (ltb k end) (get_or part (k - start) (pos 0))
+              (get_or whole k (pos 0))
+            ≡ get_or whole k (pos 0) =
+          cond_of_false (get_or part (k - start) (pos 0))
+            (get_or whole k (pos 0)) hFltE in
+        let hcond : fillSpliceAt whole part start end k
+            ≡ get_or whole k (pos 0) =
+          cond_of_false (get_or whole k (pos 0))
+            (cond (ltb k end) (get_or part (k - start) (pos 0))
+              (get_or whole k (pos 0))) hFltS ∙ inner in
+        hval ∙ sym hcond
+      ]
+    ] in
+  hGet ∙ ap some body
+
+-- ---- Between-length and full-store helpers ---------------------------------
+
+pub between_length : (whole : List ℤ) (start end : ℕ)
+    → end ≤ length whole
+    → length (drop start (take end whole)) ≡ end - start
+between_length whole start end hend =
+  length-drop start (take end whole)
+    ∙ ap (λ z. z - start) (length-take end whole
+        ∙ min-eq_left {n = end} {m = length whole} hend)
+    ∙ omega only
+
+pub buildZ_full : (g : ℕ → ℤ) (old : List ℤ) (n : ℕ)
+    → length old ≡ n
+    → buildZ g n ++ drop n old ≡ buildZ g n
+buildZ_full g old n hlen =
+  let hdrop : drop n old ≡ [] =
+    ap (λ z. drop z old) (sym hlen) ∙ drop-length old in
+  ap (λ l. buildZ g n ++ l) hdrop ∙ append-nil (buildZ g n)
+
+pub lends_between_get :
+    (whole wholeNew partOld partNew : List ℤ) (start end k : ℕ)
+    → start ≤ end → end ≤ length whole
+    → length partOld ≡ end - start
+    → length partNew ≡ length partOld
+    → partOld ≡ drop start (take end whole)
+    → wholeNew ≡ (take start (take end whole) ++ partNew) ++ drop end whole
+    → k < length whole
+    → get_elem? wholeNew k ≡ some (fillSpliceAt whole partNew start end k)
+lends_between_get whole wholeNew partOld partNew start end k
+    hle hend hOldLen hNewLen hOld hNew hk =
+  let hNewLen' : length partNew ≡ end - start = hNewLen ∙ hOldLen in
+  splice_get whole wholeNew partNew start end k hle hend hNewLen' hk hNew
+pub and_false_r : (a : Bool) → (a && false) ≡ false
+and_false_r true = refl
+and_false_r false = refl
+
+-- ---- Prefix-step lemmas for the fix-rows loop ------------------------------
+
+pub cond_same {𝓁} : {A : Type 𝓁} (b : Bool) (x : A) → cond b x x ≡ x
+cond_same true x = refl
+cond_same false x = refl
+
+pub and_true_r : (a : Bool) → (a && true) ≡ a
+and_true_r true = refl
+and_true_r false = refl
+
+pub fillFixY_step_false :
+    (whole : List ℤ) (rgba : List ℕ) (w h px0 py0 mask cy k : ℕ)
+    → fillMaskPairSet mask cy ≡ false
+    → fillFixY whole rgba w h px0 py0 mask cy k
+      ≡ fillFixY whole rgba w h px0 py0 mask (cy + 1) k
+unfolding fillFixY
+fillFixY_step_false whole rgba w h px0 py0 mask cy k hmask =
+  let q = k / 16 in
+  let oldv = get_or whole k (pos 0) in
+  let S = colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8) in
+  let inner = cond (fillMaskPairSet mask q) S oldv in
+  elim (dec_lt q cy) [
+  | yes hlt ↦
+      let ht : ltb q cy ≡ true = (ltb-eq-true_iff q cy).1 hlt in
+      let ht1 : ltb q (cy + 1) ≡ true =
+        (ltb-eq-true_iff q (cy + 1)).1 (omega only hlt) in
+      let c1 : cond (ltb q cy) inner oldv ≡ inner =
+        cond_of_true inner oldv ht in
+      let c2 : cond (ltb q (cy + 1)) inner oldv ≡ inner =
+        cond_of_true inner oldv ht1 in
+      c1 ∙ sym c2
+  | no hnlt ↦
+      let hge : cy ≤ q = omega only hnlt in
+      let hf : ltb q cy ≡ false =
+        (ltb-eq-false_iff q cy).1 (omega only hnlt) in
+      let c1 : cond (ltb q cy) inner oldv ≡ oldv =
+        cond_of_false inner oldv hf in
+      elim (dec_lt q (cy + 1)) [
+      | yes hlt1 ↦
+          let hq : q ≡ cy = omega only (hge, hlt1) in
+          let ht1 : ltb q (cy + 1) ≡ true =
+            (ltb-eq-true_iff q (cy + 1)).1 hlt1 in
+          let hm : fillMaskPairSet mask q ≡ false =
+            subst (λ z. fillMaskPairSet mask z ≡ false) (sym hq) hmask in
+          let ci : inner ≡ oldv =
+            cond_of_false S oldv hm in
+          let c2 : cond (ltb q (cy + 1)) inner oldv ≡ oldv =
+            cond_of_true inner oldv ht1 ∙ ci in
+          c1 ∙ sym c2
+      | no hnlt1 ↦
+          let hf1 : ltb q (cy + 1) ≡ false =
+            (ltb-eq-false_iff q (cy + 1)).1 (omega only hnlt1) in
+          let c2 : cond (ltb q (cy + 1)) inner oldv ≡ oldv =
+            cond_of_false inner oldv hf1 in
+          c1 ∙ sym c2
+      ]
+  ]
+
+pub fillFixChroma_step_false :
+    (whole : List ℤ) (rgba : List ℕ) (w h px0 py0 comp coff mask cy k : ℕ)
+    → fillMaskPairSet mask cy ≡ false
+    → fillFixChroma whole rgba w h px0 py0 comp coff mask cy k
+      ≡ fillFixChroma whole rgba w h px0 py0 comp coff mask (cy + 1) k
+unfolding fillFixChroma
+fillFixChroma_step_false whole rgba w h px0 py0 comp coff mask cy k hmask =
+  let cell = fillQuadCellCy coff k in
+  let A = fillQuadCellIn coff k in
+  let oldv = get_or whole k (pos 0) in
+  let S = fillChromaAtPixelF rgba w h comp
+    (px0 + 2 * fillQuadCellCx coff k) (py0 + 2 * cell) in
+  let inner = cond (fillMaskPairSet mask cell) S oldv in
+  elim (dec_lt cell cy) [
+  | yes hlt ↦
+      let ht : ltb cell cy ≡ true = (ltb-eq-true_iff cell cy).1 hlt in
+      let ht1 : ltb cell (cy + 1) ≡ true =
+        (ltb-eq-true_iff cell (cy + 1)).1 (omega only hlt) in
+      let b1 : (A && ltb cell cy) ≡ A =
+        ap (λ z. A && z) ht ∙ and_true_r A in
+      let b2 : (A && ltb cell (cy + 1)) ≡ A =
+        ap (λ z. A && z) ht1 ∙ and_true_r A in
+      let c1 : cond (A && ltb cell cy) inner oldv ≡ cond A inner oldv =
+        ap (λ z. cond z inner oldv) b1 in
+      let c2 : cond (A && ltb cell (cy + 1)) inner oldv ≡ cond A inner oldv =
+        ap (λ z. cond z inner oldv) b2 in
+      c1 ∙ sym c2
+  | no hnlt ↦
+      let hge : cy ≤ cell = omega only hnlt in
+      let hf : ltb cell cy ≡ false =
+        (ltb-eq-false_iff cell cy).1 (omega only hnlt) in
+      let b1 : (A && ltb cell cy) ≡ false =
+        ap (λ z. A && z) hf ∙ and_false_r A in
+      let c1 : cond (A && ltb cell cy) inner oldv ≡ oldv =
+        cond_of_false inner oldv b1 in
+      elim (dec_lt cell (cy + 1)) [
+      | yes hlt1 ↦
+          let hcell : cell ≡ cy = omega only (hge, hlt1) in
+          let ht1 : ltb cell (cy + 1) ≡ true =
+            (ltb-eq-true_iff cell (cy + 1)).1 hlt1 in
+          let hm : fillMaskPairSet mask cell ≡ false =
+            subst (λ z. fillMaskPairSet mask z ≡ false) (sym hcell) hmask in
+          let ci : inner ≡ oldv = cond_of_false S oldv hm in
+          let b2 : (A && ltb cell (cy + 1)) ≡ A =
+            ap (λ z. A && z) ht1 ∙ and_true_r A in
+          let c2 : cond (A && ltb cell (cy + 1)) inner oldv ≡ oldv =
+            ap (λ z. cond z inner oldv) b2
+              ∙ ap (λ z. cond A z oldv) ci
+              ∙ cond_same A oldv in
+          c1 ∙ sym c2
+      | no hnlt1 ↦
+          let hf1 : ltb cell (cy + 1) ≡ false =
+            (ltb-eq-false_iff cell (cy + 1)).1 (omega only hnlt1) in
+          let b2 : (A && ltb cell (cy + 1)) ≡ false =
+            ap (λ z. A && z) hf1 ∙ and_false_r A in
+          let c2 : cond (A && ltb cell (cy + 1)) inner oldv ≡ oldv =
+            cond_of_false inner oldv b2 in
+          c1 ∙ sym c2
+      ]
+  ]
+
+-- ---- Mask-pair Bool equalities for the fix loop ----------------------------
+
+pub fillMaskPair_false : (mask cy pb : ℕ)
+    → pb ≡ bit_and (mask / 2 ^ (cy * 16)) 65535
+    → pb ≡ 0
+    → fillMaskPairSet mask cy ≡ false
+fillMaskPair_false mask cy pb hpb h0 =
+  let n = mask / 2 ^ (16 * cy) in
+  let hExp : mask / 2 ^ (cy * 16) ≡ n =
+    ap (λ z. mask / 2 ^ z) (mul_comm cy 16) in
+  let hpb' : pb ≡ bit_and n 65535 =
+    hpb ∙ ap (λ z. bit_and z 65535) hExp in
+  let hmod : bit_and n 65535 ≡ n % 2 ^ 16 =
+    bit_and-two-pow-sub-one 16 n in
+  let hzero : n % 2 ^ 16 ≡ 0 =
+    sym (hpb' ∙ hmod) ∙ h0 in
+  let heqb : eqb (n % 65536) 0 ≡ true =
+    (eqb-eq-true_iff (n % 65536) 0).1 hzero in
+  ap not heqb
+
+pub fillMaskPair_true : (mask cy pb : ℕ)
+    → pb ≡ bit_and (mask / 2 ^ (cy * 16)) 65535
+    → ¬ (pb ≡ 0)
+    → fillMaskPairSet mask cy ≡ true
+fillMaskPair_true mask cy pb hpb hne =
+  let n = mask / 2 ^ (16 * cy) in
+  let hExp : mask / 2 ^ (cy * 16) ≡ n =
+    ap (λ z. mask / 2 ^ z) (mul_comm cy 16) in
+  let hpb' : pb ≡ bit_and n 65535 =
+    hpb ∙ ap (λ z. bit_and z 65535) hExp in
+  let hmod : bit_and n 65535 ≡ n % 2 ^ 16 =
+    bit_and-two-pow-sub-one 16 n in
+  let hn : n % 2 ^ 16 ≢ 0 =
+    λ hz. hne (hpb' ∙ hmod ∙ hz) in
+  let heqb : eqb (n % 65536) 0 ≡ false =
+    (eqb-eq-false_iff (n % 65536) 0).1 hn in
+  ap not heqb
+
+pub get_or_of_get_elem : (l : List ℤ) (k : ℕ) {v : ℤ}
+    → k < length l → get_elem? l k ≡ some v → get_or l k (pos 0) ≡ v
+get_or_of_get_elem l k hk he =
+  some-injective (get_or l k (pos 0)) _ 
+    (sym (get_elem?-eq-get_or l (pos 0) hk) ∙ he)
+
+pub get_or_of_get_elem_nat : (l : List ℕ) (k : ℕ) {v : ℕ}
+    → k < length l → get_elem? l k ≡ some v → get_or l k 0 ≡ v
+get_or_of_get_elem_nat l k hk he =
+  some-injective (get_or l k 0) _
+    (sym (get_elem?-eq-get_or l 0 hk) ∙ he)
+
+pub slice_store_update :
+    (whole partOld partNew wholeNew : List ℤ) (start end n : ℕ) (g : ℕ → ℤ)
+    → start ≤ end → end ≤ length whole
+    → end ≡ start + n
+    → partOld ≡ drop start (take end whole)
+    → length partOld ≡ n
+    → partNew ≡ buildZ g n ++ drop n partOld
+    → wholeNew ≡ (take start (take end whole) ++ partNew) ++ drop end whole
+    → (k : ℕ) → k < length whole
+    → get_elem? wholeNew k
+        ≡ some (fillSpliceAt whole (buildZ g n) start end k)
+slice_store_update whole partOld partNew wholeNew start end n g
+    hle hend hEndN hOld hOldLen hStore hWhole k hk =
+  let hbuild : partNew ≡ buildZ g n =
+    hStore ∙ buildZ_full g partOld n hOldLen in
+  let hWhole' : wholeNew
+      ≡ (take start (take end whole) ++ buildZ g n)
+        ++ drop end whole =
+    hWhole ∙ ap (λ l. (take start (take end whole) ++ l) ++ drop end whole)
+      hbuild in
+  let hLenB : length (buildZ g n) ≡ end - start =
+    buildZ_len g n ∙ (omega only (hle, hEndN)) in
+  splice_get whole wholeNew (buildZ g n) start end k
+    hle hend hLenB hk hWhole'
+
+pub div16_mul_add : (cy j : ℕ) → j < 16 → (16 * cy + j) / 16 ≡ cy
+div16_mul_add cy j hj =
+  let hcomm : 16 * cy + j ≡ cy * 16 + j =
+    ap (λ z. z + j) (mul_comm 16 cy) in
+  ap (λ z. z / 16) hcomm
+    ∙ mul-add-div_right {m = 16} (omega only) cy j
+    ∙ ap (λ z. cy + z) (div-eq_of_lt {n = j} {m = 16} hj)
+    ∙ omega only
+
+pub mod8_mul16_add : (cy j : ℕ) → (16 * cy + j) % 8 ≡ j % 8
+mod8_mul16_add cy j =
+  let hcomm : 16 * cy + j ≡ j + (2 * cy) * 8 = omega only in
+  ap (λ z. z % 8) hcomm ∙ add-mul-mod_self_right j (2 * cy) 8
+
+pub div8_mul16_add : (cy j : ℕ) → (16 * cy + j) / 8 ≡ 2 * cy + j / 8
+div8_mul16_add cy j =
+  let hcomm : 16 * cy + j ≡ (2 * cy) * 8 + j = omega only in
+  ap (λ z. z / 8) hcomm
+    ∙ mul-add-div_right {m = 8} (omega only) (2 * cy) j
+
+pub div8_lt8 : (j : ℕ) → j < 8 → j / 8 ≡ 0
+div8_lt8 j hj = div-eq_of_lt {n = j} {m = 8} hj
+
+pub mod8_lt8 : (j : ℕ) → j < 8 → j % 8 ≡ j
+mod8_lt8 j hj = mod-eq_of_lt {n = j} {m = 8} hj
+
+pub div8_ge8 : (j : ℕ) → 8 ≤ j → j < 16 → j / 8 ≡ 1
+div8_ge8 j hge hlt =
+  div-eq_of_lt-le {k = 1} 8 {m = j} (omega only (hge)) (omega only (hlt))
+
+pub mod8_ge8 : (j : ℕ) → 8 ≤ j → j < 16 → j % 8 ≡ j - 8
+mod8_ge8 j hge hlt =
+  let hd : j / 8 ≡ 1 = div8_ge8 j hge hlt in
+  let h : j % 8 ≡ j - 8 * (j / 8) = mod_def j 8 in
+  h ∙ ap (λ z. j - 8 * z) hd ∙ omega only
+
+pub float_as_unsigned_lt : (h : ℕ) (x : Float) → float_as_unsigned h x < 2 ^ h
+unfolding float_as_unsigned to_signed positive_part neg_ℤ negative
+float_as_unsigned_lt h (nan s q p) = two-pow-pos h
+float_as_unsigned_lt h (inf true) =
+  let hz : positive_part (negative (2 ^ h)) ≡ 0 =
+    positive_part-negative (2 ^ h) in
+  rw hz (two-pow-pos h)
+float_as_unsigned_lt h (inf false) = grind only (two-pow-pos h)
+float_as_unsigned_lt h (fin true m e) = grind only (two-pow-pos h)
+float_as_unsigned_lt h (fin false m e) = grind only (two-pow-pos h)
+
+pub fastRoundU8F_lt256 : (x : Float) → fastRoundU8F x < 256
+unfolding fastRoundU8F kHalfF
+fastRoundU8F_lt256 x =
+  float_as_unsigned_lt 8 (add binary32 x kHalfF)
+
+pub div16_lt_of_lt : (cy k : ℕ) → k < 16 * cy → k / 16 < cy
+div16_lt_of_lt cy k hlt =
+  let hlt' : k < cy * 16 = subst (λ z. k < z) (mul_comm 16 cy) hlt in
+  elim (dec_lt (k / 16) cy) [
+  | yes h ↦ h
+  | no hn ↦
+      let hge : cy ≤ k / 16 = omega only hn in
+      let hm : cy * 16 ≤ k =
+        (le-div_iff_mul-le {k = 16} {x = cy} {y = k} (omega only)).0 hge in
+      absurd (omega only (hlt', hm))
+  ]
+
+pub div16_ge_of_le : (cy k : ℕ) → (cy + 1) * 16 ≤ k → cy + 1 ≤ k / 16
+div16_ge_of_le cy k hle =
+  (le-div_iff_mul-le {k = 16} {x = cy + 1} {y = k} (omega only)).1 hle
+
+pub pixel_idx_lt : (w h x0 y j base : ℕ)
+    → 0 < w → x0 + 8 ≤ w → y < h → j < 8
+    → base ≡ (y * w + x0) * 4
+    → base + 4 * j + 2 < w * h * 4
+pixel_idx_lt w h x0 y j base hw hx0 hy hj hbase =
+  let x = x0 + j in
+  let hx : x < w = omega only (hx0, hj) in
+  let hy1 : y ≤ h - 1 = omega only (hy) in
+  let hm0 : w * y ≤ w * (h - 1) = mul-le-mul_left w hy1 in
+  let hm1 : y * w ≤ w * (h - 1) =
+    subst (λ z. z ≤ w * (h - 1)) (mul_comm w y) hm0 in
+  let hmulle : y * w ≤ (h - 1) * w =
+    subst (λ z. y * w ≤ z) (mul_comm w (h - 1)) hm1 in
+  let hmulsub : (h - 1) * w ≡ w * h - w =
+    mul_comm (h - 1) w ∙ mul-sub w h 1 ∙ omega only in
+  let hh1 : 1 ≤ h = omega only (hy) in
+  let hwle0 : w * 1 ≤ w * h = mul-le-mul_left w hh1 in
+  let hwle : w ≤ w * h =
+    subst (λ z. z ≤ w * h) (mul-one w) hwle0 in
+  let hsum : (h - 1) * w + w ≡ w * h =
+    ap (λ z. z + w) hmulsub ∙ omega only (hwle) in
+  let hlt : y * w + x < w * h =
+    omega only (hmulle, hx, hsum) in
+  let h4 : (y * w + x) * 4 < (w * h) * 4 =
+    mul-lt-mul_of_pos_right hlt (omega only) in
+  let hIneq : (y * w + x) * 4 + 2 < (w * h) * 4 =
+    omega only h4 in
+  let hadd : (y * w + x0) * 4 + 4 * j ≡ (y * w + x) * 4 =
+    ap (λ z. (y * w + x0) * 4 + z) (sym (mul_comm j 4))
+      ∙ (sym (add-mul (y * w + x0) j 4))
+      ∙ ap (λ z. z * 4) (omega only) in
+  let hform : base + 4 * j + 2 ≡ (y * w + x) * 4 + 2 =
+    ap (λ z. z + 4 * j + 2) hbase
+      ∙ ap (λ z. z + 2) hadd in
+  subst (λ z. z < w * h * 4) (sym hform) hIneq
+
+pub succ_mul : (y w : ℕ) → (y + 1) * w ≡ y * w + w
+succ_mul y w =
+  ap (λ z. z * w) (add_comm y 1)
+    ∙ add-mul 1 y w
+    ∙ ap (λ z. z + y * w) (one-mul w)
+    ∙ add_comm w (y * w)
