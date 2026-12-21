@@ -346,6 +346,22 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
 - API state machine (encoder/decoder ladders), JPEG codec integration (libjpeg FFI?), HEIF/AVIF paths, error codes.
 - Performance stage: SIMD/LUT variants bit-exact vs scalar references; benchmark against libultrahdr.
 
+## 4:2:0 upper fill content lift (partial, branch fillupper)
+- `specs/JpegVec.antt` + `proofs/JpegVec.antt`: `fillSpliceAt`, `fillFixY`,
+  `fillFixChroma` models; `slice_store_update`/`splice_get`/`get_or_of_get_elem`
+  abstraction linking sub-slice store updates to whole `&mut [i32; 64]`/`List ℤ`
+  content; quotient/byte-bound lemmas (`div16_*`, `mod8_*`, `pixel_idx_lt`,
+  `float_as_unsigned_lt`, `fastRoundU8F_pf_lt256`).
+- `fill_quadrant_color_420_fix_rows`: proved Y-block exact pointwise content
+  ensures (mask pair selection, fallback Z store, four `cy` pair rows; loop
+  invariant `yb` content in `proofs/Invariants.antt`), with row-byte to
+  `colorSampleAtF` bridge.
+- Remaining: chroma clauses of `fill_quadrant_color_420_fix_rows`
+  (`fillChromaAtPixelF` at `(px0 + 2*fillQuadCellCx coff k, py0 + 2*fillQuadCellCy coff k)`
+  under `fillQuadCellIn coff k` and mask pair; needs `coff % 4 ≡ 0` alignment —
+  callers pass 0/4/32/36), then `fill_band_color_420_interior`, interior/edge
+  helpers, and top-level `fill_blocks_color_420`.
+
 ## Notes on tooling
 - `bazel run //:uhdr.dev` = fast check; `bazel build //:uhdr` = verdict.
 - Parallel work: `git worktree add -b <branch> ../libultrahdr-<name> HEAD` (MODULE.bazel relative path still works).

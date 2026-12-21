@@ -63,8 +63,16 @@ from std.Option use some, none, some-injective
 from std.List use map, zip_with
 from native.List use
     get_or, get_elem?, set, get_elem?-eq-get_or, get_elem?-eq-none, length,
-    length-replicate, length-map, length-zip_with, replicate, get_or-replicate, get_or-map_same, get_or-map_of_lt, get_or-append
+    length-replicate, length-map, length-zip_with, replicate, get_or-replicate,
+    get_or-map_same, get_or-map_of_lt, get_or-append, get_or-append_right,
+    take, drop, take-take, length-take, length-drop, get_or-take, get_or-drop
+from std.List use append-nil
+from Rattle.uhdr.specs.JpegIfdct use buildZ
+from Rattle.uhdr.crate.proofs.JpegIfdct use buildZ_len, buildZ_get
+from RattleChecker.Goals.EachItem {0} use EachItem
+from Rattle.uhdr.crate.proofs.JpegFillFastContent use byte_at_lt
 from native.Decide use dec_lt
+from native.Nat use mul_comm, add-mul, add_comm, add-suc, lt-suc_self
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_elements, same_or_not, at_set_same, at_set_other
 from Rattle.core.specs.Numbers.Simd use
@@ -76,17 +84,37 @@ from RattleTyping.Rules.Vectors.Lanes {0} use
 from RattleLanguage.Operators use wrap
 from RattleLanguage.Syntax use i32, int, u32 as tyU32
 from RattleLanguage.Value use width
-from Rattle.uhdr.specs.JpegColorEnc use fastRgbChainF
+from Rattle.uhdr.specs.JpegColorEnc use colorSampleAtF, i32ByteLevel, colorChannelAtF
+from Rattle.uhdr.specs.JpegColor use rgbToYcbcrF, rgbToYF, kYRF, kYGF, kYBF, rowF
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary32
+from RattleIeee.Arithmetic use add
+from Rattle.uhdr.specs.JpegColor use kHalfF
 from Rattle.uhdr.specs.JpegFill use
     fillAvgU32Cell, fillChromaAvgLevelCell, fillChromaAvgDupLane,
-    fillI32Add, fillRowYByteAt, fillRowBByteAt, fillRowRByteAt
+    fillI32Add, fillRowYByteAt, fillRowBByteAt, fillRowRByteAt,
+    fillRowR, fillRowG, fillRowB,
+    fillMaskPairSet, fillQuadCellIn, fillQuadCellCy, fillQuadCellCx,
+    fillChromaAtPixelF
+from Rattle.uhdr.specs.JpegVec use fillFixY, fillFixChroma, fillSpliceAt
+from Rattle.uhdr.specs.JpegGrayEnc use clampX, levelShiftZ
+from Rattle.uhdr.crate.proofs.JpegFast use rgb_fast_chain_eq_bytes, fastRgbChainF, fastRoundU8F
+from Rattle.uhdr.crate.proofs.JpegFill420Lift use i32ByteLevel_byte, clampX_lt_eq
+from Rattle.uhdr.crate.proofs.JpegVec use splice_get, fillMaskPair_false, float_as_unsigned_lt,
+    slice_store_update, get_or_of_get_elem, get_or_of_get_elem_nat, between_length, buildZ_full,
+    div16_mul_add, mod8_mul16_add, div8_mul16_add, div8_lt8, mod8_lt8,
+    div8_ge8, mod8_ge8, succ_mul, pixel_idx_lt, div16_lt_of_lt,
+    div16_ge_of_le,
+    fillMaskPair_true, fillFixY_step_false, fillFixChroma_step_false
 from Rattle.uhdr.crate.needs use
     jpegcolorenc-chroma4_avg-returns-goal,
     jpegcolorenc-chroma4_avg_level-returns-goal,
     jpegcolorenc-chroma4_avg_dup_level-returns-goal,
     jpegcolorenc-ycbcr8_row_fallback-returns-goal,
     jpegcolorenc-ycbcr8_row_fallback-loop-i-init-goal,
-    jpegcolorenc-ycbcr8_row_fallback-loop-i-preserved-goal
+    jpegcolorenc-ycbcr8_row_fallback-loop-i-preserved-goal,
+    jpegcolorenc-fill_quadrant_color_420_fix_rows-loop-cy-init-goal,
+    jpegcolorenc-fill_quadrant_color_420_fix_rows-loop-cy-preserved-goal
 
 pub ruleset default_tactic = (auto, map-replicate)
 
@@ -941,3 +969,572 @@ jpegcolorenc-ycbcr8_row_fallback-loop-i-preserved known =
       row_set_step lR i k iNext vR (fillRowRByteAt rgba base k)
         hiR hkL hNext hv (invR k hk) in
   (hLe, y, b, r)
+
+-- ---- Row byte to scalar sample levels --------------------------------------
+
+pub fastRoundU8F_pf_lt256 : (x : Float) → fastRoundU8F x < 256
+unfolding fastRoundU8F kHalfF
+fastRoundU8F_pf_lt256 x = float_as_unsigned_lt 8 (add binary32 x kHalfF)
+
+pub rowY_level_sample :
+    (rgba : List ℕ) (w h x0 y j base : ℕ)
+    → x0 + 8 ≤ w → y < h → j < 8
+    → base ≡ (y * w + x0) * 4
+    → get_or rgba (base + 4 * j) 0 < 256
+    → get_or rgba (base + 4 * j + 1) 0 < 256
+    → get_or rgba (base + 4 * j + 2) 0 < 256
+    → i32ByteLevel (fillRowYByteAt rgba base j)
+      ≡ colorSampleAtF rgba w h 0 (x0 + j) y
+unfolding fillRowYByteAt fillRowR fillRowG fillRowB fastRgbChainF fastRoundU8F
+  colorChannelAtF clampX rgbToYcbcrF colorSampleAtF levelShiftZ
+rowY_level_sample rgba w h x0 y j base hx0 hy hj hbase hr hg hb =
+  let r = get_or rgba (base + 4 * j) 0 in
+  let g = get_or rgba (base + 4 * j + 1) 0 in
+  let b = get_or rgba (base + 4 * j + 2) 0 in
+  let px = x0 + j in
+  let pb = 4 * (y * w + px) in
+  let hpx : px < w = omega only (hx0, hj) in
+  let hxr : clampX px w ≡ px = clampX_lt_eq px w hpx in
+  let hyr : clampX y h ≡ y = clampX_lt_eq y h hy in
+  let hpb0 : base + 4 * j ≡ (y * w + x0) * 4 + 4 * j =
+    ap (λ z. z + 4 * j) hbase in
+  let hpb : base + 4 * j ≡ pb = hpb0 ∙ omega only in
+  let hpb1 : base + 4 * j + 1 ≡ pb + 1 = ap (λ z. z + 1) hpb in
+  let hpb2 : base + 4 * j + 2 ≡ pb + 2 = ap (λ z. z + 2) hpb in
+  let hR : get_or rgba pb 0 ≡ r = sym (ap (λ z. get_or rgba z 0) hpb) in
+  let hG : get_or rgba (pb + 1) 0 ≡ g =
+    sym (ap (λ z. get_or rgba z 0) hpb1) in
+  let hB : get_or rgba (pb + 2) 0 ≡ b =
+    sym (ap (λ z. get_or rgba z 0) hpb2) in
+  let hchan : colorChannelAtF rgba w h 0 px y
+      ≡ rgbToYF (get_or rgba pb 0) (get_or rgba (pb + 1) 0)
+          (get_or rgba (pb + 2) 0) =
+    grind only (hxr, hyr) in
+  let hchan2 : colorChannelAtF rgba w h 0 px y
+      ≡ (rgbToYcbcrF r g b).0 =
+    hchan ∙ grind only (hR, hG, hB) in
+  let hfast0 : fillRowYByteAt rgba base j ≡ (fastRgbChainF r g b).0 = refl in
+  let hlt0 : (fastRgbChainF r g b).0 < 256 =
+    fastRoundU8F_pf_lt256 (rowF kYRF kYGF kYBF (of_int binary32 (pos r))
+      (of_int binary32 (pos g)) (of_int binary32 (pos b))) in
+  let hlt : fillRowYByteAt rgba base j < 256 =
+    subst (λ z. z < 256) (sym hfast0) hlt0 in
+  let hfastEq : fillRowYByteAt rgba base j ≡ (rgbToYcbcrF r g b).0 =
+    hfast0 ∙ (rgb_fast_chain_eq_bytes r g b hr hg hb).0 in
+  let h1 : i32ByteLevel (fillRowYByteAt rgba base j)
+      ≡ pos (fillRowYByteAt rgba base j) -ℤ pos 128 =
+    i32ByteLevel_byte (fillRowYByteAt rgba base j) hlt in
+  let h2 : pos (fillRowYByteAt rgba base j) -ℤ pos 128
+      ≡ pos (colorChannelAtF rgba w h 0 px y) -ℤ pos 128 =
+    ap (λ z. pos z -ℤ pos 128) (hfastEq ∙ sym hchan2) in
+  let h3 : pos (colorChannelAtF rgba w h 0 px y) -ℤ pos 128
+      ≡ colorSampleAtF rgba w h 0 px y = refl in
+  h1 ∙ h2 ∙ h3
+
+-- ---- Quadrant fix-rows loop content invariant ------------------------------
+
+pub and_false_r : (a : Bool) → (a && false) ≡ false
+and_false_r true = refl
+and_false_r false = refl
+
+pub jpegcolorenc-fill_quadrant_color_420_fix_rows-loop-cy-init {𝓁} :
+    jpegcolorenc-fill_quadrant_color_420_fix_rows-loop-cy-init-goal {𝓁}
+jpegcolorenc-fill_quadrant_color_420_fix_rows-loop-cy-init known =
+  let rgba = known.args.rgba.now in
+  let w = known.args.width in
+  let h = known.args.height in
+  let px0 = known.args.px0 in
+  let py0 = known.args.py0 in
+  let mask = known.args.row_mask in
+  let coff = known.args.coff in
+  let yOld = known.args.yb.old in
+  let cbOld = known.args.cbb.old in
+  let crOld = known.args.crb.old in
+  let hle : 0 ≤ 4 = omega only in
+  let hyLen : length yOld ≡ 64 = known.ranges.yb-length in
+  let hcbLen : length cbOld ≡ 64 = known.ranges.cbb-length in
+  let hcrLen : length crOld ≡ 64 = known.ranges.crb-length in
+  let mkY : (k : ℕ) → k < 64 →
+      get_elem? yOld k ≡ some (fillFixY yOld rgba w h px0 py0 mask 0 k) =
+    λ k hk.
+      let eGet : get_elem? yOld k ≡ some (get_or yOld k (pos 0)) =
+        get_elem?-eq-get_or yOld (pos 0) (omega only (hk, hyLen)) in
+      let c : fillFixY yOld rgba w h px0 py0 mask 0 k
+          ≡ get_or yOld k (pos 0) =
+        cond_bool_false _ _ (ltb_zero (k / 16)) in
+      eGet ∙ ap some (sym c) in
+  let mkC : (old : List ℤ) (comp : ℕ) (hlen : length old ≡ 64) →
+      (k : ℕ) → k < 64 →
+        get_elem? old k
+          ≡ some (fillFixChroma old rgba w h px0 py0 comp coff mask 0 k) =
+    λ old comp hlen k hk.
+      let eGet : get_elem? old k ≡ some (get_or old k (pos 0)) =
+        get_elem?-eq-get_or old (pos 0) (omega only (hk, hlen)) in
+      let hfl : ltb (fillQuadCellCy coff k) 0 ≡ false =
+        ltb_zero (fillQuadCellCy coff k) in
+      let hcond : (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) 0)
+          ≡ false =
+        ap (λ z. fillQuadCellIn coff k && z) hfl
+          ∙ and_false_r (fillQuadCellIn coff k) in
+      let c : fillFixChroma old rgba w h px0 py0 comp coff mask 0 k
+          ≡ get_or old k (pos 0) =
+        cond_bool_false _ _ hcond in
+      eGet ∙ ap some (sym c) in
+  (hle, hyLen, hcbLen, hcrLen, mkY)
+
+pub jpegcolorenc-fill_quadrant_color_420_fix_rows-loop-cy-preserved {𝓁} :
+    jpegcolorenc-fill_quadrant_color_420_fix_rows-loop-cy-preserved-goal {𝓁}
+jpegcolorenc-fill_quadrant_color_420_fix_rows-loop-cy-preserved known =
+  let inv = known.loop-cy.invariant in
+  let cy = known.loop-cy.cy in
+  let cy1 = known.cy.result in
+  let hNext : cy1 ≡ cy + 1 = known.cy.is in
+  let hle : cy1 ≤ 4 =
+    subst (λ z. z ≤ 4) (sym hNext)
+      (omega only (inv.0, known.loop-cy-test.is)) in
+  let rgba = known.args.rgba.now in
+  let w = known.args.width in
+  let h = known.args.height in
+  let px0 = known.args.px0 in
+  let py0 = known.args.py0 in
+  let mask = known.args.row_mask in
+  let coff = known.args.coff in
+  let yEnt = known.args.yb.old in
+  let cbEnt = known.args.cbb.old in
+  let crEnt = known.args.crb.old in
+  let yLen : length known.if-pair_bits-ne0.yb ≡ 64 =
+    known.ranges-if-pair_bits-ne0.yb-length in
+  let cbLen : length known.if-pair_bits-ne0.cbb ≡ 64 =
+    known.ranges-if-pair_bits-ne0.cbb-length in
+  let crLen : length known.if-pair_bits-ne0.crb ≡ 64 =
+    known.ranges-if-pair_bits-ne0.crb-length in
+  elim known.if-pair_bits-ne0.branch [
+  | inl way ↦
+      let vals0 = way.ycbcr8_row_fallback-y00.result.0 in
+      let vals1 = way.ycbcr8_row_fallback-y10.result.0 in
+      let g0 : ℕ → ℤ = λ j. i32ByteLevel (get_or vals0 j 0) in
+      let g1 : ℕ → ℤ = λ j. i32ByteLevel (get_or vals1 j 0) in
+      let yi = way.yi.result in
+      let hyi : yi ≡ cy * 16 = way.yi.is in
+      let hWholeLen : length known.loop-cy.yb ≡ 64 = inv.1 in
+      let hA0Len : length way.borrow-index.new ≡ 64 =
+        way.ranges-returned-yb.yb-length in
+      let hA1Len : length way.borrow-index-then-pair_bits-ne0.new ≡ 64 =
+        way.ranges-returned-yb-2.yb-length in
+      let hyi8 : yi + 8 ≤ 64 = omega only (hyi, known.loop-cy-test.is) in
+      let hyi16 : yi + 16 ≤ 64 = omega only (hyi, known.loop-cy-test.is) in
+      let hend0 : yi + 8 ≤ length known.loop-cy.yb =
+        subst (λ z. yi + 8 ≤ z) (sym hWholeLen) hyi8 in
+      let hend1 : yi + 16 ≤ length way.borrow-index.new =
+        subst (λ z. yi + 16 ≤ z) (sym hA0Len) hyi16 in
+      let hL0 : (way.index.result.old
+            ≡ drop yi (take (yi + 8) known.loop-cy.yb))
+          × (way.borrow-index.new
+            ≡ (take yi (take (yi + 8) known.loop-cy.yb)
+                ++ way.index.result.new)
+              ++ drop (yi + 8) known.loop-cy.yb) =
+        way.index.ensures.value in
+      let hL1 : (way.index-then-pair_bits-ne0.result.old
+            ≡ drop (yi + 8) (take (yi + 16) way.borrow-index.new))
+          × (way.borrow-index-then-pair_bits-ne0.new
+            ≡ (take (yi + 8) (take (yi + 16) way.borrow-index.new)
+                ++ way.index-then-pair_bits-ne0.result.new)
+              ++ drop (yi + 16) way.borrow-index.new) =
+        way.index-then-pair_bits-ne0.ensures.value in
+      let hS0 : way.borrow.new
+          ≡ buildZ g0 8 ++ drop 8 way.index.result.old =
+        way.store_row8_i32.ensures.value in
+      let hE0 : way.index.result.new ≡ way.borrow.new =
+        way.end-value in
+      let hS1 : way.borrow-2.new
+          ≡ buildZ g1 8 ++ drop 8 way.index-then-pair_bits-ne0.result.old =
+        way.store_row8_i32-then-pair_bits-ne0.ensures.value in
+      let hE1 : way.index-then-pair_bits-ne0.result.new ≡ way.borrow-2.new =
+        way.end-value-2 in
+      let holdLen0 : length way.index.result.old ≡ 8 =
+        ap length hL0.0
+          ∙ between_length known.loop-cy.yb yi (yi + 8) hend0
+          ∙ omega only in
+      let hpartLen0 : length way.index.result.new ≡ 8 =
+        way.index.range-last_length ∙ holdLen0 in
+      let holdLen1 : length way.index-then-pair_bits-ne0.result.old ≡ 8 =
+        ap length hL1.0
+          ∙ between_length way.borrow-index.new (yi + 8) (yi + 16) hend1
+          ∙ omega only in
+      let hpartLen1 : length way.index-then-pair_bits-ne0.result.new ≡ 8 =
+        way.index-then-pair_bits-ne0.range-last_length ∙ holdLen1 in
+      let hWhole0 : way.borrow-index.new
+          ≡ (take yi (take (yi + 8) known.loop-cy.yb) ++ way.borrow.new)
+            ++ drop (yi + 8) known.loop-cy.yb =
+        hL0.1 ∙ ap (λ l. (take yi (take (yi + 8) known.loop-cy.yb) ++ l)
+          ++ drop (yi + 8) known.loop-cy.yb) hE0 in
+      let hWhole1 : way.borrow-index-then-pair_bits-ne0.new
+          ≡ (take (yi + 8) (take (yi + 16) way.borrow-index.new)
+              ++ way.borrow-2.new)
+            ++ drop (yi + 16) way.borrow-index.new =
+        hL1.1 ∙ ap (λ l. (take (yi + 8) (take (yi + 16)
+          way.borrow-index.new) ++ l)
+          ++ drop (yi + 16) way.borrow-index.new) hE1 in
+      let hGetA : (k : ℕ) → k < 64 →
+          get_elem? way.borrow-index.new k
+            ≡ some (fillSpliceAt known.loop-cy.yb (buildZ g0 8) yi
+              (yi + 8) k) =
+        λ k hk.
+          slice_store_update known.loop-cy.yb way.index.result.old
+            way.borrow.new way.borrow-index.new yi (yi + 8) 8 g0
+            (omega only) hend0 (omega only) hL0.0 holdLen0 hS0 hWhole0
+            k (subst (λ z. k < z) (sym hWholeLen) hk) in
+      let hGetB : (k : ℕ) → k < 64 →
+          get_elem? way.borrow-index-then-pair_bits-ne0.new k
+            ≡ some (fillSpliceAt way.borrow-index.new (buildZ g1 8)
+              (yi + 8) (yi + 16) k) =
+        λ k hk.
+          slice_store_update way.borrow-index.new
+            way.index-then-pair_bits-ne0.result.old way.borrow-2.new
+            way.borrow-index-then-pair_bits-ne0.new (yi + 8) (yi + 16) 8 g1
+            (omega only) hend1 (omega only) hL1.0 holdLen1 hS1 hWhole1
+            k (subst (λ z. k < z) (sym hA0Len) hk) in
+      let hw : 0 < w = omega only (known.requires) in
+      let hx0r : px0 + 8 ≤ w = omega only (known.requires) in
+      let hy0r : py0 + 8 ≤ h = omega only (known.requires) in
+      let hlenR : length rgba ≡ w * h * 4 =
+        omega only (known.requires) in
+      let hyaEq : way.ya.result ≡ py0 + 2 * cy =
+        way.ya.is ∙ ap (λ z. py0 + z) (mul_comm cy 2) in
+      let hy1Eq : way.ya.result + 1 ≡ py0 + (2 * cy + 1) =
+        ap (λ z. z + 1) hyaEq ∙ omega only in
+      let hyaLt : way.ya.result < h =
+        omega only (hy0r, hyaEq, known.loop-cy-test.is) in
+      let hy1Lt : way.ya.result + 1 < h =
+        omega only (hy0r, hy1Eq, known.loop-cy-test.is) in
+      let hrbBase : way.rb.result ≡ ((way.ya.result + 1) * w + px0) * 4 =
+        let hrb1 : way.rb.result
+            ≡ ((way.ya.result * w + px0) * 4 + w * 4) =
+          way.rb.is ∙ ap (λ z. z + w * 4) way.ra.is in
+        let hstep0 : (way.ya.result * w + px0) * 4 + w * 4
+            ≡ (way.ya.result * w + px0 + w) * 4 =
+          sym (add-mul (way.ya.result * w + px0) w 4) in
+        let hstep1 : (way.ya.result * w + px0 + w)
+            ≡ (way.ya.result * w + w + px0) = omega only in
+        let hstep2 : (way.ya.result * w + px0 + w)
+            ≡ ((way.ya.result + 1) * w + px0) =
+          hstep1 ∙ ap (λ z. z + px0)
+            (sym (succ_mul way.ya.result w)) in
+        hrb1 ∙ hstep0 ∙ ap (λ z. z * 4) hstep2 in
+      let byteLtAt : (base : ℕ) (y : ℕ) (j : ℕ)
+          → base ≡ (y * w + px0) * 4 → y < h → j < 8
+          → (get_or rgba (base + 4 * j) 0 < 256)
+            × (get_or rgba (base + 4 * j + 1) 0 < 256)
+            × (get_or rgba (base + 4 * j + 2) 0 < 256)  =
+        λ base y j hbase hyj hj.
+          let hIdxLt : base + 4 * j + 2 < length rgba =
+            let hWH : base + 4 * j + 2 < w * h * 4 =
+              pixel_idx_lt w h px0 y j base hw hx0r hyj hj hbase in
+            subst (λ z. base + 4 * j + 2 < z) (sym hlenR) hWH in
+          let hI0 : base + 4 * j < length rgba = omega only hIdxLt in
+          let hI1 : base + 4 * j + 1 < length rgba = omega only hIdxLt in
+          (byte_at_lt rgba (base + 4 * j) known.ranges.rgba-items hI0,
+           byte_at_lt rgba (base + 4 * j + 1) known.ranges.rgba-items hI1,
+           byte_at_lt rgba (base + 4 * j + 2) known.ranges.rgba-items hIdxLt) in
+      let row0 : (j : ℕ) → j < 8 →
+          i32ByteLevel (fillRowYByteAt rgba way.ra.result j)
+            ≡ colorSampleAtF rgba w h 0 (px0 + j) (py0 + 2 * cy)  =
+        λ j hj.
+          let hb = byteLtAt way.ra.result way.ya.result j way.ra.is hyaLt hj in
+          rowY_level_sample rgba w h px0 way.ya.result j way.ra.result
+            hx0r hyaLt hj way.ra.is hb.0 hb.1 hb.2
+            ∙ ap (λ z. colorSampleAtF rgba w h 0 (px0 + j) z) hyaEq in
+      let row1 : (j : ℕ) → j < 8 →
+          i32ByteLevel (fillRowYByteAt rgba way.rb.result j)
+            ≡ colorSampleAtF rgba w h 0 (px0 + j) (py0 + (2 * cy + 1))  =
+        λ j hj.
+          let hb = byteLtAt way.rb.result (way.ya.result + 1) j hrbBase hy1Lt hj in
+          rowY_level_sample rgba w h px0 (way.ya.result + 1) j way.rb.result
+            hx0r hy1Lt hj hrbBase hb.0 hb.1 hb.2
+            ∙ ap (λ z. colorSampleAtF rgba w h 0 (px0 + j) z) hy1Eq in
+      let orBuildZ : (g : ℕ → ℤ) (n j : ℕ) → j < n →
+          get_or (buildZ g n) j (pos 0) ≡ g j  =
+        λ g n j hj.
+          get_or_of_get_elem (buildZ g n) j
+            (subst (λ z. j < z) (sym (buildZ_len g n)) hj)
+            (buildZ_get g j n hj) in
+      let orA : (j : ℕ) → j < 64 →
+          get_or way.borrow-index.new j (pos 0)
+            ≡ fillSpliceAt known.loop-cy.yb (buildZ g0 8) yi (yi + 8) j  =
+        λ j hj.
+          get_or_of_get_elem way.borrow-index.new j
+            (subst (λ z. j < z) (sym hA0Len) hj) (hGetA j hj) in
+      let orW : (j : ℕ) → j < 64 →
+          get_or known.loop-cy.yb j (pos 0)
+            ≡ fillFixY yEnt rgba w h px0 py0 mask cy j  =
+        λ j hj.
+          get_or_of_get_elem known.loop-cy.yb j
+            (subst (λ z. j < z) (sym hWholeLen) hj) (inv.4 j hj) in
+      let hval1 : (j : ℕ) → j < 8 →
+          i32ByteLevel (get_or vals0 j 0)
+            ≡ colorSampleAtF rgba w h 0 (px0 + j) (py0 + 2 * cy)  =
+        λ j hj.
+          let he : get_elem? vals0 j
+              ≡ some (fillRowYByteAt rgba way.ra.result j) =
+            (way.ycbcr8_row_fallback-y00.ensures.value j hj).0 in
+          let hor : get_or vals0 j 0
+              ≡ fillRowYByteAt rgba way.ra.result j =
+            get_or_of_get_elem_nat vals0 j
+              (subst (λ z. j < z)
+                (sym way.ycbcr8_row_fallback-y00.range-field-0-length) hj) he in
+          ap i32ByteLevel hor ∙ row0 j hj in
+      let hval2 : (j : ℕ) → j < 8 →
+          i32ByteLevel (get_or vals1 j 0)
+            ≡ colorSampleAtF rgba w h 0 (px0 + j) (py0 + (2 * cy + 1))  =
+        λ j hj.
+          let he : get_elem? vals1 j
+              ≡ some (fillRowYByteAt rgba way.rb.result j) =
+            (way.ycbcr8_row_fallback-y10.ensures.value j hj).0 in
+          let hor : get_or vals1 j 0
+              ≡ fillRowYByteAt rgba way.rb.result j =
+            get_or_of_get_elem_nat vals1 j
+              (subst (λ z. j < z)
+                (sym way.ycbcr8_row_fallback-y10.range-field-0-length) hj) he in
+          ap i32ByteLevel hor ∙ row1 j hj in
+      let hmaskT : fillMaskPairSet mask cy ≡ true =
+        fillMaskPair_true mask cy known.pair_bits.result
+          known.pair_bits.is way.if-pair_bits-ne0.is in
+      let hcySucc : cy + 1 ≡ cy1 = sym hNext in
+      let hcySuc : cy + 1 ≡ suc cy = add-suc cy 0 ∙ ap suc (omega only) in
+      let hltSucc : cy < cy + 1 =
+        subst (λ z. cy < z) (sym hcySuc) (lt-suc_self cy) in
+      let yk : (k : ℕ) → k < 64 →
+          get_elem? known.if-pair_bits-ne0.yb k
+            ≡ some (fillFixY yEnt rgba w h px0 py0 mask cy1 k)  =
+        λ k hk.
+          let hLhs : get_elem? known.if-pair_bits-ne0.yb k
+              ≡ get_elem? way.borrow-index-then-pair_bits-ne0.new k =
+            ap (λ l. get_elem? l k) way.yb-is in
+          let hMid  = hGetB k hk in
+          let q = k / 16 in
+          let hyi16 : yi ≡ 16 * cy = hyi ∙ mul_comm cy 16 in
+          elim (dec_lt k (yi + 8)) [
+          | yes hlt8 ↦
+              let ht8 : ltb k (yi + 8) ≡ true =
+                (ltb-eq-true_iff k (yi + 8)).1 hlt8 in
+              let hF1 : fillSpliceAt way.borrow-index.new (buildZ g1 8)
+                    (yi + 8) (yi + 16) k
+                  ≡ get_or way.borrow-index.new k (pos 0) =
+                cond_bool_true _ _ ht8 in
+              let hF2 : get_or way.borrow-index.new k (pos 0)
+                  ≡ fillSpliceAt known.loop-cy.yb (buildZ g0 8) yi
+                    (yi + 8) k = orA k hk in
+              elim (dec_lt k yi) [
+              | yes hltY ↦
+                  let htY : ltb k yi ≡ true =
+                    (ltb-eq-true_iff k yi).1 hltY in
+                  let hF0 : fillSpliceAt known.loop-cy.yb (buildZ g0 8) yi
+                        (yi + 8) k
+                      ≡ get_or known.loop-cy.yb k (pos 0) =
+                    cond_bool_true _ _ htY in
+                  let hW  = orW k hk in
+                  let hk16 : k < 16 * cy =
+                    subst (λ z. k < z) (hyi ∙ mul_comm cy 16) hltY in
+                  let hqlt : q < cy = div16_lt_of_lt cy k hk16 in
+                  let htq : ltb q cy ≡ true =
+                    (ltb-eq-true_iff q cy).1 hqlt in
+                  let hqlt1 : q < cy1 =
+                    subst (λ z. q < z) hcySucc (omega only hqlt) in
+                  let htq1 : ltb q cy1 ≡ true =
+                    (ltb-eq-true_iff q cy1).1 hqlt1 in
+                  let c1 : fillFixY yEnt rgba w h px0 py0 mask cy k
+                      ≡ cond (fillMaskPairSet mask q)
+                          (colorSampleAtF rgba w h 0 (px0 + k % 8)
+                            (py0 + k / 8))
+                          (get_or yEnt k (pos 0)) =
+                    cond_bool_true _ _ htq in
+                  let c2 : fillFixY yEnt rgba w h px0 py0 mask cy1 k
+                      ≡ cond (fillMaskPairSet mask q)
+                          (colorSampleAtF rgba w h 0 (px0 + k % 8)
+                            (py0 + k / 8))
+                          (get_or yEnt k (pos 0)) =
+                    cond_bool_true _ _ htq1 in
+                  let hstep : fillFixY yEnt rgba w h px0 py0 mask cy k
+                      ≡ fillFixY yEnt rgba w h px0 py0 mask cy1 k =
+                    c1 ∙ sym c2 in
+                  hLhs ∙ hMid ∙ ap some (hF1 ∙ hF2 ∙ hF0 ∙ hW ∙ hstep)
+              | no hnltY ↦
+                  let hgeY : yi ≤ k = omega only hnltY in
+                  let j = k - yi in
+                  let hj8 : j < 8 = omega only (hgeY, hlt8) in
+                  let hkY : k ≡ 16 * cy + j =
+                    (omega only (hgeY)) ∙ ap (λ z. z + j) hyi16 in
+                  let hkm : k % 8 ≡ j =
+                    ap (λ z. z % 8) hkY
+                      ∙ mod8_mul16_add cy j
+                      ∙ mod8_lt8 j hj8 in
+                  let hkd : k / 8 ≡ 2 * cy =
+                    ap (λ z. z / 8) hkY
+                      ∙ div8_mul16_add cy j
+                      ∙ ap (λ z. 2 * cy + z) (div8_lt8 j hj8)
+                      ∙ omega only in
+                  let hqcy : q ≡ cy =
+                    ap (λ z. z / 16) hkY ∙ div16_mul_add cy j (omega only hj8) in
+                  let htYf : ltb k yi ≡ false =
+                    (ltb-eq-false_iff k yi).1 (omega only hnltY) in
+                  let hYc : fillSpliceAt known.loop-cy.yb (buildZ g0 8) yi
+                        (yi + 8) k
+                      ≡ get_or (buildZ g0 8) j (pos 0) =
+                    let cOut : fillSpliceAt known.loop-cy.yb (buildZ g0 8) yi
+                          (yi + 8) k
+                        ≡ cond (ltb k (yi + 8)) (get_or (buildZ g0 8) (k - yi) (pos 0))
+                            (get_or known.loop-cy.yb k (pos 0)) =
+                      cond_bool_false _ _ htYf in
+                    cOut ∙ cond_bool_true _ _ ht8 in
+                  let hB0 : fillSpliceAt known.loop-cy.yb (buildZ g0 8) yi
+                        (yi + 8) k ≡ g0 j =
+                    hYc ∙ orBuildZ g0 8 j hj8 in
+                  let hg0 : g0 j
+                      ≡ colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8) =
+                    hval1 j hj8
+                      ∙ sym (ap₂ (λ a b. colorSampleAtF rgba w h 0
+                          (px0 + a) (py0 + b)) hkm hkd) in
+                  let hltq : q < cy + 1 =
+                    subst (λ z. z < cy + 1) (sym hqcy) hltSucc in
+                  let hltq1 : q < cy1 = subst (λ z. q < z) hcySucc hltq in
+                  let hqcyT : ltb q cy1 ≡ true =
+                    (ltb-eq-true_iff q cy1).1 hltq1 in
+                  let hmaskQ : fillMaskPairSet mask q ≡ true =
+                    subst (λ z. fillMaskPairSet mask z ≡ true) (sym hqcy) hmaskT in
+                  let hS = colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8) in
+                  let oldv = get_or yEnt k (pos 0) in
+                  let hTgt : fillFixY yEnt rgba w h px0 py0 mask cy1 k ≡ hS =
+                    cond_bool_true (cond (fillMaskPairSet mask q) hS oldv) oldv
+                      hqcyT
+                      ∙ cond_bool_true hS oldv hmaskQ in
+                  hLhs ∙ hMid ∙ ap some (hF1 ∙ hF2 ∙ hB0 ∙ hg0 ∙ sym hTgt)
+              ]
+          | no hnlt8 ↦
+              let hge8 : yi + 8 ≤ k = omega only hnlt8 in
+              let ht8f : ltb k (yi + 8) ≡ false =
+                (ltb-eq-false_iff k (yi + 8)).1 (omega only hnlt8) in
+              let hF1 : fillSpliceAt way.borrow-index.new (buildZ g1 8)
+                    (yi + 8) (yi + 16) k
+                  ≡ cond (ltb k (yi + 16))
+                      (get_or (buildZ g1 8) (k - (yi + 8)) (pos 0))
+                      (get_or way.borrow-index.new k (pos 0)) =
+                cond_bool_false _ _ ht8f in
+              elim (dec_lt k (yi + 16)) [
+              | yes hlt16 ↦
+                  let ht16 : ltb k (yi + 16) ≡ true =
+                    (ltb-eq-true_iff k (yi + 16)).1 hlt16 in
+                  let j = k - (yi + 8) in
+                  let hj8 : j < 8 = omega only (hge8, hlt16) in
+                  let hF1' : fillSpliceAt way.borrow-index.new (buildZ g1 8)
+                        (yi + 8) (yi + 16) k ≡ get_or (buildZ g1 8) j (pos 0) =
+                    hF1 ∙ cond_bool_true _ _ ht16 in
+                  let hB1 : fillSpliceAt way.borrow-index.new (buildZ g1 8)
+                        (yi + 8) (yi + 16) k ≡ g1 j =
+                    hF1' ∙ orBuildZ g1 8 j hj8 in
+                  let hkj : k ≡ yi + 8 + j = omega only (hge8) in
+                  let hkY : k ≡ 16 * cy + (8 + j) =
+                    hkj ∙ ap (λ z. z + 8 + j) hyi16 ∙ omega only in
+                  let h8j16 : 8 + j < 16 = omega only hj8 in
+                  let h8jge : 8 ≤ 8 + j = omega only in
+                  let hkm : k % 8 ≡ j =
+                    ap (λ z. z % 8) hkY
+                      ∙ mod8_mul16_add cy (8 + j)
+                      ∙ mod8_ge8 (8 + j) h8jge h8j16
+                      ∙ omega only in
+                  let hkd : k / 8 ≡ 2 * cy + 1 =
+                    ap (λ z. z / 8) hkY
+                      ∙ div8_mul16_add cy (8 + j)
+                      ∙ ap (λ z. 2 * cy + z) (div8_ge8 (8 + j) h8jge h8j16)
+                      ∙ omega only in
+                  let hqcy : q ≡ cy =
+                    ap (λ z. z / 16) hkY ∙ div16_mul_add cy (8 + j) h8j16 in
+                  let hg1 : g1 j
+                      ≡ colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8) =
+                    hval2 j hj8
+                      ∙ sym (ap₂ (λ a b. colorSampleAtF rgba w h 0
+                          (px0 + a) (py0 + b)) hkm hkd) in
+                  let hltq : q < cy + 1 =
+                    subst (λ z. z < cy + 1) (sym hqcy) hltSucc in
+                  let hltq1 : q < cy1 = subst (λ z. q < z) hcySucc hltq in
+                  let hqcyT : ltb q cy1 ≡ true =
+                    (ltb-eq-true_iff q cy1).1 hltq1 in
+                  let hmaskQ : fillMaskPairSet mask q ≡ true =
+                    subst (λ z. fillMaskPairSet mask z ≡ true) (sym hqcy) hmaskT in
+                  let hS = colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8) in
+                  let oldv = get_or yEnt k (pos 0) in
+                  let hTgt : fillFixY yEnt rgba w h px0 py0 mask cy1 k ≡ hS =
+                    cond_bool_true (cond (fillMaskPairSet mask q) hS oldv) oldv
+                      hqcyT
+                      ∙ cond_bool_true hS oldv hmaskQ in
+                  hLhs ∙ hMid ∙ ap some (hB1 ∙ hg1 ∙ sym hTgt)
+              | no hnlt16 ↦
+                  let hge16 : yi + 16 ≤ k = omega only hnlt16 in
+                  let ht16f : ltb k (yi + 16) ≡ false =
+                    (ltb-eq-false_iff k (yi + 16)).1 (omega only hnlt16) in
+                  let hF1' : fillSpliceAt way.borrow-index.new (buildZ g1 8)
+                        (yi + 8) (yi + 16) k
+                      ≡ get_or way.borrow-index.new k (pos 0) =
+                    hF1 ∙ cond_bool_false _ _ ht16f in
+                  let hF2 : get_or way.borrow-index.new k (pos 0)
+                      ≡ fillSpliceAt known.loop-cy.yb (buildZ g0 8) yi
+                        (yi + 8) k = orA k hk in
+                  let hYf1 : ltb k yi ≡ false =
+                    (ltb-eq-false_iff k yi).1
+                      (omega only (hge16, hyi16)) in
+                  let hYf8 : ltb k (yi + 8) ≡ false =
+                    (ltb-eq-false_iff k (yi + 8)).1
+                      (omega only (hge16, hyi16)) in
+                  let hYall : fillSpliceAt known.loop-cy.yb (buildZ g0 8) yi
+                        (yi + 8) k ≡ get_or known.loop-cy.yb k (pos 0) =
+                    cond_bool_false _ _ hYf1 ∙ cond_bool_false _ _ hYf8 in
+                  let hW  = orW k hk in
+                  let h16cy : yi + 16 ≡ (cy + 1) * 16 =
+                    ap (λ z. z + 16) hyi
+                      ∙ sym (succ_mul cy 16) in
+                  let hge16' : (cy + 1) * 16 ≤ k =
+                    subst (λ z. z ≤ k) h16cy hge16 in
+                  let hqge : cy + 1 ≤ q =
+                    div16_ge_of_le cy k hge16' in
+                  let hqge1 : cy1 ≤ q =
+                    subst (λ z. z ≤ q) (sym hNext) hqge in
+                  let hqcf : ltb q cy ≡ false =
+                    (ltb-eq-false_iff q cy).1 (omega only hqge) in
+                  let hqc1f : ltb q cy1 ≡ false =
+                    (ltb-eq-false_iff q cy1).1 (omega only hqge1) in
+                  let c1 : fillFixY yEnt rgba w h px0 py0 mask cy k
+                      ≡ get_or yEnt k (pos 0) =
+                    cond_bool_false _ _ hqcf in
+                  let c2 : fillFixY yEnt rgba w h px0 py0 mask cy1 k
+                      ≡ get_or yEnt k (pos 0) =
+                    cond_bool_false _ _ hqc1f in
+                  let hstep : fillFixY yEnt rgba w h px0 py0 mask cy k
+                      ≡ fillFixY yEnt rgba w h px0 py0 mask cy1 k =
+                    c1 ∙ sym c2 in
+                  hLhs ∙ hMid ∙ ap some (hF1' ∙ hF2 ∙ hYall ∙ hW ∙ hstep)
+              ]
+          ] in
+      (hle, yLen, cbLen, crLen, yk)
+  | inr way ↦
+      let hmaskF : fillMaskPairSet mask cy ≡ false =
+        fillMaskPair_false mask cy known.pair_bits.result
+          known.pair_bits.is way.if-pair_bits-ne0.is in
+      let yk : (k : ℕ) → k < 64 →
+          get_elem? known.if-pair_bits-ne0.yb k
+            ≡ some (fillFixY yEnt rgba w h px0 py0 mask cy1 k) =
+        λ k hk.
+          let hL : get_elem? known.if-pair_bits-ne0.yb k
+              ≡ get_elem? known.loop-cy.yb k =
+            ap (λ l. get_elem? l k) way.yb-is in
+          let hInv : get_elem? known.loop-cy.yb k
+              ≡ some (fillFixY yEnt rgba w h px0 py0 mask cy k) =
+            inv.4 k hk in
+          let hstep : fillFixY yEnt rgba w h px0 py0 mask cy k
+              ≡ fillFixY yEnt rgba w h px0 py0 mask (cy + 1) k =
+            fillFixY_step_false yEnt rgba w h px0 py0 mask cy k hmaskF in
+          let hstep' : fillFixY yEnt rgba w h px0 py0 mask cy k
+              ≡ fillFixY yEnt rgba w h px0 py0 mask cy1 k =
+            hstep ∙ ap (λ z. fillFixY yEnt rgba w h px0 py0 mask z k)
+              (sym hNext) in
+          hL ∙ hInv ∙ ap some hstep' in
+      (hle, yLen, cbLen, crLen, yk)
+  ]
