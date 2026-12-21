@@ -1276,3 +1276,93 @@ outputs `benchmaster01831/bake_out_{512,30mp,gallery}/{ours,ref}.jpg`.
   multiple threads while ours is pinned one core; only existing
   fixtures/settings exercised (`--scale 1`, default multichannel, q90/gm-q90
   flags as §13).
+
+## 19. ISO 512 metadata fraction parity via exact-extreme log2 (branch `bake512iso`, base `b9491ac`, 2026-12-21)
+
+### 19.1 Diagnosis: `log2_fast` 1-ulp rounding at the tracked extrema, not fraction serialisation
+
+Compared the actual 512 output (`bake_fixtures/_cur512.jpg`, §17 `a95610de...`,
+822,848 B) against reference (`bake_fixtures/ref_now_512.jpg` `5db6d1f1...`,
+822,840 B).  The secondary ISO APP2 payload is 91 bytes = 28-byte ISO namespace
++ 61-byte layout-A body (5-byte header, 16-byte headroom, 40-byte single
+channel record).  The 8 differing bytes are only the channel min/max fraction
+pairs (body offsets 21..36):
+
+| field | §17 ours | §17 reference |
+|---|---|---|
+| `min_n/min_d` | `1347285/1048576` = `0x3fa476a8` = 1.2848711013793945 | `10778281/8388608` = `0x3fa476a9` = 1.284871220588684 |
+| `max_n/max_d` | `6769355/524288` = `0x414e9596` = 12.911520004272461 | `13538711/1048576` = `0x414e9597` = 12.911520957946777 |
+
+Each rational equals an exact f32 value (dyadic denominator 2^20 / 2^19/2^23)
+and the two values are adjacent f32 ULPs; this is **not** continued-fraction
+rounding or denominator choice (`real_to_frac`/`metafrac.rt` already produces
+the exact f32 rational for both).  `exp2_f32` and `log2_f32` round-trip those
+log2 values identically on both sides, giving baseline metadata
+`max_content_boost = 0x45f0c578 = 7704.6836` vs reference
+`0x45f0c583 = 7704.6890` (bake_cli check `7704.684` vs `7704.689`), and min
+`0x401bf14d = 2.4366028` vs `0x401bf14e = 2.4366031`.
+
+Root cause: the bake-local `compute_gain_fast` uses `log2_fast`, a 1024-segment
+linear table whose error reaches ~1 ulp (`9.54e-7`); the reference v2.0.2
+`computeGain` calls libm `log2` (`gainmapmath.cpp:774`).  At the extrema pixel
+ratios, the table rounded the min and max log2 values one f32 ULP low.  The
+metafrac/genmeta/encfinalize serialisation path and the §17 `1e-7` offset fix
+were correct; the remaining difference was these input extrema.
+
+### 19.2 Bake-local resolution (locked core/spec untouched)
+
+- `bake/src/main.rt`: in the `prepare_two_pass_multi_f` non-identical-gamut
+  `s == 1` branch (the branch used by 512 and 30MP), track the input ratio
+  alongside each channel min/max with the same SIMD/scalar select masks
+  (`compute_gain_ratio8` / `compute_gain_ratio_fast`; dark-pixel clamp carries
+  a `-1.0` sentinel and `exact_extreme_gain` returns `2.3`).  After the scan,
+  reevaluate exact libm `ratio.log2()` at only the six per-channel extreme
+  ratios to feed `meta_two_pass_from_extremes`; all per-pixel `gains` and the
+  calibration `cmin/cmax` used for affine gain-map bytes remain unchanged.
+- The identity-gamut lookup branch and the `s > 1` scalar branch keep the
+  previous metadata path (`meta_exact` false), preserving their byte hashes.
+- No locked files changed: `SPEC.md`, `SPEC.lock.md`, `specs/*`, `proofs/*`,
+  `src/genmeta.rt`, `src/metafrac.rt`, `src/encfinalize.rt`, `src/meta*.rt`
+  untouched.
+
+### 19.3 Results / verification
+
+| pair | §17 bytes | final bytes | ref bytes | delta | secondary ours/ref | ISO APP2 | XMP delta |
+|---|---:|---:|---:|---:|---:|---|---:|
+| 512 synthetic | 822,848 | **822,848** | 822,840 | +8 | 548,111 / 548,103 | **byte-identical** | **0** |
+| 30MP derived | 45,931,541 | **45,931,541** | 45,931,682 | -141 | 33,364,618 / 33,364,759 | **byte-identical** | **0** |
+| gallery | 59,441,799 | **59,441,799** | 59,442,582 | -783 | 49,757,433 / 49,758,216 | **byte-identical** | **0** |
+
+- 512 vs §17: only the 8 ISO APP2 fraction bytes change; all other bytes are
+  identical.  512 secondary XMP and ISO APP2 are now byte-identical to
+  reference; primary XMP differs only in `Item:Length="548111"` vs
+  `"548103"` (same width, 2 chars) because the secondary scan is still 8 B
+  larger.  New 512 hash
+  `5cffbea6e3c3bc38cf1b689e5e088e2dd8b5876622fbf507390c05bc6b438e80`.
+- 30MP and gallery output hashes are **unchanged** from §17:
+  `d43977c417d41f2fad455d64fbdbaf5c5cb65c251bf4c058f4c6c6c996d3cf2f`
+  / `cdfc73b23efd6f73eff0896d175859ee64322b7da7cf2673d2bec337fc4b3d73`.
+  Flags outputs (`--scale 4 --base-q 90 --gm-q 90 --target-peak 1600`) also
+  unchanged (`e46d4870...` 293,094 B / `d03bab4f...` 12,948,050 B /
+  `ffcdb89e...` 10,412,276 B; all check `decode_ok=true`).
+- `bake_cli check` all three: `probe_stage=0`, bytes match, `decode_ok=true`;
+  checksums 114,913,664 / 10,910,292,907 / 8,662,596,318 unchanged; 512
+  `meta max_boost=7704.689` now matches reference (was 7704.684), cap_max
+  4.926; 30MP/gallery 2369.471 / 25.089 unchanged.  Reference rebake of the
+  final outputs exits 0 (832,382 / 54,553,853 / 59,856,626 B); positional
+  auto-detect 512 equals explicit (`cmp` identical).
+- Remaining +8 B total delta on 512 is the pre-existing entropy-coded gain-map
+  scan variance (secondary 548,111 vs 548,103; decoded map pixels differ on
+  4,388/786,432 samples, max 4) — metadata payload lengths are equal, so the
+  fraction fix cannot change it.  An exact-log2-all probe changed the 512
+  output to 822,851 B (+3 vs baseline), confirming the scan size is driven by
+  pixel-path variance, not the log2 table; closing exact 822,840 would require
+  changing gain-map pixels (and would alter the 30MP/gallery outputs), so it
+  is left as the documented blocker while ISO/XMP parity is closed.
+- Speed: 512 interleaved A/B old §17 binary vs new on core 5: old 24.81/24.99
+  ms min/med, new 25.03/25.29 ms (+1.2% med); reference/new 56.19/56.51 vs
+  25.10/25.38 = 2.23x med (2.24x min).  30MP/gallery new int. `bake/bench.py`:
+  1896.71 vs 5587.96 ms (2.95x) and 1790.37 vs 5460.84 ms (3.05x), same
+  ~2.2-3.0x range within host load.
+- Build: `bazel build //:uhdr //bake:bake_cli --jobs=1` (systemd-run scope)
+  green, 252.5 s, full theorem+typing verdict; no proof/spec changes.
