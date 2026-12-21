@@ -1,0 +1,1414 @@
+-- Assembly of the upper 4:2:0 fill helpers into the six block models.
+--
+-- Proved here (source content ensures added in `src/jpegcolorenc.rt`):
+--   * `fill_blocks_color_420_interior`: two-band assembly into the four
+--     `fillYBlockModel`/`fillQuadYBlockM` Y blocks and the two interior chroma
+--     block models `fillChromaBModel`/`fillChromaRModel`.
+--   * `fill_blocks_color_420_edge`: four-quadrant assembly into the four
+--     `fillEdgeYBlockM` blocks and `fillEdgeChromaBBlockM`/`...RBlockM`
+--     (conditional on `x0 + 8 < 65536 × y0 + 8 < 65536`, so `wrapping_add`
+--     matches plain addition and every quadrant satisfies `px0, py0 < 65536`).
+--   * `fill_blocks_color_420`: branch assembly matching `fillYBlockModel` /
+--     `fillChromaBModel` / `fillChromaRModel` in both the checked-add(16)
+--     interior path and the edge path.
+from RattleGenerated.Prelude use ThisTarget
+mod JpegFillAssembly ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, cond, ◌&&◌, ◌||◌, ◌⊎◌, inl, inr, ◌≢◌, usize_bits
+from Prim.Native.Nat use
+    zero, suc, min, bit_and, bit_or, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use
+    pos, neg_ℤ, floor_div, modulo, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌, leb_ℤ, ltb_ℤ
+from std.Bool use cond, not, ◌&&◌, ◌||◌, and-eq-true_iff, false≢true
+from native.Bool use
+    leb, ltb, eqb, ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Path use refl, sym, ap, ap₂, subst, ◌∙◌
+from std.Option use some, none, some-injective
+from native.List use
+    get_or, get_elem?, set, get_elem?-eq-get_or, get_elem?-eq-none, length, length-set,
+    length-append, length-take, length-drop, take, drop, drop-length,
+    get_or-append, get_or-append_right, get_or-take, get_or-drop,
+    length-replicate, replicate, get_or-replicate
+from std.List use append-nil, append_assoc, map, replicate as list_replicate
+from native.Decide use dec_lt, dec_le
+from native.Nat use
+    mod-eq_of_lt, div-eq_of_lt, div-eq_of_lt-le, mod_def, mod-lt,
+    div-add-mod, div-add-mod', add-mul-mod_self_right, mul-add-div_right,
+    add-mul, mul_comm, add_comm, le_refl, min-eq_left, min-eq_right,
+    suc-mul, zero-add, add-mul-mod_self_left, mul-div_left,
+    div-lt_iff_lt-mul, mul-sub, one-mul, mul-one, le-div_iff_mul-le
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Int use SomeIf
+from Rattle.uhdr.specs.JpegIfdct use buildZ
+from Rattle.uhdr.crate.proofs.JpegIfdct use buildZ_len, buildZ_get, get_or_buildZ
+from Rattle.uhdr.specs.JpegFill use
+    fillMaskPairSet, fillNearPairFlag, fillChromaAtPixelF, fillChromaAvgBAt, fillChromaAvgRAt,
+    fillQuadYModel, fillQuadYBlockM, fillQuadChromaBModel, fillQuadChromaRModel,
+    fillBandChromaBList, fillBandChromaRList, fillBandCellIn, fillQuadCellIn, fillQuadCellCy, fillQuadCellCx,
+    fillInteriorChromaBModel, fillInteriorChromaRModel,
+    fillInteriorChromaBBlockM, fillInteriorChromaRBlockM,
+    fillEdgeYBlockM, fillEdgeQuadYModel, fillEdgeQuadChromaBModel, fillEdgeQuadChromaRModel,
+    fillEdgeChromaBModel, fillEdgeChromaRModel,
+    fillEdgeChromaBBlockM, fillEdgeChromaRBlockM,
+    fillYBlockModel, fillChromaBModel, fillChromaRModel, fillInteriorBool
+from Rattle.uhdr.crate.proofs.JpegFillLowerContent use
+    fillBandChromaBList_or, fillBandChromaRList_or
+from Rattle.uhdr.crate.proofs.JpegFillUpperContent use
+    wrap_add_plain, cond_bool_true, cond_bool_false, and_true_l, and_false_l, and_false_l2, or_false_l, or_true_l
+from Rattle.uhdr.crate.proofs.JpegFill420 use lt64_div8, lt64_mod8
+from Rattle.uhdr.crate.proofs.JpegVec use
+    get_or_of_get_elem, div8_lt8, mod8_lt8, div8_ge8, mod8_ge8, and_true_r, cond_same
+from Rattle.uhdr.crate.needs use
+    jpegcolorenc-fill_blocks_color_420_interior-returns-clause-content-goal,
+    jpegcolorenc-fill_blocks_color_420_edge-returns-clause-content-goal,
+    jpegcolorenc-fill_blocks_color_420-returns-clause-content-goal
+
+pub ruleset default_tactic = (auto, and_true_l, and_false_l, and_false_l2, and_true_r, or_false_l, or_true_l, cond_same)
+
+-- ---- Quotient/remainder helpers --------------------------------------------
+
+pub div4_lt4 : (j : ℕ) → j < 4 → j / 4 ≡ 0
+div4_lt4 j hj = div-eq_of_lt {n = j} {m = 4} hj
+
+pub mod4_lt4 : (j : ℕ) → j < 4 → j % 4 ≡ j
+mod4_lt4 j hj = mod-eq_of_lt {n = j} {m = 4} hj
+
+pub div4_ge4 : (j : ℕ) → 4 ≤ j → j < 8 → j / 4 ≡ 1
+div4_ge4 j hge hlt =
+  div-eq_of_lt-le {k = 1} 4 {m = j} (omega only hge) (omega only hlt)
+
+pub mod4_ge4 : (j : ℕ) → 4 ≤ j → j < 8 → j % 4 ≡ j - 4
+mod4_ge4 j hge hlt =
+  let hd : j / 4 ≡ 1 = div4_ge4 j hge hlt in
+  let h : j % 4 ≡ j - 4 * (j / 4) = mod_def j 4 in
+  h ∙ ap (λ z. j - 4 * z) hd ∙ omega only
+
+pub div8_sub32 : (k : ℕ) → 32 ≤ k → k < 64 → (k - 32) / 8 ≡ k / 8 - 4
+div8_sub32 k hge hlt =
+  let hdm : (k / 8) * 8 + k % 8 ≡ k = div-add-mod' k 8 in
+  let hmod : k % 8 < 8 = mod-lt k (omega only) in
+  let hle : (k / 8 - 4) * 8 ≤ k - 32 = omega only (hdm, hmod, hge) in
+  let hlt' : k - 32 < (k / 8 - 4 + 1) * 8 = omega only (hdm, hmod, hge, hlt) in
+  div-eq_of_lt-le {k = k / 8 - 4} 8 {m = k - 32} hle hlt'
+
+pub mod8_sub32 : (k : ℕ) → 32 ≤ k → k < 64 → (k - 32) % 8 ≡ k % 8
+mod8_sub32 k hge hlt =
+  let hd : (k - 32) / 8 ≡ k / 8 - 4 = div8_sub32 k hge hlt in
+  let hm1 : (k - 32) % 8 ≡ (k - 32) - 8 * ((k - 32) / 8) = mod_def (k - 32) 8 in
+  let hm2 : k % 8 ≡ k - 8 * (k / 8) = mod_def k 8 in
+  hm1 ∙ ap (λ z. (k - 32) - 8 * z) hd ∙ omega only (hge) ∙ sym hm2
+
+-- ---- Interior model conversions --------------------------------------------
+
+pub interior_bool_true : (w h x0 y0 : ℕ)
+    → x0 + 16 ≤ w → y0 + 16 ≤ h
+    → fillInteriorBool w h x0 y0 ≡ true
+unfolding fillInteriorBool
+interior_bool_true w h x0 y0 hx hy =
+  let h1 : leb (x0 + 16) w ≡ true = (leb-eq-true_iff (x0 + 16) w).1 hx in
+  let h2 : leb (y0 + 16) h ≡ true = (leb-eq-true_iff (y0 + 16) h).1 hy in
+  ap₂ (λ a b. a && b) h1 h2 ∙ and_true_l true
+
+pub interiorY_model_get : (rgba : List ℕ) (w h x0 y0 qx qy k : ℕ)
+    → x0 + 16 ≤ w → y0 + 16 ≤ h → k < 64
+    → get_or (fillYBlockModel rgba w h x0 y0 qx qy) k (pos 0)
+      ≡ fillQuadYModel rgba w h (x0 + 8 * qx) (y0 + 8 * qy) (k / 8) (k % 8)
+unfolding fillYBlockModel fillQuadYBlockM
+interiorY_model_get rgba w h x0 y0 qx qy k hx hy hk =
+  let hb : fillInteriorBool w h x0 y0 ≡ true = interior_bool_true w h x0 y0 hx hy in
+  let hcond : fillYBlockModel rgba w h x0 y0 qx qy
+      ≡ fillQuadYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy) =
+    cond_bool_true (fillQuadYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy))
+      (fillEdgeYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy)) hb in
+  ap (λ l. get_or l k (pos 0)) hcond
+    ∙ get_or_buildZ (λ i. fillQuadYModel rgba w h (x0 + 8 * qx) (y0 + 8 * qy)
+        (i / 8) (i % 8)) k 64 hk
+
+pub interiorChromaB_model_get : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → x0 + 16 ≤ w → y0 + 16 ≤ h → k < 64
+    → get_or (fillChromaBModel rgba w h x0 y0) k (pos 0)
+      ≡ fillInteriorChromaBModel rgba w h x0 y0 k
+unfolding fillChromaBModel fillInteriorChromaBBlockM
+interiorChromaB_model_get rgba w h x0 y0 k hx hy hk =
+  let hb : fillInteriorBool w h x0 y0 ≡ true = interior_bool_true w h x0 y0 hx hy in
+  let hcond : fillChromaBModel rgba w h x0 y0
+      ≡ fillInteriorChromaBBlockM rgba w h x0 y0 =
+    cond_bool_true (fillInteriorChromaBBlockM rgba w h x0 y0)
+      (fillEdgeChromaBBlockM rgba w h x0 y0) hb in
+  ap (λ l. get_or l k (pos 0)) hcond
+    ∙ get_or_buildZ (λ i. fillInteriorChromaBModel rgba w h x0 y0 i) k 64 hk
+
+pub interiorChromaR_model_get : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → x0 + 16 ≤ w → y0 + 16 ≤ h → k < 64
+    → get_or (fillChromaRModel rgba w h x0 y0) k (pos 0)
+      ≡ fillInteriorChromaRModel rgba w h x0 y0 k
+unfolding fillChromaRModel fillInteriorChromaRBlockM
+interiorChromaR_model_get rgba w h x0 y0 k hx hy hk =
+  let hb : fillInteriorBool w h x0 y0 ≡ true = interior_bool_true w h x0 y0 hx hy in
+  let hcond : fillChromaRModel rgba w h x0 y0
+      ≡ fillInteriorChromaRBlockM rgba w h x0 y0 =
+    cond_bool_true (fillInteriorChromaRBlockM rgba w h x0 y0)
+      (fillEdgeChromaRBlockM rgba w h x0 y0) hb in
+  ap (λ l. get_or l k (pos 0)) hcond
+    ∙ get_or_buildZ (λ i. fillInteriorChromaRModel rgba w h x0 y0 i) k 64 hk
+
+-- ---- Interior band chroma list assembly ------------------------------------
+
+pub bandBList_top32 : (rgba : List ℕ) (w h x0 y0 k : ℕ) → k < 32
+    → get_or (fillBandChromaBList rgba w h x0 y0) k (pos 0)
+      ≡ fillInteriorChromaBModel rgba w h x0 y0 k
+unfolding fillInteriorChromaBModel
+bandBList_top32 rgba w h x0 y0 k hk =
+  let gy = k / 8 in
+  let gx = k % 8 in
+  let hgy4 : gy < 4 = omega only hk in
+  let hgx8 : gx < 8 = mod-lt k (omega only) in
+  let hL : get_or (fillBandChromaBList rgba w h x0 y0) k (pos 0)
+      ≡ cond (ltb gx 4)
+          (fillQuadChromaBModel rgba w h x0 y0 gy gx)
+          (fillQuadChromaBModel rgba w h (x0 + 8) y0 gy (gx - 4)) =
+    fillBandChromaBList_or rgba w h x0 y0 k hk in
+  elim (dec_lt gx 4) [
+  | yes hlt' ↦
+      let hlt : ltb gx 4 ≡ true = (ltb-eq-true_iff gx 4).1 hlt' in
+      let hL1 : get_or (fillBandChromaBList rgba w h x0 y0) k (pos 0)
+          ≡ fillQuadChromaBModel rgba w h x0 y0 gy gx =
+        hL ∙ cond_bool_true (fillQuadChromaBModel rgba w h x0 y0 gy gx)
+            (fillQuadChromaBModel rgba w h (x0 + 8) y0 gy (gx - 4)) hlt in
+      let hqx : gx / 4 ≡ 0 = div4_lt4 gx hlt' in
+      let hqy : gy / 4 ≡ 0 = div4_lt4 gy hgy4 in
+      let hgxr : gx % 4 ≡ gx = mod4_lt4 gx hlt' in
+      let hgyr : gy % 4 ≡ gy = mod4_lt4 gy hgy4 in
+      let hR : fillInteriorChromaBModel rgba w h x0 y0 k
+          ≡ fillQuadChromaBModel rgba w h x0 y0 gy gx =
+        ap (λ q. fillQuadChromaBModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+              (gy % 4) (gx % 4)) hqx
+          ∙ ap (λ q. fillQuadChromaBModel rgba w h (x0 + 8 * 0) (y0 + 8 * q)
+              (gy % 4) (gx % 4)) hqy
+          ∙ ap₂ (λ a b. fillQuadChromaBModel rgba w h a b (gy % 4) (gx % 4))
+              (omega only) (omega only)
+          ∙ ap₂ (λ a b. fillQuadChromaBModel rgba w h x0 y0 a b) hgyr hgxr in
+      hL1 ∙ sym hR
+  | no hno ↦
+      let hge : 4 ≤ gx = omega only hno in
+      let hltF : ltb gx 4 ≡ false = (ltb-eq-false_iff gx 4).1 hge in
+      let hL1 : get_or (fillBandChromaBList rgba w h x0 y0) k (pos 0)
+          ≡ fillQuadChromaBModel rgba w h (x0 + 8) y0 gy (gx - 4) =
+        hL ∙ cond_bool_false (fillQuadChromaBModel rgba w h x0 y0 gy gx)
+            (fillQuadChromaBModel rgba w h (x0 + 8) y0 gy (gx - 4)) hltF in
+      let hqx : gx / 4 ≡ 1 = div4_ge4 gx hge hgx8 in
+      let hqy : gy / 4 ≡ 0 = div4_lt4 gy hgy4 in
+      let hgxr : gx % 4 ≡ gx - 4 = mod4_ge4 gx hge hgx8 in
+      let hgyr : gy % 4 ≡ gy = mod4_lt4 gy hgy4 in
+      let hR : fillInteriorChromaBModel rgba w h x0 y0 k
+          ≡ fillQuadChromaBModel rgba w h (x0 + 8) y0 gy (gx - 4) =
+        ap (λ q. fillQuadChromaBModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+              (gy % 4) (gx % 4)) hqx
+          ∙ ap (λ q. fillQuadChromaBModel rgba w h (x0 + 8 * 1) (y0 + 8 * q)
+              (gy % 4) (gx % 4)) hqy
+          ∙ ap₂ (λ a b. fillQuadChromaBModel rgba w h a b (gy % 4) (gx % 4))
+              (omega only) (omega only)
+          ∙ ap₂ (λ a b. fillQuadChromaBModel rgba w h (x0 + 8) y0 a b) hgyr hgxr in
+      hL1 ∙ sym hR
+  ]
+
+pub bandBList_bot32 : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → 32 ≤ k → k < 64
+    → get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) (k - 32) (pos 0)
+      ≡ fillInteriorChromaBModel rgba w h x0 y0 k
+unfolding fillInteriorChromaBModel
+bandBList_bot32 rgba w h x0 y0 k hge hlt =
+  let off = k - 32 in
+  let hoff : off < 32 = omega only (hge, hlt) in
+  let hgy8 : k / 8 < 8 = lt64_div8 k hlt in
+  let hgx8 : k % 8 < 8 = lt64_mod8 k hlt in
+  let hgy4 : 4 ≤ k / 8 = (le-div_iff_mul-le {k = 8} {x = 4} {y = k} (omega only)).1 (omega only hge) in
+  let hmod : off % 8 ≡ k % 8 = mod8_sub32 k hge hlt in
+  let hdiv : off / 8 ≡ k / 8 - 4 = div8_sub32 k hge hlt in
+  let hL : get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) off (pos 0)
+      ≡ cond (ltb (off % 8) 4)
+          (fillQuadChromaBModel rgba w h x0 (y0 + 8) (off / 8) (off % 8))
+          (fillQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4)) =
+    fillBandChromaBList_or rgba w h x0 (y0 + 8) off hoff in
+  let hCond : ltb (off % 8) 4 ≡ ltb (k % 8) 4 =
+    ap (λ z. ltb z 4) hmod in
+  let hLc : get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) off (pos 0)
+      ≡ cond (ltb (k % 8) 4)
+          (fillQuadChromaBModel rgba w h x0 (y0 + 8) (off / 8) (off % 8))
+          (fillQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4)) =
+    hL ∙ ap (λ z. cond z
+        (fillQuadChromaBModel rgba w h x0 (y0 + 8) (off / 8) (off % 8))
+        (fillQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4))) hCond in
+  let hqy : (k / 8) / 4 ≡ 1 = div4_ge4 (k / 8) hgy4 hgy8 in
+  let hgyr : (k / 8) % 4 ≡ k / 8 - 4 = mod4_ge4 (k / 8) hgy4 hgy8 in
+  elim (dec_lt (k % 8) 4) [
+  | yes hlt' ↦
+      let hltG : ltb (k % 8) 4 ≡ true =
+        (ltb-eq-true_iff (k % 8) 4).1 hlt' in
+      let hL1b : get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) off (pos 0)
+          ≡ fillQuadChromaBModel rgba w h x0 (y0 + 8) (off / 8) (off % 8) =
+        hLc ∙ cond_bool_true (fillQuadChromaBModel rgba w h x0 (y0 + 8) (off / 8) (off % 8))
+            (fillQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4)) hltG in
+      let hL1 : get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) off (pos 0)
+          ≡ fillQuadChromaBModel rgba w h x0 (y0 + 8) (k / 8 - 4) (k % 8) =
+        hL1b ∙ ap₂ (λ a b. fillQuadChromaBModel rgba w h x0 (y0 + 8) a b) hdiv hmod in
+      let hqx : (k % 8) / 4 ≡ 0 = div4_lt4 (k % 8) hlt' in
+      let hgxr : (k % 8) % 4 ≡ k % 8 = mod4_lt4 (k % 8) hlt' in
+      let hR : fillInteriorChromaBModel rgba w h x0 y0 k
+          ≡ fillQuadChromaBModel rgba w h x0 (y0 + 8) (k / 8 - 4) (k % 8) =
+        ap (λ q. fillQuadChromaBModel rgba w h (x0 + 8 * q) (y0 + 8 * ((k / 8) / 4))
+              ((k / 8) % 4) ((k % 8) % 4)) hqx
+          ∙ ap (λ q. fillQuadChromaBModel rgba w h (x0 + 8 * 0) (y0 + 8 * q)
+              ((k / 8) % 4) ((k % 8) % 4)) hqy
+          ∙ ap₂ (λ a b. fillQuadChromaBModel rgba w h a b ((k / 8) % 4) ((k % 8) % 4))
+              (omega only) (omega only)
+          ∙ ap₂ (λ a b. fillQuadChromaBModel rgba w h x0 (y0 + 8) a b) hgyr hgxr in
+      hL1 ∙ sym hR
+  | no hno ↦
+      let hge4 : 4 ≤ k % 8 = omega only hno in
+      let hltF : ltb (k % 8) 4 ≡ false =
+        (ltb-eq-false_iff (k % 8) 4).1 hge4 in
+      let hL1b : get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) off (pos 0)
+          ≡ fillQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4) =
+        hLc ∙ cond_bool_false
+            (fillQuadChromaBModel rgba w h x0 (y0 + 8) (off / 8) (off % 8))
+            (fillQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4)) hltF in
+      let hmod4 : off % 8 - 4 ≡ k % 8 - 4 = ap (λ z. z - 4) hmod in
+      let hL1 : get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) off (pos 0)
+          ≡ fillQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) (k / 8 - 4) (k % 8 - 4) =
+        hL1b ∙ ap₂ (λ a b. fillQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) a b) hdiv hmod4 in
+      let hqx : (k % 8) / 4 ≡ 1 = div4_ge4 (k % 8) hge4 hgx8 in
+      let hgxr : (k % 8) % 4 ≡ k % 8 - 4 = mod4_ge4 (k % 8) hge4 hgx8 in
+      let hR : fillInteriorChromaBModel rgba w h x0 y0 k
+          ≡ fillQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) (k / 8 - 4) (k % 8 - 4) =
+        ap (λ q. fillQuadChromaBModel rgba w h (x0 + 8 * q) (y0 + 8 * ((k / 8) / 4))
+              ((k / 8) % 4) ((k % 8) % 4)) hqx
+          ∙ ap (λ q. fillQuadChromaBModel rgba w h (x0 + 8 * 1) (y0 + 8 * q)
+              ((k / 8) % 4) ((k % 8) % 4)) hqy
+          ∙ ap₂ (λ a b. fillQuadChromaBModel rgba w h a b ((k / 8) % 4) ((k % 8) % 4))
+              (omega only) (omega only)
+          ∙ ap₂ (λ a b. fillQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) a b) hgyr hgxr in
+      hL1 ∙ sym hR
+  ]
+
+pub bandRList_top32 : (rgba : List ℕ) (w h x0 y0 k : ℕ) → k < 32
+    → get_or (fillBandChromaRList rgba w h x0 y0) k (pos 0)
+      ≡ fillInteriorChromaRModel rgba w h x0 y0 k
+unfolding fillInteriorChromaRModel
+bandRList_top32 rgba w h x0 y0 k hk =
+  let gy = k / 8 in
+  let gx = k % 8 in
+  let hgy4 : gy < 4 = omega only hk in
+  let hgx8 : gx < 8 = mod-lt k (omega only) in
+  let hL : get_or (fillBandChromaRList rgba w h x0 y0) k (pos 0)
+      ≡ cond (ltb gx 4)
+          (fillQuadChromaRModel rgba w h x0 y0 gy gx)
+          (fillQuadChromaRModel rgba w h (x0 + 8) y0 gy (gx - 4)) =
+    fillBandChromaRList_or rgba w h x0 y0 k hk in
+  elim (dec_lt gx 4) [
+  | yes hlt' ↦
+      let hlt : ltb gx 4 ≡ true = (ltb-eq-true_iff gx 4).1 hlt' in
+      let hL1 : get_or (fillBandChromaRList rgba w h x0 y0) k (pos 0)
+          ≡ fillQuadChromaRModel rgba w h x0 y0 gy gx =
+        hL ∙ cond_bool_true (fillQuadChromaRModel rgba w h x0 y0 gy gx)
+            (fillQuadChromaRModel rgba w h (x0 + 8) y0 gy (gx - 4)) hlt in
+      let hqx : gx / 4 ≡ 0 = div4_lt4 gx hlt' in
+      let hqy : gy / 4 ≡ 0 = div4_lt4 gy hgy4 in
+      let hgxr : gx % 4 ≡ gx = mod4_lt4 gx hlt' in
+      let hgyr : gy % 4 ≡ gy = mod4_lt4 gy hgy4 in
+      let hR : fillInteriorChromaRModel rgba w h x0 y0 k
+          ≡ fillQuadChromaRModel rgba w h x0 y0 gy gx =
+        ap (λ q. fillQuadChromaRModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+              (gy % 4) (gx % 4)) hqx
+          ∙ ap (λ q. fillQuadChromaRModel rgba w h (x0 + 8 * 0) (y0 + 8 * q)
+              (gy % 4) (gx % 4)) hqy
+          ∙ ap₂ (λ a b. fillQuadChromaRModel rgba w h a b (gy % 4) (gx % 4))
+              (omega only) (omega only)
+          ∙ ap₂ (λ a b. fillQuadChromaRModel rgba w h x0 y0 a b) hgyr hgxr in
+      hL1 ∙ sym hR
+  | no hno ↦
+      let hge : 4 ≤ gx = omega only hno in
+      let hltF : ltb gx 4 ≡ false = (ltb-eq-false_iff gx 4).1 hge in
+      let hL1 : get_or (fillBandChromaRList rgba w h x0 y0) k (pos 0)
+          ≡ fillQuadChromaRModel rgba w h (x0 + 8) y0 gy (gx - 4) =
+        hL ∙ cond_bool_false (fillQuadChromaRModel rgba w h x0 y0 gy gx)
+            (fillQuadChromaRModel rgba w h (x0 + 8) y0 gy (gx - 4)) hltF in
+      let hqx : gx / 4 ≡ 1 = div4_ge4 gx hge hgx8 in
+      let hqy : gy / 4 ≡ 0 = div4_lt4 gy hgy4 in
+      let hgxr : gx % 4 ≡ gx - 4 = mod4_ge4 gx hge hgx8 in
+      let hgyr : gy % 4 ≡ gy = mod4_lt4 gy hgy4 in
+      let hR : fillInteriorChromaRModel rgba w h x0 y0 k
+          ≡ fillQuadChromaRModel rgba w h (x0 + 8) y0 gy (gx - 4) =
+        ap (λ q. fillQuadChromaRModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+              (gy % 4) (gx % 4)) hqx
+          ∙ ap (λ q. fillQuadChromaRModel rgba w h (x0 + 8 * 1) (y0 + 8 * q)
+              (gy % 4) (gx % 4)) hqy
+          ∙ ap₂ (λ a b. fillQuadChromaRModel rgba w h a b (gy % 4) (gx % 4))
+              (omega only) (omega only)
+          ∙ ap₂ (λ a b. fillQuadChromaRModel rgba w h (x0 + 8) y0 a b) hgyr hgxr in
+      hL1 ∙ sym hR
+  ]
+
+pub bandRList_bot32 : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → 32 ≤ k → k < 64
+    → get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) (k - 32) (pos 0)
+      ≡ fillInteriorChromaRModel rgba w h x0 y0 k
+unfolding fillInteriorChromaRModel
+bandRList_bot32 rgba w h x0 y0 k hge hlt =
+  let off = k - 32 in
+  let hoff : off < 32 = omega only (hge, hlt) in
+  let hgy8 : k / 8 < 8 = lt64_div8 k hlt in
+  let hgx8 : k % 8 < 8 = lt64_mod8 k hlt in
+  let hgy4 : 4 ≤ k / 8 = (le-div_iff_mul-le {k = 8} {x = 4} {y = k} (omega only)).1 (omega only hge) in
+  let hmod : off % 8 ≡ k % 8 = mod8_sub32 k hge hlt in
+  let hdiv : off / 8 ≡ k / 8 - 4 = div8_sub32 k hge hlt in
+  let hL : get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) off (pos 0)
+      ≡ cond (ltb (off % 8) 4)
+          (fillQuadChromaRModel rgba w h x0 (y0 + 8) (off / 8) (off % 8))
+          (fillQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4)) =
+    fillBandChromaRList_or rgba w h x0 (y0 + 8) off hoff in
+  let hCond : ltb (off % 8) 4 ≡ ltb (k % 8) 4 =
+    ap (λ z. ltb z 4) hmod in
+  let hLc : get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) off (pos 0)
+      ≡ cond (ltb (k % 8) 4)
+          (fillQuadChromaRModel rgba w h x0 (y0 + 8) (off / 8) (off % 8))
+          (fillQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4)) =
+    hL ∙ ap (λ z. cond z
+        (fillQuadChromaRModel rgba w h x0 (y0 + 8) (off / 8) (off % 8))
+        (fillQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4))) hCond in
+  let hqy : (k / 8) / 4 ≡ 1 = div4_ge4 (k / 8) hgy4 hgy8 in
+  let hgyr : (k / 8) % 4 ≡ k / 8 - 4 = mod4_ge4 (k / 8) hgy4 hgy8 in
+  elim (dec_lt (k % 8) 4) [
+  | yes hlt' ↦
+      let hltG : ltb (k % 8) 4 ≡ true =
+        (ltb-eq-true_iff (k % 8) 4).1 hlt' in
+      let hL1b : get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) off (pos 0)
+          ≡ fillQuadChromaRModel rgba w h x0 (y0 + 8) (off / 8) (off % 8) =
+        hLc ∙ cond_bool_true (fillQuadChromaRModel rgba w h x0 (y0 + 8) (off / 8) (off % 8))
+            (fillQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4)) hltG in
+      let hL1 : get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) off (pos 0)
+          ≡ fillQuadChromaRModel rgba w h x0 (y0 + 8) (k / 8 - 4) (k % 8) =
+        hL1b ∙ ap₂ (λ a b. fillQuadChromaRModel rgba w h x0 (y0 + 8) a b) hdiv hmod in
+      let hqx : (k % 8) / 4 ≡ 0 = div4_lt4 (k % 8) hlt' in
+      let hgxr : (k % 8) % 4 ≡ k % 8 = mod4_lt4 (k % 8) hlt' in
+      let hR : fillInteriorChromaRModel rgba w h x0 y0 k
+          ≡ fillQuadChromaRModel rgba w h x0 (y0 + 8) (k / 8 - 4) (k % 8) =
+        ap (λ q. fillQuadChromaRModel rgba w h (x0 + 8 * q) (y0 + 8 * ((k / 8) / 4))
+              ((k / 8) % 4) ((k % 8) % 4)) hqx
+          ∙ ap (λ q. fillQuadChromaRModel rgba w h (x0 + 8 * 0) (y0 + 8 * q)
+              ((k / 8) % 4) ((k % 8) % 4)) hqy
+          ∙ ap₂ (λ a b. fillQuadChromaRModel rgba w h a b ((k / 8) % 4) ((k % 8) % 4))
+              (omega only) (omega only)
+          ∙ ap₂ (λ a b. fillQuadChromaRModel rgba w h x0 (y0 + 8) a b) hgyr hgxr in
+      hL1 ∙ sym hR
+  | no hno ↦
+      let hge4 : 4 ≤ k % 8 = omega only hno in
+      let hltF : ltb (k % 8) 4 ≡ false =
+        (ltb-eq-false_iff (k % 8) 4).1 hge4 in
+      let hL1b : get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) off (pos 0)
+          ≡ fillQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4) =
+        hLc ∙ cond_bool_false
+            (fillQuadChromaRModel rgba w h x0 (y0 + 8) (off / 8) (off % 8))
+            (fillQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) (off / 8) (off % 8 - 4)) hltF in
+      let hmod4 : off % 8 - 4 ≡ k % 8 - 4 = ap (λ z. z - 4) hmod in
+      let hL1 : get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) off (pos 0)
+          ≡ fillQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) (k / 8 - 4) (k % 8 - 4) =
+        hL1b ∙ ap₂ (λ a b. fillQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) a b) hdiv hmod4 in
+      let hqx : (k % 8) / 4 ≡ 1 = div4_ge4 (k % 8) hge4 hgx8 in
+      let hgxr : (k % 8) % 4 ≡ k % 8 - 4 = mod4_ge4 (k % 8) hge4 hgx8 in
+      let hR : fillInteriorChromaRModel rgba w h x0 y0 k
+          ≡ fillQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) (k / 8 - 4) (k % 8 - 4) =
+        ap (λ q. fillQuadChromaRModel rgba w h (x0 + 8 * q) (y0 + 8 * ((k / 8) / 4))
+              ((k / 8) % 4) ((k % 8) % 4)) hqx
+          ∙ ap (λ q. fillQuadChromaRModel rgba w h (x0 + 8 * 1) (y0 + 8 * q)
+              ((k / 8) % 4) ((k % 8) % 4)) hqy
+          ∙ ap₂ (λ a b. fillQuadChromaRModel rgba w h a b ((k / 8) % 4) ((k % 8) % 4))
+              (omega only) (omega only)
+          ∙ ap₂ (λ a b. fillQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) a b) hgyr hgxr in
+      hL1 ∙ sym hR
+  ]
+
+-- ---- Interior band chroma assembly -----------------------------------------
+
+pub bandAssemblyB : (rgba : List ℕ) (w h x0 y0 k : ℕ) (old : ℤ) → k < 64
+    → cond (fillBandCellIn 32 k)
+        (get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) (k - 32) (pos 0))
+        (cond (fillBandCellIn 0 k)
+          (get_or (fillBandChromaBList rgba w h x0 y0) k (pos 0)) old)
+      ≡ fillInteriorChromaBModel rgba w h x0 y0 k
+unfolding fillBandCellIn
+bandAssemblyB rgba w h x0 y0 k old hk =
+  let A0 = fillBandCellIn 0 k in
+  let A32 = fillBandCellIn 32 k in
+  elim (dec_lt k 32) [
+  | yes hklt ↦
+      let hleb32 : leb 32 k ≡ false =
+        (leb-eq-false_iff 32 k).1 (omega only hklt) in
+      let hA32 : A32 ≡ false =
+        ap (λ z. z && ltb (k - 32) 32) hleb32 ∙ and_false_l (ltb (k - 32) 32) in
+      let hleb0 : leb 0 k ≡ true = (leb-eq-true_iff 0 k).1 (omega only) in
+      let hlt0 : ltb (k - 0) 32 ≡ true =
+        ap (λ z. ltb z 32) (omega only) ∙ (ltb-eq-true_iff k 32).1 hklt in
+      let hA0 : A0 ≡ true =
+        ap₂ (λ a b. a && b) hleb0 hlt0 ∙ and_true_l true in
+      cond_bool_false (get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) (k - 32) (pos 0))
+        (cond A0 (get_or (fillBandChromaBList rgba w h x0 y0) k (pos 0)) old) hA32
+        ∙ cond_bool_true (get_or (fillBandChromaBList rgba w h x0 y0) k (pos 0)) old hA0
+        ∙ bandBList_top32 rgba w h x0 y0 k hklt
+  | no hkge ↦
+      let hge : 32 ≤ k = omega only hkge in
+      let hleb32 : leb 32 k ≡ true = (leb-eq-true_iff 32 k).1 hge in
+      let hlt32 : ltb (k - 32) 32 ≡ true =
+        (ltb-eq-true_iff (k - 32) 32).1 (omega only (hkge, hk)) in
+      let hA32 : A32 ≡ true =
+        ap₂ (λ a b. a && b) hleb32 hlt32 ∙ and_true_l true in
+      cond_bool_true (get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) (k - 32) (pos 0))
+        (cond A0 (get_or (fillBandChromaBList rgba w h x0 y0) k (pos 0)) old) hA32
+        ∙ bandBList_bot32 rgba w h x0 y0 k hge hk
+  ]
+
+pub bandAssemblyR : (rgba : List ℕ) (w h x0 y0 k : ℕ) (old : ℤ) → k < 64
+    → cond (fillBandCellIn 32 k)
+        (get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) (k - 32) (pos 0))
+        (cond (fillBandCellIn 0 k)
+          (get_or (fillBandChromaRList rgba w h x0 y0) k (pos 0)) old)
+      ≡ fillInteriorChromaRModel rgba w h x0 y0 k
+unfolding fillBandCellIn
+bandAssemblyR rgba w h x0 y0 k old hk =
+  let A0 = fillBandCellIn 0 k in
+  let A32 = fillBandCellIn 32 k in
+  elim (dec_lt k 32) [
+  | yes hklt ↦
+      let hleb32 : leb 32 k ≡ false =
+        (leb-eq-false_iff 32 k).1 (omega only hklt) in
+      let hA32 : A32 ≡ false =
+        ap (λ z. z && ltb (k - 32) 32) hleb32 ∙ and_false_l (ltb (k - 32) 32) in
+      let hleb0 : leb 0 k ≡ true = (leb-eq-true_iff 0 k).1 (omega only) in
+      let hlt0 : ltb (k - 0) 32 ≡ true =
+        ap (λ z. ltb z 32) (omega only) ∙ (ltb-eq-true_iff k 32).1 hklt in
+      let hA0 : A0 ≡ true =
+        ap₂ (λ a b. a && b) hleb0 hlt0 ∙ and_true_l true in
+      cond_bool_false (get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) (k - 32) (pos 0))
+        (cond A0 (get_or (fillBandChromaRList rgba w h x0 y0) k (pos 0)) old) hA32
+        ∙ cond_bool_true (get_or (fillBandChromaRList rgba w h x0 y0) k (pos 0)) old hA0
+        ∙ bandRList_top32 rgba w h x0 y0 k hklt
+  | no hkge ↦
+      let hge : 32 ≤ k = omega only hkge in
+      let hleb32 : leb 32 k ≡ true = (leb-eq-true_iff 32 k).1 hge in
+      let hlt32 : ltb (k - 32) 32 ≡ true =
+        (ltb-eq-true_iff (k - 32) 32).1 (omega only (hkge, hk)) in
+      let hA32 : A32 ≡ true =
+        ap₂ (λ a b. a && b) hleb32 hlt32 ∙ and_true_l true in
+      cond_bool_true (get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) (k - 32) (pos 0))
+        (cond A0 (get_or (fillBandChromaRList rgba w h x0 y0) k (pos 0)) old) hA32
+        ∙ bandRList_bot32 rgba w h x0 y0 k hge hk
+  ]
+
+-- ---- Interior two-band assembly proof --------------------------------------
+
+pub jpegcolorenc-fill_blocks_color_420_interior-returns-clause-content {𝓁} :
+    jpegcolorenc-fill_blocks_color_420_interior-returns-clause-content-goal {𝓁}
+unfolding fillYBlockModel fillChromaBModel fillChromaRModel fillQuadYBlockM
+  fillInteriorChromaBBlockM fillInteriorChromaRBlockM fillInteriorChromaBModel
+  fillInteriorChromaRModel fillBandChromaBList fillBandChromaRList fillBandCellIn
+jpegcolorenc-fill_blocks_color_420_interior-returns-clause-content known =
+  let rgba = known.args.rgba.now in
+  let w = known.args.width in
+  let h = known.args.height in
+  let x0 = known.args.x0 in
+  let y0 = known.args.y0 in
+  let hxw : x0 + 16 ≤ w = omega only (known.requires) in
+  let hyh : y0 + 16 ≤ h = omega only (known.requires) in
+  let call1 = known.fill_band_color_420_interior in
+  let call2 = known.fill_band_color_420_interior-2 in
+  let v1 = call1.ensures.value in
+  let v2 = call2.ensures.value in
+  let c1 = known.borrow-fill_band_color_420_interior-4.new in
+  let r1 = known.borrow-fill_band_color_420_interior.new in
+  let hLenC1 : length c1 ≡ 64 = v1.2 in
+  let hLenR1 : length r1 ≡ 64 = v1.3 in
+  let mkY : (fin : List ℤ) (px0 py0 qx qy : ℕ) (hQx : px0 ≡ x0 + 8 * qx)
+      (hQy : py0 ≡ y0 + 8 * qy) (kB : ℕ) (hkB : kB < 64)
+      (hGet : get_elem? fin kB ≡ some
+        (fillQuadYModel rgba w h px0 py0 (kB / 8) (kB % 8))) →
+      get_elem? fin kB ≡ some
+        (get_or (fillYBlockModel rgba w h x0 y0 qx qy) kB (pos 0)) =
+    λ fin px0 py0 qx qy hQx hQy kB hkB hGet.
+      hGet ∙ ap some
+        (ap₂ (λ a b. fillQuadYModel rgba w h a b (kB / 8) (kB % 8)) hQx hQy
+          ∙ sym (interiorY_model_get rgba w h x0 y0 qx qy kB hxw hyh hkB)) in
+  let hY0 : (k : ℕ) → k < 64 →
+      get_elem? known.args.yb0.new k ≡ some
+        (get_or (fillYBlockModel rgba w h x0 y0 0 0) k (pos 0)) =
+    λ k hk. mkY known.args.yb0.new x0 y0 0 0 (omega only) (omega only) k hk (v1.4 k hk) in
+  let hY1 : (k : ℕ) → k < 64 →
+      get_elem? known.args.yb1.new k ≡ some
+        (get_or (fillYBlockModel rgba w h x0 y0 1 0) k (pos 0)) =
+    λ k hk. mkY known.args.yb1.new (x0 + 8) y0 1 0 (omega only) (omega only) k hk (v1.5 k hk) in
+  let hY2 : (k : ℕ) → k < 64 →
+      get_elem? known.args.yb2.new k ≡ some
+        (get_or (fillYBlockModel rgba w h x0 y0 0 1) k (pos 0)) =
+    λ k hk. mkY known.args.yb2.new x0 (y0 + 8) 0 1 (omega only) (omega only) k hk (v2.4 k hk) in
+  let hY3 : (k : ℕ) → k < 64 →
+      get_elem? known.args.yb3.new k ≡ some
+        (get_or (fillYBlockModel rgba w h x0 y0 1 1) k (pos 0)) =
+    λ k hk. mkY known.args.yb3.new (x0 + 8) (y0 + 8) 1 1 (omega only) (omega only) k hk (v2.5 k hk) in
+  let hChromaB : (k : ℕ) → k < 64 →
+      get_elem? known.args.cbb.new k ≡ some
+        (get_or (fillChromaBModel rgba w h x0 y0) k (pos 0)) =
+    λ k hk.
+      let ch1 = call1.ensures.chroma (inl refl) k hk in
+      let ch2 = call2.ensures.chroma (inr refl) k hk in
+      let hk0 : k - 0 ≡ k = omega only in
+      let hFirst : get_elem? c1 k ≡ some
+          (cond (fillBandCellIn 0 k)
+            (get_or (fillBandChromaBList rgba w h x0 y0) k (pos 0))
+            (get_or known.args.cbb.old k (pos 0))) =
+        ch1.0 ∙ ap (λ z. some (cond (fillBandCellIn 0 k)
+            (get_or (fillBandChromaBList rgba w h x0 y0) z (pos 0))
+            (get_or known.args.cbb.old k (pos 0)))) hk0 in
+      let hGetC1 : get_or c1 k (pos 0) ≡
+          cond (fillBandCellIn 0 k)
+            (get_or (fillBandChromaBList rgba w h x0 y0) k (pos 0))
+            (get_or known.args.cbb.old k (pos 0)) =
+        get_or_of_get_elem c1 k (omega only (hk, hLenC1)) hFirst in
+      let hSecond : get_elem? known.args.cbb.new k ≡ some
+          (cond (fillBandCellIn 32 k)
+            (get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) (k - 32) (pos 0))
+            (get_or c1 k (pos 0))) = ch2.0 in
+      hSecond ∙ ap (λ v. some (cond (fillBandCellIn 32 k)
+            (get_or (fillBandChromaBList rgba w h x0 (y0 + 8)) (k - 32) (pos 0)) v)) hGetC1
+        ∙ ap some (bandAssemblyB rgba w h x0 y0 k (get_or known.args.cbb.old k (pos 0)) hk)
+        ∙ ap some (sym (interiorChromaB_model_get rgba w h x0 y0 k hxw hyh hk)) in
+  let hChromaR : (k : ℕ) → k < 64 →
+      get_elem? known.args.crb.new k ≡ some
+        (get_or (fillChromaRModel rgba w h x0 y0) k (pos 0)) =
+    λ k hk.
+      let ch1 = call1.ensures.chroma (inl refl) k hk in
+      let ch2 = call2.ensures.chroma (inr refl) k hk in
+      let hk0 : k - 0 ≡ k = omega only in
+      let hFirst : get_elem? r1 k ≡ some
+          (cond (fillBandCellIn 0 k)
+            (get_or (fillBandChromaRList rgba w h x0 y0) k (pos 0))
+            (get_or known.args.crb.old k (pos 0))) =
+        ch1.1 ∙ ap (λ z. some (cond (fillBandCellIn 0 k)
+            (get_or (fillBandChromaRList rgba w h x0 y0) z (pos 0))
+            (get_or known.args.crb.old k (pos 0)))) hk0 in
+      let hGetR1 : get_or r1 k (pos 0) ≡
+          cond (fillBandCellIn 0 k)
+            (get_or (fillBandChromaRList rgba w h x0 y0) k (pos 0))
+            (get_or known.args.crb.old k (pos 0)) =
+        get_or_of_get_elem r1 k (omega only (hk, hLenR1)) hFirst in
+      let hSecond : get_elem? known.args.crb.new k ≡ some
+          (cond (fillBandCellIn 32 k)
+            (get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) (k - 32) (pos 0))
+            (get_or r1 k (pos 0))) = ch2.1 in
+      hSecond ∙ ap (λ v. some (cond (fillBandCellIn 32 k)
+            (get_or (fillBandChromaRList rgba w h x0 (y0 + 8)) (k - 32) (pos 0)) v)) hGetR1
+        ∙ ap some (bandAssemblyR rgba w h x0 y0 k (get_or known.args.crb.old k (pos 0)) hk)
+        ∙ ap some (sym (interiorChromaR_model_get rgba w h x0 y0 k hxw hyh hk))
+  in
+  (hY0, hY1, hY2, hY3, hChromaB, hChromaR)
+
+-- ---- Condition-selection helpers -------------------------------------------
+
+pub cond4_sel0 {𝓁} : {A : Type 𝓁} → (b0 b1 b2 b3 : Bool) (m0 m1 m2 m3 old : A)
+    → b0 ≡ true → b1 ≡ false → b2 ≡ false → b3 ≡ false
+    → cond b3 m3 (cond b2 m2 (cond b1 m1 (cond b0 m0 old))) ≡ m0
+cond4_sel0 b0 b1 b2 b3 m0 m1 m2 m3 old h0 h1 h2 h3 =
+  cond_bool_false m3 (cond b2 m2 (cond b1 m1 (cond b0 m0 old))) h3
+  ∙ cond_bool_false m2 (cond b1 m1 (cond b0 m0 old)) h2
+  ∙ cond_bool_false m1 (cond b0 m0 old) h1
+  ∙ cond_bool_true m0 old h0
+
+pub cond4_sel1 {𝓁} : {A : Type 𝓁} → (b0 b1 b2 b3 : Bool) (m0 m1 m2 m3 old : A)
+    → b0 ≡ false → b1 ≡ true → b2 ≡ false → b3 ≡ false
+    → cond b3 m3 (cond b2 m2 (cond b1 m1 (cond b0 m0 old))) ≡ m1
+cond4_sel1 b0 b1 b2 b3 m0 m1 m2 m3 old h0 h1 h2 h3 =
+  cond_bool_false m3 (cond b2 m2 (cond b1 m1 (cond b0 m0 old))) h3
+  ∙ cond_bool_false m2 (cond b1 m1 (cond b0 m0 old)) h2
+  ∙ cond_bool_true m1 (cond b0 m0 old) h1
+
+pub cond4_sel2 {𝓁} : {A : Type 𝓁} → (b0 b1 b2 b3 : Bool) (m0 m1 m2 m3 old : A)
+    → b0 ≡ false → b1 ≡ false → b2 ≡ true → b3 ≡ false
+    → cond b3 m3 (cond b2 m2 (cond b1 m1 (cond b0 m0 old))) ≡ m2
+cond4_sel2 b0 b1 b2 b3 m0 m1 m2 m3 old h0 h1 h2 h3 =
+  cond_bool_false m3 (cond b2 m2 (cond b1 m1 (cond b0 m0 old))) h3
+  ∙ cond_bool_true m2 (cond b1 m1 (cond b0 m0 old)) h2
+
+pub cond4_sel3 {𝓁} : {A : Type 𝓁} → (b0 b1 b2 b3 : Bool) (m0 m1 m2 m3 old : A)
+    → b0 ≡ false → b1 ≡ false → b2 ≡ false → b3 ≡ true
+    → cond b3 m3 (cond b2 m2 (cond b1 m1 (cond b0 m0 old))) ≡ m3
+cond4_sel3 b0 b1 b2 b3 m0 m1 m2 m3 old h0 h1 h2 h3 =
+  cond_bool_true m3 (cond b2 m2 (cond b1 m1 (cond b0 m0 old))) h3
+
+-- ---- Edge block model list access ------------------------------------------
+
+pub edgeY_block_get : (rgba : List ℕ) (w h px0 py0 k : ℕ) → k < 64
+    → get_or (fillEdgeYBlockM rgba w h px0 py0) k (pos 0)
+      ≡ fillEdgeQuadYModel rgba w h px0 py0 (k / 8) (k % 8)
+unfolding fillEdgeYBlockM
+edgeY_block_get rgba w h px0 py0 k hk =
+  get_or_buildZ (λ i. fillEdgeQuadYModel rgba w h px0 py0 (i / 8) (i % 8)) k 64 hk
+
+pub edgeB_block_get : (rgba : List ℕ) (w h x0 y0 k : ℕ) → k < 64
+    → get_or (fillEdgeChromaBBlockM rgba w h x0 y0) k (pos 0)
+      ≡ fillEdgeChromaBModel rgba w h x0 y0 k
+unfolding fillEdgeChromaBBlockM
+edgeB_block_get rgba w h x0 y0 k hk =
+  get_or_buildZ (λ i. fillEdgeChromaBModel rgba w h x0 y0 i) k 64 hk
+
+pub edgeR_block_get : (rgba : List ℕ) (w h x0 y0 k : ℕ) → k < 64
+    → get_or (fillEdgeChromaRBlockM rgba w h x0 y0) k (pos 0)
+      ≡ fillEdgeChromaRModel rgba w h x0 y0 k
+unfolding fillEdgeChromaRBlockM
+edgeR_block_get rgba w h x0 y0 k hk =
+  get_or_buildZ (λ i. fillEdgeChromaRModel rgba w h x0 y0 i) k 64 hk
+
+-- ---- Edge quadrant cell conditions -----------------------------------------
+
+pub edgeCells_q0 : (k : ℕ) → k / 8 < 4 → k % 8 < 4
+    → (fillQuadCellIn 0 k ≡ true) × (fillQuadCellIn 4 k ≡ false)
+      × (fillQuadCellIn 32 k ≡ false) × (fillQuadCellIn 36 k ≡ false)
+unfolding fillQuadCellIn
+edgeCells_q0 k hy hx =
+  let h0 : fillQuadCellIn 0 k ≡ true =
+    grind only (hy, hx, and-eq-true_iff, leb-eq-true_iff, ltb-eq-true_iff) in
+  let h4 : fillQuadCellIn 4 k ≡ false =
+    grind only (hy, hx, leb-eq-false_iff, ltb-eq-false_iff) in
+  let h32 : fillQuadCellIn 32 k ≡ false =
+    grind only (hy, hx, leb-eq-false_iff, ltb-eq-false_iff) in
+  let h36 : fillQuadCellIn 36 k ≡ false =
+    grind only (hy, hx, leb-eq-false_iff, ltb-eq-false_iff) in
+  (h0, h4, h32, h36)
+
+pub edgeCells_q1 : (k : ℕ) → k / 8 < 4 → 4 ≤ k % 8 → k % 8 < 8
+    → (fillQuadCellIn 0 k ≡ false) × (fillQuadCellIn 4 k ≡ true)
+      × (fillQuadCellIn 32 k ≡ false) × (fillQuadCellIn 36 k ≡ false)
+unfolding fillQuadCellIn
+edgeCells_q1 k hy hx hxlt =
+  let h0 : fillQuadCellIn 0 k ≡ false =
+    grind only (hy, hx, hxlt, leb-eq-false_iff, ltb-eq-false_iff) in
+  let h4 : fillQuadCellIn 4 k ≡ true =
+    grind only (hy, hx, hxlt, and-eq-true_iff, leb-eq-true_iff, ltb-eq-true_iff) in
+  let h32 : fillQuadCellIn 32 k ≡ false =
+    grind only (hy, hx, hxlt, leb-eq-false_iff, ltb-eq-false_iff) in
+  let h36 : fillQuadCellIn 36 k ≡ false =
+    grind only (hy, hx, hxlt, leb-eq-false_iff, ltb-eq-false_iff) in
+  (h0, h4, h32, h36)
+
+pub edgeCells_q2 : (k : ℕ) → 4 ≤ k / 8 → k / 8 < 8 → k % 8 < 4
+    → (fillQuadCellIn 0 k ≡ false) × (fillQuadCellIn 4 k ≡ false)
+      × (fillQuadCellIn 32 k ≡ true) × (fillQuadCellIn 36 k ≡ false)
+unfolding fillQuadCellIn
+edgeCells_q2 k hy hy8 hx =
+  let h0 : fillQuadCellIn 0 k ≡ false =
+    grind only (hy, hy8, hx, leb-eq-false_iff, ltb-eq-false_iff) in
+  let h4 : fillQuadCellIn 4 k ≡ false =
+    grind only (hy, hy8, hx, leb-eq-false_iff, ltb-eq-false_iff) in
+  let h32 : fillQuadCellIn 32 k ≡ true =
+    grind only (hy, hy8, hx, and-eq-true_iff, leb-eq-true_iff, ltb-eq-true_iff) in
+  let h36 : fillQuadCellIn 36 k ≡ false =
+    grind only (hy, hy8, hx, leb-eq-false_iff, ltb-eq-false_iff) in
+  (h0, h4, h32, h36)
+
+pub edgeCells_q3 : (k : ℕ) → 4 ≤ k / 8 → k / 8 < 8 → 4 ≤ k % 8 → k % 8 < 8
+    → (fillQuadCellIn 0 k ≡ false) × (fillQuadCellIn 4 k ≡ false)
+      × (fillQuadCellIn 32 k ≡ false) × (fillQuadCellIn 36 k ≡ true)
+unfolding fillQuadCellIn
+edgeCells_q3 k hy hy8 hx hxlt =
+  let h0 : fillQuadCellIn 0 k ≡ false =
+    grind only (hy, hy8, hx, hxlt, leb-eq-false_iff, ltb-eq-false_iff) in
+  let h4 : fillQuadCellIn 4 k ≡ false =
+    grind only (hy, hy8, hx, hxlt, leb-eq-false_iff, ltb-eq-false_iff) in
+  let h32 : fillQuadCellIn 32 k ≡ false =
+    grind only (hy, hy8, hx, hxlt, leb-eq-false_iff, ltb-eq-false_iff) in
+  let h36 : fillQuadCellIn 36 k ≡ true =
+    grind only (hy, hy8, hx, hxlt, and-eq-true_iff, leb-eq-true_iff, ltb-eq-true_iff) in
+  (h0, h4, h32, h36)
+
+-- ---- Edge quadrant chroma model equalities ---------------------------------
+
+pub edgeBModel_q0 : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → k / 8 < 4 → k % 8 < 4
+    → fillEdgeQuadChromaBModel rgba w h x0 y0
+        (fillQuadCellCy 0 k) (fillQuadCellCx 0 k)
+      ≡ fillEdgeChromaBModel rgba w h x0 y0 k
+unfolding fillEdgeChromaBModel fillQuadCellCy fillQuadCellCx
+edgeBModel_q0 rgba w h x0 y0 k hy hx =
+  let gy = k / 8 in
+  let gx = k % 8 in
+  let hgx8 : gx < 8 = mod-lt k (omega only) in
+  let hcy : k / 8 - 0 / 8 ≡ gy = omega only in
+  let hcx : k % 8 - 0 % 8 ≡ gx = omega only in
+  let hLocal : fillEdgeQuadChromaBModel rgba w h x0 y0
+      (fillQuadCellCy 0 k) (fillQuadCellCx 0 k)
+      ≡ fillEdgeQuadChromaBModel rgba w h x0 y0 gy gx =
+    ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h x0 y0 a b) hcy hcx in
+  let hqx : gx / 4 ≡ 0 = div4_lt4 gx hx in
+  let hqy : gy / 4 ≡ 0 = div4_lt4 gy hy in
+  let hgxr : gx % 4 ≡ gx = mod4_lt4 gx hx in
+  let hgyr : gy % 4 ≡ gy = mod4_lt4 gy hy in
+  let hR : fillEdgeChromaBModel rgba w h x0 y0 k
+      ≡ fillEdgeQuadChromaBModel rgba w h x0 y0 gy gx =
+    ap (λ q. fillEdgeQuadChromaBModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+          (gy % 4) (gx % 4)) hqx
+      ∙ ap (λ q. fillEdgeQuadChromaBModel rgba w h (x0 + 8 * 0) (y0 + 8 * q)
+          (gy % 4) (gx % 4)) hqy
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h a b (gy % 4) (gx % 4))
+          (omega only) (omega only)
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h x0 y0 a b) hgyr hgxr in
+  hLocal ∙ sym hR
+
+pub edgeBModel_q1 : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → k / 8 < 4 → 4 ≤ k % 8 → k % 8 < 8
+    → fillEdgeQuadChromaBModel rgba w h (x0 + 8) y0
+        (fillQuadCellCy 4 k) (fillQuadCellCx 4 k)
+      ≡ fillEdgeChromaBModel rgba w h x0 y0 k
+unfolding fillEdgeChromaBModel fillQuadCellCy fillQuadCellCx
+edgeBModel_q1 rgba w h x0 y0 k hy hx hxlt =
+  let gy = k / 8 in
+  let gx = k % 8 in
+  let hcy : k / 8 - 4 / 8 ≡ gy = omega only in
+  let hcx : k % 8 - 4 % 8 ≡ gx - 4 = omega only in
+  let hLocal : fillEdgeQuadChromaBModel rgba w h (x0 + 8) y0
+      (fillQuadCellCy 4 k) (fillQuadCellCx 4 k)
+      ≡ fillEdgeQuadChromaBModel rgba w h (x0 + 8) y0 gy (gx - 4) =
+    ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h (x0 + 8) y0 a b) hcy hcx in
+  let hqx : gx / 4 ≡ 1 = div4_ge4 gx hx hxlt in
+  let hqy : gy / 4 ≡ 0 = div4_lt4 gy hy in
+  let hgxr : gx % 4 ≡ gx - 4 = mod4_ge4 gx hx hxlt in
+  let hgyr : gy % 4 ≡ gy = mod4_lt4 gy hy in
+  let hR : fillEdgeChromaBModel rgba w h x0 y0 k
+      ≡ fillEdgeQuadChromaBModel rgba w h (x0 + 8) y0 gy (gx - 4) =
+    ap (λ q. fillEdgeQuadChromaBModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+          (gy % 4) (gx % 4)) hqx
+      ∙ ap (λ q. fillEdgeQuadChromaBModel rgba w h (x0 + 8 * 1) (y0 + 8 * q)
+          (gy % 4) (gx % 4)) hqy
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h a b (gy % 4) (gx % 4))
+          (omega only) (omega only)
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h (x0 + 8) y0 a b) hgyr hgxr in
+  hLocal ∙ sym hR
+
+pub edgeBModel_q2 : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → 4 ≤ k / 8 → k / 8 < 8 → k % 8 < 4
+    → fillEdgeQuadChromaBModel rgba w h x0 (y0 + 8)
+        (fillQuadCellCy 32 k) (fillQuadCellCx 32 k)
+      ≡ fillEdgeChromaBModel rgba w h x0 y0 k
+unfolding fillEdgeChromaBModel fillQuadCellCy fillQuadCellCx
+edgeBModel_q2 rgba w h x0 y0 k hy hy8 hx =
+  let gy = k / 8 in
+  let gx = k % 8 in
+  let hgx8 : gx < 8 = mod-lt k (omega only) in
+  let hcy : k / 8 - 32 / 8 ≡ gy - 4 = omega only in
+  let hcx : k % 8 - 32 % 8 ≡ gx = omega only in
+  let hLocal : fillEdgeQuadChromaBModel rgba w h x0 (y0 + 8)
+      (fillQuadCellCy 32 k) (fillQuadCellCx 32 k)
+      ≡ fillEdgeQuadChromaBModel rgba w h x0 (y0 + 8) (gy - 4) gx =
+    ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h x0 (y0 + 8) a b) hcy hcx in
+  let hqx : gx / 4 ≡ 0 = div4_lt4 gx hx in
+  let hqy : gy / 4 ≡ 1 = div4_ge4 gy hy hy8 in
+  let hgxr : gx % 4 ≡ gx = mod4_lt4 gx hx in
+  let hgyr : gy % 4 ≡ gy - 4 = mod4_ge4 gy hy hy8 in
+  let hR : fillEdgeChromaBModel rgba w h x0 y0 k
+      ≡ fillEdgeQuadChromaBModel rgba w h x0 (y0 + 8) (gy - 4) gx =
+    ap (λ q. fillEdgeQuadChromaBModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+          (gy % 4) (gx % 4)) hqx
+      ∙ ap (λ q. fillEdgeQuadChromaBModel rgba w h (x0 + 8 * 0) (y0 + 8 * q)
+          (gy % 4) (gx % 4)) hqy
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h a b (gy % 4) (gx % 4))
+          (omega only) (omega only)
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h x0 (y0 + 8) a b) hgyr hgxr in
+  hLocal ∙ sym hR
+
+pub edgeBModel_q3 : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → 4 ≤ k / 8 → k / 8 < 8 → 4 ≤ k % 8 → k % 8 < 8
+    → fillEdgeQuadChromaBModel rgba w h (x0 + 8) (y0 + 8)
+        (fillQuadCellCy 36 k) (fillQuadCellCx 36 k)
+      ≡ fillEdgeChromaBModel rgba w h x0 y0 k
+unfolding fillEdgeChromaBModel fillQuadCellCy fillQuadCellCx
+edgeBModel_q3 rgba w h x0 y0 k hy hy8 hx hxlt =
+  let gy = k / 8 in
+  let gx = k % 8 in
+  let hcy : k / 8 - 36 / 8 ≡ gy - 4 = omega only in
+  let hcx : k % 8 - 36 % 8 ≡ gx - 4 = omega only in
+  let hLocal : fillEdgeQuadChromaBModel rgba w h (x0 + 8) (y0 + 8)
+      (fillQuadCellCy 36 k) (fillQuadCellCx 36 k)
+      ≡ fillEdgeQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) (gy - 4) (gx - 4) =
+    ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) a b) hcy hcx in
+  let hqx : gx / 4 ≡ 1 = div4_ge4 gx hx hxlt in
+  let hqy : gy / 4 ≡ 1 = div4_ge4 gy hy hy8 in
+  let hgxr : gx % 4 ≡ gx - 4 = mod4_ge4 gx hx hxlt in
+  let hgyr : gy % 4 ≡ gy - 4 = mod4_ge4 gy hy hy8 in
+  let hR : fillEdgeChromaBModel rgba w h x0 y0 k
+      ≡ fillEdgeQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) (gy - 4) (gx - 4) =
+    ap (λ q. fillEdgeQuadChromaBModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+          (gy % 4) (gx % 4)) hqx
+      ∙ ap (λ q. fillEdgeQuadChromaBModel rgba w h (x0 + 8 * 1) (y0 + 8 * q)
+          (gy % 4) (gx % 4)) hqy
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h a b (gy % 4) (gx % 4))
+          (omega only) (omega only)
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h (x0 + 8) (y0 + 8) a b) hgyr hgxr in
+  hLocal ∙ sym hR
+
+pub edgeRModel_q0 : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → k / 8 < 4 → k % 8 < 4
+    → fillEdgeQuadChromaRModel rgba w h x0 y0
+        (fillQuadCellCy 0 k) (fillQuadCellCx 0 k)
+      ≡ fillEdgeChromaRModel rgba w h x0 y0 k
+unfolding fillEdgeChromaRModel fillQuadCellCy fillQuadCellCx
+edgeRModel_q0 rgba w h x0 y0 k hy hx =
+  let gy = k / 8 in
+  let gx = k % 8 in
+  let hcy : k / 8 - 0 / 8 ≡ gy = omega only in
+  let hcx : k % 8 - 0 % 8 ≡ gx = omega only in
+  let hLocal : fillEdgeQuadChromaRModel rgba w h x0 y0
+      (fillQuadCellCy 0 k) (fillQuadCellCx 0 k)
+      ≡ fillEdgeQuadChromaRModel rgba w h x0 y0 gy gx =
+    ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h x0 y0 a b) hcy hcx in
+  let hqx : gx / 4 ≡ 0 = div4_lt4 gx hx in
+  let hqy : gy / 4 ≡ 0 = div4_lt4 gy hy in
+  let hgxr : gx % 4 ≡ gx = mod4_lt4 gx hx in
+  let hgyr : gy % 4 ≡ gy = mod4_lt4 gy hy in
+  let hR : fillEdgeChromaRModel rgba w h x0 y0 k
+      ≡ fillEdgeQuadChromaRModel rgba w h x0 y0 gy gx =
+    ap (λ q. fillEdgeQuadChromaRModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+          (gy % 4) (gx % 4)) hqx
+      ∙ ap (λ q. fillEdgeQuadChromaRModel rgba w h (x0 + 8 * 0) (y0 + 8 * q)
+          (gy % 4) (gx % 4)) hqy
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h a b (gy % 4) (gx % 4))
+          (omega only) (omega only)
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h x0 y0 a b) hgyr hgxr in
+  hLocal ∙ sym hR
+
+pub edgeRModel_q1 : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → k / 8 < 4 → 4 ≤ k % 8 → k % 8 < 8
+    → fillEdgeQuadChromaRModel rgba w h (x0 + 8) y0
+        (fillQuadCellCy 4 k) (fillQuadCellCx 4 k)
+      ≡ fillEdgeChromaRModel rgba w h x0 y0 k
+unfolding fillEdgeChromaRModel fillQuadCellCy fillQuadCellCx
+edgeRModel_q1 rgba w h x0 y0 k hy hx hxlt =
+  let gy = k / 8 in
+  let gx = k % 8 in
+  let hcy : k / 8 - 4 / 8 ≡ gy = omega only in
+  let hcx : k % 8 - 4 % 8 ≡ gx - 4 = omega only in
+  let hLocal : fillEdgeQuadChromaRModel rgba w h (x0 + 8) y0
+      (fillQuadCellCy 4 k) (fillQuadCellCx 4 k)
+      ≡ fillEdgeQuadChromaRModel rgba w h (x0 + 8) y0 gy (gx - 4) =
+    ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h (x0 + 8) y0 a b) hcy hcx in
+  let hqx : gx / 4 ≡ 1 = div4_ge4 gx hx hxlt in
+  let hqy : gy / 4 ≡ 0 = div4_lt4 gy hy in
+  let hgxr : gx % 4 ≡ gx - 4 = mod4_ge4 gx hx hxlt in
+  let hgyr : gy % 4 ≡ gy = mod4_lt4 gy hy in
+  let hR : fillEdgeChromaRModel rgba w h x0 y0 k
+      ≡ fillEdgeQuadChromaRModel rgba w h (x0 + 8) y0 gy (gx - 4) =
+    ap (λ q. fillEdgeQuadChromaRModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+          (gy % 4) (gx % 4)) hqx
+      ∙ ap (λ q. fillEdgeQuadChromaRModel rgba w h (x0 + 8 * 1) (y0 + 8 * q)
+          (gy % 4) (gx % 4)) hqy
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h a b (gy % 4) (gx % 4))
+          (omega only) (omega only)
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h (x0 + 8) y0 a b) hgyr hgxr in
+  hLocal ∙ sym hR
+
+pub edgeRModel_q2 : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → 4 ≤ k / 8 → k / 8 < 8 → k % 8 < 4
+    → fillEdgeQuadChromaRModel rgba w h x0 (y0 + 8)
+        (fillQuadCellCy 32 k) (fillQuadCellCx 32 k)
+      ≡ fillEdgeChromaRModel rgba w h x0 y0 k
+unfolding fillEdgeChromaRModel fillQuadCellCy fillQuadCellCx
+edgeRModel_q2 rgba w h x0 y0 k hy hy8 hx =
+  let gy = k / 8 in
+  let gx = k % 8 in
+  let hcy : k / 8 - 32 / 8 ≡ gy - 4 = omega only in
+  let hcx : k % 8 - 32 % 8 ≡ gx = omega only in
+  let hLocal : fillEdgeQuadChromaRModel rgba w h x0 (y0 + 8)
+      (fillQuadCellCy 32 k) (fillQuadCellCx 32 k)
+      ≡ fillEdgeQuadChromaRModel rgba w h x0 (y0 + 8) (gy - 4) gx =
+    ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h x0 (y0 + 8) a b) hcy hcx in
+  let hqx : gx / 4 ≡ 0 = div4_lt4 gx hx in
+  let hqy : gy / 4 ≡ 1 = div4_ge4 gy hy hy8 in
+  let hgxr : gx % 4 ≡ gx = mod4_lt4 gx hx in
+  let hgyr : gy % 4 ≡ gy - 4 = mod4_ge4 gy hy hy8 in
+  let hR : fillEdgeChromaRModel rgba w h x0 y0 k
+      ≡ fillEdgeQuadChromaRModel rgba w h x0 (y0 + 8) (gy - 4) gx =
+    ap (λ q. fillEdgeQuadChromaRModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+          (gy % 4) (gx % 4)) hqx
+      ∙ ap (λ q. fillEdgeQuadChromaRModel rgba w h (x0 + 8 * 0) (y0 + 8 * q)
+          (gy % 4) (gx % 4)) hqy
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h a b (gy % 4) (gx % 4))
+          (omega only) (omega only)
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h x0 (y0 + 8) a b) hgyr hgxr in
+  hLocal ∙ sym hR
+
+pub edgeRModel_q3 : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → 4 ≤ k / 8 → k / 8 < 8 → 4 ≤ k % 8 → k % 8 < 8
+    → fillEdgeQuadChromaRModel rgba w h (x0 + 8) (y0 + 8)
+        (fillQuadCellCy 36 k) (fillQuadCellCx 36 k)
+      ≡ fillEdgeChromaRModel rgba w h x0 y0 k
+unfolding fillEdgeChromaRModel fillQuadCellCy fillQuadCellCx
+edgeRModel_q3 rgba w h x0 y0 k hy hy8 hx hxlt =
+  let gy = k / 8 in
+  let gx = k % 8 in
+  let hcy : k / 8 - 36 / 8 ≡ gy - 4 = omega only in
+  let hcx : k % 8 - 36 % 8 ≡ gx - 4 = omega only in
+  let hLocal : fillEdgeQuadChromaRModel rgba w h (x0 + 8) (y0 + 8)
+      (fillQuadCellCy 36 k) (fillQuadCellCx 36 k)
+      ≡ fillEdgeQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) (gy - 4) (gx - 4) =
+    ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) a b) hcy hcx in
+  let hqx : gx / 4 ≡ 1 = div4_ge4 gx hx hxlt in
+  let hqy : gy / 4 ≡ 1 = div4_ge4 gy hy hy8 in
+  let hgxr : gx % 4 ≡ gx - 4 = mod4_ge4 gx hx hxlt in
+  let hgyr : gy % 4 ≡ gy - 4 = mod4_ge4 gy hy hy8 in
+  let hR : fillEdgeChromaRModel rgba w h x0 y0 k
+      ≡ fillEdgeQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) (gy - 4) (gx - 4) =
+    ap (λ q. fillEdgeQuadChromaRModel rgba w h (x0 + 8 * q) (y0 + 8 * (gy / 4))
+          (gy % 4) (gx % 4)) hqx
+      ∙ ap (λ q. fillEdgeQuadChromaRModel rgba w h (x0 + 8 * 1) (y0 + 8 * q)
+          (gy % 4) (gx % 4)) hqy
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h a b (gy % 4) (gx % 4))
+          (omega only) (omega only)
+      ∙ ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h (x0 + 8) (y0 + 8) a b) hgyr hgxr in
+  hLocal ∙ sym hR
+
+-- ---- Edge four-quadrant assembly proof --------------------------------------
+
+pub jpegcolorenc-fill_blocks_color_420_edge-returns-clause-content {𝓁} :
+    jpegcolorenc-fill_blocks_color_420_edge-returns-clause-content-goal {𝓁}
+unfolding fillEdgeYBlockM fillEdgeChromaBBlockM fillEdgeChromaRBlockM
+  fillEdgeQuadYModel fillEdgeQuadChromaBModel fillEdgeQuadChromaRModel
+  fillEdgeChromaBModel fillEdgeChromaRModel fillQuadCellIn fillQuadCellCy fillQuadCellCx
+jpegcolorenc-fill_blocks_color_420_edge-returns-clause-content known =
+  λ hpx.
+    let rgba = known.args.rgba.now in
+    let w = known.args.width in
+    let h = known.args.height in
+    let x0 = known.args.x0 in
+    let y0 = known.args.y0 in
+    let hwrapX : known.wrapping_add.result ≡ x0 + 8 =
+      wrap_add_plain x0 8 known.wrapping_add.result (omega only (hpx.0)) (omega only)
+        (omega only (known.wrapping_add.ensures.at_most)) known.wrapping_add.ensures.low_bits in
+    let hwrapY : known.wrapping_add-2.result ≡ y0 + 8 =
+      wrap_add_plain y0 8 known.wrapping_add-2.result (omega only (hpx.1)) (omega only)
+        (omega only (known.wrapping_add-2.ensures.at_most)) known.wrapping_add-2.ensures.low_bits in
+    let hwrapX3 : known.wrapping_add-3.result ≡ x0 + 8 =
+      wrap_add_plain x0 8 known.wrapping_add-3.result (omega only (hpx.0)) (omega only)
+        (omega only (known.wrapping_add-3.ensures.at_most)) known.wrapping_add-3.ensures.low_bits in
+    let hwrapY4 : known.wrapping_add-4.result ≡ y0 + 8 =
+      wrap_add_plain y0 8 known.wrapping_add-4.result (omega only (hpx.1)) (omega only)
+        (omega only (known.wrapping_add-4.ensures.at_most)) known.wrapping_add-4.ensures.low_bits in
+    let hb0 : x0 < 65536 × y0 < 65536 = (omega only hpx.0, omega only hpx.1) in
+    let hb1 : known.wrapping_add.result < 65536 × y0 < 65536 =
+      (omega only (hpx.0, hwrapX), omega only hpx.1) in
+    let hb2 : x0 < 65536 × known.wrapping_add-2.result < 65536 =
+      (omega only hpx.0, omega only (hpx.1, hwrapY)) in
+    let hb3 : known.wrapping_add-3.result < 65536 × known.wrapping_add-4.result < 65536 =
+      (omega only (hpx.0, hwrapX3), omega only (hpx.1, hwrapY4)) in
+    let hc0 : 0 % 4 ≡ 0 = omega only in
+    let hc4 : 4 % 4 ≡ 0 = omega only in
+    let hc32 : 32 % 4 ≡ 0 = omega only in
+    let hc36 : 36 % 4 ≡ 0 = omega only in
+    let q0 = known.fill_quadrant_color_420_edge in
+    let q1 = known.fill_quadrant_color_420_edge-2 in
+    let q2 = known.fill_quadrant_color_420_edge-3 in
+    let q3 = known.fill_quadrant_color_420_edge-4 in
+    let v0 = q0.ensures.value in
+    let v1 = q1.ensures.value in
+    let v2 = q2.ensures.value in
+    let v3 = q3.ensures.value in
+    let hY0 : (k : ℕ) → k < 64 →
+        get_elem? known.args.yb0.new k ≡ some (get_or (fillEdgeYBlockM rgba w h x0 y0) k (pos 0)) =
+      λ k hk. v0.3 hb0 k hk
+        ∙ ap some (sym (edgeY_block_get rgba w h x0 y0 k hk)) in
+    let hY1 : (k : ℕ) → k < 64 →
+        get_elem? known.args.yb1.new k ≡ some
+          (get_or (fillEdgeYBlockM rgba w h (x0 + 8) y0) k (pos 0)) =
+      λ k hk. v1.3 hb1 k hk
+        ∙ ap some (ap (λ px. fillEdgeQuadYModel rgba w h px y0 (k / 8) (k % 8)) hwrapX)
+        ∙ ap some (sym (edgeY_block_get rgba w h (x0 + 8) y0 k hk)) in
+    let hY2 : (k : ℕ) → k < 64 →
+        get_elem? known.args.yb2.new k ≡ some
+          (get_or (fillEdgeYBlockM rgba w h x0 (y0 + 8)) k (pos 0)) =
+      λ k hk. v2.3 hb2 k hk
+        ∙ ap some (ap (λ py. fillEdgeQuadYModel rgba w h x0 py (k / 8) (k % 8)) hwrapY)
+        ∙ ap some (sym (edgeY_block_get rgba w h x0 (y0 + 8) k hk)) in
+    let hY3 : (k : ℕ) → k < 64 →
+        get_elem? known.args.yb3.new k ≡ some
+          (get_or (fillEdgeYBlockM rgba w h (x0 + 8) (y0 + 8)) k (pos 0)) =
+      λ k hk. v3.3 hb3 k hk
+        ∙ ap some (ap₂ (λ a b. fillEdgeQuadYModel rgba w h a b (k / 8) (k % 8))
+            hwrapX3 hwrapY4)
+        ∙ ap some (sym (edgeY_block_get rgba w h (x0 + 8) (y0 + 8) k hk)) in
+    let c1 = known.borrow-fill_quadrant_color_420_edge-3.new in
+    let c2 = known.borrow-fill_quadrant_color_420_edge-6.new in
+    let c3 = known.borrow-fill_quadrant_color_420_edge-9.new in
+    let r1 = known.borrow-fill_quadrant_color_420_edge.new in
+    let r2 = known.borrow-fill_quadrant_color_420_edge-4.new in
+    let r3 = known.borrow-fill_quadrant_color_420_edge-7.new in
+    let hLenC1 : length c1 ≡ 64 = v0.1 in
+    let hLenC2 : length c2 ≡ 64 = v1.1 in
+    let hLenC3 : length c3 ≡ 64 = v2.1 in
+    let hLenR1 : length r1 ≡ 64 = v0.2 in
+    let hLenR2 : length r2 ≡ 64 = v1.2 in
+    let hLenR3 : length r3 ≡ 64 = v2.2 in
+    let hChromaB : (k : ℕ) → k < 64 →
+        get_elem? known.args.cbb.new k ≡ some
+          (get_or (fillEdgeChromaBBlockM rgba w h x0 y0) k (pos 0)) =
+      λ k hk.
+        let A0 = fillQuadCellIn 0 k in
+        let A4 = fillQuadCellIn 4 k in
+        let A32 = fillQuadCellIn 32 k in
+        let A36 = fillQuadCellIn 36 k in
+        let m0 = fillEdgeQuadChromaBModel rgba w h x0 y0
+          (fillQuadCellCy 0 k) (fillQuadCellCx 0 k) in
+        let m1 = fillEdgeQuadChromaBModel rgba w h (x0 + 8) y0
+          (fillQuadCellCy 4 k) (fillQuadCellCx 4 k) in
+        let m2 = fillEdgeQuadChromaBModel rgba w h x0 (y0 + 8)
+          (fillQuadCellCy 32 k) (fillQuadCellCx 32 k) in
+        let m3 = fillEdgeQuadChromaBModel rgba w h (x0 + 8) (y0 + 8)
+          (fillQuadCellCy 36 k) (fillQuadCellCx 36 k) in
+        let oldB = get_or known.args.cbb.old k (pos 0) in
+        let hQ0 : get_elem? c1 k ≡ some (cond A0 m0 oldB) =
+          (q0.ensures.chroma hb0 hc0 k hk).0 in
+        let hQ1raw = (q1.ensures.chroma hb1 hc4 k hk).0 in
+        let hQ1 : get_elem? c2 k ≡ some (cond A4 m1 (get_or c1 k (pos 0))) =
+          hQ1raw ∙ ap (λ v. some (cond A4 v (get_or c1 k (pos 0))))
+            (ap (λ px. fillEdgeQuadChromaBModel rgba w h px y0
+                (fillQuadCellCy 4 k) (fillQuadCellCx 4 k)) hwrapX) in
+        let hQ2raw = (q2.ensures.chroma hb2 hc32 k hk).0 in
+        let hQ2 : get_elem? c3 k ≡ some (cond A32 m2 (get_or c2 k (pos 0))) =
+          hQ2raw ∙ ap (λ v. some (cond A32 v (get_or c2 k (pos 0))))
+            (ap (λ py. fillEdgeQuadChromaBModel rgba w h x0 py
+                (fillQuadCellCy 32 k) (fillQuadCellCx 32 k)) hwrapY) in
+        let hQ3raw = (q3.ensures.chroma hb3 hc36 k hk).0 in
+        let hQ3 : get_elem? known.args.cbb.new k ≡ some (cond A36 m3 (get_or c3 k (pos 0))) =
+          hQ3raw ∙ ap (λ v. some (cond A36 v (get_or c3 k (pos 0))))
+            (ap₂ (λ a b. fillEdgeQuadChromaBModel rgba w h a b
+                (fillQuadCellCy 36 k) (fillQuadCellCx 36 k)) hwrapX3 hwrapY4) in
+        let hG0 : get_or c1 k (pos 0) ≡ cond A0 m0 oldB =
+          get_or_of_get_elem c1 k (omega only (hk, hLenC1)) hQ0 in
+        let hG1 : get_or c2 k (pos 0) ≡ cond A4 m1 (get_or c1 k (pos 0)) =
+          get_or_of_get_elem c2 k (omega only (hk, hLenC2)) hQ1 in
+        let hG2 : get_or c3 k (pos 0) ≡ cond A32 m2 (get_or c2 k (pos 0)) =
+          get_or_of_get_elem c3 k (omega only (hk, hLenC3)) hQ2 in
+        let hChain : get_elem? known.args.cbb.new k ≡ some
+            (cond A36 m3 (cond A32 m2 (cond A4 m1 (cond A0 m0 oldB)))) =
+          hQ3 ∙ ap (λ v. some (cond A36 m3 v)) hG2
+              ∙ ap (λ v. some (cond A36 m3 (cond A32 m2 v))) hG1
+              ∙ ap (λ v. some (cond A36 m3 (cond A32 m2 (cond A4 m1 v)))) hG0 in
+        elim (dec_lt (k / 8) 4) [
+        | yes hy ↦ elim (dec_lt (k % 8) 4) [
+          | yes hx ↦
+              let cells = edgeCells_q0 k hy hx in
+              hChain ∙ ap some
+                (cond4_sel0 A0 A4 A32 A36 m0 m1 m2 m3 oldB
+                  cells.0 cells.1 cells.2 cells.3
+                  ∙ edgeBModel_q0 rgba w h x0 y0 k hy hx
+                  ∙ sym (edgeB_block_get rgba w h x0 y0 k hk))
+          | no hxno ↦
+              let hge : 4 ≤ k % 8 = omega only hxno in
+              let hgt : k % 8 < 8 = lt64_mod8 k hk in
+              let cells = edgeCells_q1 k hy hge hgt in
+              hChain ∙ ap some
+                (cond4_sel1 A0 A4 A32 A36 m0 m1 m2 m3 oldB
+                  cells.0 cells.1 cells.2 cells.3
+                  ∙ edgeBModel_q1 rgba w h x0 y0 k hy hge hgt
+                  ∙ sym (edgeB_block_get rgba w h x0 y0 k hk))
+          ]
+        | no hyno ↦
+            let hgy : 4 ≤ k / 8 = omega only hyno in
+            let hgy8 : k / 8 < 8 = lt64_div8 k hk in
+            elim (dec_lt (k % 8) 4) [
+            | yes hx ↦
+                let cells = edgeCells_q2 k hgy hgy8 hx in
+                hChain ∙ ap some
+                  (cond4_sel2 A0 A4 A32 A36 m0 m1 m2 m3 oldB
+                    cells.0 cells.1 cells.2 cells.3
+                    ∙ edgeBModel_q2 rgba w h x0 y0 k hgy hgy8 hx
+                    ∙ sym (edgeB_block_get rgba w h x0 y0 k hk))
+            | no hxno ↦
+                let hgx : 4 ≤ k % 8 = omega only hxno in
+                let hgx8 : k % 8 < 8 = lt64_mod8 k hk in
+                let cells = edgeCells_q3 k hgy hgy8 hgx hgx8 in
+                hChain ∙ ap some
+                  (cond4_sel3 A0 A4 A32 A36 m0 m1 m2 m3 oldB
+                    cells.0 cells.1 cells.2 cells.3
+                    ∙ edgeBModel_q3 rgba w h x0 y0 k hgy hgy8 hgx hgx8
+                    ∙ sym (edgeB_block_get rgba w h x0 y0 k hk))
+            ]
+        ] in
+    let hChromaR : (k : ℕ) → k < 64 →
+        get_elem? known.args.crb.new k ≡ some
+          (get_or (fillEdgeChromaRBlockM rgba w h x0 y0) k (pos 0)) =
+      λ k hk.
+        let A0 = fillQuadCellIn 0 k in
+        let A4 = fillQuadCellIn 4 k in
+        let A32 = fillQuadCellIn 32 k in
+        let A36 = fillQuadCellIn 36 k in
+        let m0 = fillEdgeQuadChromaRModel rgba w h x0 y0
+          (fillQuadCellCy 0 k) (fillQuadCellCx 0 k) in
+        let m1 = fillEdgeQuadChromaRModel rgba w h (x0 + 8) y0
+          (fillQuadCellCy 4 k) (fillQuadCellCx 4 k) in
+        let m2 = fillEdgeQuadChromaRModel rgba w h x0 (y0 + 8)
+          (fillQuadCellCy 32 k) (fillQuadCellCx 32 k) in
+        let m3 = fillEdgeQuadChromaRModel rgba w h (x0 + 8) (y0 + 8)
+          (fillQuadCellCy 36 k) (fillQuadCellCx 36 k) in
+        let oldR = get_or known.args.crb.old k (pos 0) in
+        let hQ0 : get_elem? r1 k ≡ some (cond A0 m0 oldR) =
+          (q0.ensures.chroma hb0 hc0 k hk).1 in
+        let hQ1raw = (q1.ensures.chroma hb1 hc4 k hk).1 in
+        let hQ1 : get_elem? r2 k ≡ some (cond A4 m1 (get_or r1 k (pos 0))) =
+          hQ1raw ∙ ap (λ v. some (cond A4 v (get_or r1 k (pos 0))))
+            (ap (λ px. fillEdgeQuadChromaRModel rgba w h px y0
+                (fillQuadCellCy 4 k) (fillQuadCellCx 4 k)) hwrapX) in
+        let hQ2raw = (q2.ensures.chroma hb2 hc32 k hk).1 in
+        let hQ2 : get_elem? r3 k ≡ some (cond A32 m2 (get_or r2 k (pos 0))) =
+          hQ2raw ∙ ap (λ v. some (cond A32 v (get_or r2 k (pos 0))))
+            (ap (λ py. fillEdgeQuadChromaRModel rgba w h x0 py
+                (fillQuadCellCy 32 k) (fillQuadCellCx 32 k)) hwrapY) in
+        let hQ3raw = (q3.ensures.chroma hb3 hc36 k hk).1 in
+        let hQ3 : get_elem? known.args.crb.new k ≡ some (cond A36 m3 (get_or r3 k (pos 0))) =
+          hQ3raw ∙ ap (λ v. some (cond A36 v (get_or r3 k (pos 0))))
+            (ap₂ (λ a b. fillEdgeQuadChromaRModel rgba w h a b
+                (fillQuadCellCy 36 k) (fillQuadCellCx 36 k)) hwrapX3 hwrapY4) in
+        let hG0 : get_or r1 k (pos 0) ≡ cond A0 m0 oldR =
+          get_or_of_get_elem r1 k (omega only (hk, hLenR1)) hQ0 in
+        let hG1 : get_or r2 k (pos 0) ≡ cond A4 m1 (get_or r1 k (pos 0)) =
+          get_or_of_get_elem r2 k (omega only (hk, hLenR2)) hQ1 in
+        let hG2 : get_or r3 k (pos 0) ≡ cond A32 m2 (get_or r2 k (pos 0)) =
+          get_or_of_get_elem r3 k (omega only (hk, hLenR3)) hQ2 in
+        let hChain : get_elem? known.args.crb.new k ≡ some
+            (cond A36 m3 (cond A32 m2 (cond A4 m1 (cond A0 m0 oldR)))) =
+          hQ3 ∙ ap (λ v. some (cond A36 m3 v)) hG2
+              ∙ ap (λ v. some (cond A36 m3 (cond A32 m2 v))) hG1
+              ∙ ap (λ v. some (cond A36 m3 (cond A32 m2 (cond A4 m1 v)))) hG0 in
+        elim (dec_lt (k / 8) 4) [
+        | yes hy ↦ elim (dec_lt (k % 8) 4) [
+          | yes hx ↦
+              let cells = edgeCells_q0 k hy hx in
+              hChain ∙ ap some
+                (cond4_sel0 A0 A4 A32 A36 m0 m1 m2 m3 oldR
+                  cells.0 cells.1 cells.2 cells.3
+                  ∙ edgeRModel_q0 rgba w h x0 y0 k hy hx
+                  ∙ sym (edgeR_block_get rgba w h x0 y0 k hk))
+          | no hxno ↦
+              let hge : 4 ≤ k % 8 = omega only hxno in
+              let hgt : k % 8 < 8 = lt64_mod8 k hk in
+              let cells = edgeCells_q1 k hy hge hgt in
+              hChain ∙ ap some
+                (cond4_sel1 A0 A4 A32 A36 m0 m1 m2 m3 oldR
+                  cells.0 cells.1 cells.2 cells.3
+                  ∙ edgeRModel_q1 rgba w h x0 y0 k hy hge hgt
+                  ∙ sym (edgeR_block_get rgba w h x0 y0 k hk))
+          ]
+        | no hyno ↦
+            let hgy : 4 ≤ k / 8 = omega only hyno in
+            let hgy8 : k / 8 < 8 = lt64_div8 k hk in
+            elim (dec_lt (k % 8) 4) [
+            | yes hx ↦
+                let cells = edgeCells_q2 k hgy hgy8 hx in
+                hChain ∙ ap some
+                  (cond4_sel2 A0 A4 A32 A36 m0 m1 m2 m3 oldR
+                    cells.0 cells.1 cells.2 cells.3
+                    ∙ edgeRModel_q2 rgba w h x0 y0 k hgy hgy8 hx
+                    ∙ sym (edgeR_block_get rgba w h x0 y0 k hk))
+            | no hxno ↦
+                let hgx : 4 ≤ k % 8 = omega only hxno in
+                let hgx8 : k % 8 < 8 = lt64_mod8 k hk in
+                let cells = edgeCells_q3 k hgy hgy8 hgx hgx8 in
+                hChain ∙ ap some
+                  (cond4_sel3 A0 A4 A32 A36 m0 m1 m2 m3 oldR
+                    cells.0 cells.1 cells.2 cells.3
+                    ∙ edgeRModel_q3 rgba w h x0 y0 k hgy hgy8 hgx hgx8
+                    ∙ sym (edgeR_block_get rgba w h x0 y0 k hk))
+            ]
+        ] in
+    (hY0, hY1, hY2, hY3, hChromaB, hChromaR)
+
+-- ---- Interior-bool false lemmas and top branch model conversion -----------
+
+pub interior_bool_false_x : (w h x0 y0 : ℕ)
+    → w < x0 + 16
+    → fillInteriorBool w h x0 y0 ≡ false
+unfolding fillInteriorBool
+interior_bool_false_x w h x0 y0 hgt =
+  let hleb : leb (x0 + 16) w ≡ false =
+    (leb-eq-false_iff (x0 + 16) w).1 (omega only hgt) in
+  ap (λ z. z && leb (y0 + 16) h) hleb ∙ and_false_l (leb (y0 + 16) h)
+
+pub interior_bool_false_y : (w h x0 y0 : ℕ)
+    → h < y0 + 16
+    → fillInteriorBool w h x0 y0 ≡ false
+unfolding fillInteriorBool
+interior_bool_false_y w h x0 y0 hgt =
+  let hleb : leb (y0 + 16) h ≡ false =
+    (leb-eq-false_iff (y0 + 16) h).1 (omega only hgt) in
+  ap (λ z. leb (x0 + 16) w && z) hleb ∙ and_false_l2 (leb (x0 + 16) w)
+
+pub topY_from_edge_q : (rgba : List ℕ) (w h x0 y0 qx qy k : ℕ)
+    → fillInteriorBool w h x0 y0 ≡ false → k < 64
+    → get_or (fillEdgeYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy)) k (pos 0)
+      ≡ get_or (fillYBlockModel rgba w h x0 y0 qx qy) k (pos 0)
+unfolding fillYBlockModel
+topY_from_edge_q rgba w h x0 y0 qx qy k hf hk =
+  let hcond : fillYBlockModel rgba w h x0 y0 qx qy
+      ≡ fillEdgeYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy) =
+    cond_bool_false (fillQuadYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy))
+      (fillEdgeYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy)) hf in
+  ap (λ l. get_or l k (pos 0)) (sym hcond)
+
+pub topChromaB_from_edge : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → fillInteriorBool w h x0 y0 ≡ false
+    → get_or (fillEdgeChromaBBlockM rgba w h x0 y0) k (pos 0)
+      ≡ get_or (fillChromaBModel rgba w h x0 y0) k (pos 0)
+unfolding fillChromaBModel
+topChromaB_from_edge rgba w h x0 y0 k hf =
+  let hcond : fillChromaBModel rgba w h x0 y0
+      ≡ fillEdgeChromaBBlockM rgba w h x0 y0 =
+    cond_bool_false (fillInteriorChromaBBlockM rgba w h x0 y0)
+      (fillEdgeChromaBBlockM rgba w h x0 y0) hf in
+  ap (λ l. get_or l k (pos 0)) (sym hcond)
+
+pub topChromaR_from_edge : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+    → fillInteriorBool w h x0 y0 ≡ false
+    → get_or (fillEdgeChromaRBlockM rgba w h x0 y0) k (pos 0)
+      ≡ get_or (fillChromaRModel rgba w h x0 y0) k (pos 0)
+unfolding fillChromaRModel
+topChromaR_from_edge rgba w h x0 y0 k hf =
+  let hcond : fillChromaRModel rgba w h x0 y0
+      ≡ fillEdgeChromaRBlockM rgba w h x0 y0 =
+    cond_bool_false (fillInteriorChromaRBlockM rgba w h x0 y0)
+      (fillEdgeChromaRBlockM rgba w h x0 y0) hf in
+  ap (λ l. get_or l k (pos 0)) (sym hcond)
+
+-- ---- Top-level branch assembly proof ---------------------------------------
+
+pub jpegcolorenc-fill_blocks_color_420-returns-clause-content {𝓁} :
+    jpegcolorenc-fill_blocks_color_420-returns-clause-content-goal {𝓁}
+unfolding fillYBlockModel fillChromaBModel fillChromaRModel fillInteriorBool
+  fillEdgeYBlockM fillEdgeChromaBBlockM fillEdgeChromaRBlockM SomeIf
+jpegcolorenc-fill_blocks_color_420-returns-clause-content known =
+  λ hpx.
+    let rgba = known.args.rgba.now in
+    let w = known.args.width in
+    let h = known.args.height in
+    let x0 = known.args.x0 in
+    let y0 = known.args.y0 in
+    let edge = known.fill_blocks_color_420_edge.ensures.content hpx in
+    let powBits : 2 ^ usize_bits ≡ 2 ^ 64 =
+      sym known.target-width ∙ known.wide_words.address_space in
+    let hx64 : x0 + 16 < 2 ^ 64 = omega only (hpx.0) in
+    let hy64 : y0 + 16 < 2 ^ 64 = omega only (hpx.1) in
+    let hxbits : x0 + 16 < 2 ^ usize_bits =
+      subst (λ z. x0 + 16 < z) (sym powBits) hx64 in
+    let hybits : y0 + 16 < 2 ^ usize_bits =
+      subst (λ z. y0 + 16 < z) (sym powBits) hy64 in
+    let mkOut : fillInteriorBool w h x0 y0 ≡ false →
+        ((k : ℕ) → k < 64 → get_elem? known.args.yb0.new k ≡ some
+            (get_or (fillYBlockModel rgba w h x0 y0 0 0) k (pos 0)))
+        × ((k : ℕ) → k < 64 → get_elem? known.args.yb1.new k ≡ some
+            (get_or (fillYBlockModel rgba w h x0 y0 1 0) k (pos 0)))
+        × ((k : ℕ) → k < 64 → get_elem? known.args.yb2.new k ≡ some
+            (get_or (fillYBlockModel rgba w h x0 y0 0 1) k (pos 0)))
+        × ((k : ℕ) → k < 64 → get_elem? known.args.yb3.new k ≡ some
+            (get_or (fillYBlockModel rgba w h x0 y0 1 1) k (pos 0)))
+        × ((k : ℕ) → k < 64 → get_elem? known.args.cbb.new k ≡ some
+            (get_or (fillChromaBModel rgba w h x0 y0) k (pos 0)))
+        × ((k : ℕ) → k < 64 → get_elem? known.args.crb.new k ≡ some
+            (get_or (fillChromaRModel rgba w h x0 y0) k (pos 0))) =
+      λ hf.
+        let e0 : fillEdgeYBlockM rgba w h x0 y0
+            ≡ fillEdgeYBlockM rgba w h (x0 + 8 * 0) (y0 + 8 * 0) =
+          ap₂ (λ a b. fillEdgeYBlockM rgba w h a b) (omega only) (omega only) in
+        let e1 : fillEdgeYBlockM rgba w h (x0 + 8) y0
+            ≡ fillEdgeYBlockM rgba w h (x0 + 8 * 1) (y0 + 8 * 0) =
+          ap₂ (λ a b. fillEdgeYBlockM rgba w h a b) (omega only) (omega only) in
+        let e2 : fillEdgeYBlockM rgba w h x0 (y0 + 8)
+            ≡ fillEdgeYBlockM rgba w h (x0 + 8 * 0) (y0 + 8 * 1) =
+          ap₂ (λ a b. fillEdgeYBlockM rgba w h a b) (omega only) (omega only) in
+        let e3 : fillEdgeYBlockM rgba w h (x0 + 8) (y0 + 8)
+            ≡ fillEdgeYBlockM rgba w h (x0 + 8 * 1) (y0 + 8 * 1) =
+          ap₂ (λ a b. fillEdgeYBlockM rgba w h a b) (omega only) (omega only) in
+        let hY0 : (k : ℕ) → k < 64 →
+            get_elem? known.args.yb0.new k ≡ some
+              (get_or (fillYBlockModel rgba w h x0 y0 0 0) k (pos 0)) =
+          λ k hk. edge.0 k hk ∙ ap some
+            (ap (λ l. get_or l k (pos 0)) e0
+             ∙ topY_from_edge_q rgba w h x0 y0 0 0 k hf hk) in
+        let hY1 : (k : ℕ) → k < 64 →
+            get_elem? known.args.yb1.new k ≡ some
+              (get_or (fillYBlockModel rgba w h x0 y0 1 0) k (pos 0)) =
+          λ k hk. edge.1 k hk ∙ ap some
+            (ap (λ l. get_or l k (pos 0)) e1
+             ∙ topY_from_edge_q rgba w h x0 y0 1 0 k hf hk) in
+        let hY2 : (k : ℕ) → k < 64 →
+            get_elem? known.args.yb2.new k ≡ some
+              (get_or (fillYBlockModel rgba w h x0 y0 0 1) k (pos 0)) =
+          λ k hk. edge.2 k hk ∙ ap some
+            (ap (λ l. get_or l k (pos 0)) e2
+             ∙ topY_from_edge_q rgba w h x0 y0 0 1 k hf hk) in
+        let hY3 : (k : ℕ) → k < 64 →
+            get_elem? known.args.yb3.new k ≡ some
+              (get_or (fillYBlockModel rgba w h x0 y0 1 1) k (pos 0)) =
+          λ k hk. edge.3 k hk ∙ ap some
+            (ap (λ l. get_or l k (pos 0)) e3
+             ∙ topY_from_edge_q rgba w h x0 y0 1 1 k hf hk) in
+        let hCB : (k : ℕ) → k < 64 →
+            get_elem? known.args.cbb.new k ≡ some
+              (get_or (fillChromaBModel rgba w h x0 y0) k (pos 0)) =
+          λ k hk. edge.4 k hk ∙ ap some
+            (topChromaB_from_edge rgba w h x0 y0 k hf) in
+        let hCR : (k : ℕ) → k < 64 →
+            get_elem? known.args.crb.new k ≡ some
+              (get_or (fillChromaRModel rgba w h x0 y0) k (pos 0)) =
+          λ k hk. edge.5 k hk ∙ ap some
+            (topChromaR_from_edge rgba w h x0 y0 k hf) in
+        (hY0, hY1, hY2, hY3, hCB, hCR) in
+    elim known.after-match-checked_add.branch [
+    | inr way ↦
+        let hSI : SomeIf known.checked_add.result (x0 + 16 < 2 ^ usize_bits)
+            (x0 + 16) = known.checked_add.ensures.value in
+        let hnot : ¬ (x0 + 16 < 2 ^ usize_bits) =
+          subst (λ r. SomeIf r (x0 + 16 < 2 ^ usize_bits) (x0 + 16))
+            way.in-None.is hSI in
+        absurd (hnot hxbits)
+    | inl way ↦
+        let hSIx : SomeIf known.checked_add.result (x0 + 16 < 2 ^ usize_bits)
+            (x0 + 16) = known.checked_add.ensures.value in
+        let hpxe : (x0 + 16 < 2 ^ usize_bits)
+            × (way.in-Some.field-0 ≡ x0 + 16) =
+          subst (λ r. SomeIf r (x0 + 16 < 2 ^ usize_bits) (x0 + 16))
+            way.in-Some.is hSIx in
+        let hxe : way.in-Some.field-0 ≡ x0 + 16 = hpxe.1 in
+        elim way.after-match-checked_add-in-Some.branch [
+        | inr way2 ↦
+            let hSIy : SomeIf way.checked_add-in-Some.result
+                (y0 + 16 < 2 ^ usize_bits) (y0 + 16) =
+              way.checked_add-in-Some.ensures.value in
+            let hnot : ¬ (y0 + 16 < 2 ^ usize_bits) =
+              subst (λ r. SomeIf r (y0 + 16 < 2 ^ usize_bits) (y0 + 16))
+                way2.in-None-checked_add.is hSIy in
+            absurd (hnot hybits)
+        | inl way2 ↦
+            let hSIy : SomeIf way.checked_add-in-Some.result
+                (y0 + 16 < 2 ^ usize_bits) (y0 + 16) =
+              way.checked_add-in-Some.ensures.value in
+            let hpyy : (y0 + 16 < 2 ^ usize_bits)
+                × (way2.in-Some-checked_add.field-0 ≡ y0 + 16) =
+              subst (λ r. SomeIf r (y0 + 16 < 2 ^ usize_bits) (y0 + 16))
+                way2.in-Some-checked_add.is hSIy in
+            let hye : way2.in-Some-checked_add.field-0 ≡ y0 + 16 = hpyy.1 in
+            elim way2.not-then-xe-width.branch [
+            | inl way3 ↦
+                let hgt : w < x0 + 16 =
+                  omega only (way3.if-xe-width.is, hxe) in
+                mkOut (interior_bool_false_x w h x0 y0 hgt)
+            | inr way3 ↦
+                let hgt : h < y0 + 16 =
+                  omega only (way3.if-ye-height.is, hye) in
+                mkOut (interior_bool_false_y w h x0 y0 hgt)
+            ]
+        ]
+    ]

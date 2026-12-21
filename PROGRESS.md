@@ -3,26 +3,42 @@
 Locked spec: `SPEC.md` (sha256 in `SPEC.lock.md`, tag `spec-lock-v1`).
 Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, `notes/api-pipeline.md`.
 
-## 420 fill content invariants status (2026-12-21, branch `fillfull`, base 408ba1c)
+## 420 fill content invariants — final status (2026-12-21, branch `fillblocks`, base 77c79ea)
 
-- `ycbcr8_row_fast_only` now has and proves its source content ensures in
-  `proofs/JpegFillFastContent.antt` (no axioms, no weakened contracts):
-  per-lane Y/Cb/Cr levels against `fillRowYLevelAt`/`fillRowBLevelAt`/
-  `fillRowRLevelAt` and per-lane near bitmask against `fillRowNearBitAt`,
-  via little-endian `from_le_bytes` extraction, wrapped Q20 u32 rows, signed
-  i32 casts, rounded shifts, 127 clamp and unsigned SIMD `simd_le`.
-- Upper 420 helpers (`fill_quadrant_color_420_fix_rows/interior/edge`,
-  `fill_band_color_420_interior`, `fill_blocks_color_420_interior/edge`,
-  top-level `fill_blocks_color_420`) still carry structural `length ≡ 64`
-  ensures only.  Exact pointwise content formulas tying their `yb/cbb/crb`
-  outputs to `fillYBlockModel`/`fillChromaBModel`/`fillChromaRModel` (and
-  `fillQuadCellIn`/`fillBandCellIn`/`fillMaskPairSet` predicates added in
-  `specs/JpegFill.antt`) are documented in `proofs/JpegFillContent.antt`.
-  Exact blocker: no Vec/array content abstraction linking a sub-slice store
-  (`store_row8_i32`/`store4_i32`/`store_levels8_i32`/`store4_levels_i32`) or
-  direct block-element write to the whole `&mut [i32;64]` model, and no
-  loop-prefix update lemmas for those writes.
-- `bazel run //:uhdr.dev` green; full `bazel build //:uhdr` green (jobs=1).
+- All source content ensures for the 4:2:0 fill helpers are present and proved
+  with no axioms and no weakened contracts:
+  * `ycbcr8_row_fast_only` source content ensures in
+    `proofs/JpegFillFastContent.antt`: per-lane Y/Cb/Cr levels against
+    `fillRowYLevelAt`/`fillRowBLevelAt`/`fillRowRLevelAt` and per-lane near
+    bitmask against `fillRowNearBitAt`, via little-endian `from_le_bytes`
+    extraction, wrapped Q20 u32 rows, signed i32 casts, rounded shifts, 127
+    clamp and unsigned SIMD `simd_le`.
+  * `fill_quadrant_color_420_fix_rows`, `fill_quadrant_color_420_interior` and
+    `fill_quadrant_color_420_edge` Y + conditional chroma content ensures
+    (`coff % 4 ≡ 0` for chroma; edge conditional on `px0, py0 < 65536`), and
+    `fill_band_color_420_interior` Y (left/right) + conditional chroma list
+    content ensures (`coff_l ≡ 0 ⊎ coff_l ≡ 32`), proved in
+    `proofs/JpegFillLowerContent.antt`/`JpegFillUpperContent.antt`.
+  * `proofs/JpegFillAssembly.antt` (new) closes the three top-level source
+    content ensures:
+    - `fill_blocks_color_420_interior`: assembly of the two band calls into the
+      four Y blocks and chroma B/R blocks as `fillYBlockModel` 0/0, 1/0, 0/1,
+      1/1 and `fillChromaBModel`/`fillChromaRModel` (`fillInteriorBool` is true
+      from the interior requires).
+    - `fill_blocks_color_420_edge`: assembly of the four quadrant calls
+      (`coff` 0/4/32/36) into the four `fillEdgeYBlockM` blocks and
+      `fillEdgeChromaBBlockM`/`fillEdgeChromaRBlockM`, conditional on
+      `x0 + 8 < 65536 × y0 + 8 < 65536` (so `wrapping_add` matches `+ 8` and
+      every quadrant origin satisfies `px0, py0 < 65536`).
+    - top-level `fill_blocks_color_420`: checked-add(16) branch split — the
+      interior path matches the interior call ensures directly; the edge path
+      converts edge block models to `fillYBlockModel`/`fillChromaBModel`/
+      `fillChromaRModel` when `fillInteriorBool ≡ false` (derived from the
+      branch conditions); the overflow `None` branches are contradicted under
+      `x0 + 8 < 65536 × y0 + 8 < 65536` via `checked_add`'s `SomeIf` ensures.
+    The remaining seam in the upper helpers is closed: each of the six outputs
+    has exact pointwise content ensures to the block models.
+- `bazel run //:uhdr.dev` green; full `bazel build //:uhdr --jobs=1` green.
 
 ## Fill420 source-lift partial status (2026-12-21, branch `fill420lift`, base bd740ee)
 
@@ -40,7 +56,7 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   * `proofs/JpegFill420Lift.antt` proves these store/pixel goals
     (`wrap` lane simplification, list equality from lane reads, `get_or`/slice
     bridge; `pixel_ycbcr_at` four-branch clamp proof).
-- Exact remaining blocker: upper-helper loop/array content invariants tying
+- Exact remaining blocker (superseded by `fillblocks`): upper-helper loop/array content invariants tying
   concrete `Vec`/`[i32; 64]` stores and SIMD lane extraction of the interior
   fast path (and edge helper chroma cell partial writes) through
   `fillYBlockModel`/`fillChromaBModel`/`fillChromaRModel` remain open; the
@@ -372,7 +388,11 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   `pixel_edge0/1/2`, `edge_y_written`/`edge_chroma_written`, index div/mod
   split lemmas, `ycond_step_other`, `cellcond_step_other`, `cellcond_step_ci`,
   `cellcond_four`, `ltb_succ_iff`/`ltb_false_succ`.
-- Remaining exact seam (honest partial): upper helper **source contracts**
+- Remaining exact seam (closed in `fillblocks`): the upper helper source
+  contracts (`fill_blocks_color_420_interior/edge`, top-level
+  `fill_blocks_color_420`) now have and prove exact content ensures in
+  `proofs/JpegFillAssembly.antt`; the earlier loop/array invariants below were
+  the prerequisite.  Original note: upper helper **source contracts**
   (`fill_quadrant_color_420_interior`, `fill_band_color_420_interior`,
   `fill_quadrant_color_420_edge`, `fill_blocks_color_420_interior/edge`,
   `fill_blocks_color_420`) still remain length-only.  Despite the edge loop
