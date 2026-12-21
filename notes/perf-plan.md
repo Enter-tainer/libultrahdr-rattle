@@ -1820,3 +1820,81 @@ dense gradient gain is ~30%, so kept.
   (the realistic pipeline input) gains ~30%.  C++ baseline remains
   directional as in §10-18 (different HDR intent packing/output format).
 
+## 20. Core gainmap generation v3: gamma-1 powf bypass + direct 3ch channel path (branch genopt3)
+
+### 20.1 Changes kept
+
+- **Gamma-1 `powf` bypass in the fast scalar gain path.** `encode_gain_with_pre_fast`
+  now checks `gamma == 1.0f` and returns the normalised exponent `gn` directly
+  (`src/gain.rt`), avoiding the `f32::powf` call (~10-11 ns/map px/ch
+  in the isolated math-only scratch check).  The non-fast
+  `encode_gain_with_pre` remains on the unconditional `powf` chain so the
+  existing proof paths/specs are untouched.  New lemma `powf_one_near32` in
+  `proofs/GainF.antt` proves `Near32 (elemPowf x kOneF) x`: special cases
+  (`nan`, `±inf`, `±0`, `1.0f`) by the Elementary clauses, finite nonzero by
+  `round_rat` self-rounding (`round_fin32`/`rounds_fin32`, modelled on the
+  core faithful-clamp lemma; binary32 `fits` comes from the generated
+  `InRange` facts), `float_eq g kOneF ≡ true` + `fits binary32 g` implies
+  `g ≡ kOneF` (`eq_one_eq` via `eq_iff`, `same_val`), and the raw fast-path
+  `forget_nan_bits gn ≡ div ...` is bridged by `powf_one_forget`
+  (`powf_canon_nan_near` for NaN).  No new axioms; the exact `EncodeGainOut`
+  obligation for `encode_gain_with_pre_fast` is proved by the new goal proof
+  in `proofs/GainF.antt`.
+- **Direct multi-channel channel nits.** New
+  `generate_gain_encoded_channel_pre_fast` (`src/gainflow.rt`, specified by
+  `GenerateGainChannelEncodedOut` in `specs/GainFlow.antt`) computes the
+  monochrome channel luma directly as `sdr_ch * 203.0f` / `hdr_ch * hdr_nits`
+  without constructing `mono_color` or selecting `max_channel`; `gen_multi_channel`
+  (`src/imggen.rt`) now calls it.  `proofs/GainFlow.antt` proves the new
+  channel-return goal, and `proofs/ImgGen.antt` adds `mono_luma_nits`
+  (`maxChannelF v v v = v` -> `gainLumaNitsF (monoColorF v) false = mul v`)
+  to bridge it to the existing `GenMultiChannelByteOut`/`GenerateGainEncodedOut`
+  spec, so the 1ch/3ch per-channel contract, and the output bytes, stay exact.
+  The sampler is still called once per pixel and reused for all three channels.
+- **Sampler experiments (not kept).** Scratch variants in `bench/genexp`
+  precomputing row/column geometry into a contiguous LUT offset table, and
+  vectorised `Vec`/lane gather variants (4/8 lanes), produced identical output
+  hashes but no consistent timing win (mixed/slower vs the existing scalar
+  `sample_rgba8888_lut`; `SAMPLE_ONLY` remains ~115 ns/map px).  The existing
+  sampler and its proofs are unchanged.
+- **Output push/preallocation (not kept).** Scratch `vec![0u8; n]` +
+  indexed-store variants of both 1ch and 3ch loops had identical output hashes
+  but were slightly slower on the pinned 30MP fixture (push 138.6 vs
+  preallocated 139.7 ns/map px for 1ch; push 142.3 vs preallocated 143.4 for
+  3ch), so `Vec::push` with the existing `with_capacity` preallocation and
+  append specs/proofs is retained.
+- Recorded verification: `//:uhdr` theorem+typing build green; `verify/diff`
+  `rattle_out.tsv` is byte-identical to the saved baseline
+  `/home/mgt/.hermes/cache/scratch/diff-run/rattle_out.tsv` (same C++ differential
+  summary); `verify/purerun_verify` exits 0 with pure-vs-shim `total=0`,
+  `exact=1024` (420/444 16x16) and `exact=884` (17x13), `guards_ok=true`;
+  `verify` targets and `bench/gengain` build green.
+
+### 20.2 `bench/gengain` pinned interleaved before/after (taskset -c 9, 5 rounds)
+
+Same binary/source `bench/gengain/src/main.rt` before/after; each round ran
+BEFORE then AFTER back-to-back on the same host load.  Values are median
+ns/map px over 5 rounds (512x512 s=8: 4096 map pixels, 15 iters; 6000x5000
+s=8: 468750 map px, 2 iters).
+
+| Case | Metric | Before (genopt2) | After (genopt3) | Change |
+|---|---|---:|---:|---:|
+| 512 s=8 | GEN1 (1ch) | 157.30 | **142.45** | **-9.4%** |
+| 512 s=8 | GEN3 (3ch) | 180.32 | **154.50** | **-14.3%** |
+| 6000x5000 s=8 | GEN1 (1ch) | 154.76 | **140.14** | **-9.5%** |
+| 6000x5000 s=8 | GEN3 (3ch) | 180.54 | **147.05** | **-18.6%** |
+
+- `SAMPLE_ONLY` before/after: medians 114.94/115.37 on 512 (unchanged within
+  run noise; the sampler is not modified).  `MATH_ONLY` stays 22.76/22.77
+  because the benchmark's math-only line still calls the non-fast
+  `generate_gain_encoded_scalar_pre` (the kept gamma bypass is in the fast
+  path used by `gen_gainmap_rgba8888`); an isolated scratch math-only
+  measurement of the gamma-1 fast path measured ~10.5 ns/map px/ch vs ~23
+  for the unconditional-powf chain.
+- **Hashes unchanged** on every run: 512 GEN1 warm hash `6650674380319650341`,
+  GEN3 `1832893517442980965`; 30MP GEN1 `13339969988867063858`, GEN3
+  `1339542695633568050` (all also equal the before binary).
+- With sampling unchanged at ~115 ns/map px, the sampler's share of the
+  remaining 1ch cost is now ~82% (115/140), making the LUT sampler the clear
+  next target; the gamma-1 bypass and direct 3ch path account for the
+  measured ~9-19% reductions above.
