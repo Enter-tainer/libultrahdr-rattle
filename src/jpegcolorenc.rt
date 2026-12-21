@@ -2434,6 +2434,78 @@ fn put_symbol_bits_fast(
     }
 }
 
+/// Append one symbol's Huffman code and amplitude bits to a 64-bit pending
+/// accumulator state `(bytes, acc, nacc)`: the common fast case (present
+/// symbol, `cat < 16`, total <= 32) combines the pre-masked shifted code with
+/// the amplitude bits and, when 64 or more bits are pending, emits the top
+/// eight bytes at once through `flush_acc` (keeping `nacc <= 63` between
+/// symbols).  Cold cases flush the pending window to the 7-bit writer state
+/// and call `put_symbol_bits_slow`, matching the exact fallback semantics of
+/// `put_symbol_acc`.
+#[total]
+#[inline(always)]
+fn put_symbol_acc_fast(
+    bytes: Vec<u8>, acc: u64, nacc: u32,
+    table: &CombHuff, sym: u8, amp: u32, cat: u32,
+) -> (Vec<u8>, u64, u32)
+    requires { nacc ≤ 64 }
+    ensures { result.2 ≤ 64 }
+{
+    let idx: usize = sym as usize;
+    let n: u32 = table.fast_len[idx];
+    if cat < 16u32 && n > 0u32 && n <= 32u32 {
+        let low: u64 = (table.shifted[idx] as u64) | (amp as u64);
+        let new_lo: u64 = (acc << n) | low;
+        let nb2: u32 = nacc + n;
+        if nb2 >= 64u32 {
+            let s: u32 = nb2 - 64u32;
+            let chunk: u64 = if s == 0u32 {
+                new_lo
+            } else {
+                (new_lo >> s) | ((acc >> (64u32 - n)) << (64u32 - s))
+            };
+            let rem_lo: u64 = if s == 0u32 {
+                0u64
+            } else {
+                new_lo & ((!0u64) >> (64u32 - s))
+            };
+            let f = flush_acc(bytes, chunk, 64u32);
+            (f.0, rem_lo, s)
+        } else {
+            (bytes, new_lo, nb2)
+        }
+    } else {
+        let s1 = flush_acc(bytes, acc, nacc);
+        let s2 = put_symbol_bits_slow((s1.0, s1.1, s1.2), table, sym, amp, cat);
+        (s2.0, s2.1 as u64, s2.2)
+    }
+}
+
+/// Cold byte-by-byte emission for complete bytes in `acc` (when the fast
+/// eight-byte path sees a 0xFF byte that needs 0x00 stuffing): emits the top
+/// `rem / 8` bytes with stuffing and returns the remaining `rem % 8` bits.
+/// Kept out of line so each inlined `flush_acc` hot path stays small.
+#[total]
+#[inline(never)]
+fn flush_stuff_slow(
+    bytes: Vec<u8>, acc: u64, rem0: u32,
+) -> (Vec<u8>, u32)
+    requires { rem0 ≤ 64 }
+    ensures { result.1 < 8 }
+{
+    let mut out = bytes;
+    let mut rem = rem0;
+    while rem >= 8u32 {
+        let byte: u8 = ((acc >> (rem - 8)) & 0xFF) as u8;
+        out.push(byte);
+        if byte == 0xFF {
+            out.push(0);
+        }
+        rem = rem - 8;
+    }
+    (out, rem)
+}
+
 /// Flush all complete bytes from a 64-bit MSB-first bit accumulator into the
 /// output Vec (with 0xFF stuffing), leaving the low `nacc % 8` bits pending
 /// as the writer state `(bytes, buf, nb)`.  Same bit-stream semantics as
@@ -2465,14 +2537,9 @@ fn flush_acc(
             out.extend_from_bytes(&arr[0..k as usize]);
             rem = rem % 8;
         } else {
-            while rem >= 8 {
-                let byte: u8 = ((acc >> (rem - 8)) & 0xFF) as u8;
-                out.push(byte);
-                if byte == 0xFF {
-                    out.push(0);
-                }
-                rem = rem - 8;
-            }
+            let s = flush_stuff_slow(out, acc, rem);
+            out = s.0;
+            rem = s.1;
         }
     }
     let newbuf: u32 = if rem == 0 {
@@ -2636,24 +2703,29 @@ fn ac_run_terms_fast(
     }
     flush_acc(bytes, acc, nacc)
 }
-/// Bitmask AC emission variant: compute the natural-order nonzero mask of the
-/// quantized block in 8-lane chunks, map set bits to zigzag positions, then
-/// iterate only nonzero symbols with zero-run gaps and ZRL/EOB tail handling.
+
+/// Iterative AC run-length entropy emission for one 8x8 block, matching
+/// `jpeggrayenc::ac_run_terms` (AC ZRL at 16 zeros, run/category symbol plus
+/// amplitude bits for nonzeros, trailing EOB; no EOB after a nonzero at 63).
+/// The AC bits are appended to the caller's 64-bit accumulator state
+/// `(bytes, acc, nacc)` using the fast 128-bit-style 8-byte flush, with no
+/// block-end flush here; the block encoder flushes the accumulator to the
+/// 7-bit writer state after the block (matching the previous block-end flush
+/// boundary exactly).
 #[total]
 #[inline(always)]
 fn ac_run_terms_bits(
     qcz: &[i32; 64],
     table: &CombHuff,
-    state: (Vec<u8>, u32, u32),
-) -> (Vec<u8>, u32, u32)
+    state: (Vec<u8>, u64, u32),
+) -> (Vec<u8>, u64, u32)
     requires { length qcz.now ≡ 64 }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.2 ≤ 7 × result.1 < 2 ^ result.2 × result.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.2 ≤ 64 }
 {
-    let (b0, buf0, nb0) = state;
+    let (b0, ab0, nb0) = state;
     let mut bytes = b0;
-    let mut acc: u64 = buf0 as u64;
-    let mut hi: u64 = 0u64;
+    let mut acc: u64 = ab0;
     let mut nacc: u32 = nb0;
     let mut zmask: u64 = 0u64;
     let mut i: usize = 0;
@@ -2669,11 +2741,10 @@ fn ac_run_terms_bits(
         zmask = zmask & (zmask - 1u64);
         let mut gap: u32 = pos.wrapping_sub(prev).wrapping_sub(1u32);
         while gap >= 16u32 {
-            let r = put_symbol_acc128(bytes, acc, hi, nacc, table, 0xF0u8, 0u32, 0u32);
+            let r = put_symbol_acc_fast(bytes, acc, nacc, table, 0xF0u8, 0u32, 0u32);
             bytes = r.0;
             acc = r.1;
-            hi = r.2;
-            nacc = r.3;
+            nacc = r.2;
             gap = gap - 16u32;
         }
         let nat: usize = zigzag_nat(pos as usize);
@@ -2688,31 +2759,27 @@ fn ac_run_terms_bits(
         };
         let sy: u32 = ((gap << 4) | cat) & 0xFFu32;
         let sym: u8 = sy as u8;
-        let r = put_symbol_acc128(bytes, acc, hi, nacc, table, sym, amp, cat);
+        let r = put_symbol_acc_fast(bytes, acc, nacc, table, sym, amp, cat);
         bytes = r.0;
         acc = r.1;
-        hi = r.2;
-        nacc = r.3;
+        nacc = r.2;
         prev = pos;
     }
     let mut tail: u32 = 63u32 - prev;
     while tail >= 16u32 {
-        let r = put_symbol_acc128(bytes, acc, hi, nacc, table, 0xF0u8, 0u32, 0u32);
+        let r = put_symbol_acc_fast(bytes, acc, nacc, table, 0xF0u8, 0u32, 0u32);
         bytes = r.0;
         acc = r.1;
-        hi = r.2;
-        nacc = r.3;
+        nacc = r.2;
         tail = tail - 16u32;
     }
     if tail > 0u32 {
-        let r = put_symbol_acc128(bytes, acc, hi, nacc, table, 0u8, 0u32, 0u32);
+        let r = put_symbol_acc_fast(bytes, acc, nacc, table, 0u8, 0u32, 0u32);
         bytes = r.0;
         acc = r.1;
-        hi = r.2;
-        nacc = r.3;
+        nacc = r.2;
     }
-    let f = flush_acc(bytes, acc, nacc);
-    f
+    (bytes, acc, nacc)
 }
 
 /// Encode one 8x8 block for component `comp` at pixel origin (x0, y0): FDCT,
@@ -2729,14 +2796,14 @@ fn encode_block_comp(
     qt: &[u32],
     dc_table: &CombHuff,
     ac_table: &CombHuff,
-    state: (Vec<u8>, u32, u32),
+    state: (Vec<u8>, u64, u32),
     prev_dc: i32,
-) -> ((Vec<u8>, u32, u32), i32)
+) -> ((Vec<u8>, u64, u32), i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { length qt.now ≡ 320 }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     let blk = sample_block_comp(rgba, width, height, comp, x0, y0);
     let mut scratch: [i32; 64] = [0i32; 64];
@@ -2755,12 +2822,12 @@ fn encode_block_blk(
     dc_table: &CombHuff,
     ac_table: &CombHuff,
     scratch: &mut [i32; 64],
-    state: (Vec<u8>, u32, u32),
+    state: (Vec<u8>, u64, u32),
     prev_dc: i32,
-) -> ((Vec<u8>, u32, u32), i32)
+) -> ((Vec<u8>, u64, u32), i32)
     requires { length qt.now ≡ 320 }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     fdct_islow_fast_into(blk, scratch);
     quantize_block_fast(scratch, qt);
@@ -2769,9 +2836,12 @@ fn encode_block_blk(
     let cat = dc_category(diff);
     let sy: u32 = cat & 0xFF;
     let sym: u8 = sy as u8;
-    let st2 = put_symbol_bits_fast(state, dc_table, sym, diff, cat);
+    let amp: u32 = value_bits_fast(diff, cat);
+    let (b0, a0, n0) = state;
+    let st2 = put_symbol_acc_fast(b0, a0, n0, dc_table, sym, amp, cat);
     let st3 = ac_run_terms_bits(scratch, ac_table, st2);
-    (st3, dc32)
+    let f = flush_acc(st3.0, st3.1, st3.2);
+    ((f.0, f.1 as u64, f.2), dc32)
 }
 
 /// Same block encode as `encode_block_blk`, on an i32-lane sample block: the
@@ -2784,12 +2854,12 @@ fn encode_block_blk32(
     dc_table: &CombHuff,
     ac_table: &CombHuff,
     scratch: &mut [i32; 64],
-    state: (Vec<u8>, u32, u32),
+    state: (Vec<u8>, u64, u32),
     prev_dc: i32,
-) -> ((Vec<u8>, u32, u32), i32)
+) -> ((Vec<u8>, u64, u32), i32)
     requires { length qt.now ≡ 320 }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     fdct_islow_fast_i32_quant_into(blk, qt, scratch);
     let dc32: i32 = scratch[0];
@@ -2797,9 +2867,12 @@ fn encode_block_blk32(
     let cat = dc_category(diff);
     let sy: u32 = cat & 0xFF;
     let sym: u8 = sy as u8;
-    let st2 = put_symbol_bits_fast(state, dc_table, sym, diff, cat);
+    let amp: u32 = value_bits_fast(diff, cat);
+    let (b0, a0, n0) = state;
+    let st2 = put_symbol_acc_fast(b0, a0, n0, dc_table, sym, amp, cat);
     let st3 = ac_run_terms_bits(scratch, ac_table, st2);
-    (st3, dc32)
+    let f = flush_acc(st3.0, st3.1, st3.2);
+    ((f.0, f.1 as u64, f.2), dc32)
 }
 
 /// Encode one 8x8 chroma block for 4:2:0 component `comp` at chroma-plane
@@ -2816,14 +2889,14 @@ fn encode_chroma_block_420(
     qt: &[u32],
     dc_table: &CombHuff,
     ac_table: &CombHuff,
-    state: (Vec<u8>, u32, u32),
+    state: (Vec<u8>, u64, u32),
     prev_dc: i32,
-) -> ((Vec<u8>, u32, u32), i32)
+) -> ((Vec<u8>, u64, u32), i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 × comp < 3 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { length qt.now ≡ 320 }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     let blk = chroma_block_comp(rgba, width, height, comp, cx0, cy0);
     let mut scratch: [i32; 64] = [0i32; 64];
@@ -2846,17 +2919,17 @@ fn encode_mcu_color(
     ac_lum: &CombHuff,
     dc_chrom: &CombHuff,
     ac_chrom: &CombHuff,
-    state: (Vec<u8>, u32, u32),
+    state: (Vec<u8>, u64, u32),
     prev_y: i32,
     prev_cb: i32,
     prev_cr: i32,
-) -> ((Vec<u8>, u32, u32), i32, i32, i32)
+) -> ((Vec<u8>, u64, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { length qlum.now ≡ 320 }
     requires { length qchrom.now ≡ 320 }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     let mut yb: JIBlock32 = [0i32; 64];
     let mut cbb: JIBlock32 = [0i32; 64];
@@ -2893,17 +2966,17 @@ fn encode_mcu_color_420(
     ac_lum: &CombHuff,
     dc_chrom: &CombHuff,
     ac_chrom: &CombHuff,
-    state: (Vec<u8>, u32, u32),
+    state: (Vec<u8>, u64, u32),
     prev_y: i32,
     prev_cb: i32,
     prev_cr: i32,
-) -> ((Vec<u8>, u32, u32), i32, i32, i32)
+) -> ((Vec<u8>, u64, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { length qlum.now ≡ 320 }
     requires { length qchrom.now ≡ 320 }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     let mut yb0: JIBlock32 = [0i32; 64];
     let mut yb1: JIBlock32 = [0i32; 64];
@@ -2940,18 +3013,18 @@ fn scan_row_color(
     ac_lum: &CombHuff,
     dc_chrom: &CombHuff,
     ac_chrom: &CombHuff,
-    state: (Vec<u8>, u32, u32),
+    state: (Vec<u8>, u64, u32),
     prev_y: i32,
     prev_cb: i32,
     prev_cr: i32,
-) -> ((Vec<u8>, u32, u32), i32, i32, i32)
+) -> ((Vec<u8>, u64, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { length qlum.now ≡ 320 }
     requires { length qchrom.now ≡ 320 }
     requires { bx + rem ≡ mcuCountF width }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     if rem == 0 {
         return (state, prev_y, prev_cb, prev_cr);
@@ -2982,18 +3055,18 @@ fn scan_rows_color(
     ac_lum: &CombHuff,
     dc_chrom: &CombHuff,
     ac_chrom: &CombHuff,
-    state: (Vec<u8>, u32, u32),
+    state: (Vec<u8>, u64, u32),
     prev_y: i32,
     prev_cb: i32,
     prev_cr: i32,
-) -> ((Vec<u8>, u32, u32), i32, i32, i32)
+) -> ((Vec<u8>, u64, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { length qlum.now ≡ 320 }
     requires { length qchrom.now ≡ 320 }
     requires { by + rem_y ≡ mcuCountF height }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     if rem_y == 0 {
         return (state, prev_y, prev_cb, prev_cr);
@@ -3025,18 +3098,18 @@ fn scan_row_color_420(
     ac_lum: &CombHuff,
     dc_chrom: &CombHuff,
     ac_chrom: &CombHuff,
-    state: (Vec<u8>, u32, u32),
+    state: (Vec<u8>, u64, u32),
     prev_y: i32,
     prev_cb: i32,
     prev_cr: i32,
-) -> ((Vec<u8>, u32, u32), i32, i32, i32)
+) -> ((Vec<u8>, u64, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { length qlum.now ≡ 320 }
     requires { length qchrom.now ≡ 320 }
     requires { bx + rem ≡ mcuCount420F width }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     if rem == 0 {
         return (state, prev_y, prev_cb, prev_cr);
@@ -3067,18 +3140,18 @@ fn scan_rows_color_420(
     ac_lum: &CombHuff,
     dc_chrom: &CombHuff,
     ac_chrom: &CombHuff,
-    state: (Vec<u8>, u32, u32),
+    state: (Vec<u8>, u64, u32),
     prev_y: i32,
     prev_cb: i32,
     prev_cr: i32,
-) -> ((Vec<u8>, u32, u32), i32, i32, i32)
+) -> ((Vec<u8>, u64, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
     requires { length qlum.now ≡ 320 }
     requires { length qchrom.now ≡ 320 }
     requires { by + rem_y ≡ mcuCount420F height }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     if rem_y == 0 {
         return (state, prev_y, prev_cb, prev_cr);
@@ -3242,7 +3315,7 @@ pub fn encode_color_jpeg(
     let cab = std_chrom_ac_bits();
     let cav = std_chrom_ac_vals();
     let ac_chrom = std_comb_chrom_ac();
-    let state: (Vec<u8>, u32, u32) = (Vec::with_capacity(width * height), 0, 0);
+    let state: (Vec<u8>, u64, u32) = (Vec::with_capacity(width * height), 0u64, 0);
     let mut qt_lum: [u32; 320] = [0u32; 320];
     build_nat_qtab(&qlum, &mut qt_lum);
     let mut qt_chrom: [u32; 320] = [0u32; 320];
@@ -3252,7 +3325,8 @@ pub fn encode_color_jpeg(
         mcu_y, 0, rgba, width, height, &qt_lum, &qt_chrom,
         &dc_lum, &ac_lum, &dc_chrom, &ac_chrom, state, 0, 0, 0,
     );
-    let (ent, _bn, _rem) = crate::jpegbits::flush_bits(st1);
+    let stf = flush_acc(st1.0, st1.1, st1.2);
+    let (ent, _bn, _rem) = crate::jpegbits::flush_bits(stf);
     let mut out: Vec<u8> = Vec::with_capacity(ent.len() + 1024);
     write_headers_color(&mut out, width, height, &qlum, &qchrom);
     out.extend_from_bytes(&ent);
@@ -3310,7 +3384,7 @@ pub fn encode_color_jpeg_420(
     let cab = std_chrom_ac_bits();
     let cav = std_chrom_ac_vals();
     let ac_chrom = std_comb_chrom_ac();
-    let state: (Vec<u8>, u32, u32) = (Vec::with_capacity(width * height), 0, 0);
+    let state: (Vec<u8>, u64, u32) = (Vec::with_capacity(width * height), 0u64, 0);
     let mut qt_lum: [u32; 320] = [0u32; 320];
     build_nat_qtab(&qlum, &mut qt_lum);
     let mut qt_chrom: [u32; 320] = [0u32; 320];
@@ -3320,7 +3394,8 @@ pub fn encode_color_jpeg_420(
         mcu_y, 0, rgba, width, height, &qt_lum, &qt_chrom,
         &dc_lum, &ac_lum, &dc_chrom, &ac_chrom, state, 0, 0, 0,
     );
-    let (ent, _bn, _rem) = crate::jpegbits::flush_bits(st1);
+    let stf = flush_acc(st1.0, st1.1, st1.2);
+    let (ent, _bn, _rem) = crate::jpegbits::flush_bits(stf);
     let mut out: Vec<u8> = Vec::with_capacity(ent.len() + 1024);
     write_headers_color_420(&mut out, width, height, &qlum, &qchrom);
     out.extend_from_bytes(&ent);
