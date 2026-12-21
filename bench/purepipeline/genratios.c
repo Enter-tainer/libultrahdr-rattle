@@ -1,7 +1,7 @@
-/* Generate the 512x512 q90 4:2:2 gradient and dense-fill JPEG fixtures used
- * by the purepipeline decoder comparison (gradient = make_rgba formula in
- * bench/purepipeline/src/main.rt, dense fill = (i*37+11)%256 as in purejpeg).
- * Usage: gen422 <grad_out.jpg> <fill_out.jpg>
+/* Generate the 512x512 q90 4:2:2 and 4:4:0 gradient and dense-fill JPEG
+ * fixtures used by the purepipeline decoder comparison (gradient = make_rgba
+ * formula in bench/purepipeline/src/main.rt, dense fill = (i*37+11)%256 as in
+ * purejpeg).  Usage: genratios <grad422> <fill422> <grad440> <fill440>
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +11,7 @@
 #define W 512
 #define H 512
 
-static void encode(const char *path, const unsigned char *rgb, int fill) {
+static void encode(const char *path, int fill, int ratio) {
     struct jpeg_compress_struct cinfo;
     struct jpeg_error_mgr jerr;
     FILE *fp = fopen(path, "wb");
@@ -25,9 +25,15 @@ static void encode(const char *path, const unsigned char *rgb, int fill) {
     cinfo.in_color_space = JCS_RGB;
     jpeg_set_defaults(&cinfo);
     jpeg_set_quality(&cinfo, 90, TRUE);
-    /* 4:2:2: luma 2x1, chroma 1x1 */
-    cinfo.comp_info[0].h_samp_factor = 2;
-    cinfo.comp_info[0].v_samp_factor = 1;
+    if (ratio == 422) {
+        /* 4:2:2: luma 2x1, chroma 1x1 */
+        cinfo.comp_info[0].h_samp_factor = 2;
+        cinfo.comp_info[0].v_samp_factor = 1;
+    } else {
+        /* 4:4:0: luma 1x2, chroma 1x1 */
+        cinfo.comp_info[0].h_samp_factor = 1;
+        cinfo.comp_info[0].v_samp_factor = 2;
+    }
     cinfo.comp_info[1].h_samp_factor = 1;
     cinfo.comp_info[1].v_samp_factor = 1;
     cinfo.comp_info[2].h_samp_factor = 1;
@@ -56,14 +62,13 @@ static void encode(const char *path, const unsigned char *rgb, int fill) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <grad422.jpg> <fill422.jpg>\n", argv[0]);
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s <grad422.jpg> <fill422.jpg> <grad440.jpg> <fill440.jpg>\n", argv[0]);
         return 2;
     }
-    unsigned char *rgb = (unsigned char *)malloc((size_t)W * H * 3);
-    if (!rgb) return 2;
-    encode(argv[1], rgb, 0);
-    encode(argv[2], rgb, 1);
-    free(rgb);
+    encode(argv[1], 0, 422);
+    encode(argv[2], 1, 422);
+    encode(argv[3], 0, 440);
+    encode(argv[4], 1, 440);
     return 0;
 }
