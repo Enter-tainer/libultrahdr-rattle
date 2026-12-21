@@ -39,7 +39,8 @@
 //!      original one-pass byte pipeline (`prepare_one_pass_fast` +
 //!      `encode_jpeg_gray_fast` + re-encoded 4:2:0 primary) and its hashes.
 //!   6. RGB multichannel gain maps are encoded as 3-component 4:4:4 JPEG
-//!      (`encode_color_jpeg`) with the reference COM marker inserted after
+//!      (`encode_color_jpeg_exact`, libjpeg-fixed RGB->YCbCr + trailing-EOB AC
+//!      tail) with the reference COM marker inserted after
 //!      JFIF; `finalize_encode(primary, gainmap, stage)` -> XMP+ISO JPEGR.
 //!
 //! Honest scope/parity differences versus the reference CLI:
@@ -61,7 +62,7 @@
 
 use uhdr::color::{Color, clamp_pixel_float, clip_negatives, p3_yuv_to_rgb};
 use uhdr::decplan::probe_plan;
-use uhdr::encfinalize::finalize_encode;
+use uhdr::encfinalize::{finalize_encode, finalize_encode_g6};
 use uhdr::encstage::EncodeStage;
 use uhdr::apivalid::validate_meta_real;
 use uhdr::genmeta::{calibrate_gain_range, meta_one_pass, meta_two_pass_from_extremes};
@@ -70,7 +71,7 @@ use uhdr::icc::read_icc_color_gamut;
 use uhdr::gainlut::{apply_gain_lut_color, apply_gain_lut_scalar, build_gain_lut, get_gain_factor, GainLut};
 use uhdr::jpegcolordec::{decode_color_jpeg, decode_color_jpeg_ycc, YccImage};
 use uhdr::jpeggraydec::decode_jpeg_gray_pure;
-use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
+use uhdr::jpegcolorenc::{encode_color_jpeg_exact, encode_color_jpeg_420};
 use uhdr::jpegmulti::parse_basic_jpeg;
 use uhdr::pixwr::quant_u8;
 use uhdr::transfer::{srgb_inv_oetf, pq_oetf, pq_inv_oetf};
@@ -4956,7 +4957,7 @@ fn main() -> u8 {
             gi = gi + 1;
         }
         // Reference encodes RGB888 gain maps as 3-component 4:4:4 JPEG.
-        match encode_color_jpeg(&rgba, mw, mh, gm_qv) {
+        match encode_color_jpeg_exact(&rgba, mw, mh, gm_qv) {
             Some(gm) => with_gainmap_com(&gm),
             None => {
                 println!("Error: pure RGB gain-map JPEG encode failed (gm-q {})", gm_qv);
@@ -4972,7 +4973,12 @@ fn main() -> u8 {
             }
         }
     };
-    let Some(out_bytes) = finalize_encode(&primary, &gainmap, &stage) else {
+    let fin = if multichannel {
+        finalize_encode_g6(&primary, &gainmap, &stage)
+    } else {
+        finalize_encode(&primary, &gainmap, &stage)
+    };
+    let Some(out_bytes) = fin else {
         println!("Error: finalize_encode returned None (metadata fraction/rationalisation or assembly guard)");
         return 1;
     };

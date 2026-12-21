@@ -985,3 +985,118 @@ outputs `bench5/bake_out_{512,30mp,gallery}/{ours,ref}.jpg`.
 - Caveat: reference is BestQuality two-pass, preserves SDR base and may use
   multiple threads; ours pinned one core; only existing fixtures/settings
   exercised (`--scale 1`, default multichannel, q90/gm-q90 flags as §13).
+
+## 15. Exact gain-map JPEG parity (branch `bakesize2`, base `4717a8b`, 2026-12-21)
+
+### 15.1 Root causes of the 2% size gap (diagnosed, with real byte evidence)
+
+The gap was not fast-FDCT rounding.  Parsing reference vs our 512 gain-map
+JPEGs showed identical SOF0/DQT/DHT/SOS/DRI structure (4:4:4, all DQT ones at
+q100, standard Annex K DHTs, no DRI) and two independent encoder defects:
+
+1. **RGB->YCbCr conversion was float JFIF, not libjpeg's 16-bit fixed tables.**
+   On the 512 map, comparing decoded scan coefficient streams gave
+   54,489/786,432 differing coefficients (6.93%, max |diff| 2): luma 1,000,
+   Cb 18,621, Cr 34,868, with Cb/Cr strongly biased +1 (Cb +9,712/-8,901;
+   Cr +18,235/-16,525).  Our binary32 chain (`0.299f...` + half-up) vs
+   libjpeg `jccolor.c` (`SCALEBITS=16`, `FIX` constants 19595/38470/7471,
+   -11059/-21709/32768, 32768/-27439/-5329, luma `+32768`, chroma
+   `CBCR_OFFSET+ONE_HALF-1 = 8421375`, i.e. round-half-down bias) differs on
+   0.05% of luma and 0.20% of chroma inputs (sampled 2M RGB triples), all
+   corrections +1 on chroma.  Verified libjpeg-turbo C and SIMD paths
+   (`JSIMD_FORCENONE`/`FORCESSE2`/`FORCEAVX2`) produce byte-identical files.
+2. **AC encoder emitted non-minimal trailing ZRL symbols.**  With identical
+   coefficients on a 16x16 map crop our scan was 307 B vs libjpeg 304 B;
+   token decode showed ours `ZRL(0xF0), ZRL(0xF0), EOB` where libjpeg emits a
+   single `EOB`.  `ac_run_terms_bits` looped `while tail >= 16 { emit ZRL }`
+   after the last nonzero; libjpeg `jchuff.c` never encodes trailing-zero
+   runs.  At larger scale this was the dominant ~4% entropy bloat on smooth
+   q100 gain maps (full 30MP map: ours 34,191,443 B vs libjpeg 33,363,867 B,
+   +2.48%).
+   (The legacy 4:2:0/gray encoders share the same trailing-ZRL policy; they
+   were left untouched to preserve existing scalar fixture hashes.)
+
+### 15.2 Implemented changes
+
+- `src/jpegcolorenc.rt`: added new proven-total (`no ensures`) 4:4:4 entry
+  point `encode_color_jpeg_exact` using exact libjpeg fixed-point conversion:
+  scalar `rgb_to_ycbcr_exact`; 8-lane i32 SIMD `ycbcr8_row_exact_levels`
+  (`ri*19595 + gi*38470 + bi*7471 + 32768 >> 16`, chroma with
+  `+8421375`, all intermediates fit i32, no guard/fallback); edge-clamped
+  `pixel_ycbcr_exact_at`; interior/exact block fill; exact MCU/row scans;
+  `ac_run_terms_bits_exact` (trailing zeros -> single EOB, no trailing ZRL)
+  via `encode_block_blk32_exact`.  Legacy `encode_color_jpeg`,
+  `encode_color_jpeg_420`, `ac_run_terms_bits` and all proved contracts are
+  unchanged.
+- `src/encasm.rt` / `src/encfinalize.rt`: added unproved `assemble_jpegr_g6`
+  and `finalize_encode_g6` using the existing `xmp_secondary_packet_g6`
+  (`%g`-6) formatter; proved `assemble_jpegr`/`finalize_encode` untouched.
+- `bake/src/main.rt`: multichannel gain-map encode uses
+  `encode_color_jpeg_exact`; multichannel finalize uses `finalize_encode_g6`;
+  scalar `--multichannel=false` path still uses the legacy encoder/finalize.
+- `proofs/Invariants.antt`: termination measures for the two new recursive
+  scan functions and loop invariants for the new fill/AC helpers (no
+  `SPEC.md`/`SPEC.lock.md`/`specs/*.antt` changes).
+- `verify/jpegcolorenc`: added `COLORENC_EXACT` golden checks (q100 4:4:4
+  against libjpeg-turbo 2.1.5 bytes): 8x8 866 B `b3f202b7038ee9ce`, 17x13
+  1688 B `194ae23c2c567601`, 32x32 4520 B `e0c9b8e6007f1fbc`; all pass.
+
+Encoder byte-identity verified directly: `encode_color_jpeg_exact` ==
+libjpeg-turbo (ref vendored `libjpeg.a` and system 2.1.5/PIL) on 8x8/16x16/
+32x32/64x64/128x128/256x256/512x512/1024x1024 crops and the full 30MP map
+(33,363,867 B both, identical SHA256).
+
+### 15.3 Output sizes / metadata / validity (final)
+
+| pair | before bytes | after bytes | ref bytes | after/ref | delta | secondary ours/ref | gain-map scan delta | XMP delta |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 512 synthetic | 823,365 | **822,854** | 822,840 | 1.000017x | +14 | 548,117 / 548,103 | +8 | +6 |
+| 30MP derived | 46,803,066 | **45,931,547** | 45,931,682 | 0.999997x | -135 | 33,364,624 / 33,364,759 | -141 | +6 |
+| gallery | 60,606,443 | **59,441,805** | 59,442,582 | 0.999987x | -777 | 49,757,439 / 49,758,216 | -783 | +6 |
+
+Residual deltas are fully accounted for: `XMP +6` is the locked-core
+newer-libultrahdr offset spelling `0.015625` (kSdrOffset=1/64 in
+`src/genmeta.rt`) vs reference vendored v2.0.2 `1e-07` (3 chars x 2 offsets);
+all other numeric XMP attributes now match reference `%g`-6 spelling exactly
+(`1.28487`, `12.9115`, `2.30045`, `2.29999`).  `scan -141/-783/+8` is only our
+gain-map input pixels vs reference pipeline output (decoded map pixels differ
+on 40,723/89,994,528 samples on 30MP = 0.045%, max 6; 4,388/786,432 on 512 =
+0.56%, max 4) — the encoder itself is bit-identical to libjpeg.
+
+`bake_cli check` all three: `probe_stage=0`, `decode_ok=true`, checksums
+117,841,965 / 11,318,533,659 / 8,677,787,852; meta max_boost
+7704.684 / 2369.471 / 25.089, cap_max 4.926 / 4.926 / 4.925.  Reference
+rebake of our final 512/30MP/gallery outputs exits 0 (920,030 / 60,936,037 /
+71,627,453 B).  Positional auto-detect 512 equals explicit (`cmp` identical).
+Multichannel `--scale 4 --base-q 90 --gm-q 90 --target-peak 1600`: 512
+293,100 B check max_boost 28.966 cap_max 7.882 checksum 93,541,321; 30MP
+12,948,056 B checksum 9,850,336,916; gallery 10,412,282 B checksum
+8,260,340,614; all decode_ok.  Scalar path hashes unchanged: 512 `006997c6...`
+417,277 B; flags scalar `c3801090...` 203,802 B.
+
+Multichannel hashes: 512
+`9a44bd98499a2a387725690bed8f673c2e472e1b49ec2fd93433a27b5056a5b6`;
+30MP `95bb8cccc770db753e3c2cd4fc9028fea325b3cd50a69c62a39dc87b50b3996a`;
+gallery `d28fe4969e22f0355317733c63bcefa50dfc49364f86ae796f89fc2353179ea2`.
+Flags multichannel hashes: 512 `ef217870...`, 30MP `b1264ecc...`, gallery
+`2b2fa6ac...`.
+
+### 15.4 Build / verification / benchmarks
+
+- `bazel build //:uhdr //bake:bake_cli //verify/jpegcolorenc:jpegcolorenc_verify`
+  green (full proof verdict; only `proofs/Invariants.antt` added helpers).
+- `verify/jpegcolorenc` exit 0 (all legacy + `COLORENC_EXACT` checks);
+  `verify/purerun` exit 0 (pure/shim byte-exact unchanged); `verify/jpeggrayenc`
+  build/run unchanged.
+- Pinned core 5 interleaved `bake/bench.py` explicit (host shared load):
+  | case | ours min / med ms | ref min / med ms | ref/ours med (min) |
+  |---|---:|---:|---:|
+  | 512 synthetic, 15 rounds | 26.00 / 27.08 | 57.49 / 58.67 | **2.166x** (2.211x) |
+  | 30MP derived, 5 rounds | 1864.41 / 1872.54 | 5444.70 / 5465.73 | **2.919x** (2.920x) |
+  | real gallery, 3 rounds | 1976.36 / 2004.86 | 5945.30 / 5984.55 | **2.985x** (3.008x) |
+
+  Still ~2.2-3.0x faster than reference; the exact encoder is slightly simpler
+  than the Q20 guard/fallback path.
+- Remaining gap is effectively closed: total outputs are within +14 B / -135 B
+  / -777 B of reference (<=0.0017%), and the remaining difference is locked-core
+  offset spelling plus input-map pixel variance, not JPEG encoding.

@@ -37,7 +37,7 @@ use crate::MetaFrac;
 use crate::jpegr::append_gain_map;
 use crate::meta::encode_layout_a;
 use crate::scan::find_marker_prefix;
-use crate::xmpwrite::{xmp_primary_packet, xmp_secondary_packet};
+use crate::xmpwrite::{xmp_primary_packet, xmp_secondary_packet, xmp_secondary_packet_g6};
 
 ghost {
     from Rattle.uhdr.specs.EncAsm use
@@ -186,6 +186,36 @@ pub fn assemble_jpegr(
         return None;
     }
     let xmp_sec = xmp_secondary_packet(meta);
+    let iso_body = encode_layout_a(frac);
+    let sec_len = gainmap.len()
+        + xmp_wrapper_len(&xmp_sec)
+        + iso_wrapper_len(&iso_body);
+    let xmp_prim = xmp_primary_packet(sec_len);
+    let exif = extract_exif(primary);
+    let icc = extract_icc(primary);
+    append_gain_map(
+        primary, gainmap, &exif, &icc, &xmp_prim, &xmp_sec, &iso_body, true, true,
+    )
+}
+
+/// Same full XMP+ISO JPEGR assembly as `assemble_jpegr`, but the secondary XMP
+/// numeric attributes use the C++ `strstream` `%g`-6 formatter
+/// (`xmp_secondary_packet_g6`) so the packet matches libultrahdr byte-length
+/// and float spelling (values parse identically).  Unproved helper; the proved
+/// `assemble_jpegr` remains the FloatDigits contract path.
+#[total]
+pub fn assemble_jpegr_g6(
+    primary: &[u8], gainmap: &[u8],
+    meta: &GainMapMetaReal, frac: &MetaFrac,
+) -> Option<Vec<u8>>
+    requires valid { MetaValid frac.now }
+    requires back { frac.now.backward ≡ false }
+    requires gm_size { length gainmap.now < 2 ^ 40 }
+{
+    if !meta.use_base_cg || !channels_identical(meta) {
+        return None;
+    }
+    let xmp_sec = xmp_secondary_packet_g6(meta);
     let iso_body = encode_layout_a(frac);
     let sec_len = gainmap.len()
         + xmp_wrapper_len(&xmp_sec)
