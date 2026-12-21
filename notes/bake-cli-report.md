@@ -941,3 +941,47 @@ interleaved session.  CPU-time ratios (via `wait4` rusage) agree: 512 1.400×,
   left-to-right fold; no fixture or flag output changes.
 - No core specs/proofs/source changed; `//bake:bake_cli` build green; all
   pre-existing scalar hashes preserved.
+
+## 14. Final reproducible bake refresh on master `ab9b73f` (branch `bench5`, 2026-12-21)
+
+HEAD `ab9b73f` (= `origin/master` at run time; includes bakeopt2 and later
+core waves).  No source/spec/proof/CLI changes; this section only records
+measurements on the existing `bake_cli` binary (built via repo systemd-run
+`bazel build //bake:bake_cli --jobs=1`).  Pinned core 5 interleaved
+`bake/bench.py` explicit mode: 512 synthetic
+`bake_fixtures/{hdr_src.jpg,sdr.jpg}` 15 rounds; 30MP
+`bake_big/{img1_hdr.uhdr.jpg,img1_sdr.jpg}` 5 rounds; gallery
+`gallery-20261121-MGT07181-merge.jpg` HDR + `gallery-primary.jpg` SDR 3
+rounds; reference
+`/home/mgt/.hermes/cache/scratch/libultrahdr-rs-bake-ref/target/release/ultrahdr-bake`.
+Host is shared with sibling Bazel proof builds: load ~12 during this run
+(decayed from ~32; earlier sessions ranged ~2-58), so absolute ms still move
+with load/frequency; interleaved min/median and ref/ours ratios are the
+stable comparison.  Raw logs `/home/mgt/.hermes/cache/scratch/bench5/bake_{512,30mp,gallery}.txt`;
+outputs `bench5/bake_out_{512,30mp,gallery}/{ours,ref}.jpg`.
+
+| Case | §13.5 ours med ms (loaded) | §18 ours med ms (clean) | §14 ours min / med ms | §14 ref min / med ms | ref/ours med (min) | ours / ref bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| 512 synthetic (15 rounds) | 35.43 | 45.47 | **25.23 / 25.82** | 56.59 / 57.18 | **2.214x** (2.242x) | 823,365 / 822,840 (1.00064x) |
+| 30MP derived (5 rounds) | 2440.66 | 3657.71 | **1850.59 / 1902.59** | 5457.34 / 5519.99 | **2.901x** (2.949x) | 46,803,066 / 45,931,682 (1.01897x) |
+| real gallery (3 rounds) | 2381.26 | 4230.34 | **1838.51 / 2025.67** | 5602.91 / 6334.00 | **3.127x** (3.048x) | 60,606,443 / 59,442,582 (1.01958x) |
+
+- Ours: 512 25.82 ms (-27% vs §13.5 loaded, -43% vs §18 clean), 30MP
+  1902.6 ms (-22% / -48%), gallery 2025.7 ms (-15% / -52%; 3-round noise).
+  Reference also moved with host load (57.18 vs §18 56.50 ms; 5520 vs 5484
+  ms; 6334 vs 5471 ms noisy).  Ratios are now 2.21x / 2.90x / 3.13x faster
+  than reference vs 1.79x / 2.41x / 2.48x in §13.5 and 1.24x / 1.50x / 1.29x
+  in §18; context bakeopt2 baselines (512 34.15 vs ref 61.28; 30MP 2303 vs
+  5706; gallery 2381 vs 5911) are older/loaded and superseded.
+- **Outputs byte-identical to §11/§13/§18:** ours 512 823,365 B sha256
+  `702c6fad852a3d894761ac0064c0824070bd27f641a6326cd038c28ebb6957e8`;
+  30MP 46,803,066 B `ba9ba154be74baaedfc3b27d68d3ce585b16fef890b79378c138317e54bcf4a1`;
+  gallery 60,606,443 B
+  `f714cde76d33e0b3e22f0053b8a46eede12f1e93bc46ed624c4eda2b7bbb93f3`.  Reference
+  822,840 / 45,931,682 / 59,442,582 B (`5db6d1f1...`/`5d128c42...`/`7e62274a...`).
+  `bake_cli check` all three: `probe_stage=0`, `bytes` match, `decode_ok=true`,
+  decoded checksums 117,868,215 / 11,325,748,577 / 8,678,294,406 unchanged;
+  meta max_boost 7704.684 / 2369.471 / 25.089, cap_max 4.926/4.926/4.925.
+- Caveat: reference is BestQuality two-pass, preserves SDR base and may use
+  multiple threads; ours pinned one core; only existing fixtures/settings
+  exercised (`--scale 1`, default multichannel, q90/gm-q90 flags as §13).
