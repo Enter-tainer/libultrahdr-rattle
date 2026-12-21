@@ -351,8 +351,106 @@ parseApp2IccAt bs pos =
                       && eqb (rd8At bs (pos + 15)) 0)) none
           (some (rd8At bs (pos + 16), rd8At bs (pos + 17), takeAt bs (pos + 18) (l - 16), pos + 2 + l)))))))
 
--- ── Annex K standard quantization tables (Table K.1, K.2; zigzag order) ──────
+-- ── ICC/COM header-marker scan (profile reassembly + last COM) ───────────────
 
+-- Skip a run of 0xFF fill bytes starting at `pos` (fuel-bounded).
+abbrev pub metaSkipFill : (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → ℕ
+metaSkipFill zero bs pos = pos
+metaSkipFill (suc fuel) bs pos =
+    cond (leb (length bs) pos) pos
+      (cond (eqb (rd8At bs pos) kJpegPrefix)
+        (metaSkipFill fuel bs (pos + 1)) pos)
+
+-- Final result tuple: profile bytes, chunk count, declared chunk total, last
+-- COM payload, COM count, ok flag (false when chunk count != total).
+abbrev pub iccComFinal :
+    (icc : List ℕ) → (chunks total : ℕ) → (comP : List ℕ) → (cc : ℕ) →
+    (ok : Bool) → (List ℕ × ℕ × ℕ × List ℕ × ℕ × Bool)
+iccComFinal icc chunks total comP cc ok =
+    (icc, chunks, total, comP, cc, cond ok (eqb chunks total) false)
+
+-- Next declared ICC chunk total: first chunk sets the total, later chunks keep
+-- it (consistency checked in iccChunkOk).
+abbrev pub iccNextTotal : (total ctotal : ℕ) → ℕ
+iccNextTotal total ctotal = cond (eqb total 0) ctotal total
+
+-- Chunk validation for one APP2 ICC_PROFILE marker: seq 1..total, consistent
+-- total across chunks, matching expected next sequence number.
+abbrev pub iccChunkOk : (chunks total seq ctotal : ℕ) → Bool
+iccChunkOk chunks total seq ctotal =
+    not (eqb seq 0) && not (eqb ctotal 0) && leb seq ctotal
+    && (cond (eqb total 0) true (eqb total ctotal))
+    && eqb seq (chunks + 1)
+
+-- Scan header markers from `pos` before SOS/EOI: concatenate APP2 ICC_PROFILE
+-- chunks in sequence order, keep the last COM payload (newest marker in the
+-- file), and record malformed ICC chunk ordering/shape in `ok`.  Bounded by
+-- marker fuel (each recursive step consumes one unit).
+abbrev pub scanIccCom :
+    (fuel : ℕ) → (bs : List ℕ) → (pos : ℕ) → (icc : List ℕ) →
+    (chunks total : ℕ) → (comP : List ℕ) → (cc : ℕ) → (ok : Bool) →
+    (List ℕ × ℕ × ℕ × List ℕ × ℕ × Bool)
+scanIccCom zero bs pos icc chunks total comP cc ok =
+    iccComFinal icc chunks total comP cc ok
+scanIccCom (suc fuel) bs pos icc chunks total comP cc ok =
+    cond (not (leb (pos + 2) (length bs)))
+      (iccComFinal icc chunks total comP cc false)
+    (cond (not (eqb (rd8At bs pos) kJpegPrefix))
+      (iccComFinal icc chunks total comP cc false)
+      (let p1 = metaSkipFill (length bs) bs pos in
+        cond (not (ltb p1 (length bs)))
+          (iccComFinal icc chunks total comP cc false)
+        (cond (eqb p1 0)
+          (iccComFinal icc chunks total comP cc false)
+          (let marker = rd8At bs p1 in
+           let p2 = p1 + 1 in
+           cond (eqb marker kJpegSos || eqb marker kJpegEoi)
+             (iccComFinal icc chunks total comP cc ok)
+           (cond (eqb marker 1 || (leb 0xD0 marker && leb marker 0xD7))
+             (scanIccCom fuel bs p2 icc chunks total comP cc ok)
+           (cond (not (leb (p2 + 2) (length bs)))
+             (iccComFinal icc chunks total comP cc false)
+           (let seg = rd16At bs p2 in
+             cond (not (leb 2 seg))
+               (iccComFinal icc chunks total comP cc false)
+             (cond (not (leb seg (length bs - p2)))
+               (iccComFinal icc chunks total comP cc false)
+             (let next = p2 + seg in
+              cond (eqb marker kJpegApp2)
+                (elim (parseApp2IccAt bs pos) [
+                  | none ↦ scanIccCom fuel bs next icc chunks total comP cc ok
+                  | some t ↦
+                      let seq = t.0 in
+                      let ctotal = t.1 in
+                      let payload = t.2 in
+                      let nxt = t.3 in
+                      let total3 = cond (eqb total 0) ctotal total in
+                      let ok3 = ok && iccChunkOk chunks total seq ctotal in
+                      scanIccCom fuel bs nxt (icc ++ payload) (chunks + 1)
+                        total3 comP cc ok3
+                ])
+                (cond (eqb marker kJpegCom)
+                  (elim (parseComAt bs pos) [
+                    | none ↦
+                        scanIccCom fuel bs next icc chunks total comP cc false
+                    | some t ↦
+                        scanIccCom fuel bs t.1 icc chunks total t.0 (cc + 1) ok
+                  ])
+                  (scanIccCom fuel bs next icc chunks total comP cc ok)))))))))))
+
+-- Whole-stream entry: reject non-SOI with an all-zero failed result, otherwise
+-- scan markers from offset 2 with byte-length fuel.
+abbrev pub scanIccComStream : List ℕ → (List ℕ × ℕ × ℕ × List ℕ × ℕ × Bool)
+scanIccComStream bs =
+    cond (ltb (length bs) 2)
+      ([], 0, 0, [], 0, false)
+      (cond (not (eqb (rd8At bs 0) kJpegPrefix))
+        ([], 0, 0, [], 0, false)
+        (cond (not (eqb (rd8At bs 1) kJpegSoi))
+          ([], 0, 0, [], 0, false)
+          (scanIccCom (length bs) bs 2 [] 0 0 [] 0 true)))
+
+-- ── Annex K standard quantization tables (Table K.1, K.2; zigzag order) ──────
 abbrev pub kStdLumQuant : List ℕ
 kStdLumQuant = [
     16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40,

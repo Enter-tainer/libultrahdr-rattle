@@ -14,6 +14,6 @@ import sys
 lines = open(sys.argv[1]).read().splitlines()
 print("# Planar YUV / ICC / COM differential summary (pure Rattle vs libjpeg shim)")
 for line in lines:
-    if line.startswith("SUMMARY ") or line.startswith("META "):
+    if line.startswith("SUMMARY ") or line.startswith("META ") or line.startswith("MULTICOM "):
         print(line)
 PY
