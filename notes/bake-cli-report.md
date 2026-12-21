@@ -1220,3 +1220,59 @@ gmkHdrOffsetF = 0.015625 = 1/64`; `notes/api-pipeline.md` §5.1), so it emitted
   the same XMP offset fix).
 - Build `bazel build //bake:bake_cli //:uhdr --jobs=1` (systemd-run scope, full
   verdict) green; no proof/spec changes.
+
+## 18. Bake refresh on master `01831f4` with new bakesize2 outputs (branch `benchlast`, 2026-12-21)
+
+HEAD `01831f4` (= `origin/master` at run time; includes `d571973` bakesize2
+exact encoder/new bake outputs, `ecef6e8` planar4 and wideproof/Q20 proofs,
+on top of `4717a8b`).  No source/spec/proof/CLI/bench-script changes; only
+measurements and docs.  Built via the repo systemd-run `b-benchlast`
+convention (`//:uhdr`, bench targets, `//bake:bake_cli`,
+`//verify/purerun:purerun_verify`; full command in perf-plan §24): green, full
+theorem+typing verdict passed with no new axioms; final validation build
+177.2 s, 309 action-cache hits + 4 executed.  Pinned core 5 interleaved
+`bake/bench.py` explicit mode with the existing fixtures: 512 synthetic
+`bake_fixtures/{hdr_src.jpg,sdr.jpg}` 15 rounds; 30MP derived
+`bake_big/{img1_hdr.uhdr.jpg,img1_sdr.jpg}` 5 rounds; real gallery
+`gallery-20261121-MGT07181-merge.jpg` HDR + `gallery-primary.jpg` SDR 3
+rounds; reference binary
+`/home/mgt/.hermes/cache/scratch/libultrahdr-rs-bake-ref/target/release/ultrahdr-bake`.
+Host is shared with sibling proof builds; observed load fell from ~9.6
+during 512 to ~4.6 during 30MP/gallery, so absolute ms fell relative to
+§15/§16 and interleaved min/median plus ref/ours ratios are the stable
+result.  Raw logs `/home/mgt/.hermes/cache/scratch/benchmaster01831/bake_{512,30mp,gallery}.txt`;
+outputs `benchmaster01831/bake_out_{512,30mp,gallery}/{ours,ref}.jpg`.
+
+| Case | §15 ours / ref med ms | §16 ours / ref med ms | §18 ours min / med ms | §18 ref min / med ms | ref/ours med (min) | §18 ours / ref bytes | ours/ref |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 512 synthetic (15 rounds) | 27.08 / 58.67 | 29.04 / 63.28 | **24.82 / 25.23** | 55.96 / 56.35 | **2.233x** (2.255x) | 822,854 / 822,840 (+14 B) | 1.000017x |
+| 30MP derived (5 rounds) | 1872.54 / 5465.73 | 2321.14 / 6468.19 | **1850.87 / 1852.83** | 5434.86 / 5438.38 | **2.935x** (2.936x) | 45,931,547 / 45,931,682 (-135 B) | 0.999997x |
+| real gallery (3 rounds) | 2004.86 / 5984.55 | 1984.29 / 5877.64 | **1759.28 / 1763.50** | 5427.61 / 5429.33 | **3.079x** (3.085x) | 59,441,805 / 59,442,582 (-777 B) | 0.999987x |
+
+- **Outputs match bakesize2 §15.3 exactly (pre-bakexmp offsets; bakexmp §17 later shrinks each by 6 B to 822,848 / 45,931,541 / 59,441,799; timings unchanged):** ours 512 822,854 B sha256
+  `9a44bd98499a2a387725690bed8f673c2e472e1b49ec2fd93433a27b5056a5b6`;
+  30MP 45,931,547 B
+  `95bb8cccc770db753e3c2cd4fc9028fea825b3cd50a69c62a39dc87b50b3996a`;
+  gallery 59,441,805 B
+  `d28fe4969e22f0355317733c63bcefa50dfc49364f86ae796f89fc2353179ea2`;
+  reference 822,840 / 45,931,682 / 59,442,582 B (`5db6d1f1...`/
+  `5d128c42...`/`7e62274a...`).  `bake_cli check` on all three new outputs:
+  `probe_stage=0`, bytes match, `decode_ok=true`, checksums 117,841,965 /
+  11,318,533,659 / 8,677,787,852; meta max_boost 7704.684 / 2369.471 /
+  25.089, cap_max 4.926 / 4.926 / 4.925.  (These supersede the old §16
+  823,365 / 46,803,066 / 60,606,443 B outputs whose shas changed.)
+- **Speed:** 2.23x / 2.94x / 3.08x faster than reference (min 2.26x / 2.94x
+  / 3.09x).  Versus §15 bakesize2 measurements (4717a8b): ours med
+  27.08 -> 25.23 (-6.8%) / 1872.54 -> 1852.83 (-1.1%) / 2004.86 -> 1763.50
+  (-12.0%); ref 58.67 -> 56.35 / 5465.73 -> 5438.38 / 5984.55 -> 5429.33
+  (-4.0% / -0.5% / -9.3%); ratios 2.166x / 2.919x / 2.985x -> 2.233x /
+  2.935x / 3.079x.  Versus loaded §16: ours med -13.1% / -20.2% / -11.1%,
+  ref -11.0% / -15.9% / -7.6%; ratios were 2.179x / 2.787x / 2.962x, so the
+  speed advantage remains ~2.2-3.1x while absolute times moved with host
+  load.  The exact encoder remains slightly simpler than the Q20
+  guard/fallback path; total-output gap to reference is now +14 B / -135 B /
+  -777 B (<=0.0017%), unchanged from §15.3.
+- Caveat: reference is BestQuality two-pass, preserves SDR base and may use
+  multiple threads while ours is pinned one core; only existing
+  fixtures/settings exercised (`--scale 1`, default multichannel, q90/gm-q90
+  flags as §13).

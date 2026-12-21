@@ -325,12 +325,65 @@ dense 2.803 (0.735) 0.987x, real 8.715 (2.285) 1.150x; 440 gradient 9.768
 (2.561) 1.006x, dense 2.729 (0.715) 0.745x, real 8.638 (2.264) 1.040x.
 
 Stream bytes and checksums unchanged: 422/440 273470/111217 and
-268160/115250 B, real 420/444/422/440 177901/276354/209480/206252 B (all
-byte-identical to §22), 420/444 JPEGR 213046/401157 vs shim 212694, C++
-399974; all 52 pipeline keys have identical non-timing fields across all 15
-rounds and are byte-identical to `bench5/purepipeline_raw.txt`, `bad=0`
-everywhere.  `purerun_verify` passes (420 2942/2983, 444 3123/3117, exact
-1024/884, guards_ok=true); `//:uhdr` full theorem+typing build green
-(515.9 s, 314 actions).  Raw/summary under
-`/home/mgt/.hermes/cache/scratch/benchfinal/`; `last_run_summary.txt` holds
-this run.
+268160/115250 B, real 420/444/422/440 177901/276354/209480/206252 B,
+420/444 JPEGR 213046/401157, shim 212694, C++ 399974; all 53 raw key/tag
+records have identical non-timing fields across all 15 rounds and match both
+`bench5/purepipeline_raw.txt` and `benchfinal/purepipeline_raw.txt`
+programmatically (0 diffs, 0 missing/extra, `bad=0`).  `purerun_verify`
+passes (420 2942/2983, 444 3123/3117, exact 1024/884, guards_ok=true);
+`//:uhdr` full theorem+typing build green.  Raw/summary under
+`/home/mgt/.hermes/cache/scratch/benchfinal/`; `last_run_summary.txt` held
+that run.
+
+## Final refresh on master `01831f4` (branch `benchlast`, 2026-12-21)
+
+15 interleaved pinned-core (core 5) rounds of O3 whole-program vs g++ `-O3`
+C++ (static `libuhdr.a` v2.0.2 from `bench5/uhdr-build`) and libjpeg shim
+drivers, all optional fixtures enabled: 422/440 gradient+dense
+(`genratios.c`) and real 420/444/422/440 (`genreal.c` from
+`REALSRC=/home/mgt/.hermes/cache/scratch/benchfinal/gallery-primary.jpg`).
+No harness changes in this task; HEAD `01831f4` includes bakesize2, planar4
+and wideproof/Q20 proofs (on top of `4717a8b`).  Host load ~13.2 at end of
+run (sibling proof builds active); raw
+`/home/mgt/.hermes/cache/scratch/benchmaster01831/purepipeline_raw.txt`, full
+discussion `notes/perf-plan.md` §24.  E2E ns/px min / med (med ms/img):
+
+| Pipeline | min / med ns/px | med ms | Comparator |
+|---|---:|---:|---|
+| `enc_pure` (420) | 7.572 / **7.709** | 2.021 | **1.004x slower shim** 7.679 (2.013 ms) — parity; **4.48x faster C++** 34.543 (9.055 ms) |
+| `enc_pure_444` | 11.599 / **11.691** | 3.065 | 1.522x slower shim; 2.95x faster C++ |
+| `enc_shim` | 7.498 / **7.679** | 2.013 | control |
+| `enc_cpp` | 33.285 / **34.543** | 9.055 | control |
+| `dec_pure` (420) | 10.394 / **10.482** | 2.748 | 1.053x slower shim 9.957 (2.610 ms); **6.61x faster C++** 69.244 (18.152 ms) |
+| `dec_pure_444` | 17.038 / **17.165** | 4.500 | 1.724x slower shim; 4.03x faster C++ |
+| `dec_shim` | 9.857 / **9.957** | 2.610 | control |
+| `dec_cpp` | 67.054 / **69.244** | 18.152 | control |
+
+vs §23 (host ~13-22): all paths fell 1-7% with the lighter host (pure 420
+encode -3.6%, enc444 -3.7%, pure 420 decode -2.2%, dec444 -2.3%; shim -6.7%/
+-1.3%, C++ -4.3%/-2.4%), so same-session ratios are primary: pure encode
+0.996x shim, pure 420 decode 1.053x shim.  Components (med ms): `enc_prepare`
+0.564 (imggen 0.557), `enc_color_pure420` **1.308** (4.988 ns/px, 1.095x shim
+colour, 64.7% of enc), `enc_color_pure` 444 gradient 2.376, dense fill 0.631
+/ 1.071, `enc_gray_pure` 0.044 (0.168 ns/px), `enc_finalize` 0.054;
+`dec_color_pure420` 2.028 (7.738 ns/px, 1.106x shim colour, 73.8% of dec),
+`dec_color_pure` 444 gradient 3.774, `dec_apply` 0.695 (25.3%), `dec_gray_pure`
+0.049.
+
+Per-sampling / fixture decode component med ns/px (ms) and shim ratio:
+420 gradient 7.738 (2.028) 1.106x, dense 2.553 (0.669) 1.092x, real 7.030
+(1.843) 1.114x; 444 gradient 14.398 (3.774) 2.058x, dense 4.010 (1.051)
+1.715x, real 11.464 (3.005) 1.134x; 422 gradient 10.163 (2.664) 1.123x,
+dense 2.722 (0.714) 0.965x, real 8.567 (2.246) 1.132x; 440 gradient 9.602
+(2.517) 0.989x, dense 2.680 (0.703) 0.732x, real 8.450 (2.215) 1.020x.
+
+Stream bytes and fixtures unchanged and byte-identical to bench5/benchfinal:
+422/440 273470/111217 and 268160/115250 B, real 420/444/422/440
+177901/276354/209480/206252 B, 420/444 JPEGR 213046/401157 vs shim 212694,
+C++ 399974; all 53 raw key/tag records (including fixture rows) have
+identical non-timing fields across all 15 rounds with 0 diffs vs both logs,
+`bad=0` everywhere; fixture `chk`/lengths unchanged (`purerun_verify` 420
+2942/2983, 444 3123/3117, exact 1024/884, guards_ok=true).  Raw/summary under
+`/home/mgt/.hermes/cache/scratch/benchmaster01831/`; `last_run_summary.txt`
+holds this run.  Build green; `//:uhdr` full theorem+typing verdict passed
+(final validation 177.2 s, 309 cached + 4 executed actions).
