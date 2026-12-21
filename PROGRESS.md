@@ -72,14 +72,28 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   (`q20_rowB_unrolled`, `q20_rowR_unrolled`); runtime store/loop models
   `storeRgbaM` (guard `satSub3`, `storeRgbaM_guard_eq`, length
   `storeRgbaM_len`, exact elements `storeRgbaM_elems`, untouched-before) and
-  `writeRow444M_len` for the row-store loop length contract.  Remaining:
-  arbitrary >=8-bit non-canonical/zero-LUT-tail equality for
-  `huff_decode_fb_fast`, `huff_decode_fb_wide` runtime model (wide LUT entry
-  semantics/refill24 bridge), Q20 signed chroma byte extraction plus bounded
-  Q20-vs-binary32 rounding separation / chroma byte equality and hence
-  `fill_blocks_color_420` block equality, and the full generated runtime Vec
-  contract answers for render_rows_444/440/422/420 and store_rgba (beyond the
-  store/row-loop length & element models).
+  `writeRow444M_len` for the row-store loop length contract.  New in
+  fastproof13: Q20 signed chroma extraction is closed — `q20BExact`/`q20RExact`
+  exact signed sums, `q20_sub_mod`/`q20_wmul_unsigned`/`q20_shl_unsigned`
+  modulo-2^32 lifts, `q20_rowB_mod`/`q20_rowR_mod`, `q20BExact_fits`/
+  `q20RExact_fits`, `wrapped32_fits` and `q20_rowB_signed`/`q20_rowR_signed`
+  prove the two's-complement `signed 32` cast recovers the exact signed rows;
+  `q20BLevel`/`q20RLevel` (floor `/2^20`), `q20_level_bounds`, clamp
+  `q20_B_clamp_bounds`/`q20_R_clamp_bounds`, byte bounds and
+  `q20_B_byte_cast`/`q20_R_byte_cast` prove the final Cb/Cr byte extraction and
+  `i32->u32` cast are the natural bytes in 1..255.  Q20 chroma box-average:
+  `q20_floor_shift_ge`/`_lt` and `q20_chroma_avg_eq` prove the shifted signed
+  `(S+2-512)>>2` average equals the old spec byte average minus 128 for all
+  byte sums.  Runtime row-store bounds `row_store_idx_lt`/`_4`/`row_store_guard`
+  show every guarded row-loop store offset is inside the output; plus 229
+  explicit generated Vec goal answers for `store_rgba` and
+  `render_rows_444/440/422/420` (in-bounds, overflow, cast, index/requires)
+  closed by `grind`.  Remaining: arbitrary >=8-bit non-canonical/zero-LUT-tail
+  equality for `huff_decode_fb_fast`, `huff_decode_fb_wide` runtime model
+  (wide LUT entry semantics/refill24 bridge), the Q20-vs-binary32 rounding
+  bridge (bounded mul/add error + chroma tie-side lemma) and hence
+  `fill_blocks_color_420` per-block equality, and 11 generated Vec goals whose
+  guard/range facts nest past `grind` (listed in the proof header).
 - **Known blockers / deferred**: `fmt_g6` formal ensures blocked by core `rounded_word` None arm
   (`notes/fmtg6-core-blocker.md`); `fraction_to_float` ExpFinite only conditional on
   `MetaRangeBound126`; codec shim is the 6-axiom FFI trust boundary; HEIF/AVIF deferred

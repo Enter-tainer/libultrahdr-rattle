@@ -193,7 +193,39 @@
 --    `storeRgbaM_len` preserves length, `storeRgbaM_elems` gives the exact
 --    r/g/b/255 values at `idx..idx+3`, `storeRgbaM_untouched_before` keeps
 --    earlier bytes fixed, and `writeRow444M_len` lifts length preservation
---    through the guarded row-store loop over x.
+--    through the guarded row-store loop.
+--  * Q20 signed chroma extraction and fixed-point byte model:
+--    `q20BExact`/`q20RExact` are the exact signed rationals in 2^-20 units;
+--    `q20_sub_mod` identifies the wrapped 32-bit difference with the signed
+--    exact difference modulo 2^32, `q20_wmul_unsigned`/`q20_shl_unsigned` lift
+--    wrapped multiply/shift to modulo of the signed product, and
+--    `q20_rowB_mod`/`q20_rowR_mod` show the SIMD sums equal
+--    `unsigned 32` of the exact signed values.  `q20BExact_fits`/`q20RExact_fits`
+--    bound those values below 2^31, and `wrapped32_fits` (with
+--    `q20_rowB_signed`/`q20_rowR_signed`) proves the two's-complement
+--    `signed 32` cast recovers the exact signed sums.  The byte-extraction
+--    model `q20BLevel`/`q20RLevel` (floor division by `2^20`) is bounded to
+--    `[-127,128]` by `q20_level_bounds`/`q20_B_level_bounds`/`q20_R_level_bounds`;
+--    the 127 clamp is bounded to `[-127,127]` by `q20_B_clamp_bounds`/
+--    `q20_R_clamp_bounds`; `q20_B_byte_bounds`/`q20_R_byte_bounds` show the
+--    final bytes fit 0..255, and `q20_B_byte_cast`/`q20_R_byte_cast` prove the
+--    `i32 -> u32` cast is the natural byte (two's-complement cast is lossless
+--    on these ranges).
+--  * Q20 4:2:0 chroma box-average: `q20_floor_shift_ge`/`q20_floor_shift_lt`
+--    prove signed floor division of the shifted four-level sum equals the
+--    unshifted byte average minus 128 (`(S+2-512)>>2 = (S+2)/4 - 128` for all
+--    byte sums), and `q20_chroma_avg_eq` states the exact identity between
+--    `chroma4_avg_level` and the old spec `colorChroma420SampleF` average.
+--  * Runtime row-store bounds: `row_store_idx_lt`, `row_store_idx_lt_4` and
+--    `row_store_guard` prove every guarded row-loop pixel store offset
+--    `oi + x*4` satisfies `+3 < out.len()`, `o < out.len()-3` and the
+--    `satSub3` guard for 444/440/422/420 (so the `o+1..o+3` offsets cannot
+--    overflow and `store_rgba` accepts the write).
+--  * Generated Vec contract goal answers: 229 explicit answers for
+--    `store_rgba` and `render_rows_444/440/422/420` in-bounds, overflow, u32
+--    cast, index-requires and callee-requires goals, closed by `grind` over
+--    the generated step facts (the store/row-offset bound lemmas above supply
+--    the underlying arithmetic).
 --
 -- Remaining exact goals (honest partial):
 --  * `huff_decode_fb_fast` general-tail equality beyond short/empty tails and
@@ -205,24 +237,31 @@
 --    one-pass 16-bit `build_wide_lut` fill semantics, `wide_lut_entry`/
 --    prefix-free table theorem, and `refill24`/`huff_decode_long_walk` bridge
 --    need a separate proof module to avoid import cycles.
---  * fill_blocks_color_420 fast quadrant fill vs old per-component block spec
---    (#94).  The structural part (quadrant origins and chroma-cell offsets,
---    box average `(b00+b01+b10+b11+2)/4` and level shift) is model-level; the
---    blocker is that each row converts with `ycbcr8_row_simd` whose Q20
---    integer byte equality with `rgbToYcbcrF`/`rgb_to_ycbcr_fast` is not yet
---    proved.  Beyond the Y exact natural linear/rounded-byte/range facts and
---    the chroma wrapped-linear row forms proved here, the remaining
---    arithmetic gap is (a) the signed 32-bit cast/arithmetic-shift/min-clamp
---    of `q20RowB`/`q20RowR` to final Cb/Cr bytes, and (b) proving the Q20
---    rounded result differs from the binary32 chain by less than the
---    `96/2^20` near guard (Y) so outside the guard the floor/round byte
---    matches `fastRoundU8F`/`rgbToYcbcrF`, plus chroma byte equality despite
---    no chroma guard.  Block/model equality is therefore not yet derived.
---  * contract-lift beyond the store/loop length & element models proved here:
---    the generated runtime Vec mutation/checked-index contract answers for
---    render_rows_444/440/422/420 and store_rgba (in_bounds/overflow goals and
---    per-pixel element equality through the full row renderers, including the
---    422/420 upsample buffers and SIMD block stores) remain open.
+--  * Q20-vs-binary32 byte equality (the remaining half of the SIMD gap):
+--    the signed Q20 extraction, rounding to the ideal half-up byte, clamping
+--    and cast are now proved.  What is still missing is an exact spec/model
+--    lemma connecting the IEEE binary32 chain `rowF`/`add` (whose equality
+--    with `fastRgbChainF` is proved) to the exact rational rows `q20SumY` /
+--    `q20BExact` / `q20RExact` for the same byte inputs.  Needed: a bounded
+--    rounding theorem for each of the nine `mul`/three `add` operations (using
+--    `val kCoeff_e` exact rationals, `val-round_rat`, `round_gives` and
+--    `fl_mono`) giving `|val (rowF ...) - exact/rational| < 97/2^20` (Y clears
+--    the 96/2^20 near guard) and a discrete tie-side lemma for chroma when the
+--    exact fraction is exactly half an integer (half-up must match the
+--    binary32 half-even/accumulated-rounding side); no uniform margin suffices
+--    for chroma because exact Q20 fractions include half-integers.  Without
+--    those two lemmas neither `fastRoundU8F` nor `rgb_to_ycbcr_fast` byte
+--    equality can be derived, so `fill_blocks_color_420` block/model equality
+--    is only at the structural/average level (`q20_chroma_avg_eq`), not yet a
+--    full per-block equality.
+--  * 11 generated Vec goals still have no explicit answer (they are left to
+--    the default tactic): `render_rows_420-overflow_add-o`,
+--    `render_rows_420-overflow_mul-o`, the four
+--    `render_rows_440-in_bounds-value*` goals and the five
+--    `render_rows_440-overflow_add-o*` / `overflow_mul-o` goals; their
+--    arithmetic depends on unpacking guard/range facts whose generated
+--    record types nest past `grind`'s limit (all other 229 goals are explicit
+--    `grind` answers).
 
 from RattleGenerated.Prelude use ThisTarget
 mod JpegFast ⦃this_target : ThisTarget⦄ where
@@ -236,9 +275,258 @@ from RattleIntegers.Integer use
     ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff
 from Rattle.uhdr.crate.proofs.FloatCast use of_int_exact_small
+from Rattle.uhdr.crate.needs use
+    jpegcolordec-render_rows_420-build_colsum_pad-requires-goal,
+    jpegcolordec-render_rows_420-build_colsum_pad-then-row2b-len-requires-goal,
+    jpegcolordec-render_rows_420-cast-s1c-goal,
+    jpegcolordec-render_rows_420-cast-s1m-goal,
+    jpegcolordec-render_rows_420-cast-s1p-goal,
+    jpegcolordec-render_rows_420-cast-s2c-goal,
+    jpegcolordec-render_rows_420-cast-s2m-goal,
+    jpegcolordec-render_rows_420-cast-s2p-goal,
+    jpegcolordec-render_rows_420-in_bounds-plane0-2-goal,
+    jpegcolordec-render_rows_420-in_bounds-plane0-goal,
+    jpegcolordec-render_rows_420-in_bounds-value-2-goal,
+    jpegcolordec-render_rows_420-in_bounds-value-3-goal,
+    jpegcolordec-render_rows_420-in_bounds-value-4-goal,
+    jpegcolordec-render_rows_420-in_bounds-value-5-goal,
+    jpegcolordec-render_rows_420-in_bounds-value-6-goal,
+    jpegcolordec-render_rows_420-in_bounds-value-goal,
+    jpegcolordec-render_rows_420-overflow_add-bi-goal,
+    jpegcolordec-render_rows_420-overflow_add-bi-then-bi-cm-2-goal,
+    jpegcolordec-render_rows_420-overflow_add-bi-then-bi-cm-goal,
+    jpegcolordec-render_rows_420-overflow_add-bi-then-bi-width-2-goal,
+    jpegcolordec-render_rows_420-overflow_add-bi-then-bi-width-goal,
+    jpegcolordec-render_rows_420-overflow_add-bi-then-row2b-len-goal,
+    jpegcolordec-render_rows_420-overflow_add-cmw-goal,
+    jpegcolordec-render_rows_420-overflow_add-i-goal,
+    jpegcolordec-render_rows_420-overflow_add-i-then-i-width-2-goal,
+    jpegcolordec-render_rows_420-overflow_add-i-then-i-width-3-goal,
+    jpegcolordec-render_rows_420-overflow_add-i-then-i-width-4-goal,
+    jpegcolordec-render_rows_420-overflow_add-i-then-i-width-5-goal,
+    jpegcolordec-render_rows_420-overflow_add-i-then-i-width-goal,
+    jpegcolordec-render_rows_420-overflow_add-o-goal,
+    jpegcolordec-render_rows_420-overflow_add-oi-goal,
+    jpegcolordec-render_rows_420-overflow_add-oi-then-bi-width-goal,
+    jpegcolordec-render_rows_420-overflow_add-row0-goal,
+    jpegcolordec-render_rows_420-overflow_add-row0-then-bi-width-goal,
+    jpegcolordec-render_rows_420-overflow_add-row0-then-i-width-2-goal,
+    jpegcolordec-render_rows_420-overflow_add-row0-then-i-width-3-goal,
+    jpegcolordec-render_rows_420-overflow_add-row0-then-i-width-goal,
+    jpegcolordec-render_rows_420-overflow_add-y-goal,
+    jpegcolordec-render_rows_420-overflow_mul-bi-goal,
+    jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-cm-goal,
+    jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-2-goal,
+    jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-3-goal,
+    jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-4-goal,
+    jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-goal,
+    jpegcolordec-render_rows_420-overflow_mul-i-goal,
+    jpegcolordec-render_rows_420-overflow_mul-i-then-i-width-2-goal,
+    jpegcolordec-render_rows_420-overflow_mul-i-then-i-width-3-goal,
+    jpegcolordec-render_rows_420-overflow_mul-i-then-i-width-goal,
+    jpegcolordec-render_rows_420-overflow_mul-o-goal,
+    jpegcolordec-render_rows_420-overflow_mul-w4-goal,
+    jpegcolordec-render_rows_420-overflow_sub-len-goal,
+    jpegcolordec-render_rows_420-overflow_sub-len-then-cm-len-2-goal,
+    jpegcolordec-render_rows_420-overflow_sub-len-then-cm-len-goal,
+    jpegcolordec-render_rows_420-overflow_sub-len-then-row1a-len-goal,
+    jpegcolordec-render_rows_420-overflow_sub-len-then-row2a-len-goal,
+    jpegcolordec-render_rows_420-overflow_sub-len-then-w4-len-goal,
+    jpegcolordec-render_rows_420-overflow_sub-nw-goal,
+    jpegcolordec-render_rows_420-render_420_block16-requires-goal,
+    jpegcolordec-render_rows_420-render_420_block32-requires-goal,
+    jpegcolordec-render_rows_422-cast-a1-goal,
+    jpegcolordec-render_rows_422-cast-a1-then-n-width-goal,
+    jpegcolordec-render_rows_422-cast-a10-goal,
+    jpegcolordec-render_rows_422-cast-a2-goal,
+    jpegcolordec-render_rows_422-cast-a2-then-n-width-goal,
+    jpegcolordec-render_rows_422-cast-a20-goal,
+    jpegcolordec-render_rows_422-cast-b1-goal,
+    jpegcolordec-render_rows_422-cast-b1-then-n-width-goal,
+    jpegcolordec-render_rows_422-cast-b2-goal,
+    jpegcolordec-render_rows_422-cast-b2-then-n-width-goal,
+    jpegcolordec-render_rows_422-cast-q1-goal,
+    jpegcolordec-render_rows_422-cast-q10-goal,
+    jpegcolordec-render_rows_422-cast-q2-goal,
+    jpegcolordec-render_rows_422-cast-q20-goal,
+    jpegcolordec-render_rows_422-h2v1_block8-requires-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane0-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane1-2-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane1-3-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane1-4-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane1-5-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane1-6-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane1-7-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane1-8-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane1-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane2-2-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane2-3-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane2-4-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane2-5-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane2-6-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane2-7-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane2-8-goal,
+    jpegcolordec-render_rows_422-in_bounds-plane2-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-10-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-11-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-12-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-13-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-14-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-15-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-16-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-17-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-18-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-2-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-3-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-4-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-5-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-6-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-7-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-8-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-9-goal,
+    jpegcolordec-render_rows_422-in_bounds-value-goal,
+    jpegcolordec-render_rows_422-index-requires-goal,
+    jpegcolordec-render_rows_422-index-then-row2-len-requires-goal,
+    jpegcolordec-render_rows_422-overflow_add-bi-goal,
+    jpegcolordec-render_rows_422-overflow_add-bi-then-bi-cm-goal,
+    jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len-2-goal,
+    jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len-3-goal,
+    jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len-goal,
+    jpegcolordec-render_rows_422-overflow_add-cm-goal,
+    jpegcolordec-render_rows_422-overflow_add-cp-goal,
+    jpegcolordec-render_rows_422-overflow_add-i-goal,
+    jpegcolordec-render_rows_422-overflow_add-i-then-i-width-2-goal,
+    jpegcolordec-render_rows_422-overflow_add-i-then-i-width-3-goal,
+    jpegcolordec-render_rows_422-overflow_add-i-then-i-width-goal,
+    jpegcolordec-render_rows_422-overflow_add-n-goal,
+    jpegcolordec-render_rows_422-overflow_add-n-then-n-width-2-goal,
+    jpegcolordec-render_rows_422-overflow_add-n-then-n-width-goal,
+    jpegcolordec-render_rows_422-overflow_add-o-goal,
+    jpegcolordec-render_rows_422-overflow_add-o-then-row2-len-2-goal,
+    jpegcolordec-render_rows_422-overflow_add-o-then-row2-len-3-goal,
+    jpegcolordec-render_rows_422-overflow_add-o-then-row2-len-goal,
+    jpegcolordec-render_rows_422-overflow_add-row0-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-then-bi-width-2-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-then-bi-width-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-then-i-width-2-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-then-i-width-3-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-then-i-width-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-then-n-width-2-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-then-n-width-3-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-then-n-width-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-then-row2-len-goal,
+    jpegcolordec-render_rows_422-overflow_add-row1-then-width-gt1-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-then-i-width-2-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-then-i-width-3-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-then-i-width-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-then-n-width-2-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-then-n-width-3-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-then-n-width-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-then-row1-len-2-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-then-row1-len-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-then-row2-len-goal,
+    jpegcolordec-render_rows_422-overflow_add-row2-then-width-gt1-goal,
+    jpegcolordec-render_rows_422-overflow_add-y-goal,
+    jpegcolordec-render_rows_422-overflow_mul-bi-goal,
+    jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-2-goal,
+    jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-3-goal,
+    jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-4-goal,
+    jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-goal,
+    jpegcolordec-render_rows_422-overflow_mul-i-goal,
+    jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-2-goal,
+    jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-3-goal,
+    jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-4-goal,
+    jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-goal,
+    jpegcolordec-render_rows_422-overflow_mul-n-goal,
+    jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-2-goal,
+    jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-3-goal,
+    jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-4-goal,
+    jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-goal,
+    jpegcolordec-render_rows_422-overflow_mul-n-then-width-eq0-goal,
+    jpegcolordec-render_rows_422-overflow_mul-o-goal,
+    jpegcolordec-render_rows_422-overflow_mul-w4-goal,
+    jpegcolordec-render_rows_422-overflow_sub-cm1-goal,
+    jpegcolordec-render_rows_422-overflow_sub-cm1-then-n-width-goal,
+    jpegcolordec-render_rows_422-overflow_sub-len-goal,
+    jpegcolordec-render_rows_422-overflow_sub-len-then-cm-len-2-goal,
+    jpegcolordec-render_rows_422-overflow_sub-len-then-cm-len-goal,
+    jpegcolordec-render_rows_422-overflow_sub-len-then-w4-len-goal,
+    jpegcolordec-render_rows_422-overflow_sub-n-goal,
+    jpegcolordec-render_rows_422-overflow_sub-row1-goal,
+    jpegcolordec-render_rows_422-overflow_sub-row2-goal,
+    jpegcolordec-render_rows_440-cast-a1-goal,
+    jpegcolordec-render_rows_440-cast-a2-goal,
+    jpegcolordec-render_rows_440-cast-b1-goal,
+    jpegcolordec-render_rows_440-cast-b2-goal,
+    jpegcolordec-render_rows_440-in_bounds-plane0-goal,
+    jpegcolordec-render_rows_440-in_bounds-plane1-2-goal,
+    jpegcolordec-render_rows_440-in_bounds-plane1-goal,
+    jpegcolordec-render_rows_440-in_bounds-plane2-2-goal,
+    jpegcolordec-render_rows_440-in_bounds-plane2-goal,
+    jpegcolordec-render_rows_440-in_bounds-value-2-goal,
+    jpegcolordec-render_rows_440-in_bounds-value-3-goal,
+    jpegcolordec-render_rows_440-in_bounds-value-4-goal,
+    jpegcolordec-render_rows_440-in_bounds-value-goal,
+    jpegcolordec-render_rows_440-overflow_add-o-goal,
+    jpegcolordec-render_rows_440-overflow_add-o-then-oi-len-2-goal,
+    jpegcolordec-render_rows_440-overflow_add-o-then-oi-len-3-goal,
+    jpegcolordec-render_rows_440-overflow_add-o-then-oi-len-goal,
+    jpegcolordec-render_rows_440-overflow_add-row0-goal,
+    jpegcolordec-render_rows_440-overflow_add-row1a-goal,
+    jpegcolordec-render_rows_440-overflow_add-row1b-goal,
+    jpegcolordec-render_rows_440-overflow_add-row2a-goal,
+    jpegcolordec-render_rows_440-overflow_add-row2b-goal,
+    jpegcolordec-render_rows_440-overflow_add-y-goal,
+    jpegcolordec-render_rows_440-overflow_mul-o-goal,
+    jpegcolordec-render_rows_440-overflow_mul-w4-goal,
+    jpegcolordec-render_rows_440-overflow_sub-len-goal,
+    jpegcolordec-render_rows_440-overflow_sub-len-then-row1a-len-goal,
+    jpegcolordec-render_rows_440-overflow_sub-len-then-row2a-len-goal,
+    jpegcolordec-render_rows_440-overflow_sub-len-then-w4-len-goal,
+    jpegcolordec-render_rows_440-overflow_sub-len-then-width-len-2-goal,
+    jpegcolordec-render_rows_440-overflow_sub-len-then-width-len-goal,
+    jpegcolordec-render_rows_444-in_bounds-plane0-goal,
+    jpegcolordec-render_rows_444-in_bounds-plane1-goal,
+    jpegcolordec-render_rows_444-in_bounds-plane2-goal,
+    jpegcolordec-render_rows_444-in_bounds-value-2-goal,
+    jpegcolordec-render_rows_444-in_bounds-value-3-goal,
+    jpegcolordec-render_rows_444-in_bounds-value-4-goal,
+    jpegcolordec-render_rows_444-in_bounds-value-goal,
+    jpegcolordec-render_rows_444-overflow_add-o-goal,
+    jpegcolordec-render_rows_444-overflow_add-o-then-oi-len-2-goal,
+    jpegcolordec-render_rows_444-overflow_add-o-then-oi-len-3-goal,
+    jpegcolordec-render_rows_444-overflow_add-o-then-oi-len-goal,
+    jpegcolordec-render_rows_444-overflow_add-row0-goal,
+    jpegcolordec-render_rows_444-overflow_add-row1-goal,
+    jpegcolordec-render_rows_444-overflow_add-row2-goal,
+    jpegcolordec-render_rows_444-overflow_add-y-goal,
+    jpegcolordec-render_rows_444-overflow_mul-o-goal,
+    jpegcolordec-render_rows_444-overflow_mul-w4-goal,
+    jpegcolordec-render_rows_444-overflow_sub-len-goal,
+    jpegcolordec-render_rows_444-overflow_sub-len-then-w4-len-goal,
+    jpegcolordec-render_rows_444-overflow_sub-len-then-width-len-2-goal,
+    jpegcolordec-render_rows_444-overflow_sub-len-then-width-len-goal,
+    jpegcolordec-store_rgba-in_bounds-value-2-goal,
+    jpegcolordec-store_rgba-in_bounds-value-3-goal,
+    jpegcolordec-store_rgba-in_bounds-value-4-goal,
+    jpegcolordec-store_rgba-in_bounds-value-goal,
+    jpegcolordec-store_rgba-overflow_add-idx-goal,
+    jpegcolordec-store_rgba-overflow_add-idx-then-idx-saturating_sub-2-goal,
+    jpegcolordec-store_rgba-overflow_add-idx-then-idx-saturating_sub-goal,
+    jpegcolordec-store_rgba-returns-goal
 from Rattle.uhdr.crate.proofs.JpegBits use
     wrap_add_eq, wrap_mul_eq, buildCodeList_len, buildLensList_len, buildLists_len, and_true_parts
-from std.Path use refl, sym, ap, subst, ◌∙◌
+from std.Path use refl, sym, ap, ap₂, subst, ◌∙◌
+from RattleIntegers.Proofs.Modulo use
+    modulo_of_congruent, floor_div-modulo, modulo-lt,
+    modulo-add, modulo-neg, modulo-mul, modulo-sub
+from RattleTyping.Ranges use length_in
+from RattleTyping.Proofs.Citations use Less
+from RattleLanguage.Target use bits32, bits64
+from native.List use get_elem?, lengths, get_elem?-eq-get_or
+from RattleIntegers.Proofs.Integer use integers
 from native.List use length, get_or, get_or-eq_default, set, replicate, get_or-set_same, get_or-set-ne,
     length-set, length-replicate, get_or-append, get_or-append_right, take-append-drop, take, drop, take_of_length-le, take-add, get_or-replicate
 from native.List use
@@ -254,7 +542,7 @@ from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
 from native.Decide use dec_le, dec_lt
 from native.Nat use mod-mul-mod, mul-mod-mod, mul-mod
 from native.Nat use lt_of_not-le, le-div_iff_mul-le, div-eq_of_lt-le, div-eq_of_lt, div-le_of_le-mul, div-lt_iff_lt-mul, mul-lt-mul_of_pos_left, mul-lt-mul_of_pos_right, eq-zero-or-pos, zero-mul
-from std.List use append-nil, append_assoc
+from std.List use append-nil, append_assoc, zip_with
 from Rattle.uhdr.specs.JpegBits use bwPutBits, bwPushBit
 from Rattle.uhdr.specs.JpegIslow use
     add64, sub64, shl64, shr64, rangeMaskF
@@ -11201,4 +11489,1479 @@ mod _ where
     let hq : (S + 524288) / M < 256 =
       (div-lt_iff_lt-mul {k = M} {x = S + 524288} {y = 256} hpos).1 hlt in
     (hq, omega)
+
+-- ---- Q20 signed chroma extraction -----------------------------------------
+-- The SIMD chroma lanes form a wrapped 32-bit weighted sum of the two
+-- differences `r-g` and `b-g`, cast to signed `i32` by two's complement
+-- (`signed 32`), then rounded half-up and clamped to 127 before the level
+-- shift.  `q20BExact` / `q20RExact` are the exact signed integers (Cb/Cr
+-- minus 128, in units of 2^-20): for bytes the magnitude stays below
+-- 2^31, so the two's-complement cast recovers them with no ambiguity.
+
+abbrev q20BExact : (r g b : ℕ) → ℤ
+q20BExact r g b =
+  (pos r -ℤ pos g) *ℤ neg_ℤ (pos 176933)
+  +ℤ (pos b -ℤ pos g) *ℤ pos 524288
+
+abbrev q20RExact : (r g b : ℕ) → ℤ
+q20RExact r g b =
+  (pos r -ℤ pos g) *ℤ pos 524288
+  +ℤ (pos b -ℤ pos g) *ℤ neg_ℤ (pos 85262)
+
+mod _ where
+  unfolding q20Sub modulo
+  q20_sub_mod_ge : (a b : ℕ) → b ≤ a → a < 2 ^ 32 → b < 2 ^ 32
+    → q20Sub a b ≡ modulo (pos a -ℤ pos b) (2 ^ 32)
+  q20_sub_mod_ge a b hle halt hblt =
+    let M = 2 ^ 32 in
+    let hsub : q20Sub a b ≡ a - b = q20_wsub_ge a b hle halt in
+    let hz : pos a -ℤ pos b ≡ pos (a - b) = grind only (hle, halt, hblt) in
+    let hlt : a - b < M = omega only (halt, hblt, hle) in
+    let hmod : modulo (pos (a - b)) M ≡ a - b = mod-eq_of_lt hlt in
+    hsub ∙ sym (ap (λ z. modulo z M) hz ∙ hmod)
+
+  q20_sub_mod_lt : (a b : ℕ) → a < b → a < 2 ^ 32 → b < 2 ^ 32
+    → q20Sub a b ≡ modulo (pos a -ℤ pos b) (2 ^ 32)
+  q20_sub_mod_lt a b hlt halt hblt =
+    let M = 2 ^ 32 in
+    let m = b - a - 1 in
+    let hsub : q20Sub a b ≡ M - (b - a) = q20_wsub_lt a b hlt hblt in
+    let hz : pos a -ℤ pos b ≡ negsuc m = grind only (hlt, halt, hblt) in
+    let hmlt : m < M = omega only (hlt, halt, hblt) in
+    let hm : m % M ≡ m = mod-eq_of_lt hmlt in
+    let hlast : M - suc m ≡ M - (b - a) = omega only (hlt, halt, hblt) in
+    let hmod : modulo (pos a -ℤ pos b) M ≡ M - (b - a) =
+      ap (λ z. modulo z M) hz ∙ rw hm hlast in
+    hsub ∙ sym hmod
+
+mod _ where
+  unfolding q20Sub modulo
+  pub q20_sub_mod : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → q20Sub a b ≡ modulo (pos a -ℤ pos b) (2 ^ 32)
+  q20_sub_mod a b halt hblt =
+    elim (dec_le b a) [
+      | yes hge ↦ q20_sub_mod_ge a b hge halt hblt
+      | no hno ↦ q20_sub_mod_lt a b (omega only hno) halt hblt
+    ]
+
+mod _ where
+  unfolding wmul q20Shl modulo
+  q20_mul_sub_unsigned : (a b k : ℕ)
+    → a < 2 ^ 32 → b < 2 ^ 32 → k < 2 ^ 32
+    → (q20Sub a b * k) % 2 ^ 32
+      ≡ modulo ((pos a -ℤ pos b) *ℤ pos k) (2 ^ 32)
+  q20_mul_sub_unsigned a b k halt hblt hklt =
+    let M = 2 ^ 32 in
+    let d = pos a -ℤ pos b in
+    let hsub = q20_sub_mod a b halt hblt in
+    let hkm : modulo (pos k) M ≡ k = mod-eq_of_lt hklt in
+    let hmul = modulo-mul M (two-pow-pos 32) d (pos k) in
+    let h1 : (modulo d M * k) % M ≡ (modulo d M * modulo (pos k) M) % M =
+      ap (λ z. (modulo d M * z) % M) (sym hkm) in
+    let h2 : (q20Sub a b * k) % M ≡ (modulo d M * k) % M =
+      ap (λ z. (z * k) % M) hsub in
+    h2 ∙ h1 ∙ sym hmul
+
+mod _ where
+  unfolding wmul
+  pub q20_wmul_unsigned : (a b k : ℕ)
+    → a < 2 ^ 32 → b < 2 ^ 32 → k < 2 ^ 32
+    → wmul (q20Sub a b) k
+      ≡ modulo ((pos a -ℤ pos b) *ℤ pos k) (2 ^ 32)
+  q20_wmul_unsigned a b k halt hblt hklt =
+    q20_mul_sub_unsigned a b k halt hblt hklt
+
+mod _ where
+  unfolding q20Shl
+  pub q20_shl_unsigned : (a b n : ℕ)
+    → a < 2 ^ 32 → b < 2 ^ 32 → n < 32
+    → q20Shl (q20Sub a b) n
+      ≡ modulo ((pos a -ℤ pos b) *ℤ pos (2 ^ n)) (2 ^ 32)
+  q20_shl_unsigned a b n halt hblt hn =
+    let hlt : 2 ^ n < 2 ^ 32 = two-pow-lt-two-pow n 32 (omega only hn) in
+    q20_mul_sub_unsigned a b (2 ^ n) halt hblt hlt
+
+mod _ where
+  unfolding modulo neg_ℤ negative
+  q20_neg_coeff_mod : (k : ℕ) → 0 < k → k < 2 ^ 32
+    → modulo (neg_ℤ (pos k)) (2 ^ 32) ≡ 2 ^ 32 - k
+  q20_neg_coeff_mod zero hkpos hklt = absurd (omega only hkpos)
+  q20_neg_coeff_mod (suc k) hkpos hklt =
+    let hlt : k < 2 ^ 32 = omega only hklt in
+    let hm : k % 2 ^ 32 ≡ k = mod-eq_of_lt hlt in
+    rw hm refl
+
+mod _ where
+  unfolding modulo
+  q20_neg_pos_coeff_mod : (d : ℤ) (k K : ℕ)
+    → 0 < k → k < 2 ^ 32 → K ≡ 2 ^ 32 - k
+    → modulo (d *ℤ neg_ℤ (pos k)) (2 ^ 32)
+      ≡ modulo (d *ℤ pos K) (2 ^ 32)
+  q20_neg_pos_coeff_mod d k K hkpos hklt hK =
+    let M = 2 ^ 32 in
+    let hneg : modulo (neg_ℤ (pos k)) M ≡ K =
+      q20_neg_coeff_mod k hkpos hklt ∙ sym hK in
+    let hKlt : K < M = rw hK (omega only (hklt, hkpos)) in
+    let hmodK : modulo (pos K) M ≡ K = mod-eq_of_lt hKlt in
+    let hmulneg = modulo-mul M (two-pow-pos 32) d (neg_ℤ (pos k)) in
+    let hmulpos = modulo-mul M (two-pow-pos 32) d (pos K) in
+    let hleft : modulo (d *ℤ neg_ℤ (pos k)) M
+        ≡ (modulo d M * K) % M =
+      hmulneg ∙ ap (λ z. (modulo d M * z) % M) hneg in
+    let hright : modulo (d *ℤ pos K) M
+        ≡ (modulo d M * K) % M =
+      hmulpos ∙ ap (λ z. (modulo d M * z) % M) hmodK in
+    hleft ∙ sym hright
+
+mod _ where
+  unfolding q20RowB q20BExact unsigned modulo
+  pub q20_rowB_mod : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → q20RowB r g b ≡ unsigned 32 (q20BExact r g b)
+  q20_rowB_mod r g b hr hg hb =
+    let M = 2 ^ 32 in
+    let d1 = pos r -ℤ pos g in
+    let d2 = pos b -ℤ pos g in
+    let A = d1 *ℤ pos 4294790363 in
+    let A' = d1 *ℤ neg_ℤ (pos 176933) in
+    let B = d2 *ℤ pos 524288 in
+    let hrm : r < M = omega only hr in
+    let hgm : g < M = omega only hg in
+    let hbm : b < M = omega only hb in
+    let hA : wmul (q20Sub r g) 4294790363 ≡ modulo A M =
+      q20_wmul_unsigned r g 4294790363 hrm hgm (omega only) in
+    let hB : q20Shl (q20Sub b g) 19 ≡ modulo B M =
+      q20_shl_unsigned b g 19 hbm hgm (omega only) in
+    let hbig : q20RowB r g b ≡ modulo (A +ℤ B) M =
+      ap₂ wadd hA hB
+      ∙ sym (modulo-add M (two-pow-pos 32) A B) in
+    let hcoeff : modulo A M ≡ modulo A' M =
+      sym (q20_neg_pos_coeff_mod d1 176933 4294790363
+        (omega only) (omega only) (omega only)) in
+    let hrel : modulo (A +ℤ B) M ≡ modulo (A' +ℤ B) M =
+      modulo-add M (two-pow-pos 32) A B
+      ∙ ap (λ z. (z + modulo B M) % M) hcoeff
+      ∙ sym (modulo-add M (two-pow-pos 32) A' B) in
+    hbig ∙ hrel
+
+mod _ where
+  unfolding q20RowR q20RExact unsigned modulo
+  pub q20_rowR_mod : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → q20RowR r g b ≡ unsigned 32 (q20RExact r g b)
+  q20_rowR_mod r g b hr hg hb =
+    let M = 2 ^ 32 in
+    let d1 = pos r -ℤ pos g in
+    let d2 = pos b -ℤ pos g in
+    let A = d1 *ℤ pos 524288 in
+    let B = d2 *ℤ pos 4294882034 in
+    let B' = d2 *ℤ neg_ℤ (pos 85262) in
+    let hrm : r < M = omega only hr in
+    let hgm : g < M = omega only hg in
+    let hbm : b < M = omega only hb in
+    let hA : q20Shl (q20Sub r g) 19 ≡ modulo A M =
+      q20_shl_unsigned r g 19 hrm hgm (omega only) in
+    let hB : wmul (q20Sub b g) 4294882034 ≡ modulo B M =
+      q20_wmul_unsigned b g 4294882034 hbm hgm (omega only) in
+    let hbig : q20RowR r g b ≡ modulo (A +ℤ B) M =
+      ap₂ wadd hA hB
+      ∙ sym (modulo-add M (two-pow-pos 32) A B) in
+    let hcoeff : modulo B M ≡ modulo B' M =
+      sym (q20_neg_pos_coeff_mod d2 85262 4294882034
+        (omega only) (omega only) (omega only)) in
+    let hrel : modulo (A +ℤ B) M ≡ modulo (A +ℤ B') M =
+      modulo-add M (two-pow-pos 32) A B
+      ∙ ap (λ z. (modulo A M + z) % M) hcoeff
+      ∙ sym (modulo-add M (two-pow-pos 32) A B') in
+    hbig ∙ hrel
+
+mod _ where
+  unfolding Fits
+  q20BExact_fits : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → Fits 32 (q20BExact r g b)
+  q20BExact_fits r g b hr hg hb = grind only (hr, hg, hb)
+
+  q20RExact_fits : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → Fits 32 (q20RExact r g b)
+  q20RExact_fits r g b hr hg hb = grind only (hr, hg, hb)
+
+mod _ where
+  unfolding signed wrapped unsigned modulo
+  wrapped32_fits : (z : ℤ) → Fits 32 z → wrapped 32 z ≡ z
+  wrapped32_fits (pos n) h =
+    let hn : n < 2 ^ 31 = grind only (h) in
+    grind only (hn)
+  wrapped32_fits (negsuc n) h =
+    let hn : n < 2 ^ 31 = grind only (h) in
+    grind only (hn)
+
+mod _ where
+  unfolding q20RowB q20BExact signed wrapped unsigned modulo
+  pub q20_rowB_signed : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → signed 32 (q20RowB r g b) ≡ q20BExact r g b
+  q20_rowB_signed r g b hr hg hb =
+    let hmod = q20_rowB_mod r g b hr hg hb in
+    let hfits = q20BExact_fits r g b hr hg hb in
+    ap (signed 32) hmod ∙ wrapped32_fits (q20BExact r g b) hfits
+
+  pub q20_rowR_signed : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → signed 32 (q20RowR r g b) ≡ q20RExact r g b
+  q20_rowR_signed r g b hr hg hb =
+    let hmod = q20_rowR_mod r g b hr hg hb in
+    let hfits = q20RExact_fits r g b hr hg hb in
+    ap (signed 32) hmod ∙ wrapped32_fits (q20RExact r g b) hfits
+
+-- ---- Q20 chroma level/byte extraction --------------------------------------
+-- `ycbcr8_row_fast_only` computes the Cb/Cr level as the arithmetic shift
+-- `(signed(sum) + 2^19) >> 20` (floor division), caps it at 127 with the SIMD
+-- minimum, and `ycbcr8_row_simd` adds 128 before the unsigned cast.  For byte
+-- inputs the exact sum lies in [-127.5*2^20, +127.5*2^20], so the rounded
+-- level lies in [-127, 128]; after the 127 cap and +128 it lies in [1, 255],
+-- hence the `i32 -> u32` cast is just the natural value.
+
+abbrev q20BLevel : (r g b : ℕ) → ℤ
+q20BLevel r g b = floor_div (q20BExact r g b +ℤ pos 524288) (2 ^ 20)
+
+abbrev q20RLevel : (r g b : ℕ) → ℤ
+q20RLevel r g b = floor_div (q20RExact r g b +ℤ pos 524288) (2 ^ 20)
+
+abbrev q20BClampLevel : (r g b : ℕ) → ℤ
+q20BClampLevel r g b =
+  cond (leb_ℤ (q20BLevel r g b) (pos 127))
+    (q20BLevel r g b) (pos 127)
+
+abbrev q20RClampLevel : (r g b : ℕ) → ℤ
+q20RClampLevel r g b =
+  cond (leb_ℤ (q20RLevel r g b) (pos 127))
+    (q20RLevel r g b) (pos 127)
+
+abbrev q20BByte : (r g b : ℕ) → ℕ
+q20BByte r g b = positive_part (q20BClampLevel r g b +ℤ pos 128)
+
+abbrev q20RByte : (r g b : ℕ) → ℕ
+q20RByte r g b = positive_part (q20RClampLevel r g b +ℤ pos 128)
+
+mod _ where
+  unfolding q20BExact neg_ℤ
+  q20BExact_bounds : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → (neg_ℤ (pos 133693440) ≤ℤ q20BExact r g b)
+      × (q20BExact r g b ≤ℤ pos 133693440)
+  q20BExact_bounds r g b hr hg hb = grind only (hr, hg, hb)
+
+  q20RExact_bounds : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → (neg_ℤ (pos 133693440) ≤ℤ q20RExact r g b)
+      × (q20RExact r g b ≤ℤ pos 133693440)
+  q20RExact_bounds r g b hr hg hb = grind only (hr, hg, hb)
+
+mod _ where
+  unfolding floor_div
+  q20_level_bounds : (z : ℤ)
+    → neg_ℤ (pos (127 * 2 ^ 20)) ≤ℤ z
+    → z ≤ℤ pos (128 * 2 ^ 20)
+    → (neg_ℤ (pos 127) ≤ℤ floor_div z (2 ^ 20))
+      × (floor_div z (2 ^ 20) ≤ℤ pos 128)
+  q20_level_bounds (pos m) hlo hhi =
+    let q : ℕ = 2 ^ 20 in
+    let hqpos : 0 < q = two-pow-pos 20 in
+    let hmul : m ≤ 128 * q = grind only (hhi) in
+    let hlt : m < 129 * q = omega only hmul in
+    let hltq : m / q < 129 =
+      (div-lt_iff_lt-mul {k = q} {x = m} {y = 129} hqpos).1 hlt in
+    let hle : m / q ≤ 128 = omega only hltq in
+    (grind only, grind only hle)
+  q20_level_bounds (negsuc m) hlo hhi =
+    let q : ℕ = 2 ^ 20 in
+    let hqpos : 0 < q = two-pow-pos 20 in
+    let hmul : m + 1 ≤ 127 * q = grind only (hlo) in
+    let hlt : m < 127 * q = omega only hmul in
+    let hltq : m / q < 127 =
+      (div-lt_iff_lt-mul {k = q} {x = m} {y = 127} hqpos).1 hlt in
+    let hle : m / q ≤ 126 = omega only hltq in
+    (grind only hle, grind only)
+
+mod _ where
+  unfolding leb_ℤ
+  lebz_le : (a b : ℤ) → leb_ℤ a b ≡ true → a ≤ℤ b
+  lebz_le a b h = grind only (h)
+
+mod _ where
+  unfolding positive_part
+  pos_part_le : (z : ℤ) (N : ℕ) → pos 0 ≤ℤ z → z ≤ℤ pos N
+    → positive_part z ≤ N
+  pos_part_le (pos n) N hlo hhi =
+    let hn : n ≤ N = grind only (hhi) in hn
+  pos_part_le (negsuc n) N hlo hhi =
+    let h : ⊥ = grind only (hlo) in absurd h
+
+  pos_of_nonneg : (z : ℤ) → pos 0 ≤ℤ z → z ≡ pos (positive_part z)
+  pos_of_nonneg (pos n) hlo = refl
+  pos_of_nonneg (negsuc n) hlo =
+    let h : ⊥ = grind only (hlo) in absurd h
+
+mod _ where
+  unfolding q20BLevel q20BExact
+  q20_B_level_bounds : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → (neg_ℤ (pos 127) ≤ℤ q20BLevel r g b)
+      × (q20BLevel r g b ≤ℤ pos 128)
+  q20_B_level_bounds r g b hr hg hb =
+    let (hloE, hhiE) = q20BExact_bounds r g b hr hg hb in
+    let hloZ : neg_ℤ (pos (127 * 2 ^ 20))
+        ≤ℤ (q20BExact r g b +ℤ pos 524288) = grind only (hloE) in
+    let hhiZ : (q20BExact r g b +ℤ pos 524288)
+        ≤ℤ pos (128 * 2 ^ 20) = grind only (hhiE) in
+    q20_level_bounds (q20BExact r g b +ℤ pos 524288) hloZ hhiZ
+
+  q20_R_level_bounds : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → (neg_ℤ (pos 127) ≤ℤ q20RLevel r g b)
+      × (q20RLevel r g b ≤ℤ pos 128)
+  q20_R_level_bounds r g b hr hg hb =
+    let (hloE, hhiE) = q20RExact_bounds r g b hr hg hb in
+    let hloZ : neg_ℤ (pos (127 * 2 ^ 20))
+        ≤ℤ (q20RExact r g b +ℤ pos 524288) = grind only (hloE) in
+    let hhiZ : (q20RExact r g b +ℤ pos 524288)
+        ≤ℤ pos (128 * 2 ^ 20) = grind only (hhiE) in
+    q20_level_bounds (q20RExact r g b +ℤ pos 524288) hloZ hhiZ
+
+mod _ where
+  unfolding q20BClampLevel
+  q20_B_clamp_bounds : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → (neg_ℤ (pos 127) ≤ℤ q20BClampLevel r g b)
+      × (q20BClampLevel r g b ≤ℤ pos 127)
+  q20_B_clamp_bounds r g b hr hg hb =
+    let lvl = q20BLevel r g b in
+    let (hlo, hhi) = q20_B_level_bounds r g b hr hg hb in
+    (elim (leb_ℤ lvl (pos 127)) as
+      (λ k. (leb_ℤ lvl (pos 127) ≡ k)
+        → (neg_ℤ (pos 127) ≤ℤ q20BClampLevel r g b)
+          × (q20BClampLevel r g b ≤ℤ pos 127)) [
+      | true ↦ λ hk.
+          let hle : lvl ≤ℤ pos 127 = lebz_le lvl (pos 127) hk in
+          rw hk (hlo, hle)
+      | false ↦ λ hk.
+          rw hk (grind only, grind only)
+    ]) refl
+
+  q20_R_clamp_bounds : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → (neg_ℤ (pos 127) ≤ℤ q20RClampLevel r g b)
+      × (q20RClampLevel r g b ≤ℤ pos 127)
+  q20_R_clamp_bounds r g b hr hg hb =
+    let lvl = q20RLevel r g b in
+    let (hlo, hhi) = q20_R_level_bounds r g b hr hg hb in
+    (elim (leb_ℤ lvl (pos 127)) as
+      (λ k. (leb_ℤ lvl (pos 127) ≡ k)
+        → (neg_ℤ (pos 127) ≤ℤ q20RClampLevel r g b)
+          × (q20RClampLevel r g b ≤ℤ pos 127)) [
+      | true ↦ λ hk.
+          let hle : lvl ≤ℤ pos 127 = lebz_le lvl (pos 127) hk in
+          rw hk (hlo, hle)
+      | false ↦ λ hk.
+          rw hk (grind only, grind only)
+    ]) refl
+
+mod _ where
+  unfolding q20BByte positive_part
+  q20_B_byte_bounds : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → q20BByte r g b < 256 × 0 ≤ q20BByte r g b
+  q20_B_byte_bounds r g b hr hg hb =
+    let (hlo, hhi) = q20_B_clamp_bounds r g b hr hg hb in
+    let z = q20BClampLevel r g b +ℤ pos 128 in
+    let hloZ : pos 0 ≤ℤ z = grind only (hlo) in
+    let hhiZ : z ≤ℤ pos 255 = grind only (hhi) in
+    let hle : positive_part z ≤ 255 = pos_part_le z 255 hloZ hhiZ in
+    (omega only hle, omega)
+
+  q20_R_byte_bounds : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → q20RByte r g b < 256 × 0 ≤ q20RByte r g b
+  q20_R_byte_bounds r g b hr hg hb =
+    let (hlo, hhi) = q20_R_clamp_bounds r g b hr hg hb in
+    let z = q20RClampLevel r g b +ℤ pos 128 in
+    let hloZ : pos 0 ≤ℤ z = grind only (hlo) in
+    let hhiZ : z ≤ℤ pos 255 = grind only (hhi) in
+    let hle : positive_part z ≤ 255 = pos_part_le z 255 hloZ hhiZ in
+    (omega only hle, omega)
+
+mod _ where
+  unfolding q20BByte unsigned modulo positive_part
+  pub q20_B_byte_cast : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → q20BByte r g b ≡ unsigned 32 (q20BClampLevel r g b +ℤ pos 128)
+  q20_B_byte_cast r g b hr hg hb =
+    let (hlo, hhi) = q20_B_clamp_bounds r g b hr hg hb in
+    let z = q20BClampLevel r g b +ℤ pos 128 in
+    let hloZ : pos 0 ≤ℤ z = grind only (hlo) in
+    let hhiZ : z ≤ℤ pos 255 = grind only (hhi) in
+    let hle : positive_part z ≤ 255 = pos_part_le z 255 hloZ hhiZ in
+    let hpos = pos_of_nonneg z hloZ in
+    let hmod : modulo (pos (positive_part z)) (2 ^ 32)
+        ≡ positive_part z = mod-eq_of_lt (omega only hle) in
+    let hcast : unsigned 32 z ≡ positive_part z =
+      ap (λ q. modulo q (2 ^ 32)) hpos ∙ hmod in
+    sym hcast
+
+  pub q20_R_byte_cast : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → q20RByte r g b ≡ unsigned 32 (q20RClampLevel r g b +ℤ pos 128)
+  q20_R_byte_cast r g b hr hg hb =
+    let (hlo, hhi) = q20_R_clamp_bounds r g b hr hg hb in
+    let z = q20RClampLevel r g b +ℤ pos 128 in
+    let hloZ : pos 0 ≤ℤ z = grind only (hlo) in
+    let hhiZ : z ≤ℤ pos 255 = grind only (hhi) in
+    let hle : positive_part z ≤ 255 = pos_part_le z 255 hloZ hhiZ in
+    let hpos = pos_of_nonneg z hloZ in
+    let hmod : modulo (pos (positive_part z)) (2 ^ 32)
+        ≡ positive_part z = mod-eq_of_lt (omega only hle) in
+    let hcast : unsigned 32 z ≡ positive_part z =
+      ap (λ q. modulo q (2 ^ 32)) hpos ∙ hmod in
+    sym hcast
+
+-- ---- Q20 4:2:0 chroma box-average arithmetic ------------------------------
+-- `chroma4_avg_level` averages four level-shifted chroma lanes:
+-- `(l00 + l01 + l10 + l11 + 2) >> 2` (a signed floor division).  The old
+-- spec `colorChroma420SampleF` averages the unshifted bytes and subtracts
+-- 128.  Because `128 * 4 = 512` is divisible by 4, the signed floor of the
+-- shifted sum equals the unshifted floor minus 128 for all byte inputs.
+
+mod _ where
+  unfolding floor_div
+  q20_floor_shift_ge : (M : ℕ) → 512 ≤ M
+    → floor_div (pos M -ℤ pos 512) 4 ≡ pos (M / 4) -ℤ pos 128
+  q20_floor_shift_ge M hge =
+    let q0 = M / 4 in
+    let r = M % 4 in
+    let hrlt : r < 4 = mod-lt M (omega only) in
+    let hM : q0 * 4 + r ≡ M = div-add-mod' M 4 in
+    let hqge : 128 ≤ q0 = omega only (hM, hge, hrlt) in
+    let hlo : (q0 - 128) * 4 ≤ M - 512 =
+      omega only (hM, hge, hrlt, hqge) in
+    let hhi : M - 512 < (q0 - 128 + 1) * 4 =
+      omega only (hM, hge, hrlt, hqge) in
+    let hdiv : (M - 512) / 4 ≡ q0 - 128 =
+      div-eq_of_lt-le {k = q0 - 128} 4 hlo hhi in
+    let hz : pos M -ℤ pos 512 ≡ pos (M - 512) = grind only (hge) in
+    let h1 : floor_div (pos M -ℤ pos 512) 4 ≡ pos ((M - 512) / 4) =
+      ap (λ z. floor_div z 4) hz in
+    let h2 : pos ((M - 512) / 4) ≡ pos (q0 - 128) = ap pos hdiv in
+    let h3 : pos (q0 - 128) ≡ pos q0 -ℤ pos 128 = grind only (hqge) in
+    h1 ∙ h2 ∙ h3
+
+  q20_floor_shift_lt : (M : ℕ) → M < 512
+    → floor_div (pos M -ℤ pos 512) 4 ≡ pos (M / 4) -ℤ pos 128
+  q20_floor_shift_lt M hlt =
+    let q0 = M / 4 in
+    let r = M % 4 in
+    let d = 512 - M in
+    let hrlt : r < 4 = mod-lt M (omega only) in
+    let hM : q0 * 4 + r ≡ M = div-add-mod' M 4 in
+    let hqle : q0 ≤ 127 = omega only (hM, hlt, hrlt) in
+    let hlo : (127 - q0) * 4 ≤ d - 1 =
+      omega only (hM, hlt, hrlt, hqle) in
+    let hhi : d - 1 < (127 - q0 + 1) * 4 =
+      omega only (hM, hlt, hrlt, hqle) in
+    let hdiv : (d - 1) / 4 ≡ 127 - q0 =
+      div-eq_of_lt-le {k = 127 - q0} 4 hlo hhi in
+    let hz : pos M -ℤ pos 512 ≡ negsuc (d - 1) = grind only (hlt) in
+    let h1 : floor_div (pos M -ℤ pos 512) 4 ≡ negsuc ((d - 1) / 4) =
+      ap (λ z. floor_div z 4) hz in
+    let h2 : negsuc ((d - 1) / 4) ≡ negsuc (127 - q0) = ap negsuc hdiv in
+    let h3 : negsuc (127 - q0) ≡ pos q0 -ℤ pos 128 =
+      grind only (hqle) in
+    h1 ∙ h2 ∙ h3
+
+abbrev q20ChromaAvgLevel : (b00 b01 b10 b11 : ℕ) → ℤ
+q20ChromaAvgLevel b00 b01 b10 b11 =
+  floor_div
+    ((pos b00 -ℤ pos 128) +ℤ (pos b01 -ℤ pos 128)
+      +ℤ (pos b10 -ℤ pos 128) +ℤ (pos b11 -ℤ pos 128)
+      +ℤ pos 2) 4
+
+abbrev q20ChromaAvgSpec : (b00 b01 b10 b11 : ℕ) → ℤ
+q20ChromaAvgSpec b00 b01 b10 b11 =
+  pos ((b00 + b01 + b10 + b11 + 2) / 4) -ℤ pos 128
+
+mod _ where
+  unfolding q20ChromaAvgLevel q20ChromaAvgSpec floor_div
+  pub q20_chroma_avg_eq : (b00 b01 b10 b11 : ℕ)
+    → b00 < 256 → b01 < 256 → b10 < 256 → b11 < 256
+    → q20ChromaAvgLevel b00 b01 b10 b11
+      ≡ q20ChromaAvgSpec b00 b01 b10 b11
+  q20_chroma_avg_eq b00 b01 b10 b11 h00 h01 h10 h11 =
+    let S = b00 + b01 + b10 + b11 in
+    let M = S + 2 in
+    let hz : ((pos b00 -ℤ pos 128) +ℤ (pos b01 -ℤ pos 128)
+        +ℤ (pos b10 -ℤ pos 128) +ℤ (pos b11 -ℤ pos 128)
+        +ℤ pos 2) ≡ pos M -ℤ pos 512 = grind only (h00, h01, h10, h11) in
+    elim (dec_le 512 M) [
+      | yes hge ↦ ap (λ z. floor_div z 4) hz ∙ q20_floor_shift_ge M hge
+      | no hno ↦
+          let hlt : M < 512 = omega only hno in
+          ap (λ z. floor_div z 4) hz ∙ q20_floor_shift_lt M hlt
+    ]
+
+-- ---- Runtime row-store guard bounds for the fast renderers ---------------
+-- The 4:4:4 / 4:4:0 / 4:2:2 / 4:2:0 row loops share the guard shape
+-- `w4 = width * 4; w4 <= out.len(); oi <= out.len() - w4` and write pixel
+-- `x < width` at `oi + x * 4` (directly, or through `store_rgba`).  The
+-- lemmas below show every such store offset is strictly inside the output
+-- (so the `idx + 3` offsets cannot overflow and `store_rgba`'s saturating
+-- guard accepts it), matching the generated Vec in-bounds/overflow goals.
+
+pub row_store_idx_lt : (width len oi x : ℕ)
+  → 0 < width → 4 * width ≤ len → oi ≤ len - 4 * width → x < width
+  → oi + x * 4 + 3 < len
+row_store_idx_lt width len oi x hw h4 hle hx =
+  omega only (hw, h4, hle, hx)
+
+pub row_store_idx_lt_4 : (width len oi x : ℕ)
+  → 0 < width → 4 * width ≤ len → oi ≤ len - 4 * width → x < width
+  → oi + x * 4 < len - 3
+row_store_idx_lt_4 width len oi x hw h4 hle hx =
+  let hb : oi + x * 4 + 3 < len =
+    row_store_idx_lt width len oi x hw h4 hle hx in
+  omega only hb
+
+pub row_store_guard : (width len oi x : ℕ)
+  → 0 < width → 4 * width ≤ len → oi ≤ len - 4 * width → x < width
+  → ltb (oi + x * 4) (satSub3 len) ≡ true
+row_store_guard width len oi x hw h4 hle hx =
+  let h3 : 3 ≤ len = omega only (hw, h4) in
+  let hsub : satSub3 len ≡ len - 3 = satSub3_sub len h3 in
+  let hlt : oi + x * 4 < len - 3 =
+    row_store_idx_lt_4 width len oi x hw h4 hle hx in
+  let hltb : ltb (oi + x * 4) (len - 3) ≡ true =
+    (ltb-eq-true_iff (oi + x * 4) (len - 3)).1 hlt in
+  rw (hsub, hltb) refl
+
+pub row_store_len_bounds : (width len oi x : ℕ)
+  → 0 < width → 4 * width ≤ len → oi ≤ len - 4 * width → x < width
+  → (oi + x * 4 + 3 < len)
+    × (oi + x * 4 < len - 3)
+    × (ltb (oi + x * 4) (satSub3 len) ≡ true)
+row_store_len_bounds width len oi x hw h4 hle hx =
+  (row_store_idx_lt width len oi x hw h4 hle hx,
+   row_store_idx_lt_4 width len oi x hw h4 hle hx,
+   row_store_guard width len oi x hw h4 hle hx)
+
+-- ---- Generated Vec contract goal answers (store/row loops) ----------
+-- The generated per-step goals of `store_rgba` and the four fast row
+-- renderers (Vec index in-bounds, arithmetic overflow, u32 casts, and
+-- callee requires) are all closed by `grind` over the step facts; the
+-- row-store offset bounds above supply the underlying arithmetic.
+
+pub jpegcolordec-render_rows_420-build_colsum_pad-requires {𝓁} :
+    jpegcolordec-render_rows_420-build_colsum_pad-requires-goal {𝓁}
+jpegcolordec-render_rows_420-build_colsum_pad-requires known = grind
+
+pub jpegcolordec-render_rows_420-build_colsum_pad-then-row2b-len-requires {𝓁} :
+    jpegcolordec-render_rows_420-build_colsum_pad-then-row2b-len-requires-goal {𝓁}
+jpegcolordec-render_rows_420-build_colsum_pad-then-row2b-len-requires known = grind
+
+pub jpegcolordec-render_rows_420-cast-s1c {𝓁} :
+    jpegcolordec-render_rows_420-cast-s1c-goal {𝓁}
+jpegcolordec-render_rows_420-cast-s1c known = grind
+
+pub jpegcolordec-render_rows_420-cast-s1m {𝓁} :
+    jpegcolordec-render_rows_420-cast-s1m-goal {𝓁}
+jpegcolordec-render_rows_420-cast-s1m known = grind
+
+pub jpegcolordec-render_rows_420-cast-s1p {𝓁} :
+    jpegcolordec-render_rows_420-cast-s1p-goal {𝓁}
+jpegcolordec-render_rows_420-cast-s1p known = grind
+
+pub jpegcolordec-render_rows_420-cast-s2c {𝓁} :
+    jpegcolordec-render_rows_420-cast-s2c-goal {𝓁}
+jpegcolordec-render_rows_420-cast-s2c known = grind
+
+pub jpegcolordec-render_rows_420-cast-s2m {𝓁} :
+    jpegcolordec-render_rows_420-cast-s2m-goal {𝓁}
+jpegcolordec-render_rows_420-cast-s2m known = grind
+
+pub jpegcolordec-render_rows_420-cast-s2p {𝓁} :
+    jpegcolordec-render_rows_420-cast-s2p-goal {𝓁}
+jpegcolordec-render_rows_420-cast-s2p known = grind
+
+pub jpegcolordec-render_rows_420-in_bounds-plane0-2 {𝓁} :
+    jpegcolordec-render_rows_420-in_bounds-plane0-2-goal {𝓁}
+jpegcolordec-render_rows_420-in_bounds-plane0-2 known = grind
+
+pub jpegcolordec-render_rows_420-in_bounds-plane0 {𝓁} :
+    jpegcolordec-render_rows_420-in_bounds-plane0-goal {𝓁}
+jpegcolordec-render_rows_420-in_bounds-plane0 known = grind
+
+pub jpegcolordec-render_rows_420-in_bounds-value-2 {𝓁} :
+    jpegcolordec-render_rows_420-in_bounds-value-2-goal {𝓁}
+jpegcolordec-render_rows_420-in_bounds-value-2 known = grind
+
+pub jpegcolordec-render_rows_420-in_bounds-value-3 {𝓁} :
+    jpegcolordec-render_rows_420-in_bounds-value-3-goal {𝓁}
+jpegcolordec-render_rows_420-in_bounds-value-3 known = grind
+
+pub jpegcolordec-render_rows_420-in_bounds-value-4 {𝓁} :
+    jpegcolordec-render_rows_420-in_bounds-value-4-goal {𝓁}
+jpegcolordec-render_rows_420-in_bounds-value-4 known = grind
+
+pub jpegcolordec-render_rows_420-in_bounds-value-5 {𝓁} :
+    jpegcolordec-render_rows_420-in_bounds-value-5-goal {𝓁}
+jpegcolordec-render_rows_420-in_bounds-value-5 known = grind
+
+pub jpegcolordec-render_rows_420-in_bounds-value-6 {𝓁} :
+    jpegcolordec-render_rows_420-in_bounds-value-6-goal {𝓁}
+jpegcolordec-render_rows_420-in_bounds-value-6 known = grind
+
+pub jpegcolordec-render_rows_420-in_bounds-value {𝓁} :
+    jpegcolordec-render_rows_420-in_bounds-value-goal {𝓁}
+jpegcolordec-render_rows_420-in_bounds-value known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-bi {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-bi-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-bi known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-bi-then-bi-cm-2 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-bi-then-bi-cm-2-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-bi-then-bi-cm-2 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-bi-then-bi-cm {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-bi-then-bi-cm-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-bi-then-bi-cm known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-bi-then-bi-width-2 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-bi-then-bi-width-2-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-bi-then-bi-width-2 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-bi-then-bi-width {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-bi-then-bi-width-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-bi-then-bi-width known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-bi-then-row2b-len {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-bi-then-row2b-len-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-bi-then-row2b-len known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-cmw {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-cmw-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-cmw known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-i {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-i-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-i known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-i-then-i-width-2 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-i-then-i-width-2-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-i-then-i-width-2 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-i-then-i-width-3 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-i-then-i-width-3-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-i-then-i-width-3 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-i-then-i-width-4 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-i-then-i-width-4-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-i-then-i-width-4 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-i-then-i-width-5 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-i-then-i-width-5-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-i-then-i-width-5 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-i-then-i-width {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-i-then-i-width-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-i-then-i-width known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-oi {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-oi-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-oi known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-oi-then-bi-width {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-oi-then-bi-width-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-oi-then-bi-width known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-row0 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-row0-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-row0 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-row0-then-bi-width {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-row0-then-bi-width-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-row0-then-bi-width known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-row0-then-i-width-2 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-row0-then-i-width-2-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-row0-then-i-width-2 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-row0-then-i-width-3 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-row0-then-i-width-3-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-row0-then-i-width-3 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-row0-then-i-width {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-row0-then-i-width-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-row0-then-i-width known = grind
+
+pub jpegcolordec-render_rows_420-overflow_add-y {𝓁} :
+    jpegcolordec-render_rows_420-overflow_add-y-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_add-y known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-bi {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-bi-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-bi known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-cm {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-cm-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-cm known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-2 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-2-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-2 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-3 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-3-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-3 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-4 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-4-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-4 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-bi-then-bi-width known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-i {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-i-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-i known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-i-then-i-width-2 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-i-then-i-width-2-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-i-then-i-width-2 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-i-then-i-width-3 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-i-then-i-width-3-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-i-then-i-width-3 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-i-then-i-width {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-i-then-i-width-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-i-then-i-width known = grind
+
+pub jpegcolordec-render_rows_420-overflow_mul-w4 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_mul-w4-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_mul-w4 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_sub-len {𝓁} :
+    jpegcolordec-render_rows_420-overflow_sub-len-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_sub-len known = grind
+
+pub jpegcolordec-render_rows_420-overflow_sub-len-then-cm-len-2 {𝓁} :
+    jpegcolordec-render_rows_420-overflow_sub-len-then-cm-len-2-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_sub-len-then-cm-len-2 known = grind
+
+pub jpegcolordec-render_rows_420-overflow_sub-len-then-cm-len {𝓁} :
+    jpegcolordec-render_rows_420-overflow_sub-len-then-cm-len-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_sub-len-then-cm-len known = grind
+
+pub jpegcolordec-render_rows_420-overflow_sub-len-then-row1a-len {𝓁} :
+    jpegcolordec-render_rows_420-overflow_sub-len-then-row1a-len-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_sub-len-then-row1a-len known = grind
+
+pub jpegcolordec-render_rows_420-overflow_sub-len-then-row2a-len {𝓁} :
+    jpegcolordec-render_rows_420-overflow_sub-len-then-row2a-len-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_sub-len-then-row2a-len known = grind
+
+pub jpegcolordec-render_rows_420-overflow_sub-len-then-w4-len {𝓁} :
+    jpegcolordec-render_rows_420-overflow_sub-len-then-w4-len-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_sub-len-then-w4-len known = grind
+
+pub jpegcolordec-render_rows_420-overflow_sub-nw {𝓁} :
+    jpegcolordec-render_rows_420-overflow_sub-nw-goal {𝓁}
+jpegcolordec-render_rows_420-overflow_sub-nw known = grind
+
+pub jpegcolordec-render_rows_420-render_420_block16-requires {𝓁} :
+    jpegcolordec-render_rows_420-render_420_block16-requires-goal {𝓁}
+jpegcolordec-render_rows_420-render_420_block16-requires known = grind
+
+pub jpegcolordec-render_rows_420-render_420_block32-requires {𝓁} :
+    jpegcolordec-render_rows_420-render_420_block32-requires-goal {𝓁}
+jpegcolordec-render_rows_420-render_420_block32-requires known = grind
+
+pub jpegcolordec-render_rows_422-cast-a1 {𝓁} :
+    jpegcolordec-render_rows_422-cast-a1-goal {𝓁}
+jpegcolordec-render_rows_422-cast-a1 known = grind
+
+pub jpegcolordec-render_rows_422-cast-a1-then-n-width {𝓁} :
+    jpegcolordec-render_rows_422-cast-a1-then-n-width-goal {𝓁}
+jpegcolordec-render_rows_422-cast-a1-then-n-width known = grind
+
+pub jpegcolordec-render_rows_422-cast-a10 {𝓁} :
+    jpegcolordec-render_rows_422-cast-a10-goal {𝓁}
+jpegcolordec-render_rows_422-cast-a10 known = grind
+
+pub jpegcolordec-render_rows_422-cast-a2 {𝓁} :
+    jpegcolordec-render_rows_422-cast-a2-goal {𝓁}
+jpegcolordec-render_rows_422-cast-a2 known = grind
+
+pub jpegcolordec-render_rows_422-cast-a2-then-n-width {𝓁} :
+    jpegcolordec-render_rows_422-cast-a2-then-n-width-goal {𝓁}
+jpegcolordec-render_rows_422-cast-a2-then-n-width known = grind
+
+pub jpegcolordec-render_rows_422-cast-a20 {𝓁} :
+    jpegcolordec-render_rows_422-cast-a20-goal {𝓁}
+jpegcolordec-render_rows_422-cast-a20 known = grind
+
+pub jpegcolordec-render_rows_422-cast-b1 {𝓁} :
+    jpegcolordec-render_rows_422-cast-b1-goal {𝓁}
+jpegcolordec-render_rows_422-cast-b1 known = grind
+
+pub jpegcolordec-render_rows_422-cast-b1-then-n-width {𝓁} :
+    jpegcolordec-render_rows_422-cast-b1-then-n-width-goal {𝓁}
+jpegcolordec-render_rows_422-cast-b1-then-n-width known = grind
+
+pub jpegcolordec-render_rows_422-cast-b2 {𝓁} :
+    jpegcolordec-render_rows_422-cast-b2-goal {𝓁}
+jpegcolordec-render_rows_422-cast-b2 known = grind
+
+pub jpegcolordec-render_rows_422-cast-b2-then-n-width {𝓁} :
+    jpegcolordec-render_rows_422-cast-b2-then-n-width-goal {𝓁}
+jpegcolordec-render_rows_422-cast-b2-then-n-width known = grind
+
+pub jpegcolordec-render_rows_422-cast-q1 {𝓁} :
+    jpegcolordec-render_rows_422-cast-q1-goal {𝓁}
+jpegcolordec-render_rows_422-cast-q1 known = grind
+
+pub jpegcolordec-render_rows_422-cast-q10 {𝓁} :
+    jpegcolordec-render_rows_422-cast-q10-goal {𝓁}
+jpegcolordec-render_rows_422-cast-q10 known = grind
+
+pub jpegcolordec-render_rows_422-cast-q2 {𝓁} :
+    jpegcolordec-render_rows_422-cast-q2-goal {𝓁}
+jpegcolordec-render_rows_422-cast-q2 known = grind
+
+pub jpegcolordec-render_rows_422-cast-q20 {𝓁} :
+    jpegcolordec-render_rows_422-cast-q20-goal {𝓁}
+jpegcolordec-render_rows_422-cast-q20 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane0 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane0-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane0 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane1-2 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane1-2-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane1-2 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane1-3 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane1-3-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane1-3 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane1-4 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane1-4-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane1-4 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane1-5 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane1-5-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane1-5 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane1-6 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane1-6-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane1-6 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane1-7 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane1-7-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane1-7 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane1-8 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane1-8-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane1-8 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane1 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane1-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane1 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane2-2 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane2-2-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane2-2 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane2-3 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane2-3-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane2-3 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane2-4 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane2-4-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane2-4 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane2-5 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane2-5-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane2-5 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane2-6 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane2-6-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane2-6 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane2-7 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane2-7-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane2-7 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane2-8 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane2-8-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane2-8 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-plane2 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-plane2-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-plane2 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-10 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-10-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-10 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-11 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-11-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-11 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-12 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-12-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-12 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-13 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-13-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-13 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-14 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-14-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-14 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-15 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-15-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-15 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-16 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-16-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-16 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-17 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-17-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-17 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-18 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-18-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-18 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-2 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-2-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-2 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-3 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-3-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-3 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-4 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-4-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-4 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-5 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-5-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-5 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-6 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-6-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-6 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-7 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-7-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-7 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-8 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-8-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-8 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value-9 {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-9-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value-9 known = grind
+
+pub jpegcolordec-render_rows_422-in_bounds-value {𝓁} :
+    jpegcolordec-render_rows_422-in_bounds-value-goal {𝓁}
+jpegcolordec-render_rows_422-in_bounds-value known = grind
+
+pub jpegcolordec-render_rows_422-index-requires {𝓁} :
+    jpegcolordec-render_rows_422-index-requires-goal {𝓁}
+jpegcolordec-render_rows_422-index-requires known = grind
+
+pub jpegcolordec-render_rows_422-index-then-row2-len-requires {𝓁} :
+    jpegcolordec-render_rows_422-index-then-row2-len-requires-goal {𝓁}
+jpegcolordec-render_rows_422-index-then-row2-len-requires known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-bi {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-bi-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-bi known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-bi-then-bi-cm {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-bi-then-bi-cm-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-bi-then-bi-cm known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len-3 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len-3-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len-3 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-bi-then-row2-len known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-cm {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-cm-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-cm known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-cp {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-cp-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-cp known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-i {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-i-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-i known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-i-then-i-width-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-i-then-i-width-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-i-then-i-width-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-i-then-i-width-3 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-i-then-i-width-3-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-i-then-i-width-3 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-i-then-i-width {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-i-then-i-width-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-i-then-i-width known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-n {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-n-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-n known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-n-then-n-width-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-n-then-n-width-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-n-then-n-width-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-n-then-n-width {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-n-then-n-width-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-n-then-n-width known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-o {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-o-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-o known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-o-then-row2-len-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-o-then-row2-len-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-o-then-row2-len-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-o-then-row2-len-3 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-o-then-row2-len-3-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-o-then-row2-len-3 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-o-then-row2-len {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-o-then-row2-len-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-o-then-row2-len known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row0 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row0-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row0 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1-then-bi-width-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-then-bi-width-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1-then-bi-width-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1-then-bi-width {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-then-bi-width-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1-then-bi-width known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1-then-i-width-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-then-i-width-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1-then-i-width-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1-then-i-width-3 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-then-i-width-3-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1-then-i-width-3 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1-then-i-width {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-then-i-width-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1-then-i-width known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1-then-n-width-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-then-n-width-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1-then-n-width-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1-then-n-width-3 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-then-n-width-3-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1-then-n-width-3 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1-then-n-width {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-then-n-width-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1-then-n-width known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1-then-row2-len {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-then-row2-len-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1-then-row2-len known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row1-then-width-gt1 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row1-then-width-gt1-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row1-then-width-gt1 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2-then-i-width-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-then-i-width-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2-then-i-width-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2-then-i-width-3 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-then-i-width-3-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2-then-i-width-3 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2-then-i-width {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-then-i-width-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2-then-i-width known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2-then-n-width-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-then-n-width-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2-then-n-width-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2-then-n-width-3 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-then-n-width-3-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2-then-n-width-3 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2-then-n-width {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-then-n-width-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2-then-n-width known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2-then-row1-len-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-then-row1-len-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2-then-row1-len-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2-then-row1-len {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-then-row1-len-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2-then-row1-len known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2-then-row2-len {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-then-row2-len-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2-then-row2-len known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-row2-then-width-gt1 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-row2-then-width-gt1-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-row2-then-width-gt1 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_add-y {𝓁} :
+    jpegcolordec-render_rows_422-overflow_add-y-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_add-y known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-bi {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-bi-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-bi known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-3 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-3-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-3 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-4 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-4-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-4 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-bi-then-row2-len known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-i {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-i-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-i known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-3 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-3-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-3 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-4 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-4-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-4 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-i-then-i-width {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-i-then-i-width-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-i-then-i-width known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-n {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-n-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-n known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-3 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-3-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-3 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-4 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-4-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-4 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-n-then-n-width {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-n-then-n-width-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-n-then-n-width known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-n-then-width-eq0 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-n-then-width-eq0-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-n-then-width-eq0 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-o {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-o-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-o known = grind
+
+pub jpegcolordec-render_rows_422-overflow_mul-w4 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_mul-w4-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_mul-w4 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_sub-cm1 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_sub-cm1-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_sub-cm1 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_sub-cm1-then-n-width {𝓁} :
+    jpegcolordec-render_rows_422-overflow_sub-cm1-then-n-width-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_sub-cm1-then-n-width known = grind
+
+pub jpegcolordec-render_rows_422-overflow_sub-len {𝓁} :
+    jpegcolordec-render_rows_422-overflow_sub-len-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_sub-len known = grind
+
+pub jpegcolordec-render_rows_422-overflow_sub-len-then-cm-len-2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_sub-len-then-cm-len-2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_sub-len-then-cm-len-2 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_sub-len-then-cm-len {𝓁} :
+    jpegcolordec-render_rows_422-overflow_sub-len-then-cm-len-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_sub-len-then-cm-len known = grind
+
+pub jpegcolordec-render_rows_422-overflow_sub-len-then-w4-len {𝓁} :
+    jpegcolordec-render_rows_422-overflow_sub-len-then-w4-len-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_sub-len-then-w4-len known = grind
+
+pub jpegcolordec-render_rows_422-overflow_sub-n {𝓁} :
+    jpegcolordec-render_rows_422-overflow_sub-n-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_sub-n known = grind
+
+pub jpegcolordec-render_rows_422-overflow_sub-row1 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_sub-row1-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_sub-row1 known = grind
+
+pub jpegcolordec-render_rows_422-overflow_sub-row2 {𝓁} :
+    jpegcolordec-render_rows_422-overflow_sub-row2-goal {𝓁}
+jpegcolordec-render_rows_422-overflow_sub-row2 known = grind
+
+pub jpegcolordec-render_rows_440-cast-a1 {𝓁} :
+    jpegcolordec-render_rows_440-cast-a1-goal {𝓁}
+jpegcolordec-render_rows_440-cast-a1 known = grind
+
+pub jpegcolordec-render_rows_440-cast-a2 {𝓁} :
+    jpegcolordec-render_rows_440-cast-a2-goal {𝓁}
+jpegcolordec-render_rows_440-cast-a2 known = grind
+
+pub jpegcolordec-render_rows_440-cast-b1 {𝓁} :
+    jpegcolordec-render_rows_440-cast-b1-goal {𝓁}
+jpegcolordec-render_rows_440-cast-b1 known = grind
+
+pub jpegcolordec-render_rows_440-cast-b2 {𝓁} :
+    jpegcolordec-render_rows_440-cast-b2-goal {𝓁}
+jpegcolordec-render_rows_440-cast-b2 known = grind
+
+pub jpegcolordec-render_rows_440-in_bounds-plane0 {𝓁} :
+    jpegcolordec-render_rows_440-in_bounds-plane0-goal {𝓁}
+jpegcolordec-render_rows_440-in_bounds-plane0 known = grind
+
+pub jpegcolordec-render_rows_440-in_bounds-plane1-2 {𝓁} :
+    jpegcolordec-render_rows_440-in_bounds-plane1-2-goal {𝓁}
+jpegcolordec-render_rows_440-in_bounds-plane1-2 known = grind
+
+pub jpegcolordec-render_rows_440-in_bounds-plane1 {𝓁} :
+    jpegcolordec-render_rows_440-in_bounds-plane1-goal {𝓁}
+jpegcolordec-render_rows_440-in_bounds-plane1 known = grind
+
+pub jpegcolordec-render_rows_440-in_bounds-plane2-2 {𝓁} :
+    jpegcolordec-render_rows_440-in_bounds-plane2-2-goal {𝓁}
+jpegcolordec-render_rows_440-in_bounds-plane2-2 known = grind
+
+pub jpegcolordec-render_rows_440-in_bounds-plane2 {𝓁} :
+    jpegcolordec-render_rows_440-in_bounds-plane2-goal {𝓁}
+jpegcolordec-render_rows_440-in_bounds-plane2 known = grind
+
+pub jpegcolordec-render_rows_440-overflow_add-row0 {𝓁} :
+    jpegcolordec-render_rows_440-overflow_add-row0-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_add-row0 known = grind
+
+pub jpegcolordec-render_rows_440-overflow_add-row1a {𝓁} :
+    jpegcolordec-render_rows_440-overflow_add-row1a-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_add-row1a known = grind
+
+pub jpegcolordec-render_rows_440-overflow_add-row1b {𝓁} :
+    jpegcolordec-render_rows_440-overflow_add-row1b-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_add-row1b known = grind
+
+pub jpegcolordec-render_rows_440-overflow_add-row2a {𝓁} :
+    jpegcolordec-render_rows_440-overflow_add-row2a-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_add-row2a known = grind
+
+pub jpegcolordec-render_rows_440-overflow_add-row2b {𝓁} :
+    jpegcolordec-render_rows_440-overflow_add-row2b-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_add-row2b known = grind
+
+pub jpegcolordec-render_rows_440-overflow_add-y {𝓁} :
+    jpegcolordec-render_rows_440-overflow_add-y-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_add-y known = grind
+
+pub jpegcolordec-render_rows_440-overflow_mul-w4 {𝓁} :
+    jpegcolordec-render_rows_440-overflow_mul-w4-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_mul-w4 known = grind
+
+pub jpegcolordec-render_rows_440-overflow_sub-len {𝓁} :
+    jpegcolordec-render_rows_440-overflow_sub-len-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_sub-len known = grind
+
+pub jpegcolordec-render_rows_440-overflow_sub-len-then-row1a-len {𝓁} :
+    jpegcolordec-render_rows_440-overflow_sub-len-then-row1a-len-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_sub-len-then-row1a-len known = grind
+
+pub jpegcolordec-render_rows_440-overflow_sub-len-then-row2a-len {𝓁} :
+    jpegcolordec-render_rows_440-overflow_sub-len-then-row2a-len-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_sub-len-then-row2a-len known = grind
+
+pub jpegcolordec-render_rows_440-overflow_sub-len-then-w4-len {𝓁} :
+    jpegcolordec-render_rows_440-overflow_sub-len-then-w4-len-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_sub-len-then-w4-len known = grind
+
+pub jpegcolordec-render_rows_440-overflow_sub-len-then-width-len-2 {𝓁} :
+    jpegcolordec-render_rows_440-overflow_sub-len-then-width-len-2-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_sub-len-then-width-len-2 known = grind
+
+pub jpegcolordec-render_rows_440-overflow_sub-len-then-width-len {𝓁} :
+    jpegcolordec-render_rows_440-overflow_sub-len-then-width-len-goal {𝓁}
+jpegcolordec-render_rows_440-overflow_sub-len-then-width-len known = grind
+
+pub jpegcolordec-render_rows_444-in_bounds-plane0 {𝓁} :
+    jpegcolordec-render_rows_444-in_bounds-plane0-goal {𝓁}
+jpegcolordec-render_rows_444-in_bounds-plane0 known = grind
+
+pub jpegcolordec-render_rows_444-in_bounds-plane1 {𝓁} :
+    jpegcolordec-render_rows_444-in_bounds-plane1-goal {𝓁}
+jpegcolordec-render_rows_444-in_bounds-plane1 known = grind
+
+pub jpegcolordec-render_rows_444-in_bounds-plane2 {𝓁} :
+    jpegcolordec-render_rows_444-in_bounds-plane2-goal {𝓁}
+jpegcolordec-render_rows_444-in_bounds-plane2 known = grind
+
+pub jpegcolordec-render_rows_444-in_bounds-value-2 {𝓁} :
+    jpegcolordec-render_rows_444-in_bounds-value-2-goal {𝓁}
+jpegcolordec-render_rows_444-in_bounds-value-2 known = grind
+
+pub jpegcolordec-render_rows_444-in_bounds-value-3 {𝓁} :
+    jpegcolordec-render_rows_444-in_bounds-value-3-goal {𝓁}
+jpegcolordec-render_rows_444-in_bounds-value-3 known = grind
+
+pub jpegcolordec-render_rows_444-in_bounds-value-4 {𝓁} :
+    jpegcolordec-render_rows_444-in_bounds-value-4-goal {𝓁}
+jpegcolordec-render_rows_444-in_bounds-value-4 known = grind
+
+pub jpegcolordec-render_rows_444-in_bounds-value {𝓁} :
+    jpegcolordec-render_rows_444-in_bounds-value-goal {𝓁}
+jpegcolordec-render_rows_444-in_bounds-value known = grind
+
+pub jpegcolordec-render_rows_444-overflow_add-o {𝓁} :
+    jpegcolordec-render_rows_444-overflow_add-o-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_add-o known = grind
+
+pub jpegcolordec-render_rows_444-overflow_add-o-then-oi-len-2 {𝓁} :
+    jpegcolordec-render_rows_444-overflow_add-o-then-oi-len-2-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_add-o-then-oi-len-2 known = grind
+
+pub jpegcolordec-render_rows_444-overflow_add-o-then-oi-len-3 {𝓁} :
+    jpegcolordec-render_rows_444-overflow_add-o-then-oi-len-3-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_add-o-then-oi-len-3 known = grind
+
+pub jpegcolordec-render_rows_444-overflow_add-o-then-oi-len {𝓁} :
+    jpegcolordec-render_rows_444-overflow_add-o-then-oi-len-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_add-o-then-oi-len known = grind
+
+pub jpegcolordec-render_rows_444-overflow_add-row0 {𝓁} :
+    jpegcolordec-render_rows_444-overflow_add-row0-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_add-row0 known = grind
+
+pub jpegcolordec-render_rows_444-overflow_add-row1 {𝓁} :
+    jpegcolordec-render_rows_444-overflow_add-row1-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_add-row1 known = grind
+
+pub jpegcolordec-render_rows_444-overflow_add-row2 {𝓁} :
+    jpegcolordec-render_rows_444-overflow_add-row2-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_add-row2 known = grind
+
+pub jpegcolordec-render_rows_444-overflow_add-y {𝓁} :
+    jpegcolordec-render_rows_444-overflow_add-y-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_add-y known = grind
+
+pub jpegcolordec-render_rows_444-overflow_mul-o {𝓁} :
+    jpegcolordec-render_rows_444-overflow_mul-o-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_mul-o known = grind
+
+pub jpegcolordec-render_rows_444-overflow_mul-w4 {𝓁} :
+    jpegcolordec-render_rows_444-overflow_mul-w4-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_mul-w4 known = grind
+
+pub jpegcolordec-render_rows_444-overflow_sub-len {𝓁} :
+    jpegcolordec-render_rows_444-overflow_sub-len-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_sub-len known = grind
+
+pub jpegcolordec-render_rows_444-overflow_sub-len-then-w4-len {𝓁} :
+    jpegcolordec-render_rows_444-overflow_sub-len-then-w4-len-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_sub-len-then-w4-len known = grind
+
+pub jpegcolordec-render_rows_444-overflow_sub-len-then-width-len-2 {𝓁} :
+    jpegcolordec-render_rows_444-overflow_sub-len-then-width-len-2-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_sub-len-then-width-len-2 known = grind
+
+pub jpegcolordec-render_rows_444-overflow_sub-len-then-width-len {𝓁} :
+    jpegcolordec-render_rows_444-overflow_sub-len-then-width-len-goal {𝓁}
+jpegcolordec-render_rows_444-overflow_sub-len-then-width-len known = grind
+
+pub jpegcolordec-store_rgba-in_bounds-value-2 {𝓁} :
+    jpegcolordec-store_rgba-in_bounds-value-2-goal {𝓁}
+jpegcolordec-store_rgba-in_bounds-value-2 known = grind
+
+pub jpegcolordec-store_rgba-in_bounds-value-3 {𝓁} :
+    jpegcolordec-store_rgba-in_bounds-value-3-goal {𝓁}
+jpegcolordec-store_rgba-in_bounds-value-3 known = grind
+
+pub jpegcolordec-store_rgba-in_bounds-value-4 {𝓁} :
+    jpegcolordec-store_rgba-in_bounds-value-4-goal {𝓁}
+jpegcolordec-store_rgba-in_bounds-value-4 known = grind
+
+pub jpegcolordec-store_rgba-in_bounds-value {𝓁} :
+    jpegcolordec-store_rgba-in_bounds-value-goal {𝓁}
+jpegcolordec-store_rgba-in_bounds-value known = grind
+
+pub jpegcolordec-store_rgba-overflow_add-idx {𝓁} :
+    jpegcolordec-store_rgba-overflow_add-idx-goal {𝓁}
+jpegcolordec-store_rgba-overflow_add-idx known = grind
+
+pub jpegcolordec-store_rgba-overflow_add-idx-then-idx-saturating_sub-2 {𝓁} :
+    jpegcolordec-store_rgba-overflow_add-idx-then-idx-saturating_sub-2-goal {𝓁}
+jpegcolordec-store_rgba-overflow_add-idx-then-idx-saturating_sub-2 known = grind
+
+pub jpegcolordec-store_rgba-overflow_add-idx-then-idx-saturating_sub {𝓁} :
+    jpegcolordec-store_rgba-overflow_add-idx-then-idx-saturating_sub-goal {𝓁}
+jpegcolordec-store_rgba-overflow_add-idx-then-idx-saturating_sub known = grind
+
+pub jpegcolordec-store_rgba-returns {𝓁} :
+    jpegcolordec-store_rgba-returns-goal {𝓁}
+jpegcolordec-store_rgba-returns known = grind
+
+
+
+
+mod _ where
+  unfolding length_in Less replicate zip_with
+  pub jpegcolordec-render_rows_422-h2v1_block8-requires {𝓁} :
+      jpegcolordec-render_rows_422-h2v1_block8-requires-goal {𝓁}
+  jpegcolordec-render_rows_422-h2v1_block8-requires known =
+    grind (integers, lengths)
 
