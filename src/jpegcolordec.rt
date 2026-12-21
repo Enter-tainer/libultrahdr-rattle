@@ -99,6 +99,15 @@ struct CompGeom {
     pub dh: usize,
 }
 
+/// Natural-order index of each zigzag position 0..63, shared by the AC
+/// coefficient placement loop.
+const ZIGZAG_NAT: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
 // ---- Safe arithmetic helpers ----------------------------------------------
 
 /// Ceiling division total on all inputs (`0` when `b == 0` or overflow).
@@ -1559,16 +1568,18 @@ fn refill64(bytes: &[u8], wb: Bits64) -> Bits64
     let nbits = wb.nbits;
     let buf = wb.buf;
     if pos + 4 <= bytes.len() {
-        let b0 = bytes[pos];
-        let b1 = bytes[pos + 1];
-        let b2 = bytes[pos + 2];
-        let b3 = bytes[pos + 3];
-        if b0 != 0xFF && b1 != 0xFF && b2 != 0xFF && b3 != 0xFF {
-            let buf2 = buf.wrapping_shl(32)
-                | ((b0 as u64) << 24)
-                | ((b1 as u64) << 16)
-                | ((b2 as u64) << 8)
-                | (b3 as u64);
+        let w32: u32 = u32::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]);
+        // Classic zero-byte test on the complement: nonzero iff some byte is
+        // 0xFF (there must be no stuffing/marker byte in a bulk refill).
+        let x = w32 ^ 0xFFFFFFFFu32;
+        let has_ff: u32 = x.wrapping_sub(0x01010101u32) & !x & 0x80808080u32;
+        if has_ff == 0u32 {
+            let buf2 = buf.wrapping_shl(32) | (w32 as u64);
             return Bits64 { pos: pos + 4, buf: buf2, nbits: nbits + 32 };
         }
     }
@@ -1837,11 +1848,7 @@ fn huff_decode_dec_fast(
             if l >= 1 && l <= 8 {
                 let s: u32 = entry & 0xFFu32;
                 let sh: u32 = f8.nbits - l;
-                let buf2: u32 = if sh == 0 {
-                    0u32
-                } else {
-                    f8.buf & ((1u32 << sh).wrapping_sub(1u32))
-                };
+                let buf2: u32 = f8.buf & (1u32.wrapping_shl(sh).wrapping_sub(1u32));
                 return Some((s, FastBits { pos: f8.pos, buf: buf2, nbits: sh }));
             }
         }
@@ -1893,11 +1900,7 @@ fn huff_decode_dec_slow(
             if l >= 1 && l <= 8 && l <= f8.nbits {
                 let s: u32 = entry & 0xFFu32;
                 let sh: u32 = f8.nbits - l;
-                let buf2: u32 = if sh == 0 {
-                    0u32
-                } else {
-                    f8.buf & ((1u32 << sh).wrapping_sub(1u32))
-                };
+                let buf2: u32 = f8.buf & (1u32.wrapping_shl(sh).wrapping_sub(1u32));
                 return Some((
                     s,
                     FastBits { pos: f8.pos, buf: buf2, nbits: sh },
@@ -2154,31 +2157,31 @@ fn huff_decode_fb_wide(
     }
 {
     let f8 = refill24(bytes, fb);
-    if f8.nbits >= 16 {
-        let nbits: u32 = f8.nbits;
-        let pfx16u: u32 = f8.buf >> (nbits - 16);
-        let pfx16: usize = (pfx16u & 0xFFFFu32) as usize;
-        let ent: u32 = wide[pfx16] as u32;
-        let wl: u32 = ent >> 8;
-        if wl >= 1 && wl <= 16 {
-            let ws: u32 = ent & 0xFFu32;
-            let sh: u32 = nbits - wl;
-            let buf2: u32 = f8.buf & ((1u32 << sh).wrapping_sub(1u32));
-            return Some((ws, FastBits { pos: f8.pos, buf: buf2, nbits: sh }));
-        }
-        return huff_decode_long_walk(table, bytes, f8);
-    }
     if f8.nbits >= 8 {
-        let shift8: u32 = f8.nbits - 8;
+        let nb: u32 = f8.nbits;
+        let shift8: u32 = nb - 8;
         let pfx32: u32 = (f8.buf >> shift8) & 0xFFu32;
         let pfx: usize = pfx32 as usize;
         let entry: u32 = table.lut_dec[pfx] as u32;
         let l: u32 = entry >> 8;
         if l >= 1 && l <= 8 {
             let s: u32 = entry & 0xFFu32;
-            let sh: u32 = f8.nbits - l;
+            let sh: u32 = nb - l;
             let buf2: u32 = f8.buf & ((1u32 << sh).wrapping_sub(1u32));
             return Some((s, FastBits { pos: f8.pos, buf: buf2, nbits: sh }));
+        }
+        if nb >= 16 {
+            let pfx16u: u32 = f8.buf >> (nb - 16);
+            let pfx16: usize = (pfx16u & 0xFFFFu32) as usize;
+            let ent: u32 = wide[pfx16] as u32;
+            let wl: u32 = ent >> 8;
+            if wl >= 1 && wl <= 16 {
+                let ws: u32 = ent & 0xFFu32;
+                let sh: u32 = nb - wl;
+                let buf2: u32 = f8.buf & ((1u32 << sh).wrapping_sub(1u32));
+                return Some((ws, FastBits { pos: f8.pos, buf: buf2, nbits: sh }));
+            }
+            return huff_decode_long_walk(table, bytes, f8);
         }
     }
     huff_decode_dec_fast(table, bytes, fb)
@@ -2229,11 +2232,7 @@ fn huff_decode_dec_slow64(
         if l >= 1 && l <= 8 && l <= w0.nbits {
             let s: u32 = entry & 0xFFu32;
             let sh: u32 = w0.nbits - l;
-            let buf2: u64 = if sh == 0 {
-                0u64
-            } else {
-                w0.buf & ((1u64 << sh).wrapping_sub(1u64))
-            };
+            let buf2: u64 = w0.buf & (1u64.wrapping_shl(sh).wrapping_sub(1u64));
             return Some((s, Bits64 { pos: w0.pos, buf: buf2, nbits: sh }));
         }
         let rem8: u32 = w0.nbits - 8;
@@ -2321,26 +2320,9 @@ fn huff_decode_fb_wide64(
     }
 {
     let w = refill64(bytes, wb);
-    if w.nbits >= 16 {
-        let nbits: u32 = w.nbits;
-        let pfx16u: u64 = w.buf >> (nbits - 16);
-        let pfx16: usize = (pfx16u & 0xFFFFu64) as usize;
-        let ent: u32 = wide[pfx16] as u32;
-        let wl: u32 = ent >> 8;
-        if wl >= 1 && wl <= 16 {
-            let ws: u32 = ent & 0xFFu32;
-            let sh: u32 = nbits - wl;
-            let buf2: u64 = if sh == 0 {
-                0u64
-            } else {
-                w.buf & ((1u64 << sh).wrapping_sub(1u64))
-            };
-            return Some((ws, Bits64 { pos: w.pos, buf: buf2, nbits: sh }));
-        }
-        return huff_decode_dec_slow64(table, bytes, w);
-    }
     if w.nbits >= 8 {
-        let shift8: u32 = w.nbits - 8;
+        let nb: u32 = w.nbits;
+        let shift8: u32 = nb - 8;
         let pfx64: u64 = (w.buf >> shift8) & 0xFFu64;
         let pfx32: u32 = take_low32(pfx64);
         let pfx: usize = pfx32 as usize;
@@ -2348,13 +2330,22 @@ fn huff_decode_fb_wide64(
         let l: u32 = entry >> 8;
         if l >= 1 && l <= 8 {
             let s: u32 = entry & 0xFFu32;
-            let sh: u32 = w.nbits - l;
-            let buf2: u64 = if sh == 0 {
-                0u64
-            } else {
-                w.buf & ((1u64 << sh).wrapping_sub(1u64))
-            };
+            let sh: u32 = nb - l;
+            let buf2: u64 = w.buf & (1u64.wrapping_shl(sh).wrapping_sub(1u64));
             return Some((s, Bits64 { pos: w.pos, buf: buf2, nbits: sh }));
+        }
+        if nb >= 16 {
+            let pfx16u: u64 = w.buf >> (nb - 16);
+            let pfx16: usize = (pfx16u & 0xFFFFu64) as usize;
+            let ent: u32 = wide[pfx16] as u32;
+            let wl: u32 = ent >> 8;
+            if wl >= 1 && wl <= 16 {
+                let ws: u32 = ent & 0xFFu32;
+                let sh: u32 = nb - wl;
+                let buf2: u64 = w.buf & (1u64.wrapping_shl(sh).wrapping_sub(1u64));
+                return Some((ws, Bits64 { pos: w.pos, buf: buf2, nbits: sh }));
+            }
+            return huff_decode_dec_slow64(table, bytes, w);
         }
     }
     huff_decode_dec_slow64(table, bytes, w)
@@ -2396,11 +2387,7 @@ fn huff_decode_dc64(
         if l >= 1 && l <= 8 {
             let s: u32 = entry & 0xFFu32;
             let sh: u32 = w.nbits - l;
-            let buf2: u64 = if sh == 0 {
-                0u64
-            } else {
-                w.buf & ((1u64 << sh).wrapping_sub(1u64))
-            };
+            let buf2: u64 = w.buf & (1u64.wrapping_shl(sh).wrapping_sub(1u64));
             return Some((s, Bits64 { pos: w.pos, buf: buf2, nbits: sh }));
         }
     }
@@ -2435,12 +2422,7 @@ fn fill_ac_fast(
         ]
     }
 {
-    let zz: [u8; 64] = [
-        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
-        12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
-        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-    ];
+    let zz: &[u8; 64] = &ZIGZAG_NAT;
     let mut kk: usize = k;
     let mut fb_l: Bits64 = wb;
     while kk < 64 {
@@ -2976,8 +2958,15 @@ fn decode_comp_blocks_fast(
     let Some(my8) = my_v.checked_mul(8) else {
         return None;
     };
+    let h_l: usize = geom.h;
     let mut rem_l: usize = rem;
     let mut bi_l: usize = bi;
+    let mut bx_l: usize = if h_l == 0 {
+        0
+    } else {
+        bi % h_l
+    };
+    let mut by_l: usize = if h_l == 0 { 0 } else { bi / h_l };
     let mut fb_l: Bits64 = wb;
     let mut dc_l: i16 = prev_dc;
     let mut blk: [u8; 64] = [0u8; 64];
@@ -2985,19 +2974,10 @@ fn decode_comp_blocks_fast(
         let Some((d, fb1)) = decode_block_fast(bytes, fb_l, dc_l, quant, dc, ac, wide, &mut blk) else {
             return None;
         };
-        let bx: usize;
-        let by: usize;
-        if geom.h == 1 {
-            bx = 0;
-            by = bi_l;
-        } else {
-            bx = bi_l % 2;
-            by = bi_l / 2;
-        }
-        let Some(bx8) = bx.checked_mul(8) else {
+        let Some(bx8) = bx_l.checked_mul(8) else {
             return None;
         };
-        let Some(by8) = by.checked_mul(8) else {
+        let Some(by8) = by_l.checked_mul(8) else {
             return None;
         };
         let Some(x0) = mx8.checked_add(bx8) else {
@@ -3011,11 +2991,215 @@ fn decode_comp_blocks_fast(
             return None;
         };
         bi_l = nbi;
+        if bx_l + 1 >= h_l {
+            bx_l = 0;
+            by_l = by_l.wrapping_add(1);
+        } else {
+            bx_l = bx_l + 1;
+        }
         fb_l = fb1;
         dc_l = d;
         rem_l = rem_l - 1;
     }
     Some((fb_l, dc_l))
+}
+
+/// Write one 8x8 block to `plane` with pre-hoisted full-block bounds.
+#[total]
+#[inline(always)]
+fn write_block_full(
+    samples: &[u8; 64],
+    plane: &mut Vec<u8>,
+    base0: usize,
+    pw: usize,
+) -> ()
+    requires { base0 + 7 * pw + 8 ≤ length plane.old }
+    ensures { length plane.new ≡ length plane.old }
+{
+    let s0: u8x8 = Simd::from_slice(&samples[0..8]);
+    s0.copy_to_slice(&mut plane[base0..base0 + 8]);
+    let b1 = base0 + pw;
+    let s1: u8x8 = Simd::from_slice(&samples[8..16]);
+    s1.copy_to_slice(&mut plane[b1..b1 + 8]);
+    let b2 = b1 + pw;
+    let s2: u8x8 = Simd::from_slice(&samples[16..24]);
+    s2.copy_to_slice(&mut plane[b2..b2 + 8]);
+    let b3 = b2 + pw;
+    let s3: u8x8 = Simd::from_slice(&samples[24..32]);
+    s3.copy_to_slice(&mut plane[b3..b3 + 8]);
+    let b4 = b3 + pw;
+    let s4: u8x8 = Simd::from_slice(&samples[32..40]);
+    s4.copy_to_slice(&mut plane[b4..b4 + 8]);
+    let b5 = b4 + pw;
+    let s5: u8x8 = Simd::from_slice(&samples[40..48]);
+    s5.copy_to_slice(&mut plane[b5..b5 + 8]);
+    let b6 = b5 + pw;
+    let s6: u8x8 = Simd::from_slice(&samples[48..56]);
+    s6.copy_to_slice(&mut plane[b6..b6 + 8]);
+    let b7 = b6 + pw;
+    let s7: u8x8 = Simd::from_slice(&samples[56..64]);
+    s7.copy_to_slice(&mut plane[b7..b7 + 8]);
+}
+
+/// Streamlined 4:2:0 no-restart MCU decode: geometry is validated once at
+/// entry (wider-than-needed padded planes are accepted), then each MCU
+/// decodes four Y blocks at its 16x16 patch plus one Cb and one Cr block,
+/// writing each full 8x8 block with `write_block_full` (no per-row or
+/// per-block bounds checks).
+#[total]
+#[inline(always)]
+fn decode_mcus_420_fast(
+    rem: usize,
+    mcu_idx: usize,
+    bytes: &[u8],
+    wb: Bits64,
+    dc0p: i16,
+    dc1p: i16,
+    dc2p: i16,
+    q0: &[u8],
+    q1: &[u8],
+    q2: &[u8],
+    dc0: &DecHuff,
+    ac0: &DecHuff,
+    dc1: &DecHuff,
+    ac1: &DecHuff,
+    dc2: &DecHuff,
+    ac2: &DecHuff,
+    wide0: &[u16],
+    wide1: &[u16],
+    wide2: &[u16],
+    g0: CompGeom,
+    g1: CompGeom,
+    g2: CompGeom,
+    nx: usize,
+    nmy: usize,
+    plane0: &mut Vec<u8>,
+    plane1: &mut Vec<u8>,
+    plane2: &mut Vec<u8>,
+) -> Option<Bits64>
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+        × length q0.now ≡ 64
+        × length q1.now ≡ 64
+        × length q2.now ≡ 64
+        × length wide0.now ≡ 65536
+        × length wide1.now ≡ 65536
+        × length wide2.now ≡ 65536
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≤ 64)
+              × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if nx == 0 || nmy == 0 {
+        return None;
+    }
+    let Some(x16max) = nx.checked_mul(16) else { return None; };
+    let Some(y16max) = nmy.checked_mul(16) else { return None; };
+    let Some(c8xmax) = nx.checked_mul(8) else { return None; };
+    let Some(c8ymax) = nmy.checked_mul(8) else { return None; };
+    let Some(need0) = g0.pw.checked_mul(g0.ph) else { return None; };
+    let Some(need1) = g1.pw.checked_mul(g1.ph) else { return None; };
+    let Some(need2) = g2.pw.checked_mul(g2.ph) else { return None; };
+    if x16max > g0.pw || y16max > g0.ph || need0 > plane0.len()
+        || c8xmax > g1.pw || c8ymax > g1.ph || need1 > plane1.len()
+        || c8xmax > g2.pw || c8ymax > g2.ph || need2 > plane2.len()
+    {
+        return None;
+    }
+    let mut rem_l: usize = rem;
+    let mut mcu_l: usize = mcu_idx;
+    let mut mx_l: usize = mcu_idx % nx;
+    let mut my_l: usize = mcu_idx / nx;
+    if mx_l >= nx || my_l >= nmy {
+        return None;
+    }
+    let mut fb_l: Bits64 = wb;
+    let mut dc0_l: i16 = dc0p;
+    let mut dc1_l: i16 = dc1p;
+    let mut dc2_l: i16 = dc2p;
+    let mut blk: [u8; 64] = [0u8; 64];
+    let pw0 = g0.pw;
+    let pw1 = g1.pw;
+    let pw2 = g2.pw;
+    while rem_l > 0 {
+        if mx_l >= nx || my_l >= nmy {
+            return None;
+        }
+        let Some(mx16) = mx_l.checked_mul(16) else { return None; };
+        let Some(my16) = my_l.checked_mul(16) else { return None; };
+        let Some(mx8) = mx_l.checked_mul(8) else { return None; };
+        let Some(my8) = my_l.checked_mul(8) else { return None; };
+        // Four Y blocks (row-major within the 2x2 block patch).
+        let mut bi: usize = 0;
+        while bi < 4 {
+            let Some((d, fb1)) = decode_block_fast(
+                bytes, fb_l, dc0_l, q0, dc0, ac0, wide0, &mut blk,
+            ) else {
+                return None;
+            };
+            let bx: usize = bi % 2;
+            let by: usize = bi / 2;
+            let x0 = mx16 + bx * 8;
+            let y0 = my16 + by * 8;
+            let base = y0 * pw0 + x0;
+            if base + 7 * pw0 + 8 <= plane0.len() {
+                write_block_full(&blk, plane0, base, pw0);
+            }
+            dc0_l = d;
+            fb_l = fb1;
+            bi = bi + 1;
+        }
+        // One Cb block.
+        let Some((d1, fb2)) = decode_block_fast(
+            bytes, fb_l, dc1_l, q1, dc1, ac1, wide1, &mut blk,
+        ) else {
+            return None;
+        };
+        let base1 = my8 * pw1 + mx8;
+        if base1 + 7 * pw1 + 8 <= plane1.len() {
+            write_block_full(&blk, plane1, base1, pw1);
+        }
+        dc1_l = d1;
+        fb_l = fb2;
+        // One Cr block.
+        let Some((d2, fb3)) = decode_block_fast(
+            bytes, fb_l, dc2_l, q2, dc2, ac2, wide2, &mut blk,
+        ) else {
+            return None;
+        };
+        let base2 = my8 * pw2 + mx8;
+        let Some(lim2a) = base2.checked_add(7 * pw2) else { return None; };
+        let Some(lim2b) = lim2a.checked_add(8) else { return None; };
+        if lim2b <= plane2.len() {
+            write_block_full(&blk, plane2, base2, pw2);
+        }
+        dc2_l = d2;
+        fb_l = fb3;
+        let Some(nidx) = mcu_l.checked_add(1) else { return None; };
+        mcu_l = nidx;
+        rem_l = rem_l - 1;
+        if rem_l > 0 {
+            if mx_l + 1 >= nx {
+                mx_l = 0;
+                let Some(nmy2) = my_l.checked_add(1) else { return None; };
+                if nmy2 >= nmy {
+                    return None;
+                }
+                my_l = nmy2;
+            } else {
+                mx_l = mx_l + 1;
+            }
+        }
+    }
+    Some(fb_l)
 }
 
 /// Decode all MCUs over the wider bit state, matching `decode_mcus`.
@@ -3075,6 +3259,18 @@ fn decode_mcus_fast(
     if nx == 0 {
         return None;
     }
+    if restart_interval == 0
+        && g0.h == 2 && g0.v == 2
+        && g1.h == 1 && g1.v == 1
+        && g2.h == 1 && g2.v == 1
+    {
+        return decode_mcus_420_fast(
+            rem, mcu_idx, bytes, wb, dc0p, dc1p, dc2p,
+            q0, q1, q2, dc0, ac0, dc1, ac1, dc2, ac2,
+            wide0, wide1, wide2, g0, g1, g2, nx, nmy,
+            plane0, plane1, plane2,
+        );
+    }
     let mut rem_l: usize = rem;
     let mut mcu_l: usize = mcu_idx;
     let mut mx_l: usize = mcu_idx % nx;
@@ -3089,26 +3285,26 @@ fn decode_mcus_fast(
         restart_interval
     };
     let mut rst_num: u32 = 0;
+    let Some(c0n) = g0.h.checked_mul(g0.v) else {
+        return None;
+    };
+    let Some(c1n) = g1.h.checked_mul(g1.v) else {
+        return None;
+    };
+    let Some(c2n) = g2.h.checked_mul(g2.v) else {
+        return None;
+    };
     while rem_l > 0 {
         let mx: usize = mx_l;
         let my: usize = my_l;
-        let Some(c0n) = g0.h.checked_mul(g0.v) else {
-            return None;
-        };
         let Some((fb1, d0)) = decode_comp_blocks_fast(
             0 + c0n, 0, mx, my, bytes, fb_l, dc0_l, q0, dc0, ac0, wide0, g0, plane0,
         ) else {
             return None;
         };
-        let Some(c1n) = g1.h.checked_mul(g1.v) else {
-            return None;
-        };
         let Some((fb2, d1)) = decode_comp_blocks_fast(
             0 + c1n, 0, mx, my, bytes, fb1, dc1_l, q1, dc1, ac1, wide1, g1, plane1,
         ) else {
-            return None;
-        };
-        let Some(c2n) = g2.h.checked_mul(g2.v) else {
             return None;
         };
         let Some((fb3, d2)) = decode_comp_blocks_fast(
