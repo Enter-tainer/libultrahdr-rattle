@@ -1,0 +1,1801 @@
+-- Q20-vs-binary32 exact byte-equality arithmetic (continuation of JpegFast).
+--
+-- Machine-checked here:
+--   * exact rational values of the nine forward binary32 coefficients;
+--   * composed scalar row/translation error bounds (Y row <= 320*2^-20,
+--     Cb/Cr rows <= 448*2^-20, after +128 <= 512*2^-20, after +0.5 <= 576*2^-20);
+--   * exact rational Q20 row targets and their relation to the 20-bit signed
+--     rows via 128M-shifted nonnegative numerators Wcb/Wcr;
+--   * q20BByte/q20RByte = min (W / 2^20) 255, with the division remainder
+--     decomposition and cast-from-rational-interval lemma;
+--   * conditional chroma non-half byte equality (q20B_non_tie_byte and
+--     q20R_non_tie_byte), assuming the two explicit remainder-margin bounds
+--     1136 <= W % 2^20 <= 2^20 - 1136;
+--   * finite residue-gap checkers allCB/allCR/allYI evaluate to true and their
+--     soundness lemmas.
+--
+-- Remaining arithmetic inequalities (documented, not axioms or weakened
+-- contracts): connecting cbOK/crOK/guard checkers to W % 2^20 margins, the
+-- chroma tie-side nonnegative rounding inequality at the exact half endpoint,
+-- and the Y guard fallback.  No axioms are used.
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegQ20 ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, ◌≢◌, ◌⊎◌, ◌≥◌
+from Prim.Native.Nat use
+    zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌ as ndiv, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, bit_and, min, log2, ◌∣◌
+from RattleIntegers.Integer use
+    pos, negsuc, magnitude, neg_ℤ, floor_div, modulo, ltb_ℤ, leb_ℤ, eqb_ℤ,
+    positive_part, negative_part, negative,
+    ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from std.Bool use cond, not, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff, So
+from Rattle.uhdr.crate.proofs.FloatCast use of_int_exact_small
+from Rattle.uhdr.specs.JpegColor use
+    rgbToYcbcrF, rgbToYF, rgbToCbF, rgbToCrF, clampRoundU8F, rowF, clipF,
+    kZeroF, kHalfF, k128F, kYRF, kYGF, kYBF,
+    kCbRF, kCbGF, kCbBF, kCrRF, kCrGF, kCrBF
+from Rattle.uhdr.crate.proofs.JpegFast use
+    q20Sub, q20Shl, q20Near, q20RowY, q20RowB, q20RowR, q20SumY,
+    q20BExact, q20RExact, q20BLevel, q20RLevel,
+    q20BClampLevel, q20RClampLevel, q20BByte, q20RByte,
+    q20BExact_bounds, q20RExact_bounds, q20_level_bounds,
+    q20_B_level_bounds, q20_R_level_bounds,
+    q20_B_clamp_bounds, q20_R_clamp_bounds,
+    q20_B_byte_bounds, q20_R_byte_bounds,
+    q20_B_byte_cast, q20_R_byte_cast,
+    q20_rowY_linear, q20_y_rounded_byte, q20_y_rounded_range,
+    q20_rowB_signed, q20_rowR_signed,
+    q20_chroma_avg_eq, fastRoundU8F, fastRgbChainF, neg_pos_zero,
+    val_fin_false, val_fin_true, val_kHalfF, cast_atleast_255
+from Rattle.uhdr.crate.proofs.RefineOps use
+    mul_q_err, add_q_err, q_abs_le_split, abs_sum5_le,
+    bit24_nn, four_u_e_le_one, ten_u_e_le_one, rat_abs_le_real
+from Rattle.uhdr.crate.proofs.Refine use
+    in_range_rat33, fl_any_abs, abs_tri3, qnotzero_of_pos, qdiv_mul_cancel
+from reals.Field.FieldLaws use not-≤_of_<
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleFloats.Proofs.Whole use int
+from RattleIntegers.Proofs.Integer use
+    positive_part-add, negative_part-add, positive_part-neg, negative_part-neg,
+    positive_part-mul, negative_part-mul
+from RattleIntegers.Proofs.Modulo use
+    modulo_of_congruent, floor_div-modulo, modulo-lt,
+    modulo-add, modulo-neg, modulo-mul, modulo-sub
+from native.Nat use
+    min-eq_left, min-eq_right, eq-or-lt_of_le,
+    le_trans, le-add_right, div-add-mod', mod-mod_of_dvd,
+    mod-eq_of_lt, mod-lt, div-add-mod, mod-add-mod, add-mul-mod_self_right,
+    add-mul-mod_self_left, mul-add, add-mul, mul_assoc, mul_comm,
+    add_assoc, add_comm, one-mul, mod-one, add-zero, mul-one,
+    mod-le, add-div_left, add-mod_right, zero-add, le_refl, sub-add-eq,
+    mod-mul-mod, mul-mod-mod, mul-mod, lt_of_not-le, div-eq_of_lt-le,
+    div-eq_of_lt, div-lt_iff_lt-mul, eq-zero-or-pos, zero-mul, sub-add_cancel
+from native.Bits use
+    two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-one
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
+    ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
+from native.Decide use dec_le, dec_lt
+from std.Path use refl, sym, ap, ap₂, subst, subst₂, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from RattleIeee.Float use Float, Format, binary32, fin, inf, nan, up, down, is_nan, is_sign_negative
+from RattleIeee.Compare use lt, le
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Convert use of_int, to_signed
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.core.specs.Numbers.F64.Plain use least as fLeast, greatest as fGreatest
+from RattleFloats.Value use
+    val, IsFinite, HasVal, largest, signed as valSigned, fl,
+    unit_error, underflow_error
+from RattleFloats.Proofs.FloatOps use Made, add_made, mul_val, add_val, InRange, Gives, round_gives
+from RattleFloats.Proofs.RoundRat use
+    round_rat-//, round_rat-neg-//, round_rat_mono,
+    val-round_rat, fl-nat, HasVal-round_rat
+from RattleFloats.Proofs.Rounding use fl_mono, fl_of_nonneg, fl_nonneg, fl-neg, fl_error
+from RattleFloats.Proofs.Fractions use //_le_iff, //_pos, //_same, //_mono, ratio_is, add-//, zero-//
+from RattleFloats.Proofs.Compare use lt_iff, le_iff
+from RattleFloats.Proofs.Bounds use val_mono, val_strict, true_of_T, T_of_true
+from RattleFloats.Rounds use round_rat, bit
+from RattleFloats.Solve.Rat use atom, follows, lin, ring as ringℚ, alike, ◌&◌
+from RattleFloats.Support.Numbers use T
+from RattleFloats.Ordered use Within
+from reals.Rational.Rat use
+    nat, neg as qneg, ℚ, 𝟘 as ℚ𝟘, 𝟙 as ℚ𝟙, computes, inv as qinv, max,
+    ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌//◌, ◌/◌, ◌<◌ as ltQ, ◌≤◌ as leQ, abs as qabs
+from reals.Rational.RatLaws use //_nonneg, ≤_trans, ℚ_algebra, ≤_dec, add_mono, nat-add, nat-mul, //-mul, mul-inv, mul_comm as qmul-comm, mul_assoc as qmul-assoc, mul-one as qmul-one
+from reals.Solver.Order use ≤_refl, abs_nonneg, abs-neg, abs_of_nonneg, abs_of_nonpos, neg-neg, neg_anti, abs-add, abs-mul, mul_mono, mul_mono₂, add-le-add, ≤-abs, neg-≤-abs, abs-≤
+from RattleFloats.Proofs.Signed use signed-zero
+from native.Rat use sound, mk, lift₂-mk, ℚ_set
+from native.Rat.Frac use Frac, Same, frac, mul as fMul, neg as fNeg
+from reals.Rational.RatLaws use nat_mono
+
+-- ---- Exact binary32 values of the Q20 coefficients and their offsets --------
+
+mod _ where
+  unfolding val
+  pub val_k128F_q : val k128F ≡ nat 128
+  val_k128F_q = refl
+
+  pub val_kYRF_q : val kYRF ≡ 10032775 // 33554432
+  val_kYRF_q = refl
+
+  pub val_kYGF_q : val kYGF ≡ 4924113 // 8388608
+  val_kYGF_q = refl
+
+  pub val_kYBF_q : val kYBF ≡ 15300821 // 134217728
+  val_kYBF_q = refl
+
+  pub val_kCbRF_q : val kCbRF ≡ qneg (11323681 // 67108864)
+  val_kCbRF_q = refl
+
+  pub val_kCbGF_q : val kCbGF ≡ qneg (11115375 // 33554432)
+  val_kCbGF_q = refl
+
+  pub val_kCbBF_q : val kCbBF ≡ 1 // 2
+  val_kCbBF_q = refl
+
+  pub val_kCrRF_q : val kCrRF ≡ 1 // 2
+  val_kCrRF_q = refl
+
+  pub val_kCrGF_q : val kCrGF ≡ qneg (7024419 // 16777216)
+  val_kCrGF_q = refl
+
+  pub val_kCrBF_q : val kCrBF ≡ qneg (1364189 // 16777216)
+  val_kCrBF_q = refl
+
+-- Coefficient magnitudes are at most one.
+mod _ where
+  unfolding val computes
+  pub abs_yR_le1 : leQ (qabs (val kYRF)) (nat 1)
+  abs_yR_le1 = tt
+  pub abs_yG_le1 : leQ (qabs (val kYGF)) (nat 1)
+  abs_yG_le1 = tt
+  pub abs_yB_le1 : leQ (qabs (val kYBF)) (nat 1)
+  abs_yB_le1 = tt
+  pub abs_bR_le1 : leQ (qabs (val kCbRF)) (nat 1)
+  abs_bR_le1 = tt
+  pub abs_bG_le1 : leQ (qabs (val kCbGF)) (nat 1)
+  abs_bG_le1 = tt
+  pub abs_bB_le1 : leQ (qabs (val kCbBF)) (nat 1)
+  abs_bB_le1 = tt
+  pub abs_rR_le1 : leQ (qabs (val kCrRF)) (nat 1)
+  abs_rR_le1 = tt
+  pub abs_rG_le1 : leQ (qabs (val kCrGF)) (nat 1)
+  abs_rG_le1 = tt
+  pub abs_rB_le1 : leQ (qabs (val kCrBF)) (nat 1)
+  abs_rB_le1 = tt
+
+-- Exact offsets from the 20-bit fixed-point targets:
+-- Y: +7/2^25, +1/2^23, -43/2^27
+-- Cb: +31/2^26, -15/2^25, 0
+-- Cr: 0, -3/2^24, +3/2^24
+mod _ where
+  unfolding val bit computes
+  pub off_yR : leQ (qabs (val kYRF -ℚ (313524 // 1048576))) (nat 7 *ℚ bit 25)
+  off_yR = tt
+  pub off_yG : leQ (qabs (val kYGF -ℚ (615514 // 1048576))) (nat 1 *ℚ bit 23)
+  off_yG = tt
+  pub off_yB : leQ (qabs (val kYBF -ℚ (119538 // 1048576))) (nat 43 *ℚ bit 27)
+  off_yB = tt
+  pub off_bR : leQ (qabs (val kCbRF -ℚ qneg (176933 // 1048576))) (nat 31 *ℚ bit 26)
+  off_bR = tt
+  pub off_bG : leQ (qabs (val kCbGF -ℚ qneg (347355 // 1048576))) (nat 15 *ℚ bit 25)
+  off_bG = tt
+  pub off_bB : leQ (qabs (val kCbBF -ℚ (524288 // 1048576))) ℚ𝟘
+  off_bB = tt
+  pub off_rR : leQ (qabs (val kCrRF -ℚ (524288 // 1048576))) (nat 0 *ℚ bit 24)
+  off_rR = tt
+  pub off_rG : leQ (qabs (val kCrGF -ℚ qneg (439026 // 1048576))) (nat 3 *ℚ bit 24)
+  off_rG = tt
+  pub off_rB : leQ (qabs (val kCrBF -ℚ qneg (85262 // 1048576))) (nat 3 *ℚ bit 24)
+  off_rB = tt
+
+-- Small arithmetic facts for the rounding-error bound (256, 514, 772).
+mod _ where
+  unfolding bit computes
+  pub ue256_le_one : leQ (nat 256 *ℚ bit 24 +ℚ bit 150) (nat 1)
+  ue256_le_one = tt
+  pub ue514_le_one : leQ (nat 514 *ℚ bit 24 +ℚ bit 150) (nat 1)
+  ue514_le_one = tt
+  pub ue772_le_one : leQ (nat 772 *ℚ bit 24 +ℚ bit 150) (nat 1)
+  ue772_le_one = tt
+
+-- |A * X| <= 256 from |A| <= 1, |X| <= 256.
+pub qabs_mul_le256 : (A X : ℚ)
+  → leQ (qabs A) (nat 1) → leQ (qabs X) (nat 256)
+  → leQ (qabs (A *ℚ X)) (nat 256)
+qabs_mul_le256 A X hA hX =
+  let am : qabs (A *ℚ X) ≡ qabs A *ℚ qabs X = abs-mul ℚ_algebra A X in
+  let le : leQ (qabs A *ℚ qabs X) (nat 1 *ℚ nat 256) =
+      mul_mono₂ ℚ_algebra (qabs A) (nat 1) (qabs X) (nat 256)
+        (abs_nonneg ℚ_algebra A) (abs_nonneg ℚ_algebra X) hA hX in
+  let eq : nat 1 *ℚ nat 256 ≡ nat 256 = ringℚ (reify atom) unfold alike in tt in
+  let h : leQ (qabs A *ℚ qabs X) (nat 256) =
+      subst (λ z. leQ (qabs A *ℚ qabs X) z) eq le in
+  subst (λ z. leQ z (nat 256)) (sym am) h
+
+-- One byte-times-coefficient binary32 product: finite, in [-257,257], and its
+-- value is within 256*2^-24 + 2^-150 of the exact rational product.
+pub row_mul_byte_bound : (a x : Float)
+  → IsFinite a → IsFinite x
+  → leQ (qabs (val a)) (nat 1) → leQ (qabs (val x)) (nat 256)
+  → IsFinite (mul binary32 a x)
+    × leQ (qabs (val (mul binary32 a x) -ℚ (val a *ℚ val x)))
+        (nat 256 *ℚ bit 24 +ℚ bit 150)
+    × leQ (qabs (val (mul binary32 a x))) (nat 257)
+row_mul_byte_bound a x afin xfin ha hx =
+  let A : ℚ = val a in
+  let X : ℚ = val x in
+  let p : Float = mul binary32 a x in
+  let hAX : leQ (qabs (A *ℚ X)) (nat 256) = qabs_mul_le256 A X ha hx in
+  let hAX33 : leQ (qabs (A *ℚ X)) (nat (2 ^ 33)) =
+      ≤_trans (qabs (A *ℚ X)) (nat 256) (nat (2 ^ 33))
+        hAX (nat_mono 256 (2 ^ 33) (omega only)) in
+  let range : InRange binary32 (A *ℚ X) = in_range_rat33 (A *ℚ X) hAX33 in
+  let H : HasVal p (fl binary32 (A *ℚ X)) =
+      mul_val binary32 a x afin xfin range in
+  let ep_raw : leQ (qabs (val p -ℚ A *ℚ X))
+      (bit 24 *ℚ qabs (A *ℚ X) +ℚ bit 150) =
+      mul_q_err a x afin xfin range in
+  let le_mul : leQ (bit 24 *ℚ qabs (A *ℚ X)) (bit 24 *ℚ nat 256) =
+      mul_mono₂ ℚ_algebra (bit 24) (bit 24) (qabs (A *ℚ X)) (nat 256)
+        bit24_nn (abs_nonneg ℚ_algebra (A *ℚ X))
+        (≤_refl ℚ_algebra (bit 24)) hAX in
+  let le_comm : leQ (bit 24 *ℚ qabs (A *ℚ X)) (nat 256 *ℚ bit 24) =
+      subst (λ z. leQ (bit 24 *ℚ qabs (A *ℚ X)) z)
+        (qmul-comm (bit 24) (nat 256)) le_mul in
+  let ep_b : leQ (qabs (val p -ℚ A *ℚ X))
+      (nat 256 *ℚ bit 24 +ℚ bit 150) =
+      let add_le : leQ (bit 24 *ℚ qabs (A *ℚ X) +ℚ bit 150)
+          (nat 256 *ℚ bit 24 +ℚ bit 150) =
+          add-le-add ℚ_algebra _ _ _ _
+            le_comm (≤_refl ℚ_algebra (bit 150)) in
+      ≤_trans _ _ _ ep_raw add_le in
+  let tri : leQ (qabs (val p)) (qabs (A *ℚ X) +ℚ qabs (val p -ℚ A *ℚ X)) =
+      q_abs_le_split (val p) (A *ℚ X) in
+  let p_le257 : leQ (qabs (val p)) (nat 257) =
+      lin (tri & hAX & ep_b & ue256_le_one) (reify atom) unfold follows in tt in
+  (H.0, ep_b, p_le257)
+
+-- Generic bounded three-product row: IsFinite row plus |row - exact linear|
+-- <= 2054*2^-24 + 5*2^-150 for any coefficients bounded by 1 and byte inputs.
+pub row_byte_err : (a b c x y z : Float)
+  → IsFinite a → IsFinite b → IsFinite c
+  → IsFinite x → IsFinite y → IsFinite z
+  → leQ (qabs (val a)) (nat 1) → leQ (qabs (val b)) (nat 1)
+  → leQ (qabs (val c)) (nat 1)
+  → leQ (qabs (val x)) (nat 256) → leQ (qabs (val y)) (nat 256)
+  → leQ (qabs (val z)) (nat 256)
+  → IsFinite (rowF a b c x y z)
+    × leQ (qabs (val (rowF a b c x y z)
+        -ℚ (val a *ℚ val x +ℚ val b *ℚ val y +ℚ val c *ℚ val z)))
+      (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150)
+    × leQ (qabs (val (rowF a b c x y z))) (nat 773)
+row_byte_err a b c x y z afin bfin cfin xfin yfin zfin
+    ha hb hc hx hy hz =
+  let A : ℚ = val a in
+  let B : ℚ = val b in
+  let C : ℚ = val c in
+  let X : ℚ = val x in
+  let Y : ℚ = val y in
+  let Z : ℚ = val z in
+  let p : Float = mul binary32 a x in
+  let q : Float = mul binary32 b y in
+  let s : Float = add binary32 p q in
+  let t : Float = mul binary32 c z in
+  let res : Float = add binary32 s t in
+  let row_eq : rowF a b c x y z ≡ res = refl in
+  let pst = row_mul_byte_bound a x afin xfin ha hx in
+  let hpfin = pst.0 in
+  let ep_b = pst.1 in
+  let p_le = pst.2 in
+  let qst = row_mul_byte_bound b y bfin yfin hb hy in
+  let hqfin = qst.0 in
+  let eq_b = qst.1 in
+  let q_le = qst.2 in
+  let tst = row_mul_byte_bound c z cfin zfin hc hz in
+  let htfin = tst.0 in
+  let et_b = tst.1 in
+  let t_le = tst.2 in
+  let hPQ : leQ (qabs (val p +ℚ val q)) (nat 514) =
+      let tri : leQ (qabs (val p +ℚ val q)) (qabs (val p) +ℚ qabs (val q)) =
+          abs-add ℚ_algebra (val p) (val q) in
+      lin (tri & p_le & q_le) (reify atom) unfold follows in tt in
+  let rangePQ : leQ (qabs (val p +ℚ val q)) (nat (2 ^ 33)) =
+      ≤_trans _ (nat 514) (nat (2 ^ 33)) hPQ
+        (nat_mono 514 (2 ^ 33) (omega only)) in
+  let rangePQr : InRange binary32 (val p +ℚ val q) =
+      in_range_rat33 (val p +ℚ val q) rangePQ in
+  let Hs : HasVal s (fl binary32 (val p +ℚ val q)) =
+      add_val binary32 p q hpfin hqfin rangePQr in
+  let es_raw : leQ (qabs (val s -ℚ (val p +ℚ val q)))
+      (bit 24 *ℚ qabs (val p +ℚ val q) +ℚ bit 150) =
+      add_q_err p q hpfin hqfin rangePQr in
+  let es_b : leQ (qabs (val s -ℚ (val p +ℚ val q)))
+      (nat 514 *ℚ bit 24 +ℚ bit 150) =
+      let le_mul : leQ (bit 24 *ℚ qabs (val p +ℚ val q)) (bit 24 *ℚ nat 514) =
+          mul_mono₂ ℚ_algebra (bit 24) (bit 24) (qabs (val p +ℚ val q)) (nat 514)
+            bit24_nn (abs_nonneg ℚ_algebra (val p +ℚ val q))
+            (≤_refl ℚ_algebra (bit 24)) hPQ in
+      let le_comm : leQ (bit 24 *ℚ qabs (val p +ℚ val q)) (nat 514 *ℚ bit 24) =
+          subst (λ z. leQ (bit 24 *ℚ qabs (val p +ℚ val q)) z)
+            (qmul-comm (bit 24) (nat 514)) le_mul in
+      let add_le : leQ (bit 24 *ℚ qabs (val p +ℚ val q) +ℚ bit 150)
+          (nat 514 *ℚ bit 24 +ℚ bit 150) =
+          add-le-add ℚ_algebra _ _ _ _
+            le_comm (≤_refl ℚ_algebra (bit 150)) in
+      ≤_trans _ _ _ es_raw add_le in
+  let s_le : leQ (qabs (val s)) (nat 515) =
+      let tri : leQ (qabs (val s)) (qabs (val p +ℚ val q) +ℚ qabs (val s -ℚ (val p +ℚ val q))) =
+          q_abs_le_split (val s) (val p +ℚ val q) in
+      lin (tri & hPQ & es_b & ue514_le_one) (reify atom) unfold follows in tt in
+  let hST : leQ (qabs (val s +ℚ val t)) (nat 772) =
+      let tri : leQ (qabs (val s +ℚ val t)) (qabs (val s) +ℚ qabs (val t)) =
+          abs-add ℚ_algebra (val s) (val t) in
+      lin (tri & s_le & t_le) (reify atom) unfold follows in tt in
+  let rangeST : leQ (qabs (val s +ℚ val t)) (nat (2 ^ 33)) =
+      ≤_trans _ (nat 772) (nat (2 ^ 33)) hST
+        (nat_mono 772 (2 ^ 33) (omega only)) in
+  let rangeSTr : InRange binary32 (val s +ℚ val t) =
+      in_range_rat33 (val s +ℚ val t) rangeST in
+  let Hst : HasVal res (fl binary32 (val s +ℚ val t)) =
+      add_val binary32 s t Hs.0 htfin rangeSTr in
+  let er_raw : leQ (qabs (val res -ℚ (val s +ℚ val t)))
+      (bit 24 *ℚ qabs (val s +ℚ val t) +ℚ bit 150) =
+      add_q_err s t Hs.0 htfin rangeSTr in
+  let er_b : leQ (qabs (val res -ℚ (val s +ℚ val t)))
+      (nat 772 *ℚ bit 24 +ℚ bit 150) =
+      let le_mul : leQ (bit 24 *ℚ qabs (val s +ℚ val t)) (nat 772 *ℚ bit 24) =
+          let h = mul_mono₂ ℚ_algebra (bit 24) (bit 24) (qabs (val s +ℚ val t)) (nat 772)
+            bit24_nn (abs_nonneg ℚ_algebra (val s +ℚ val t))
+            (≤_refl ℚ_algebra (bit 24)) hST in
+          subst (λ z. leQ (bit 24 *ℚ qabs (val s +ℚ val t)) z)
+            (qmul-comm (bit 24) (nat 772)) h in
+      let add_le : leQ (bit 24 *ℚ qabs (val s +ℚ val t) +ℚ bit 150)
+          (nat 772 *ℚ bit 24 +ℚ bit 150) =
+          add-le-add ℚ_algebra _ _ _ _
+            le_mul (≤_refl ℚ_algebra (bit 150)) in
+      ≤_trans _ _ _ er_raw add_le in
+  let dp : ℚ = val p -ℚ A *ℚ X in
+  let dq : ℚ = val q -ℚ B *ℚ Y in
+  let ds : ℚ = val s -ℚ (val p +ℚ val q) in
+  let dt : ℚ = val t -ℚ C *ℚ Z in
+  let dr : ℚ = val res -ℚ (val s +ℚ val t) in
+  let L : ℚ = A *ℚ X +ℚ B *ℚ Y +ℚ C *ℚ Z in
+  let ring_eq : val res -ℚ L ≡ dr +ℚ ds +ℚ dp +ℚ dq +ℚ dt =
+      ringℚ (reify atom) unfold alike in tt in
+  let h_decomp : leQ (qabs (val res -ℚ L))
+      (qabs dr +ℚ qabs ds +ℚ qabs dp +ℚ qabs dq +ℚ qabs dt) =
+      subst (λ z. leQ (qabs z) (qabs dr +ℚ qabs ds +ℚ qabs dp +ℚ qabs dq +ℚ qabs dt))
+        (sym ring_eq) (abs_sum5_le dr ds dp dq dt) in
+  let total : leQ (qabs (val res -ℚ L))
+      (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150) =
+      lin (h_decomp & er_b & es_b & ep_b & eq_b & et_b)
+        (reify atom) unfold follows in tt in
+  let val_eq : val (rowF a b c x y z) ≡ val res = ap val row_eq in
+  let bound : leQ (qabs (val (rowF a b c x y z) -ℚ L))
+      (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150) =
+      subst (λ z. leQ (qabs (z -ℚ L)) (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150))
+        (sym val_eq) total in
+  let res_le : leQ (qabs (val res)) (nat 773) =
+      let tri : leQ (qabs (val res)) (qabs (val s +ℚ val t) +ℚ qabs (val res -ℚ (val s +ℚ val t))) =
+          q_abs_le_split (val res) (val s +ℚ val t) in
+      lin (tri & hST & er_b & ue772_le_one) (reify atom) unfold follows in tt in
+  let vbound : leQ (qabs (val (rowF a b c x y z))) (nat 773) =
+      subst (λ z. leQ (qabs z) (nat 773)) (sym val_eq) res_le in
+  (Hst.0, bound, vbound)
+
+-- ---- Composed scalar row error bounds ---------------------------------------
+
+pub byte_finite_val : (r : ℕ) → r < 256
+  → IsFinite (of_int binary32 (pos r))
+    × (val (of_int binary32 (pos r)) ≡ nat r)
+    × leQ (qabs (val (of_int binary32 (pos r)))) (nat 256)
+byte_finite_val r hr =
+  let H : HasVal (of_int binary32 (pos r)) (nat r) =
+      of_int_exact_small r (omega only hr) in
+  let hnn : qabs (nat r) ≡ nat r =
+      abs_of_nonneg ℚ_algebra (nat r) (//_nonneg r 1) in
+  let hle : leQ (nat r) (nat 256) = nat_mono r 256 (omega only hr) in
+  let hqeq : qabs (val (of_int binary32 (pos r))) ≡ nat r =
+      ap qabs H.1 ∙ hnn in
+  let hq : leQ (qabs (val (of_int binary32 (pos r)))) (nat 256) =
+      subst (λ z. leQ z (nat 256)) (sym hqeq) hle in
+  (H.0, H.1, hq)
+
+pub qabs_mul_nat_le : (d : ℚ) (n : ℕ) (E : ℚ)
+  → n < 256 → leQ (qabs d) E
+  → leQ (qabs (d *ℚ nat n)) (E *ℚ nat 255)
+qabs_mul_nat_le d n E hn hd =
+  let am : qabs (d *ℚ nat n) ≡ qabs d *ℚ qabs (nat n) = abs-mul ℚ_algebra d (nat n) in
+  let hnn : qabs (nat n) ≡ nat n =
+      abs_of_nonneg ℚ_algebra (nat n) (//_nonneg n 1) in
+  let le : leQ (qabs d *ℚ nat n) (E *ℚ nat 255) =
+      mul_mono₂ ℚ_algebra (qabs d) E (nat n) (nat 255)
+        (abs_nonneg ℚ_algebra d) (//_nonneg n 1) hd (nat_mono n 255 (omega only hn)) in
+  let a2 : qabs (d *ℚ nat n) ≡ qabs d *ℚ nat n =
+      am ∙ ap (λ z. qabs d *ℚ z) hnn in
+  subst (λ z. leQ z (E *ℚ nat 255)) (sym a2) le
+
+pub offset3_le : (d1 d2 d3 : ℚ) (r g b : ℕ) (E1 E2 E3 : ℚ)
+  → r < 256 → g < 256 → b < 256
+  → leQ (qabs d1) E1 → leQ (qabs d2) E2 → leQ (qabs d3) E3
+  → leQ (qabs (d1 *ℚ nat r +ℚ d2 *ℚ nat g +ℚ d3 *ℚ nat b))
+       (E1 *ℚ nat 255 +ℚ E2 *ℚ nat 255 +ℚ E3 *ℚ nat 255)
+offset3_le d1 d2 d3 r g b E1 E2 E3 hr hg hb h1 h2 h3 =
+  let A1 : ℚ = d1 *ℚ nat r in
+  let A2 : ℚ = d2 *ℚ nat g in
+  let A3 : ℚ = d3 *ℚ nat b in
+  let p1 : leQ (qabs A1) (E1 *ℚ nat 255) = qabs_mul_nat_le d1 r E1 hr h1 in
+  let p2 : leQ (qabs A2) (E2 *ℚ nat 255) = qabs_mul_nat_le d2 g E2 hg h2 in
+  let p3 : leQ (qabs A3) (E3 *ℚ nat 255) = qabs_mul_nat_le d3 b E3 hb h3 in
+  let t12 : leQ (qabs (A1 +ℚ A2)) (qabs A1 +ℚ qabs A2) =
+      abs-add ℚ_algebra A1 A2 in
+  let t123 : leQ (qabs (A1 +ℚ A2 +ℚ A3)) (qabs (A1 +ℚ A2) +ℚ qabs A3) =
+      abs-add ℚ_algebra (A1 +ℚ A2) A3 in
+  lin (t12 & t123 & p1 & p2 & p3) (reify atom) unfold follows in tt
+
+-- Numeric headroom: every composed scalar error is at most 512/2^20.
+abbrev YOff : ℚ
+YOff = (nat 7 *ℚ bit 25) *ℚ nat 255 +ℚ (nat 1 *ℚ bit 23) *ℚ nat 255
+  +ℚ (nat 43 *ℚ bit 27) *ℚ nat 255
+abbrev BOff : ℚ
+BOff = (nat 31 *ℚ bit 26) *ℚ nat 255 +ℚ (nat 15 *ℚ bit 25) *ℚ nat 255
+  +ℚ ℚ𝟘 *ℚ nat 255
+abbrev ROff : ℚ
+ROff = (nat 0 *ℚ bit 24) *ℚ nat 255 +ℚ (nat 3 *ℚ bit 24) *ℚ nat 255
+  +ℚ (nat 3 *ℚ bit 24) *ℚ nat 255
+
+mod _ where
+  unfolding bit computes
+  pub y_row_total_le : leQ (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ YOff)
+    (nat 320 *ℚ bit 20)
+  y_row_total_le = tt
+  pub b_row_total_le : leQ (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ BOff)
+    (nat 448 *ℚ bit 20)
+  b_row_total_le = tt
+  pub r_row_total_le : leQ (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ ROff)
+    (nat 448 *ℚ bit 20)
+  r_row_total_le = tt
+  pub y_full_total_le : leQ (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ YOff)
+    (nat 512 *ℚ bit 20)
+  y_full_total_le = tt
+  pub b_full_total_le : leQ
+    (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ BOff
+      +ℚ nat 900 *ℚ bit 24 +ℚ bit 150)
+    (nat 512 *ℚ bit 20)
+  b_full_total_le = tt
+  pub r_full_total_le : leQ
+    (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150 +ℚ ROff
+      +ℚ nat 900 *ℚ bit 24 +ℚ bit 150)
+    (nat 512 *ℚ bit 20)
+  r_full_total_le = tt
+  pub add_err_le : leQ (nat 901 *ℚ bit 24 +ℚ bit 150) (nat 64 *ℚ bit 20)
+  add_err_le = tt
+
+-- Generic scalar row bound against a linear rational target, combining the
+-- 2054*2^-24 row rounding bound with the coefficient-offset bound.
+pub scalar_row_bound : (fa fb fc : Float) (r g b : ℕ)
+    (A0 B0 C0 E1 E2 E3 Tot : ℚ)
+  → IsFinite fa → IsFinite fb → IsFinite fc
+  → leQ (qabs (val fa)) (nat 1) → leQ (qabs (val fb)) (nat 1)
+  → leQ (qabs (val fc)) (nat 1)
+  → leQ (qabs (val fa -ℚ A0)) E1
+  → leQ (qabs (val fb -ℚ B0)) E2
+  → leQ (qabs (val fc -ℚ C0)) E3
+  → r < 256 → g < 256 → b < 256
+  → leQ (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150
+        +ℚ E1 *ℚ nat 255 +ℚ E2 *ℚ nat 255 +ℚ E3 *ℚ nat 255) Tot
+  → IsFinite (rowF fa fb fc
+      (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+    × leQ (qabs (val (rowF fa fb fc
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        -ℚ (A0 *ℚ nat r +ℚ B0 *ℚ nat g +ℚ C0 *ℚ nat b))) Tot
+    × leQ (qabs (val (rowF fa fb fc
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))))
+      (nat 773)
+scalar_row_bound fa fb fc r g b A0 B0 C0 E1 E2 E3 Tot
+    fafin fbfin fcfin hfa hfb hfc hA hB hC hr hg hb hTot =
+  let rf = of_int binary32 (pos r) in
+  let gf = of_int binary32 (pos g) in
+  let bf = of_int binary32 (pos b) in
+  let fr = byte_finite_val r hr in
+  let fg = byte_finite_val g hg in
+  let fbyte = byte_finite_val b hb in
+  let row = row_byte_err fa fb fc rf gf bf fafin fbfin fcfin fr.0 fg.0 fbyte.0
+      hfa hfb hfc fr.2 fg.2 fbyte.2 in
+  let L : ℚ = val fa *ℚ nat r +ℚ val fb *ℚ nat g +ℚ val fc *ℚ nat b in
+  let L0 : ℚ = A0 *ℚ nat r +ℚ B0 *ℚ nat g +ℚ C0 *ℚ nat b in
+  let d1 : ℚ = val fa -ℚ A0 in
+  let d2 : ℚ = val fb -ℚ B0 in
+  let d3 : ℚ = val fc -ℚ C0 in
+  let rowL_exact : val (rowF fa fb fc rf gf bf) -ℚ
+      (val fa *ℚ val rf +ℚ val fb *ℚ val gf +ℚ val fc *ℚ val bf)
+      ≡ val (rowF fa fb fc rf gf bf) -ℚ L =
+      ap (λ z. val (rowF fa fb fc rf gf bf) -ℚ z)
+        (ap₂ (λ x y. x +ℚ y)
+          (ap₂ (λ x y. x +ℚ y) (ap (λ z. val fa *ℚ z) fr.1)
+            (ap (λ z. val fb *ℚ z) fg.1))
+          (ap (λ z. val fc *ℚ z) fbyte.1)) in
+  let row_err : leQ (qabs (val (rowF fa fb fc rf gf bf) -ℚ L))
+      (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150) =
+      subst (λ w. leQ (qabs w) (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150))
+        rowL_exact row.1 in
+  let off : leQ (qabs (L -ℚ L0))
+      (E1 *ℚ nat 255 +ℚ E2 *ℚ nat 255 +ℚ E3 *ℚ nat 255) =
+      let eq : L -ℚ L0 ≡ d1 *ℚ nat r +ℚ d2 *ℚ nat g +ℚ d3 *ℚ nat b =
+          ringℚ (reify atom) unfold alike in tt in
+      let hbnd : leQ (qabs (d1 *ℚ nat r +ℚ d2 *ℚ nat g +ℚ d3 *ℚ nat b))
+          (E1 *ℚ nat 255 +ℚ E2 *ℚ nat 255 +ℚ E3 *ℚ nat 255) =
+        offset3_le d1 d2 d3 r g b E1 E2 E3 hr hg hb hA hB hC in
+      subst (λ z. leQ (qabs z) (E1 *ℚ nat 255 +ℚ E2 *ℚ nat 255 +ℚ E3 *ℚ nat 255))
+        (sym eq) hbnd in
+  let split : leQ (qabs (val (rowF fa fb fc rf gf bf) -ℚ L0))
+      (qabs (val (rowF fa fb fc rf gf bf) -ℚ L) +ℚ qabs (L -ℚ L0)) =
+      let s : val (rowF fa fb fc rf gf bf) -ℚ L0
+          -ℚ (val (rowF fa fb fc rf gf bf) -ℚ L) ≡ L -ℚ L0 =
+          ringℚ (reify atom) unfold alike in tt in
+      subst (λ z. leQ (qabs (val (rowF fa fb fc rf gf bf) -ℚ L0))
+          (qabs (val (rowF fa fb fc rf gf bf) -ℚ L) +ℚ qabs z))
+        s (q_abs_le_split (val (rowF fa fb fc rf gf bf) -ℚ L0)
+            (val (rowF fa fb fc rf gf bf) -ℚ L)) in
+  let raw : leQ (qabs (val (rowF fa fb fc rf gf bf) -ℚ L0))
+      (nat 2054 *ℚ bit 24 +ℚ nat 5 *ℚ bit 150
+        +ℚ E1 *ℚ nat 255 +ℚ E2 *ℚ nat 255 +ℚ E3 *ℚ nat 255) =
+      lin (split & row_err & off) (reify atom) unfold follows in tt in
+  let bound : leQ (qabs (val (rowF fa fb fc rf gf bf) -ℚ L0)) Tot =
+      ≤_trans _ _ _ raw hTot in
+  (row.0, bound, row.2)
+abbrev q20BQ : (r g b : ℕ) → ℚ
+q20BQ r g b =
+  qneg (176933 // 1048576) *ℚ nat r +ℚ qneg (347355 // 1048576) *ℚ nat g
+    +ℚ (524288 // 1048576) *ℚ nat b
+
+abbrev q20RQ : (r g b : ℕ) → ℚ
+q20RQ r g b =
+  (524288 // 1048576) *ℚ nat r +ℚ qneg (439026 // 1048576) *ℚ nat g
+    +ℚ qneg (85262 // 1048576) *ℚ nat b
+
+pub scalar_y_bound : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → IsFinite (rowF kYRF kYGF kYBF
+      (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+    × leQ (qabs (val (rowF kYRF kYGF kYBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        -ℚ ((313524 // 1048576) *ℚ nat r +ℚ (615514 // 1048576) *ℚ nat g
+            +ℚ (119538 // 1048576) *ℚ nat b)))
+      (nat 320 *ℚ bit 20)
+    × leQ (qabs (val (rowF kYRF kYGF kYBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))))
+      (nat 773)
+unfolding ◌+ℚ◌ ◌*ℚ◌ ◌//◌ leQ native.Rat.leb
+scalar_y_bound r g b hr hg hb =
+  scalar_row_bound kYRF kYGF kYBF r g b
+    (313524 // 1048576) (615514 // 1048576) (119538 // 1048576)
+    (nat 7 *ℚ bit 25) (nat 1 *ℚ bit 23) (nat 43 *ℚ bit 27) (nat 320 *ℚ bit 20)
+    tt tt tt abs_yR_le1 abs_yG_le1 abs_yB_le1 off_yR off_yG off_yB
+    hr hg hb y_row_total_le
+
+pub scalar_b_row_bound : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → IsFinite (rowF kCbRF kCbGF kCbBF
+      (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+    × leQ (qabs (val (rowF kCbRF kCbGF kCbBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        -ℚ q20BQ r g b))
+      (nat 448 *ℚ bit 20)
+    × leQ (qabs (val (rowF kCbRF kCbGF kCbBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))))
+      (nat 773)
+unfolding ◌+ℚ◌ ◌*ℚ◌ ◌//◌ leQ native.Rat.leb
+scalar_b_row_bound r g b hr hg hb =
+  scalar_row_bound kCbRF kCbGF kCbBF r g b
+    (qneg (176933 // 1048576)) (qneg (347355 // 1048576)) (524288 // 1048576)
+    (nat 31 *ℚ bit 26) (nat 15 *ℚ bit 25) ℚ𝟘 (nat 448 *ℚ bit 20)
+    tt tt tt abs_bR_le1 abs_bG_le1 abs_bB_le1 off_bR off_bG off_bB
+    hr hg hb b_row_total_le
+
+pub scalar_r_row_bound : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → IsFinite (rowF kCrRF kCrGF kCrBF
+      (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+    × leQ (qabs (val (rowF kCrRF kCrGF kCrBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        -ℚ q20RQ r g b))
+      (nat 448 *ℚ bit 20)
+    × leQ (qabs (val (rowF kCrRF kCrGF kCrBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))))
+      (nat 773)
+unfolding ◌+ℚ◌ ◌*ℚ◌ ◌//◌ leQ native.Rat.leb
+scalar_r_row_bound r g b hr hg hb =
+  scalar_row_bound kCrRF kCrGF kCrBF r g b
+    (524288 // 1048576) (qneg (439026 // 1048576)) (qneg (85262 // 1048576))
+    (nat 0 *ℚ bit 24) (nat 3 *ℚ bit 24) (nat 3 *ℚ bit 24) (nat 448 *ℚ bit 20)
+    tt tt tt abs_rR_le1 abs_rG_le1 abs_rB_le1 off_rR off_rG off_rB
+    hr hg hb r_row_total_le
+pub add128_bound : (row : Float) (L0 : ℚ)
+  → IsFinite row
+  → leQ (qabs (val row -ℚ L0)) (nat 448 *ℚ bit 20)
+  → leQ (qabs (val row)) (nat 773)
+  → IsFinite (add binary32 row k128F)
+    × leQ (qabs (val (add binary32 row k128F) -ℚ (L0 +ℚ val k128F)))
+      (nat 512 *ℚ bit 20)
+add128_bound row L0 rowfin hrow hrowval =
+  let q : ℚ = val row +ℚ val k128F in
+  let hq128 : leQ (qabs (val k128F)) (nat 128) =
+      let eq : qabs (val k128F) ≡ nat 128 =
+          ap qabs val_k128F_q ∙ abs_of_nonneg ℚ_algebra (nat 128) (//_nonneg 128 1) in
+      subst (λ z. leQ z (nat 128)) (sym eq) (≤_refl ℚ_algebra (nat 128)) in
+  let hqle : leQ (qabs q) (nat 901) =
+      let tri : leQ (qabs q) (qabs (val row) +ℚ qabs (val k128F)) =
+          abs-add ℚ_algebra (val row) (val k128F) in
+      lin (tri & hrowval & hq128) (reify atom) unfold follows in tt in
+  let range : InRange binary32 q =
+      in_range_rat33 q (≤_trans (qabs q) (nat 901) (nat (2 ^ 33))
+        hqle (nat_mono 901 (2 ^ 33) (omega only))) in
+  let H : HasVal (add binary32 row k128F) (fl binary32 q) =
+      add_val binary32 row k128F rowfin tt range in
+  let e_raw : leQ (qabs (val (add binary32 row k128F) -ℚ q))
+      (bit 24 *ℚ qabs q +ℚ bit 150) =
+      add_q_err row k128F rowfin tt range in
+  let e_b901 : leQ (qabs (val (add binary32 row k128F) -ℚ q))
+      (nat 901 *ℚ bit 24 +ℚ bit 150) =
+      let le_mul : leQ (bit 24 *ℚ qabs q) (nat 901 *ℚ bit 24) =
+          subst (λ z. leQ (bit 24 *ℚ qabs q) z) (qmul-comm (bit 24) (nat 901))
+            (mul_mono₂ ℚ_algebra (bit 24) (bit 24) (qabs q) (nat 901)
+              bit24_nn (abs_nonneg ℚ_algebra q)
+              (≤_refl ℚ_algebra (bit 24)) hqle) in
+      let add_le : leQ (bit 24 *ℚ qabs q +ℚ bit 150)
+          (nat 901 *ℚ bit 24 +ℚ bit 150) =
+          add-le-add ℚ_algebra _ _ _ _ le_mul (≤_refl ℚ_algebra (bit 150)) in
+      ≤_trans _ _ _ e_raw add_le in
+  let e_b : leQ (qabs (val (add binary32 row k128F) -ℚ q))
+      (nat 64 *ℚ bit 20) = ≤_trans _ _ _ e_b901 add_err_le in
+  let split : leQ (qabs (val (add binary32 row k128F) -ℚ (L0 +ℚ val k128F)))
+      (qabs (val (add binary32 row k128F) -ℚ q) +ℚ qabs (val row -ℚ L0)) =
+      let s : val (add binary32 row k128F) -ℚ (L0 +ℚ val k128F)
+          -ℚ (val (add binary32 row k128F) -ℚ q) ≡ val row -ℚ L0 =
+          ringℚ (reify atom) unfold alike in tt in
+      subst (λ z. leQ (qabs (val (add binary32 row k128F) -ℚ (L0 +ℚ val k128F)))
+          (qabs (val (add binary32 row k128F) -ℚ q) +ℚ qabs z)) s
+        (q_abs_le_split (val (add binary32 row k128F) -ℚ (L0 +ℚ val k128F))
+          (val (add binary32 row k128F) -ℚ q)) in
+  let raw : leQ (qabs (val (add binary32 row k128F) -ℚ (L0 +ℚ val k128F)))
+      (nat 64 *ℚ bit 20 +ℚ nat 448 *ℚ bit 20) =
+      lin (split & e_b & hrow) (reify atom) unfold follows in tt in
+  let sum512 : leQ (nat 64 *ℚ bit 20 +ℚ nat 448 *ℚ bit 20) (nat 512 *ℚ bit 20)
+      = lin tt (reify atom) unfold follows in tt in
+  (H.0, ≤_trans _ _ _ raw sum512)
+
+pub scalar_b_full_bound : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → IsFinite (add binary32
+      (rowF kCbRF kCbGF kCbBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+      k128F)
+    × leQ (qabs (val (add binary32
+        (rowF kCbRF kCbGF kCbBF
+          (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        k128F) -ℚ (q20BQ r g b +ℚ nat 128)))
+      (nat 512 *ℚ bit 20)
+scalar_b_full_bound r g b hr hg hb =
+  let row = scalar_b_row_bound r g b hr hg hb in
+  let addres = add128_bound
+      (rowF kCbRF kCbGF kCbBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+      (q20BQ r g b) row.0 row.1 row.2 in
+  let teq : q20BQ r g b +ℚ val k128F ≡ q20BQ r g b +ℚ nat 128 =
+      ap (λ z. q20BQ r g b +ℚ z) val_k128F_q in
+  let b = subst (λ z. leQ (qabs (val (add binary32
+        (rowF kCbRF kCbGF kCbBF
+          (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        k128F) -ℚ z)) (nat 512 *ℚ bit 20)) teq addres.1 in
+  (addres.0, b)
+
+pub scalar_r_full_bound : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → IsFinite (add binary32
+      (rowF kCrRF kCrGF kCrBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+      k128F)
+    × leQ (qabs (val (add binary32
+        (rowF kCrRF kCrGF kCrBF
+          (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+      k128F) -ℚ (q20RQ r g b +ℚ nat 128)))
+      (nat 512 *ℚ bit 20)
+scalar_r_full_bound r g b hr hg hb =
+  let row = scalar_r_row_bound r g b hr hg hb in
+  let addres = add128_bound
+      (rowF kCrRF kCrGF kCrBF
+        (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+      (q20RQ r g b) row.0 row.1 row.2 in
+  let teq : q20RQ r g b +ℚ val k128F ≡ q20RQ r g b +ℚ nat 128 =
+      ap (λ z. q20RQ r g b +ℚ z) val_k128F_q in
+  let b = subst (λ z. leQ (qabs (val (add binary32
+        (rowF kCrRF kCrGF kCrBF
+          (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        k128F) -ℚ z)) (nat 512 *ℚ bit 20)) teq addres.1 in
+  (addres.0, b)
+
+-- ---- Discrete Q20 residue gap checks ----------------------------------------
+
+-- Cb residue: 176933*d mod 2^19 must avoid the 1136-neighborhood of 0 for any
+-- nonzero byte difference magnitude d in 1..255.
+abbrev cbRes : ℕ → ℕ
+cbRes d = (176933 * d) % 524288
+
+abbrev cbOK : ℕ → Bool
+cbOK d = leb 1136 (cbRes d) && leb (cbRes d) 523152
+
+abbrev allCB : ℕ → Bool
+allCB zero = true
+allCB (suc m) = allCB m && cbOK (suc m)
+
+mod _ where
+  unfolding allCB cbOK cbRes
+  pub allCB_255 : allCB 255 ≡ true
+  allCB_255 = refl
+
+-- General soundness of the allCB checker: an entry in 1..n is good.
+pub allCB_sound : (n d : ℕ) → allCB n ≡ true → d < n → cbOK (suc d) ≡ true
+unfolding So
+allCB_sound zero d h hd = absurd (omega only hd)
+allCB_sound (suc m) d h hd =
+  let parts : (allCB m ≡ true) × (cbOK (suc m) ≡ true) =
+      (and-eq-true_iff (allCB m) (cbOK (suc m))).0 h in
+  elim (dec_lt d m) [
+    | yes hlt ↦ allCB_sound m d parts.0 hlt
+    | no hge ↦
+        let heq : d ≡ m = omega only (hd, hge) in
+        subst (λ z. cbOK (suc z) ≡ true) (sym heq) parts.1
+  ]
+
+pub cbOK_gives : (d : ℕ) → d < 255 → allCB 255 ≡ true → cbOK (suc d) ≡ true
+cbOK_gives d hd h = allCB_sound 255 d h (omega only hd)
+
+pub cbOK_le : (d : ℕ) → cbOK (suc d) ≡ true
+  → (1136 ≤ cbRes (suc d)) × (cbRes (suc d) ≤ 523152)
+cbOK_le d h =
+  let parts : (leb 1136 (cbRes (suc d)) ≡ true)
+      × (leb (cbRes (suc d)) 523152 ≡ true) =
+      (and-eq-true_iff (leb 1136 (cbRes (suc d)))
+        (leb (cbRes (suc d)) 523152)).0 h in
+  ((leb-eq-true_iff 1136 (cbRes (suc d))).0 parts.0,
+   (leb-eq-true_iff (cbRes (suc d)) 523152).0 parts.1)
+
+-- Cr residue: 42631*d mod 2^18 must avoid the 733-neighborhood of 0.
+abbrev crRes : ℕ → ℕ
+crRes d = (42631 * d) % 262144
+
+abbrev crOK : ℕ → Bool
+crOK d = leb 733 (crRes d) && leb (crRes d) 261411
+
+abbrev allCR : ℕ → Bool
+allCR zero = true
+allCR (suc m) = allCR m && crOK (suc m)
+
+mod _ where
+  unfolding allCR crOK crRes
+  pub allCR_255 : allCR 255 ≡ true
+  allCR_255 = refl
+
+pub allCR_sound : (n d : ℕ) → allCR n ≡ true → d < n → crOK (suc d) ≡ true
+unfolding So
+allCR_sound zero d h hd = absurd (omega only hd)
+allCR_sound (suc m) d h hd =
+  let parts : (allCR m ≡ true) × (crOK (suc m) ≡ true) =
+      (and-eq-true_iff (allCR m) (crOK (suc m))).0 h in
+  elim (dec_lt d m) [
+    | yes hlt ↦ allCR_sound m d parts.0 hlt
+    | no hge ↦
+        let heq : d ≡ m = omega only (hd, hge) in
+        subst (λ z. crOK (suc z) ≡ true) (sym heq) parts.1
+  ]
+
+pub crOK_gives : (d : ℕ) → d < 255 → allCR 255 ≡ true → crOK (suc d) ≡ true
+crOK_gives d hd h = allCR_sound 255 d h (omega only hd)
+
+pub crOK_le : (d : ℕ) → crOK (suc d) ≡ true
+  → (733 ≤ crRes (suc d)) × (crRes (suc d) ≤ 261411)
+crOK_le d h =
+  let parts : (leb 733 (crRes (suc d)) ≡ true) × (leb (crRes (suc d)) 261411 ≡ true) =
+      (and-eq-true_iff (leb 733 (crRes (suc d)))
+        (leb (crRes (suc d)) 261411)).0 h in
+  ((leb-eq-true_iff 733 (crRes (suc d))).0 parts.0,
+   (leb-eq-true_iff (crRes (suc d)) 261411).0 parts.1)
+
+-- Luma Q20 fraction lattice: all residue classes reachable by byte triples are
+-- covered by the canonical (i in 0..7, j in 0..1536) family via the period
+-- vector (24,16) with 24*313524 + 16*119538 = 9*2^20.  Checking this family
+-- shows every residue outside the 96-neighbor guard is at least 513 away from
+-- the half boundary (in fact the check yields the stronger window below).
+abbrev yF : (i j : ℕ) → ℕ
+yF i j = (650032 + 313524 * i + 433062 * j) % 1048576
+
+abbrev yOK : (i j : ℕ) → Bool
+yOK i j =
+  let f = yF i j in
+  (leb 524192 f && leb f 524384) || leb f 523775 || leb 524801 f
+
+abbrev allYJ : (i : ℕ) → ℕ → Bool
+allYJ i zero = true
+allYJ i (suc m) = allYJ i m && yOK i m
+
+abbrev allYI : ℕ → Bool
+allYI zero = true
+allYI (suc m) = allYI m && allYJ m 1537
+
+mod _ where
+  unfolding allYI allYJ yOK yF
+  pub allYI_8 : allYI 8 ≡ true
+  allYI_8 = refl
+
+pub allYJ_sound : (i m j : ℕ) → allYJ i m ≡ true → j < m → yOK i j ≡ true
+unfolding So
+allYJ_sound i zero j h hj = absurd (omega only hj)
+allYJ_sound i (suc m) j h hj =
+  let parts : (allYJ i m ≡ true) × (yOK i m ≡ true) =
+      (and-eq-true_iff (allYJ i m) (yOK i m)).0 h in
+  elim (dec_lt j m) [
+    | yes hlt ↦ allYJ_sound i m j parts.0 hlt
+    | no hge ↦
+        let heq : j ≡ m = omega only (hj, hge) in
+        subst (λ z. yOK i z ≡ true) (sym heq) parts.1
+  ]
+
+pub allYI_sound : (n i : ℕ) → allYI n ≡ true → i < n → allYJ i 1537 ≡ true
+unfolding So
+allYI_sound zero i h hi = absurd (omega only hi)
+allYI_sound (suc m) i h hi =
+  let parts : (allYI m ≡ true) × (allYJ m 1537 ≡ true) =
+      (and-eq-true_iff (allYI m) (allYJ m 1537)).0 h in
+  elim (dec_lt i m) [
+    | yes hlt ↦ allYI_sound m i parts.0 hlt
+    | no hge ↦
+        let heq : i ≡ m = omega only (hi, hge) in
+        subst (λ z. allYJ z 1537 ≡ true) (sym heq) parts.1
+  ]
+
+pub yOK_canonical : (i j : ℕ) → i < 8 → j < 1537 → yOK i j ≡ true
+yOK_canonical i j hi hj =
+  let hJ : allYJ i 1537 ≡ true = allYI_sound 8 i allYI_8 hi in
+  allYJ_sound i 1537 j hJ hj
+
+-- ---- Rational value of the signed Q20 rows --------------------------------
+
+pub int_parts : (z : ℤ)
+  → int z ≡ nat (positive_part z) -ℚ nat (negative_part z)
+int_parts (pos n) =
+  let h0 : nat 0 ≡ ℚ𝟘 = zero-// 1 in
+  rw h0 (ringℚ (reify atom) unfold alike in tt)
+int_parts (negsuc n) =
+  let h0 : nat 0 ≡ ℚ𝟘 = zero-// 1 in
+  rw h0 (ringℚ (reify atom) unfold alike in tt)
+
+pub int_diff_pos : (A B : ℕ) → int (pos A -ℤ pos B) ≡ nat A -ℚ nat B
+int_diff_pos A B =
+  elim (dec_le B A) [
+    | yes hle ↦
+        let hdiff : pos A -ℤ pos B ≡ pos (A - B) = grind only (hle) in
+        let hsum : A ≡ (A - B) + B = sym (sub-add_cancel hle) in
+        let hnat : nat A ≡ nat (A - B) +ℚ nat B =
+            ap nat hsum ∙ nat-add (A - B) B in
+        let h = ap int hdiff in
+        lin (h & hnat) (reify atom) unfold follows in tt
+    | no hno ↦
+        let hgt : A < B = omega only hno in
+        let hdiff : pos A -ℤ pos B ≡ negsuc (B - suc A) = grind only (hgt) in
+        let hsub : suc (B - suc A) ≡ B - A = omega only (hgt) in
+        let hsum : B ≡ A + (B - A) = omega only (hgt) in
+        let hnat : nat B ≡ nat A +ℚ nat (B - A) =
+            ap nat hsum ∙ nat-add A (B - A) in
+        let h = ap int hdiff ∙ ap (λ z. qneg (nat z)) hsub in
+        lin (h & hnat) (reify atom) unfold follows in tt
+  ]
+
+mod _ where
+  unfolding q20BExact q20RExact
+  pub q20BExact_posdiff : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → q20BExact r g b
+        ≡ pos (176933 * g + 524288 * b) -ℤ pos (176933 * r + 524288 * g)
+  q20BExact_posdiff r g b hr hg hb = grind only (hr, hg, hb)
+
+  pub q20RExact_posdiff : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → q20RExact r g b
+        ≡ pos (524288 * r + 85262 * g) -ℤ pos (524288 * g + 85262 * b)
+  q20RExact_posdiff r g b hr hg hb = grind only (hr, hg, hb)
+
+pub nat_sum_mul : (c d x y : ℕ)
+  → nat (c * x + d * y) ≡ nat c *ℚ nat x +ℚ nat d *ℚ nat y
+nat_sum_mul c d x y =
+  let h1 : nat (c * x + d * y) ≡ nat (c * x) +ℚ nat (d * y) =
+      nat-add (c * x) (d * y) in
+  let h2 : nat (c * x) ≡ nat c *ℚ nat x = nat-mul c x in
+  let h3 : nat (d * y) ≡ nat d *ℚ nat y = nat-mul d y in
+  let t1 : nat (c * x + d * y) ≡ nat c *ℚ nat x +ℚ nat (d * y) =
+      subst (λ z. nat (c * x + d * y) ≡ z +ℚ nat (d * y)) h2 h1 in
+  subst (λ z. nat (c * x + d * y) ≡ nat c *ℚ nat x +ℚ z) h3 t1
+
+pub mul_right_cancel : (x y c : ℚ)
+  → ¬ (c ≡ ℚ𝟘) → x *ℚ c ≡ y *ℚ c → x ≡ y
+mul_right_cancel x y c nz e =
+  let hi : c *ℚ qinv c ≡ ℚ𝟙 = mul-inv c nz in
+  let hx0 : (x *ℚ c) *ℚ qinv c ≡ x *ℚ (c *ℚ qinv c) = qmul-assoc x c (qinv c) in
+  let hx' : (x *ℚ c) *ℚ qinv c ≡ x = hx0 ∙ ap (λ z. x *ℚ z) hi ∙ qmul-one x in
+  let hy0 : (y *ℚ c) *ℚ qinv c ≡ y *ℚ (c *ℚ qinv c) = qmul-assoc y c (qinv c) in
+  let hy' : (y *ℚ c) *ℚ qinv c ≡ y = hy0 ∙ ap (λ z. y *ℚ z) hi ∙ qmul-one y in
+  let hboth : (x *ℚ c) *ℚ qinv c ≡ (y *ℚ c) *ℚ qinv c =
+      ap (λ z. z *ℚ qinv c) e in
+  (sym hx') ∙ hboth ∙ hy'
+
+pub frac_div_eq : (a b : ℕ) → 0 < b → a // b ≡ nat a / nat b
+frac_div_eq a b hb =
+  let hbq : ltQ ℚ𝟘 (nat b) = //_pos b 1 (omega only hb) (omega only) in
+  let nz : ¬ (nat b ≡ ℚ𝟘) = qnotzero_of_pos (nat b) hbq in
+  let h1 : (a // b) *ℚ nat b ≡ nat a =
+      //-mul a b (omega only hb) in
+  let h2 : (nat a / nat b) *ℚ nat b ≡ nat a =
+      qdiv_mul_cancel (nat a) (nat b) nz in
+  mul_right_cancel (a // b) (nat a / nat b) (nat b) nz
+    (h1 ∙ sym h2)
+
+-- Multiply a coefficient fraction by M and reassociate into the nat product.
+pub coef_mul_M_left : (a M : ℕ) (x : ℕ) → 0 < M
+  → qneg (a // M) *ℚ nat x *ℚ nat M ≡ qneg (nat a *ℚ nat x)
+coef_mul_M_left a M x hM =
+  let h1 : (a // M) *ℚ nat M ≡ nat a = //-mul a M (omega only hM) in
+  let e1 : qneg (a // M) *ℚ nat x *ℚ nat M
+      ≡ qneg ((a // M) *ℚ nat M) *ℚ nat x =
+      ringℚ (reify atom) unfold alike in tt in
+  let e2 : qneg ((a // M) *ℚ nat M) *ℚ nat x
+      ≡ qneg (nat a) *ℚ nat x =
+      ap (λ z. qneg z *ℚ nat x) h1 in
+  let e3 : qneg (nat a) *ℚ nat x ≡ qneg (nat a *ℚ nat x) =
+      ringℚ (reify atom) unfold alike in tt in
+  e1 ∙ e2 ∙ e3
+
+pub coef_mul_M_right : (a M : ℕ) (x : ℕ) → 0 < M
+  → (a // M) *ℚ nat x *ℚ nat M ≡ nat a *ℚ nat x
+coef_mul_M_right a M x hM =
+  let h1 : (a // M) *ℚ nat M ≡ nat a = //-mul a M (omega only hM) in
+  let e1 : (a // M) *ℚ nat x *ℚ nat M ≡ ((a // M) *ℚ nat M) *ℚ nat x =
+      ringℚ (reify atom) unfold alike in tt in
+  let e2 : ((a // M) *ℚ nat M) *ℚ nat x ≡ nat a *ℚ nat x =
+      ap (λ z. z *ℚ nat x) h1 in
+  e1 ∙ e2
+
+pub q20BQ_mulM : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20BQ r g b *ℚ nat 1048576
+      ≡ nat (176933 * g + 524288 * b) -ℚ nat (176933 * r + 524288 * g)
+q20BQ_mulM r g b hr hg hb =
+  let M : ℕ = 1048576 in
+  let A : ℕ = 176933 * g + 524288 * b in
+  let B : ℕ = 176933 * r + 524288 * g in
+  let q : ℚ = q20BQ r g b in
+  let t1 : ℚ = qneg (176933 // M) *ℚ nat r *ℚ nat M in
+  let t2 : ℚ = qneg (347355 // M) *ℚ nat g *ℚ nat M in
+  let t3 : ℚ = (524288 // M) *ℚ nat b *ℚ nat M in
+  let eExpand : q *ℚ nat M ≡ t1 +ℚ t2 +ℚ t3 =
+      ringℚ (reify atom) unfold alike in tt in
+  let t1eq : t1 ≡ qneg (nat 176933 *ℚ nat r) =
+      coef_mul_M_left 176933 M r (omega only) in
+  let t2eq : t2 ≡ qneg (nat 347355 *ℚ nat g) =
+      coef_mul_M_left 347355 M g (omega only) in
+  let t3eq : t3 ≡ nat 524288 *ℚ nat b =
+      coef_mul_M_right 524288 M b (omega only) in
+  let hA : nat A ≡ nat 176933 *ℚ nat g +ℚ nat 524288 *ℚ nat b =
+      nat_sum_mul 176933 524288 g b in
+  let hB : nat B ≡ nat 176933 *ℚ nat r +ℚ nat 524288 *ℚ nat g =
+      nat_sum_mul 176933 524288 r g in
+  let eSum : t1 +ℚ t2 +ℚ t3
+      ≡ qneg (nat 176933 *ℚ nat r) +ℚ qneg (nat 347355 *ℚ nat g)
+        +ℚ nat 524288 *ℚ nat b =
+      rw (t1eq, t2eq, t3eq) refl in
+  let eNum : qneg (nat 176933 *ℚ nat r) +ℚ qneg (nat 347355 *ℚ nat g)
+        +ℚ nat 524288 *ℚ nat b
+      ≡ nat A -ℚ nat B =
+      let exprA : ℚ = nat 176933 *ℚ nat g +ℚ nat 524288 *ℚ nat b in
+      let exprB : ℚ = nat 176933 *ℚ nat r +ℚ nat 524288 *ℚ nat g in
+      let hL : qneg (nat 176933 *ℚ nat r) +ℚ qneg (nat 347355 *ℚ nat g)
+          +ℚ nat 524288 *ℚ nat b ≡ exprA -ℚ exprB =
+          ringℚ (reify atom) unfold alike in tt in
+      let hAB : exprA -ℚ exprB ≡ nat A -ℚ nat B =
+          ap₂ (λ u v. u -ℚ v) (sym hA) (sym hB) in
+      hL ∙ hAB in
+  eExpand ∙ eSum ∙ eNum
+
+pub q20BQ_eq : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20BQ r g b ≡ int (q20BExact r g b) / nat 1048576
+q20BQ_eq r g b hr hg hb =
+  let M : ℕ = 1048576 in
+  let A : ℕ = 176933 * g + 524288 * b in
+  let B : ℕ = 176933 * r + 524288 * g in
+  let q : ℚ = q20BQ r g b in
+  let hdiff : q20BExact r g b ≡ pos A -ℤ pos B =
+      q20BExact_posdiff r g b hr hg hb in
+  let hval : int (q20BExact r g b) ≡ nat A -ℚ nat B =
+      ap int hdiff ∙ int_diff_pos A B in
+  let hMpos : 0 < M = omega only in
+  let hMq : ltQ ℚ𝟘 (nat M) = //_pos M 1 hMpos (omega only) in
+  let nzM : ¬ (nat M ≡ ℚ𝟘) = qnotzero_of_pos (nat M) hMq in
+  let hQ : q *ℚ nat M ≡ nat A -ℚ nat B = q20BQ_mulM r g b hr hg hb in
+  let hR : ((nat A -ℚ nat B) / nat M) *ℚ nat M ≡ nat A -ℚ nat B =
+      qdiv_mul_cancel (nat A -ℚ nat B) (nat M) nzM in
+  let hEq : q ≡ (nat A -ℚ nat B) / nat M =
+      mul_right_cancel q ((nat A -ℚ nat B) / nat M) (nat M) nzM
+        (hQ ∙ sym hR) in
+  hEq ∙ sym (ap (λ z. z / nat M) hval)
+
+pub q20RQ_mulM : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20RQ r g b *ℚ nat 1048576
+      ≡ nat (524288 * r + 85262 * g) -ℚ nat (524288 * g + 85262 * b)
+q20RQ_mulM r g b hr hg hb =
+  let M : ℕ = 1048576 in
+  let A : ℕ = 524288 * r + 85262 * g in
+  let B : ℕ = 524288 * g + 85262 * b in
+  let q : ℚ = q20RQ r g b in
+  let t1 : ℚ = (524288 // M) *ℚ nat r *ℚ nat M in
+  let t2 : ℚ = qneg (439026 // M) *ℚ nat g *ℚ nat M in
+  let t3 : ℚ = qneg (85262 // M) *ℚ nat b *ℚ nat M in
+  let eExpand : q *ℚ nat M ≡ t1 +ℚ t2 +ℚ t3 =
+      ringℚ (reify atom) unfold alike in tt in
+  let t1eq : t1 ≡ nat 524288 *ℚ nat r =
+      coef_mul_M_right 524288 M r (omega only) in
+  let t2eq : t2 ≡ qneg (nat 439026 *ℚ nat g) =
+      coef_mul_M_left 439026 M g (omega only) in
+  let t3eq : t3 ≡ qneg (nat 85262 *ℚ nat b) =
+      coef_mul_M_left 85262 M b (omega only) in
+  let hA : nat A ≡ nat 524288 *ℚ nat r +ℚ nat 85262 *ℚ nat g =
+      nat_sum_mul 524288 85262 r g in
+  let hB : nat B ≡ nat 524288 *ℚ nat g +ℚ nat 85262 *ℚ nat b =
+      nat_sum_mul 524288 85262 g b in
+  let eSum : t1 +ℚ t2 +ℚ t3
+      ≡ nat 524288 *ℚ nat r +ℚ qneg (nat 439026 *ℚ nat g)
+        +ℚ qneg (nat 85262 *ℚ nat b) =
+      rw (t1eq, t2eq, t3eq) refl in
+  let eNum : nat 524288 *ℚ nat r +ℚ qneg (nat 439026 *ℚ nat g)
+        +ℚ qneg (nat 85262 *ℚ nat b) ≡ nat A -ℚ nat B =
+      let exprA : ℚ = nat 524288 *ℚ nat r +ℚ nat 85262 *ℚ nat g in
+      let exprB : ℚ = nat 524288 *ℚ nat g +ℚ nat 85262 *ℚ nat b in
+      let hL : nat 524288 *ℚ nat r +ℚ qneg (nat 439026 *ℚ nat g)
+          +ℚ qneg (nat 85262 *ℚ nat b) ≡ exprA -ℚ exprB =
+          ringℚ (reify atom) unfold alike in tt in
+      let hAB : exprA -ℚ exprB ≡ nat A -ℚ nat B =
+          ap₂ (λ u v. u -ℚ v) (sym hA) (sym hB) in
+      hL ∙ hAB in
+  eExpand ∙ eSum ∙ eNum
+
+pub q20RQ_eq : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20RQ r g b ≡ int (q20RExact r g b) / nat 1048576
+q20RQ_eq r g b hr hg hb =
+  let M : ℕ = 1048576 in
+  let A : ℕ = 524288 * r + 85262 * g in
+  let B : ℕ = 524288 * g + 85262 * b in
+  let q : ℚ = q20RQ r g b in
+  let hdiff : q20RExact r g b ≡ pos A -ℤ pos B =
+      q20RExact_posdiff r g b hr hg hb in
+  let hval : int (q20RExact r g b) ≡ nat A -ℚ nat B =
+      ap int hdiff ∙ int_diff_pos A B in
+  let hMpos : 0 < M = omega only in
+  let hMq : ltQ ℚ𝟘 (nat M) = //_pos M 1 hMpos (omega only) in
+  let nzM : ¬ (nat M ≡ ℚ𝟘) = qnotzero_of_pos (nat M) hMq in
+  let hQ : q *ℚ nat M ≡ nat A -ℚ nat B = q20RQ_mulM r g b hr hg hb in
+  let hR : ((nat A -ℚ nat B) / nat M) *ℚ nat M ≡ nat A -ℚ nat B =
+      qdiv_mul_cancel (nat A -ℚ nat B) (nat M) nzM in
+  let hEq : q ≡ (nat A -ℚ nat B) / nat M =
+      mul_right_cancel q ((nat A -ℚ nat B) / nat M) (nat M) nzM
+        (hQ ∙ sym hR) in
+  hEq ∙ sym (ap (λ z. z / nat M) hval)
+-- ---- Range of the chroma exact targets --------------------------------------
+
+pub q20BQ_range : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → leQ (qneg (nat 127 +ℚ 1 // 2)) (q20BQ r g b)
+    × leQ (q20BQ r g b) (nat 127 +ℚ 1 // 2)
+unfolding q20BQ
+q20BQ_range r g b hr hg hb =
+  let hrnn : leQ ℚ𝟘 (nat r) = //_nonneg r 1 in
+  let hgnn : leQ ℚ𝟘 (nat g) = //_nonneg g 1 in
+  let hbnn : leQ ℚ𝟘 (nat b) = //_nonneg b 1 in
+  let hrle : leQ (nat r) (nat 255) = nat_mono r 255 (omega only hr) in
+  let hgle : leQ (nat g) (nat 255) = nat_mono g 255 (omega only hg) in
+  let hble : leQ (nat b) (nat 255) = nat_mono b 255 (omega only hb) in
+  let hlow : leQ (qneg (nat 127 +ℚ 1 // 2)) (q20BQ r g b) =
+      lin (hrnn & hgnn & hbnn & hrle & hgle & hble)
+        (reify atom) unfold follows in tt in
+  let hhigh : leQ (q20BQ r g b) (nat 127 +ℚ 1 // 2) =
+      lin (hrnn & hgnn & hbnn & hrle & hgle & hble)
+        (reify atom) unfold follows in tt in
+  (hlow, hhigh)
+
+pub q20RQ_range : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → leQ (qneg (nat 127 +ℚ 1 // 2)) (q20RQ r g b)
+    × leQ (q20RQ r g b) (nat 127 +ℚ 1 // 2)
+unfolding q20RQ
+q20RQ_range r g b hr hg hb =
+  let hrnn : leQ ℚ𝟘 (nat r) = //_nonneg r 1 in
+  let hgnn : leQ ℚ𝟘 (nat g) = //_nonneg g 1 in
+  let hbnn : leQ ℚ𝟘 (nat b) = //_nonneg b 1 in
+  let hrle : leQ (nat r) (nat 255) = nat_mono r 255 (omega only hr) in
+  let hgle : leQ (nat g) (nat 255) = nat_mono g 255 (omega only hg) in
+  let hble : leQ (nat b) (nat 255) = nat_mono b 255 (omega only hb) in
+  let hlow : leQ (qneg (nat 127 +ℚ 1 // 2)) (q20RQ r g b) =
+      lin (hrnn & hgnn & hbnn & hrle & hgle & hble)
+        (reify atom) unfold follows in tt in
+  let hhigh : leQ (q20RQ r g b) (nat 127 +ℚ 1 // 2) =
+      lin (hrnn & hgnn & hbnn & hrle & hgle & hble)
+        (reify atom) unfold follows in tt in
+  (hlow, hhigh)
+
+pub q20B_T_range : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → leQ (1 // 2) (q20BQ r g b +ℚ nat 128)
+    × leQ (q20BQ r g b +ℚ nat 128) (nat 255 +ℚ 1 // 2)
+q20B_T_range r g b hr hg hb =
+  let rg = q20BQ_range r g b hr hg hb in
+  let hlow : leQ (1 // 2) (q20BQ r g b +ℚ nat 128) =
+      lin (rg.0) (reify atom) unfold follows in tt in
+  let hhigh : leQ (q20BQ r g b +ℚ nat 128) (nat 255 +ℚ 1 // 2) =
+      lin (rg.1) (reify atom) unfold follows in tt in
+  (hlow, hhigh)
+
+pub q20R_T_range : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → leQ (1 // 2) (q20RQ r g b +ℚ nat 128)
+    × leQ (q20RQ r g b +ℚ nat 128) (nat 255 +ℚ 1 // 2)
+q20R_T_range r g b hr hg hb =
+  let rg = q20RQ_range r g b hr hg hb in
+  let hlow : leQ (1 // 2) (q20RQ r g b +ℚ nat 128) =
+      lin (rg.0) (reify atom) unfold follows in tt in
+  let hhigh : leQ (q20RQ r g b +ℚ nat 128) (nat 255 +ℚ 1 // 2) =
+      lin (rg.1) (reify atom) unfold follows in tt in
+  (hlow, hhigh)
+-- ---- Cast equality from rational interval bounds ---------------------------
+
+mod _ where
+  unfolding val float_as_unsigned to_signed positive_part neg_ℤ negative ◌//◌
+  pub cast_bounded : (y : Float) (k : ℕ)
+    → IsFinite y → leQ (nat k) (val y) → ltQ (val y) (nat (k + 1))
+    → k < 255
+    → float_as_unsigned 8 y ≡ k
+  cast_bounded (nan _ _ _) k never _ _ _ = absurd never
+  cast_bounded (inf false) k never _ _ _ = absurd never
+  cast_bounded (inf true) k never _ _ _ = absurd never
+  cast_bounded (fin true m e) k _ hlo hhi hk =
+    elim (dec_le 1 k) [
+      | yes h1k ↦
+          let hneg : leQ (nat k) (qneg ((m * up e) // down e)) =
+              subst (λ z. leQ (nat k) z) (val_fin_true m e) hlo in
+          let hnneg : leQ ℚ𝟘 ((m * up e) // down e) =
+              //_nonneg (m * up e) (down e) in
+          let hqnn : leQ (qneg ((m * up e) // down e)) ℚ𝟘 =
+              subst (λ z. leQ (qneg ((m * up e) // down e)) z)
+                (signed-zero true)
+                (neg_anti ℚ_algebra ℚ𝟘 ((m * up e) // down e) hnneg) in
+          let hk1 : leQ (nat 1) (nat k) = nat_mono 1 k (omega only h1k) in
+          let h1neg : leQ (nat 1) (qneg ((m * up e) // down e)) =
+              ≤_trans _ _ _ hk1 hneg in
+          let h10 : leQ (nat 1) ℚ𝟘 = ≤_trans _ _ _ h1neg hqnn in
+          let hpos1 : ltQ ℚ𝟘 (nat 1) =
+              //_pos 1 1 (omega only) (omega only) in
+          absurd (hpos1 h10)
+      | no hno ↦
+          let hk0 : k ≡ 0 = omega only hno in
+          let hz : float_as_unsigned 8 (fin true m e) ≡ 0 =
+              neg_pos_zero (min (ndiv (m * up e) (down e)) (2 ^ 8)) in
+          hz ∙ sym hk0
+    ]
+  cast_bounded (fin false m e) k _ hlo hhi hk =
+    let n : ℕ = m * up e in
+    let d : ℕ = down e in
+    let hd : 0 < d = down_pos e in
+    let hlo' : leQ (nat k) (n // d) =
+        subst (λ z. leQ (nat k) z) (val_fin_false m e) hlo in
+    let hhi' : ltQ (n // d) (nat (k + 1)) =
+        subst (λ z. ltQ z (nat (k + 1))) (val_fin_false m e) hhi in
+    let hlowNat : k * d ≤ n =
+        let hraw : k * d ≤ n * 1 =
+            (//_le_iff k 1 n d (omega only) hd).0 hlo' in
+        subst (λ z. k * d ≤ z) (mul-one n) hraw in
+    let hltNat : n < (k + 1) * d =
+        elim (dec_le ((k + 1) * d) n) [
+          | yes hge ↦
+              let hge1 : (k + 1) * d ≤ n * 1 =
+                  subst (λ z. (k + 1) * d ≤ z) (sym (mul-one n)) hge in
+              let hle : leQ (nat (k + 1)) (n // d) =
+                  (//_le_iff (k + 1) 1 n d (omega only) hd).1 hge1 in
+              absurd (hhi' hle)
+          | no hno ↦ omega only hno
+        ] in
+    let hquot : ndiv n d ≡ k =
+        div-eq_of_lt-le {k = k} d {m = n} hlowNat hltNat in
+    let hmk : min k ((2 ^ 8) - 1) ≡ k =
+        min-eq_left {n = k} {m = (2 ^ 8) - 1} (omega only hk) in
+    let hm : min (ndiv n d) ((2 ^ 8) - 1) ≡ k =
+        ap (λ z. min z ((2 ^ 8) - 1)) hquot ∙ hmk in
+    hm
+-- ---- Adding 0.5: finite range and composed error bound ----------------------
+
+pub add_half_bound : (x : Float) (T : ℚ)
+  → IsFinite x
+  → leQ (qabs (val x -ℚ T)) (nat 512 *ℚ bit 20)
+  → leQ (1 // 2) T × leQ T (nat 255 +ℚ 1 // 2)
+  → IsFinite (add binary32 x kHalfF)
+    × leQ (qabs (val (add binary32 x kHalfF) -ℚ (T +ℚ 1 // 2)))
+      (nat 576 *ℚ bit 20)
+add_half_bound x T xfin hrow hT =
+  let q : ℚ = val x +ℚ val kHalfF in
+  let hTnn : leQ ℚ𝟘 T = ≤_trans _ _ _ (//_nonneg 1 2) hT.0 in
+  let hTabs : qabs T ≡ T = abs_of_nonneg ℚ_algebra T hTnn in
+  let hTle : leQ (qabs T) (nat 255 +ℚ 1 // 2) =
+      subst (λ z. leQ z (nat 255 +ℚ 1 // 2)) (sym hTabs) hT.1 in
+  let htri : leQ (qabs (val x)) (qabs T +ℚ qabs (val x -ℚ T)) =
+      q_abs_le_split (val x) T in
+  let hxabs : leQ (qabs (val x)) (nat 256) =
+      lin (htri & hTle & hrow) (reify atom) unfold follows in tt in
+  let hhalf : leQ (qabs (val kHalfF)) (1 // 2) =
+      let eq : qabs (val kHalfF) ≡ 1 // 2 =
+          ap qabs val_kHalfF ∙ abs_of_nonneg ℚ_algebra (1 // 2) (//_nonneg 1 2) in
+      subst (λ z. leQ z (1 // 2)) (sym eq) (≤_refl ℚ_algebra (1 // 2)) in
+  let hqsplit : leQ (qabs q) (qabs (val x) +ℚ qabs (val kHalfF)) =
+      abs-add ℚ_algebra (val x) (val kHalfF) in
+  let hqle : leQ (qabs q) (nat 257) =
+      lin (hqsplit & hxabs & hhalf) (reify atom) unfold follows in tt in
+  let range : InRange binary32 q =
+      in_range_rat33 q (≤_trans (qabs q) (nat 257) (nat (2 ^ 33))
+        hqle (nat_mono 257 (2 ^ 33) (omega only))) in
+  let H : HasVal (add binary32 x kHalfF) (fl binary32 q) =
+      add_val binary32 x kHalfF xfin tt range in
+  let e_raw : leQ (qabs (val (add binary32 x kHalfF) -ℚ q))
+      (bit 24 *ℚ qabs q +ℚ bit 150) =
+      add_q_err x kHalfF xfin tt range in
+  let e_b257 : leQ (qabs (val (add binary32 x kHalfF) -ℚ q))
+      (nat 257 *ℚ bit 24 +ℚ bit 150) =
+      let le_mul : leQ (bit 24 *ℚ qabs q) (nat 257 *ℚ bit 24) =
+          let h = mul_mono₂ ℚ_algebra (bit 24) (bit 24) (qabs q) (nat 257)
+              bit24_nn (abs_nonneg ℚ_algebra q)
+              (≤_refl ℚ_algebra (bit 24)) hqle in
+          subst (λ z. leQ (bit 24 *ℚ qabs q) z)
+            (qmul-comm (bit 24) (nat 257)) h in
+      let add_le : leQ (bit 24 *ℚ qabs q +ℚ bit 150)
+          (nat 257 *ℚ bit 24 +ℚ bit 150) =
+          add-le-add ℚ_algebra _ _ _ _ le_mul (≤_refl ℚ_algebra (bit 150)) in
+      ≤_trans _ _ _ e_raw add_le in
+  let e_b : leQ (qabs (val (add binary32 x kHalfF) -ℚ q))
+      (nat 32 *ℚ bit 20) =
+      let hab : leQ (nat 257 *ℚ bit 24 +ℚ bit 150) (nat 32 *ℚ bit 20) =
+          lin tt (reify atom) unfold follows in tt in
+      ≤_trans _ _ _ e_b257 hab in
+  let T2 : ℚ = T +ℚ val kHalfF in
+  let split2 : leQ (qabs (val (add binary32 x kHalfF) -ℚ T2))
+      (qabs (val (add binary32 x kHalfF) -ℚ q) +ℚ qabs (val x -ℚ T)) =
+      let s : val (add binary32 x kHalfF) -ℚ T2
+          -ℚ (val (add binary32 x kHalfF) -ℚ q) ≡ val x -ℚ T =
+          ringℚ (reify atom) unfold alike in tt in
+      subst (λ z. leQ (qabs (val (add binary32 x kHalfF) -ℚ T2))
+          (qabs (val (add binary32 x kHalfF) -ℚ q) +ℚ qabs z)) s
+        (q_abs_le_split (val (add binary32 x kHalfF) -ℚ T2)
+          (val (add binary32 x kHalfF) -ℚ q)) in
+  let raw2 : leQ (qabs (val (add binary32 x kHalfF) -ℚ T2))
+      (nat 32 *ℚ bit 20 +ℚ nat 512 *ℚ bit 20) =
+      lin (split2 & e_b & hrow) (reify atom) unfold follows in tt in
+  let tot : leQ (nat 32 *ℚ bit 20 +ℚ nat 512 *ℚ bit 20) (nat 576 *ℚ bit 20) =
+      lin tt (reify atom) unfold follows in tt in
+  let hT2eq : T2 ≡ T +ℚ 1 // 2 =
+      ap (λ z. T +ℚ z) val_kHalfF in
+  let b : leQ (qabs (val (add binary32 x kHalfF) -ℚ (T +ℚ 1 // 2)))
+      (nat 576 *ℚ bit 20) =
+      subst (λ z. leQ (qabs (val (add binary32 x kHalfF) -ℚ z))
+        (nat 576 *ℚ bit 20)) hT2eq (≤_trans _ _ _ raw2 tot) in
+  (H.0, b)
+-- ---- Floor-division shift by an integer multiple of the divisor ------------
+
+mod _ where
+  unfolding floor_div
+  pub floor_div_add_M : (z : ℤ) (k M : ℕ) → 0 < M
+    → floor_div (z +ℤ pos (k * M)) M ≡ floor_div z M +ℤ pos k
+  floor_div_add_M z k M hM =
+    let h1 : floor_div (z +ℤ pos (k * M)) M ≡ floor_div z M +ℤ pos k =
+        grind only (hM) in
+    h1
+
+mod _ where
+  unfolding floor_div
+  pub floor_div_pos_eq : (W M : ℕ) → 0 < M
+    → floor_div (pos W) M ≡ pos (ndiv W M)
+  floor_div_pos_eq W M hM = grind only (hM)
+
+abbrev Wcb : (r g b : ℕ) → ℕ
+Wcb r g b =
+  (176933 * g + 524288 * b + 128 * 1048576 + 524288)
+    - (176933 * r + 524288 * g)
+
+abbrev Wcr : (r g b : ℕ) → ℕ
+Wcr r g b =
+  (524288 * r + 85262 * g + 128 * 1048576 + 524288)
+    - (524288 * g + 85262 * b)
+
+mod _ where
+  unfolding Wcb Wcr q20BExact q20RExact
+  pub Wcb_dge : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → 176933 * r + 524288 * g
+        ≤ 176933 * g + 524288 * b + 128 * 1048576 + 524288
+  Wcb_dge r g b hr hg hb = omega only (hr, hg, hb)
+
+  pub Wcr_dge : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → 524288 * g + 85262 * b
+        ≤ 524288 * r + 85262 * g + 128 * 1048576 + 524288
+  Wcr_dge r g b hr hg hb = omega only (hr, hg, hb)
+
+  pub q20B_w_eq : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → (q20BExact r g b +ℤ pos 524288 +ℤ pos (128 * 1048576))
+        ≡ pos (Wcb r g b)
+  q20B_w_eq r g b hr hg hb =
+    grind only (Wcb_dge r g b hr hg hb, q20BExact_posdiff r g b hr hg hb)
+
+  pub q20R_w_eq : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → (q20RExact r g b +ℤ pos 524288 +ℤ pos (128 * 1048576))
+        ≡ pos (Wcr r g b)
+  q20R_w_eq r g b hr hg hb =
+    grind only (Wcr_dge r g b hr hg hb, q20RExact_posdiff r g b hr hg hb)
+
+pub q20B_level_shift : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20BLevel r g b +ℤ pos 128 ≡ pos (ndiv (Wcb r g b) 1048576)
+unfolding q20BLevel
+q20B_level_shift r g b hr hg hb =
+  let M : ℕ = 1048576 in
+  let z' : ℤ = q20BExact r g b +ℤ pos 524288 in
+  let hshift : floor_div (z' +ℤ pos (128 * M)) M
+      ≡ floor_div z' M +ℤ pos 128 =
+      floor_div_add_M z' 128 M (omega only) in
+  let hw : z' +ℤ pos (128 * M) ≡ pos (Wcb r g b) =
+      q20B_w_eq r g b hr hg hb in
+  let hpos : floor_div (pos (Wcb r g b)) M
+      ≡ pos (ndiv (Wcb r g b) M) =
+      floor_div_pos_eq (Wcb r g b) M (omega only) in
+  sym hshift ∙ ap (λ z. floor_div z M) hw ∙ hpos
+
+pub q20R_level_shift : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20RLevel r g b +ℤ pos 128 ≡ pos (ndiv (Wcr r g b) 1048576)
+unfolding q20RLevel
+q20R_level_shift r g b hr hg hb =
+  let M : ℕ = 1048576 in
+  let z' : ℤ = q20RExact r g b +ℤ pos 524288 in
+  let hshift : floor_div (z' +ℤ pos (128 * M)) M
+      ≡ floor_div z' M +ℤ pos 128 =
+      floor_div_add_M z' 128 M (omega only) in
+  let hw : z' +ℤ pos (128 * M) ≡ pos (Wcr r g b) =
+      q20R_w_eq r g b hr hg hb in
+  let hpos : floor_div (pos (Wcr r g b)) M
+      ≡ pos (ndiv (Wcr r g b) M) =
+      floor_div_pos_eq (Wcr r g b) M (omega only) in
+  sym hshift ∙ ap (λ z. floor_div z M) hw ∙ hpos
+pub q20B_byte_eq_min : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20BByte r g b ≡ min (ndiv (Wcb r g b) 1048576) 255
+unfolding q20BClampLevel q20BByte positive_part
+q20B_byte_eq_min r g b hr hg hb =
+  let lvl : ℤ = q20BLevel r g b in
+  let q : ℕ = ndiv (Wcb r g b) 1048576 in
+  let hshift : lvl +ℤ pos 128 ≡ pos q =
+      q20B_level_shift r g b hr hg hb in
+  let hbounds = q20_B_level_bounds r g b hr hg hb in
+  elim (leb_ℤ lvl (pos 127)) as
+    (λ k. (leb_ℤ lvl (pos 127) ≡ k)
+      → q20BByte r g b ≡ min q 255) [
+    | true ↦ λ hk.
+        let hle : lvl ≤ℤ pos 127 = grind only (hk) in
+        let hqle : q ≤ 255 = grind only (hle, hshift) in
+        let hmin : min q 255 ≡ q =
+            min-eq_left {n = q} {m = 255} (omega only hqle) in
+        let hbyte_cond : q20BByte r g b
+            ≡ positive_part (lvl +ℤ pos 128) =
+            rw hk refl in
+        let hpospart : positive_part (lvl +ℤ pos 128) ≡ q =
+            subst (λ z. positive_part z ≡ q) (sym hshift)
+              (refl {a = q}) in
+        let hbyte : q20BByte r g b ≡ q = hbyte_cond ∙ hpospart in
+        hbyte ∙ sym hmin
+    | false ↦ λ hk.
+        let hgt : pos 127 <ℤ lvl = grind only (hk) in
+        let heqL : lvl ≡ pos 128 = grind only (hgt, hbounds.1) in
+        let hq256 : q ≡ 256 = grind only (heqL, hshift) in
+        let hbyte_cond : q20BByte r g b ≡ 255 = rw hk refl in
+        let hmin : min q 255 ≡ 255 =
+            let hm1 : min 256 255 ≡ 255 =
+                min-eq_right {n = 255} {m = 256} (omega only) in
+            subst (λ z. min z 255 ≡ 255) (sym hq256) hm1 in
+        hbyte_cond ∙ sym hmin
+  ] refl
+pub q20R_byte_eq_min : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20RByte r g b ≡ min (ndiv (Wcr r g b) 1048576) 255
+unfolding q20RClampLevel q20RByte positive_part
+q20R_byte_eq_min r g b hr hg hb =
+  let lvl : ℤ = q20RLevel r g b in
+  let q : ℕ = ndiv (Wcr r g b) 1048576 in
+  let hshift : lvl +ℤ pos 128 ≡ pos q =
+      q20R_level_shift r g b hr hg hb in
+  let hbounds = q20_R_level_bounds r g b hr hg hb in
+  elim (leb_ℤ lvl (pos 127)) as
+    (λ k. (leb_ℤ lvl (pos 127) ≡ k)
+      → q20RByte r g b ≡ min q 255) [
+    | true ↦ λ hk.
+        let hle : lvl ≤ℤ pos 127 = grind only (hk) in
+        let hqle : q ≤ 255 = grind only (hle, hshift) in
+        let hmin : min q 255 ≡ q =
+            min-eq_left {n = q} {m = 255} (omega only hqle) in
+        let hbyte_cond : q20RByte r g b
+            ≡ positive_part (lvl +ℤ pos 128) =
+            rw hk refl in
+        let hpospart : positive_part (lvl +ℤ pos 128) ≡ q =
+            subst (λ z. positive_part z ≡ q) (sym hshift)
+              (refl {a = q}) in
+        let hbyte : q20RByte r g b ≡ q = hbyte_cond ∙ hpospart in
+        hbyte ∙ sym hmin
+    | false ↦ λ hk.
+        let hgt : pos 127 <ℤ lvl = grind only (hk) in
+        let heqL : lvl ≡ pos 128 = grind only (hgt, hbounds.1) in
+        let hq256 : q ≡ 256 = grind only (heqL, hshift) in
+        let hbyte_cond : q20RByte r g b ≡ 255 = rw hk refl in
+        let hmin : min q 255 ≡ 255 =
+            let hm1 : min 256 255 ≡ 255 =
+                min-eq_right {n = 255} {m = 256} (omega only) in
+            subst (λ z. min z 255 ≡ 255) (sym hq256) hm1 in
+        hbyte_cond ∙ sym hmin
+  ] refl
+pub nat_diff_eq : (D B : ℕ) → B ≤ D → nat (D - B) ≡ nat D -ℚ nat B
+nat_diff_eq D B hle =
+  let hsum : D ≡ (D - B) + B = sym (sub-add_cancel hle) in
+  let hnat : nat D ≡ nat (D - B) +ℚ nat B =
+      ap nat hsum ∙ nat-add (D - B) B in
+  lin (hnat) (reify atom) unfold follows in tt
+
+pub q20B_half_eq_W : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20BQ r g b +ℚ nat 128 +ℚ 1 // 2
+      ≡ nat (Wcb r g b) / nat 1048576
+q20B_half_eq_W r g b hr hg hb =
+  let M : ℕ = 1048576 in
+  let A : ℕ = 176933 * g + 524288 * b in
+  let B : ℕ = 176933 * r + 524288 * g in
+  let D : ℕ = A + 128 * M + 524288 in
+  let q : ℚ = q20BQ r g b in
+  let hDle : B ≤ D = Wcb_dge r g b hr hg hb in
+  let hqmul : q *ℚ nat M ≡ nat A -ℚ nat B = q20BQ_mulM r g b hr hg hb in
+  let hdiff : nat (D - B) ≡ nat D -ℚ nat B = nat_diff_eq D B hDle in
+  let hd1 : nat D ≡ nat (A + 128 * M) +ℚ nat 524288 =
+      nat-add (A + 128 * M) 524288 in
+  let hd2 : nat (A + 128 * M) ≡ nat A +ℚ nat (128 * M) =
+      nat-add A (128 * M) in
+  let hd3 : nat (128 * M) ≡ nat 128 *ℚ nat M = nat-mul 128 M in
+  let hnatD : nat D ≡ nat A +ℚ nat 128 *ℚ nat M +ℚ nat 524288 =
+      let t1 : nat D ≡ nat A +ℚ nat (128 * M) +ℚ nat 524288 =
+          subst (λ z. nat D ≡ z +ℚ nat 524288) hd2 hd1 in
+      subst (λ z. nat D ≡ nat A +ℚ z +ℚ nat 524288) hd3 t1 in
+  let hnatW : nat (D - B) ≡ nat A -ℚ nat B +ℚ nat 128 *ℚ nat M
+        +ℚ nat 524288 =
+      let t1 : nat (D - B)
+          ≡ (nat A +ℚ nat 128 *ℚ nat M +ℚ nat 524288) -ℚ nat B =
+          subst (λ z. nat (D - B) ≡ z -ℚ nat B) hnatD hdiff in
+      let t2 : (nat A +ℚ nat 128 *ℚ nat M +ℚ nat 524288) -ℚ nat B
+          ≡ nat A -ℚ nat B +ℚ nat 128 *ℚ nat M +ℚ nat 524288 =
+          ringℚ (reify atom) unfold alike in tt in
+      t1 ∙ t2 in
+  let hhalfM : (1 // 2) *ℚ nat M ≡ nat 524288 =
+      ringℚ (reify atom) unfold alike in tt in
+  let hdist : (q +ℚ nat 128 +ℚ 1 // 2) *ℚ nat M
+      ≡ q *ℚ nat M +ℚ nat 128 *ℚ nat M +ℚ (1 // 2) *ℚ nat M =
+      ringℚ (reify atom) unfold alike in tt in
+  let hE2 : q *ℚ nat M +ℚ nat 128 *ℚ nat M +ℚ (1 // 2) *ℚ nat M
+      ≡ nat A -ℚ nat B +ℚ nat 128 *ℚ nat M +ℚ (1 // 2) *ℚ nat M =
+      ap (λ z. z +ℚ nat 128 *ℚ nat M +ℚ (1 // 2) *ℚ nat M) hqmul in
+  let hE3 : nat A -ℚ nat B +ℚ nat 128 *ℚ nat M +ℚ (1 // 2) *ℚ nat M
+      ≡ nat A -ℚ nat B +ℚ nat 128 *ℚ nat M +ℚ nat 524288 =
+      ap (λ z. nat A -ℚ nat B +ℚ nat 128 *ℚ nat M +ℚ z) hhalfM in
+  let hprodL : (q +ℚ nat 128 +ℚ 1 // 2) *ℚ nat M ≡ nat (D - B) =
+      hdist ∙ hE2 ∙ hE3 ∙ sym hnatW in
+  let hMpos : 0 < M = omega only in
+  let hMq : ltQ ℚ𝟘 (nat M) = //_pos M 1 hMpos (omega only) in
+  let nzM : ¬ (nat M ≡ ℚ𝟘) = qnotzero_of_pos (nat M) hMq in
+  let hR : (nat (D - B) / nat M) *ℚ nat M ≡ nat (D - B) =
+      qdiv_mul_cancel (nat (D - B)) (nat M) nzM in
+  mul_right_cancel (q +ℚ nat 128 +ℚ 1 // 2) (nat (D - B) / nat M)
+    (nat M) nzM (hprodL ∙ sym hR)
+pub q20R_half_eq_W : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20RQ r g b +ℚ nat 128 +ℚ 1 // 2
+      ≡ nat (Wcr r g b) / nat 1048576
+q20R_half_eq_W r g b hr hg hb =
+  let M : ℕ = 1048576 in
+  let A : ℕ = 524288 * r + 85262 * g in
+  let B : ℕ = 524288 * g + 85262 * b in
+  let D : ℕ = A + 128 * M + 524288 in
+  let q : ℚ = q20RQ r g b in
+  let hDle : B ≤ D = Wcr_dge r g b hr hg hb in
+  let hqmul : q *ℚ nat M ≡ nat A -ℚ nat B = q20RQ_mulM r g b hr hg hb in
+  let hdiff : nat (D - B) ≡ nat D -ℚ nat B = nat_diff_eq D B hDle in
+  let hd1 : nat D ≡ nat (A + 128 * M) +ℚ nat 524288 =
+      nat-add (A + 128 * M) 524288 in
+  let hd2 : nat (A + 128 * M) ≡ nat A +ℚ nat (128 * M) =
+      nat-add A (128 * M) in
+  let hd3 : nat (128 * M) ≡ nat 128 *ℚ nat M = nat-mul 128 M in
+  let hnatD : nat D ≡ nat A +ℚ nat 128 *ℚ nat M +ℚ nat 524288 =
+      let t1 : nat D ≡ nat A +ℚ nat (128 * M) +ℚ nat 524288 =
+          subst (λ z. nat D ≡ z +ℚ nat 524288) hd2 hd1 in
+      subst (λ z. nat D ≡ nat A +ℚ z +ℚ nat 524288) hd3 t1 in
+  let hnatW : nat (D - B) ≡ nat A -ℚ nat B +ℚ nat 128 *ℚ nat M
+        +ℚ nat 524288 =
+      let t1 : nat (D - B)
+          ≡ (nat A +ℚ nat 128 *ℚ nat M +ℚ nat 524288) -ℚ nat B =
+          subst (λ z. nat (D - B) ≡ z -ℚ nat B) hnatD hdiff in
+      let t2 : (nat A +ℚ nat 128 *ℚ nat M +ℚ nat 524288) -ℚ nat B
+          ≡ nat A -ℚ nat B +ℚ nat 128 *ℚ nat M +ℚ nat 524288 =
+          ringℚ (reify atom) unfold alike in tt in
+      t1 ∙ t2 in
+  let hhalfM : (1 // 2) *ℚ nat M ≡ nat 524288 =
+      ringℚ (reify atom) unfold alike in tt in
+  let hdist : (q +ℚ nat 128 +ℚ 1 // 2) *ℚ nat M
+      ≡ q *ℚ nat M +ℚ nat 128 *ℚ nat M +ℚ (1 // 2) *ℚ nat M =
+      ringℚ (reify atom) unfold alike in tt in
+  let hE2 : q *ℚ nat M +ℚ nat 128 *ℚ nat M +ℚ (1 // 2) *ℚ nat M
+      ≡ nat A -ℚ nat B +ℚ nat 128 *ℚ nat M +ℚ (1 // 2) *ℚ nat M =
+      ap (λ z. z +ℚ nat 128 *ℚ nat M +ℚ (1 // 2) *ℚ nat M) hqmul in
+  let hE3 : nat A -ℚ nat B +ℚ nat 128 *ℚ nat M +ℚ (1 // 2) *ℚ nat M
+      ≡ nat A -ℚ nat B +ℚ nat 128 *ℚ nat M +ℚ nat 524288 =
+      ap (λ z. nat A -ℚ nat B +ℚ nat 128 *ℚ nat M +ℚ z) hhalfM in
+  let hprodL : (q +ℚ nat 128 +ℚ 1 // 2) *ℚ nat M ≡ nat (D - B) =
+      hdist ∙ hE2 ∙ hE3 ∙ sym hnatW in
+  let hMpos : 0 < M = omega only in
+  let hMq : ltQ ℚ𝟘 (nat M) = //_pos M 1 hMpos (omega only) in
+  let nzM : ¬ (nat M ≡ ℚ𝟘) = qnotzero_of_pos (nat M) hMq in
+  let hR : (nat (D - B) / nat M) *ℚ nat M ≡ nat (D - B) =
+      qdiv_mul_cancel (nat (D - B)) (nat M) nzM in
+  mul_right_cancel (q +ℚ nat 128 +ℚ 1 // 2) (nat (D - B) / nat M)
+    (nat M) nzM (hprodL ∙ sym hR)
+-- ---- Rational decomposition of W / 2^20 and absolute bound helpers --------
+
+pub abs_le_upper : (z E : ℚ) → leQ (qabs z) E → leQ z E
+abs_le_upper z E h =
+  ≤_trans z (qabs z) E (≤-abs ℚ_algebra z) h
+
+pub abs_le_lower : (z E : ℚ) → leQ (qabs z) E → leQ (qneg E) z
+abs_le_lower z E h =
+  let h1 : leQ (qneg z) E = ≤_trans (qneg z) (qabs z) E (neg-≤-abs ℚ_algebra z) h in
+  let h2 : leQ (qneg E) (qneg (qneg z)) = neg_anti ℚ_algebra (qneg z) E h1 in
+  subst (λ zz. leQ (qneg E) zz) (neg-neg ℚ_algebra z) h2
+
+pub q_mul_decomp : (W M : ℕ) → 0 < M
+  → nat W / nat M ≡ nat (ndiv W M) +ℚ nat (W % M) / nat M
+q_mul_decomp W M hM =
+  let q : ℕ = ndiv W M in
+  let r : ℕ = W % M in
+  let hdiv : q * M + r ≡ W = div-add-mod' W M in
+  let hnat0 : nat W ≡ nat (q * M) +ℚ nat r =
+      sym (ap nat hdiv) ∙ nat-add (q * M) r in
+  let hnat1 : nat (q * M) ≡ nat q *ℚ nat M = nat-mul q M in
+  let hnatW : nat W ≡ nat q *ℚ nat M +ℚ nat r =
+      subst (λ z. nat W ≡ z +ℚ nat r) hnat1 hnat0 in
+  let hMq : ltQ ℚ𝟘 (nat M) = //_pos M 1 hM (omega only) in
+  let nzM : ¬ (nat M ≡ ℚ𝟘) = qnotzero_of_pos (nat M) hMq in
+  let d : ℚ = nat r / nat M in
+  let hpart : d *ℚ nat M ≡ nat r =
+      qdiv_mul_cancel (nat r) (nat M) nzM in
+  let hdist : (nat q +ℚ d) *ℚ nat M ≡ nat q *ℚ nat M +ℚ d *ℚ nat M =
+      ringℚ (reify atom) unfold alike in tt in
+  let hdist2 : nat q *ℚ nat M +ℚ d *ℚ nat M
+      ≡ nat q *ℚ nat M +ℚ nat r =
+      ap (λ z. nat q *ℚ nat M +ℚ z) hpart in
+  let hRmul : (nat q +ℚ d) *ℚ nat M ≡ nat W =
+      hdist ∙ hdist2 ∙ sym hnatW in
+  let hLmul : (nat W / nat M) *ℚ nat M ≡ nat W =
+      qdiv_mul_cancel (nat W) (nat M) nzM in
+  mul_right_cancel (nat W / nat M) (nat q +ℚ d) (nat M) nzM
+    (hLmul ∙ sym hRmul)
+
+pub bit20_eq : bit 20 ≡ 1 // 1048576
+bit20_eq = refl
+
+pub bit20_mul_M : bit 20 *ℚ nat 1048576 ≡ ℚ𝟙
+bit20_mul_M = //-mul 1 1048576 (omega only)
+
+pub E576_mul_M : (nat 576 *ℚ bit 20) *ℚ nat 1048576 ≡ nat 576
+E576_mul_M =
+  let h1 : (nat 576 *ℚ bit 20) *ℚ nat 1048576
+      ≡ nat 576 *ℚ (bit 20 *ℚ nat 1048576) =
+      ringℚ (reify atom) unfold alike in tt in
+  let h2 : nat 576 *ℚ (bit 20 *ℚ nat 1048576) ≡ nat 576 *ℚ ℚ𝟙 =
+      ap (λ z. nat 576 *ℚ z) bit20_mul_M in
+  h1 ∙ h2 ∙ (ringℚ (reify atom) unfold alike in tt)
+
+pub E576_val : nat 576 *ℚ bit 20 ≡ 576 // 1048576
+E576_val =
+  let hbit : bit 20 ≡ 1 // 1048576 = bit20_eq in
+  let h1 : nat 576 *ℚ bit 20 ≡ nat 576 *ℚ (1 // 1048576) =
+      ap (λ z. nat 576 *ℚ z) hbit in
+  h1 ∙ (ringℚ (reify atom) unfold alike in tt)
+
+pub byte_eq_rem_gap : (y : Float) (W : ℕ)
+  → IsFinite y
+  → leQ (qabs (val y -ℚ nat W / nat 1048576)) (nat 576 *ℚ bit 20)
+  → 1136 ≤ W % 1048576
+  → W % 1048576 ≤ 1047440
+  → ndiv W 1048576 ≤ 255
+  → float_as_unsigned 8 y ≡ min (ndiv W 1048576) 255
+byte_eq_rem_gap y W yfin hy hlo hhi hqle =
+  let M : ℕ = 1048576 in
+  let q : ℕ = ndiv W M in
+  let rem : ℕ = W % M in
+  let d : ℚ = nat rem / nat M in
+  let base : ℚ = nat W / nat M in
+  let base2 : ℚ = nat q +ℚ d in
+  let E : ℚ = nat 576 *ℚ bit 20 in
+  let hMpos : 0 < M = omega only in
+  let hdec : base ≡ base2 = q_mul_decomp W M hMpos in
+  let hrow0 : leQ (qabs (val y -ℚ base2)) E =
+      subst (λ z. leQ (qabs (val y -ℚ z)) E) hdec hy in
+  let hup : leQ (val y -ℚ base2) E = abs_le_upper _ _ hrow0 in
+  let hdn : leQ (qneg E) (val y -ℚ base2) = abs_le_lower _ _ hrow0 in
+  let hpart : d *ℚ nat M ≡ nat rem =
+      qdiv_mul_cancel (nat rem) (nat M)
+        (qnotzero_of_pos (nat M) (//_pos M 1 (omega only) (omega only))) in
+  let hEM : E *ℚ nat M ≡ nat 576 = E576_mul_M in
+  let hloQ : leQ (nat 1136) (nat rem) = nat_mono 1136 rem hlo in
+  let hE_d : leQ E d =
+      lin (hEM & hpart & hloQ) (reify atom) unfold follows in tt in
+  let hhiQ : leQ (nat rem) (nat 1047440) = nat_mono rem 1047440 hhi in
+  let hdE_one : leQ (d +ℚ E) ℚ𝟙 =
+      lin (hEM & hpart & hhiQ) (reify atom) unfold follows in tt in
+  let hlow : leQ (nat q) (val y) =
+      lin (hdn & hE_d) (reify atom) unfold follows in tt in
+  let hstrict : ltQ (d +ℚ E) ℚ𝟙 =
+      lin (hEM & hpart & hhiQ) (reify atom) unfold follows in tt in
+  let hup_le : leQ (val y) (base2 +ℚ E) =
+      lin (hup) (reify atom) unfold follows in tt in
+  let hup2 : ltQ (val y) (nat (q + 1)) =
+      λ hge.
+        let hcomb : leQ (nat (q + 1)) (base2 +ℚ E) =
+            ≤_trans _ (val y) _ hge hup_le in
+        let hcomb2 : leQ (nat (q + 1)) (nat q +ℚ d +ℚ E) = hcomb in
+        let hnatq1 : nat (q + 1) ≡ nat q +ℚ ℚ𝟙 = nat-add q 1 in
+        let h1 : leQ ℚ𝟙 (d +ℚ E) =
+            lin (hcomb2 & hnatq1) (reify atom) unfold follows in tt in
+        hstrict h1 in
+  elim (dec_lt q 255) [
+    | yes hqlt ↦
+        let hcast : float_as_unsigned 8 y ≡ q =
+            cast_bounded y q yfin hlow hup2 hqlt in
+        let hmin : min q 255 ≡ q =
+            min-eq_left {n = q} {m = 255} (omega only hqlt) in
+        hcast ∙ sym hmin
+    | no hqge ↦
+        let hq255 : q ≡ 255 = omega only (hqle, hqge) in
+        let hlow255 : leQ (nat 255) (val y) =
+            subst (λ z. leQ (nat z) (val y)) hq255 hlow in
+        let hcast : float_as_unsigned 8 y ≡ 255 =
+            cast_atleast_255 y yfin hlow255 in
+        let hmin : min q 255 ≡ 255 =
+            let hm : min 255 255 ≡ 255 =
+                min-eq_left {n = 255} {m = 255} (le_refl 255) in
+            subst (λ z. min z 255 ≡ 255) (sym hq255) hm in
+        hcast ∙ sym hmin
+  ]
+
+mod _ where
+  unfolding fastRoundU8F
+  pub q20B_non_tie_byte : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → 1136 ≤ Wcb r g b % 1048576
+    → Wcb r g b % 1048576 ≤ 1047440
+    → fastRoundU8F (add binary32
+        (rowF kCbRF kCbGF kCbBF
+          (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        k128F)
+      ≡ q20BByte r g b
+  q20B_non_tie_byte r g b hr hg hb hlo hhi =
+    let rf = of_int binary32 (pos r) in
+    let gf = of_int binary32 (pos g) in
+    let bf = of_int binary32 (pos b) in
+    let x = add binary32 (rowF kCbRF kCbGF kCbBF rf gf bf) k128F in
+    let T : ℚ = q20BQ r g b +ℚ nat 128 in
+    let W : ℕ = Wcb r g b in
+    let M : ℕ = 1048576 in
+    let base : ℚ = nat W / nat M in
+    let row = scalar_b_row_bound r g b hr hg hb in
+    let full = scalar_b_full_bound r g b hr hg hb in
+    let hT = q20B_T_range r g b hr hg hb in
+    let ah = add_half_bound x T full.0 full.1 hT in
+    let hbase : T +ℚ 1 // 2 ≡ base = q20B_half_eq_W r g b hr hg hb in
+    let hy : leQ (qabs (val (add binary32 x kHalfF) -ℚ base))
+        (nat 576 *ℚ bit 20) =
+        subst (λ z. leQ (qabs (val (add binary32 x kHalfF) -ℚ z))
+          (nat 576 *ℚ bit 20)) hbase ah.1 in
+    -- ndiv W M <= 255 from base <= 256 and nonvanishing remainder.
+    let d : ℚ = nat (W % M) / nat M in
+    let q : ℕ = ndiv W M in
+    let hdec : base ≡ nat q +ℚ d = q_mul_decomp W M (omega only) in
+    let hbase_le : leQ base (nat 256) =
+        let ht1 : leQ (T +ℚ 1 // 2) (nat 256) =
+            lin (hT.1) (reify atom) unfold follows in tt in
+        subst (λ z. leQ z (nat 256)) hbase ht1 in
+    let hMq : ltQ ℚ𝟘 (nat M) = //_pos M 1 (omega only) (omega only) in
+    let hpart_d : d *ℚ nat M ≡ nat (W % M) =
+        qdiv_mul_cancel (nat (W % M)) (nat M)
+          (qnotzero_of_pos (nat M) hMq) in
+    let hloQ : leQ (nat 1136) (nat (W % M)) = nat_mono 1136 (W % M) hlo in
+    let hdpos : ltQ ℚ𝟘 d =
+        lin (hpart_d & hloQ) (reify atom) unfold follows in tt in
+    let hqle : q ≤ 255 =
+        elim (dec_le 256 q) [
+          | yes hge ↦
+              let hgeNat : leQ (nat 256) (nat q) = nat_mono 256 q hge in
+              let hbg : ltQ (nat 256) base =
+                  lin (hdec & hgeNat & hdpos) (reify atom) unfold follows in tt in
+              absurd (hbg hbase_le)
+          | no hlt ↦ omega only hlt
+        ] in
+    let hgap : float_as_unsigned 8 (add binary32 x kHalfF)
+        ≡ min q 255 =
+        byte_eq_rem_gap (add binary32 x kHalfF) W ah.0 hy hlo hhi hqle in
+    let hbm : q20BByte r g b ≡ min q 255 =
+        q20B_byte_eq_min r g b hr hg hb in
+    hgap ∙ sym hbm
+mod _ where
+  unfolding fastRoundU8F
+  pub q20R_non_tie_byte : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+    → 1136 ≤ Wcr r g b % 1048576
+    → Wcr r g b % 1048576 ≤ 1047440
+    → fastRoundU8F (add binary32
+        (rowF kCrRF kCrGF kCrBF
+          (of_int binary32 (pos r)) (of_int binary32 (pos g)) (of_int binary32 (pos b)))
+        k128F)
+      ≡ q20RByte r g b
+  q20R_non_tie_byte r g b hr hg hb hlo hhi =
+    let rf = of_int binary32 (pos r) in
+    let gf = of_int binary32 (pos g) in
+    let bf = of_int binary32 (pos b) in
+    let x = add binary32 (rowF kCrRF kCrGF kCrBF rf gf bf) k128F in
+    let T : ℚ = q20RQ r g b +ℚ nat 128 in
+    let W : ℕ = Wcr r g b in
+    let M : ℕ = 1048576 in
+    let base : ℚ = nat W / nat M in
+    let row = scalar_r_row_bound r g b hr hg hb in
+    let full = scalar_r_full_bound r g b hr hg hb in
+    let hT = q20R_T_range r g b hr hg hb in
+    let ah = add_half_bound x T full.0 full.1 hT in
+    let hbase : T +ℚ 1 // 2 ≡ base = q20R_half_eq_W r g b hr hg hb in
+    let hy : leQ (qabs (val (add binary32 x kHalfF) -ℚ base))
+        (nat 576 *ℚ bit 20) =
+        subst (λ z. leQ (qabs (val (add binary32 x kHalfF) -ℚ z))
+          (nat 576 *ℚ bit 20)) hbase ah.1 in
+    -- ndiv W M <= 255 from base <= 256 and nonvanishing remainder.
+    let d : ℚ = nat (W % M) / nat M in
+    let q : ℕ = ndiv W M in
+    let hdec : base ≡ nat q +ℚ d = q_mul_decomp W M (omega only) in
+    let hbase_le : leQ base (nat 256) =
+        let ht1 : leQ (T +ℚ 1 // 2) (nat 256) =
+            lin (hT.1) (reify atom) unfold follows in tt in
+        subst (λ z. leQ z (nat 256)) hbase ht1 in
+    let hMq : ltQ ℚ𝟘 (nat M) = //_pos M 1 (omega only) (omega only) in
+    let hpart_d : d *ℚ nat M ≡ nat (W % M) =
+        qdiv_mul_cancel (nat (W % M)) (nat M)
+          (qnotzero_of_pos (nat M) hMq) in
+    let hloQ : leQ (nat 1136) (nat (W % M)) = nat_mono 1136 (W % M) hlo in
+    let hdpos : ltQ ℚ𝟘 d =
+        lin (hpart_d & hloQ) (reify atom) unfold follows in tt in
+    let hqle : q ≤ 255 =
+        elim (dec_le 256 q) [
+          | yes hge ↦
+              let hgeNat : leQ (nat 256) (nat q) = nat_mono 256 q hge in
+              let hbg : ltQ (nat 256) base =
+                  lin (hdec & hgeNat & hdpos) (reify atom) unfold follows in tt in
+              absurd (hbg hbase_le)
+          | no hlt ↦ omega only hlt
+        ] in
+    let hgap : float_as_unsigned 8 (add binary32 x kHalfF)
+        ≡ min q 255 =
+        byte_eq_rem_gap (add binary32 x kHalfF) W ah.0 hy hlo hhi hqle in
+    let hbm : q20RByte r g b ≡ min q 255 =
+        q20R_byte_eq_min r g b hr hg hb in
+    hgap ∙ sym hbm
+
+-- Remaining exact arithmetic gaps for a complete unconditional closure:
+--   (1) cbOK (suc d) -> 1136 <= Wcb r g b % 2^20 <= 1047440 for the relevant
+--       signed byte difference (the current checker proves cbOK, and
+--       q20B_non_tie_byte consumes the margin directly); similarly crOK -> Wcr.
+--   (2) tie inputs (Cb: r=g and b-g odd; Cr: b=g and r-g odd) satisfy
+--       W % 2^20 = 0; the needed tie-side inequality is
+--       leQ (nat q) (val (add binary32 x kHalfF)), q = W / 2^20.  Empirical
+--       (unchecked) values have nonnegative discrepancy 0 or 8/2^20 for Cb and
+--       zero for Cr; machine-checking this sign inequality is the remaining step.
+--   (3) Y lane: the canonical yOK checker proves all 8*1537 luma residues are in
+--       the guard band or at least 513/2^20 from half, but the checker-to-byte
+--       connection and near-half fallback are not formalized here.
