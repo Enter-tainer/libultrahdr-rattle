@@ -89,7 +89,7 @@ from Rattle.uhdr.specs.ImApply use
     ApplyPixelWordOut, ApplyRowOut, ApplyRowAppendOut,
     ApplyMapOut, ApplyMapAppendOut, le32BytesF,
     SrgbLutOut, SrgbLutAppendOut, NormLutOut, NormLutAppendOut,
-    XGeomOut, XTableOut, XTableAppendOut, GainGeomOut, GainRowOut, GainRowPreOut, SrgbWordOut, RowTapsOut, BlockXGeomOut, BlockPixelWordOut,
+    XGeomOut, XGeomArgs, XTableOut, XTableAppendOut, GainGeomOut, GainRowOut, GainRowPreOut, SrgbWordOut, RowTapsOut, BlockXGeomOut, BlockPixelWordOut,
     BlockBilinearVertOut, bilinearVertF, HRowValF, HRowSegOut, HRowAppendOut, HTableAppendOut, HTableOut,
     InClip, BlockInClip, Bounded, AbsBounded, kFracAbsBound, kRowAbsBound, kVertAbsBound
 from native.List use get_elem?, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-map, length-zip_with, length-replicate, get_or-map_same, get_or-replicate, length, drop, take, drop_left, length-append, take_of_length-le, take-append-drop, length-drop, get_or-take, get_or-drop, drop-take, drop-drop, get_or-append, get_or-append_right, take-append, take-append_of_le, drop-append_of_le, drop-length
@@ -170,6 +170,15 @@ from Rattle.uhdr.crate.needs use
     imapply-hval_row-bilinear_top_fast-requires-clause-s00_ok-goal,
     imapply-hval_row-bilinear_top_fast-requires-clause-s10_ok-goal,
     imapply-fill_hrow-hval_row-v-requires-clause-fx_ok-goal,
+    imapply-bilinear_channel_fast-returns-goal,
+    imapply-make_row_geom-bilinear_frac_fast-fy-requires-clause-coord_ok-goal,
+    imapply-make_x_geom-bilinear_frac_fast-fx-requires-clause-coord_ok-goal,
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s00_ok-goal,
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s10_ok-goal,
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s01_ok-goal,
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s11_ok-goal,
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-fx_ok-goal,
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-fy_ok-goal,
 
 
 -- ---- Index bounds -----------------------------------------------------------
@@ -6319,6 +6328,103 @@ xgeom_fx_abs_bounded x gm_w width x0 sx maxXf fx hgmw hgmwlt hw hwlt hx hsx hmax
         (omega only) hfxval0 in
   subst (λ z. AbsBounded kFracAbsBound z) (sym hfx) hfxval
 
+
+-- Generic bounded coordinate and fraction closure (reused by the scalar
+-- geometry callers; no NaN branches remain).
+pub bilinearCoordF_abs32 : (xf scale maxXf mapX : Float)
+    → AbsBounded (2 ^ 32) xf
+    → AbsBounded (2 ^ 32) scale
+    → AbsBounded (2 ^ 32) maxXf
+    → qle ℚ𝟘 (val maxXf)
+    → is_nan maxXf ≡ false
+    → mapX ≡ bilinearCoordF xf scale maxXf
+    → AbsBounded (2 ^ 32) mapX
+unfolding bilinearCoordF AbsBounded
+bilinearCoordF_abs32 xf scale maxXf mapX hxf hsxA hmaxA hmaxNonneg hmaxNanFalse hmap =
+  let biased = add binary32 xf kHalfF in
+  let nB = 2 * (2 ^ 32 + 1) in
+  let hbiased : AbsBounded nB biased =
+      abs_bounded_add (2 ^ 32) 1 xf kHalfF (omega only) (omega only)
+        hxf abs_kHalfF in
+  let scaled = mul binary32 biased scale in
+  let nScl = 2 * (nB * (2 ^ 32)) in
+  let hscaled : AbsBounded nScl scaled =
+      abs_bounded_mul nB (2 ^ 32) biased scale (omega only) (omega only)
+        hbiased hsxA in
+  let shifted = sub binary32 scaled kHalfF in
+  let nSh = 2 * (nScl + 1) in
+  let hshifted : AbsBounded nSh shifted =
+      abs_bounded_sub nScl 1 scaled kHalfF (omega only) (omega only)
+        hscaled abs_kHalfF in
+  let floored = greatest shifted kZeroF in
+  let hfloored : AbsBounded nSh floored =
+      greatest_zero_abs_closed shifted nSh hshifted in
+  let hflooredNonneg : qle ℚ𝟘 (val floored) =
+      greatest_zero_nonneg shifted hshifted.0 in
+  let hhflooredFin : IsFinite floored = vfinite_is floored hfloored.0 in
+  let hmaxFin : IsFinite maxXf = vfinite_is maxXf hmaxA.0 in
+  let map = least floored maxXf in
+  let hmapFin : VIsFinite map =
+      least_finite_both floored maxXf hfloored.0 hmaxA.0 in
+  let hmapNonneg : qle ℚ𝟘 (val map) =
+      least_nonneg_both floored maxXf hhflooredFin hflooredNonneg hmaxNonneg in
+  let hmapLeMax : qle (val map) (val maxXf) =
+      least_le_right floored maxXf hfloored.0 hmaxA.0 hmaxNanFalse in
+  let hmapLe32 : qle (val map) (nat (2 ^ 32)) =
+      QL.≤_trans (val map) (val maxXf) (nat (2 ^ 32)) hmapLeMax hmaxA.2 in
+  let hmapLower : qle (qneg (nat (2 ^ 32))) (val map) =
+      let lo0 : qle (qneg (nat (2 ^ 32))) ℚ𝟘 =
+          lin (//_nonneg (2 ^ 32) 1) (reify atom) unfold follows in tt in
+      QL.≤_trans (qneg (nat (2 ^ 32))) ℚ𝟘 (val map) lo0 hmapNonneg in
+  let hmapA : AbsBounded (2 ^ 32) map = (hmapFin, hmapLower, hmapLe32) in
+  subst (λ z. AbsBounded (2 ^ 32) z) (sym hmap) hmapA
+
+
+pub bilinearCoordF_map_abs32 : (x gm_w width : ℕ) (sx maxXf mapX : Float)
+    → 0 < gm_w → gm_w < 2 ^ 32 → 0 < width → width < 2 ^ 32 → x < 2 ^ 32
+    → sx ≡ natDiv32 gm_w width
+    → maxXf ≡ of_int binary32 (pos (gm_w - 1))
+    → mapX ≡ bilinearCoordF (of_int binary32 (pos x)) sx maxXf
+    → AbsBounded (2 ^ 32) mapX
+unfolding AbsBounded
+bilinearCoordF_map_abs32 x gm_w width sx maxXf mapX hgmw hgmwlt hw hwlt hx hsx hmax hmap =
+  let xf = of_int binary32 (pos x) in
+  let hxf : AbsBounded (2 ^ 32) xf = of_int_nat_abs32 x (omega only hx) in
+  let hsxAraw = natDiv32_abs32 gm_w width (omega only hgmwlt) hw (omega only hwlt) in
+  let hsxA : AbsBounded (2 ^ 32) sx =
+      subst (λ z. AbsBounded (2 ^ 32) z) (sym hsx) hsxAraw in
+  let maxN = gm_w - 1 in
+  let hmaxAraw = of_int_nat_abs32 maxN (omega only (hgmwlt, hgmw)) in
+  let hmaxA : AbsBounded (2 ^ 32) maxXf =
+      subst (λ z. AbsBounded (2 ^ 32) z) (sym hmax) hmaxAraw in
+  let hmaxNraw = of_int_nat_nonneg maxN (omega only (hgmwlt, hgmw)) in
+  let hmaxN : qle ℚ𝟘 (val maxXf) =
+      subst (λ z. qle ℚ𝟘 (val z)) (sym hmax) hmaxNraw in
+  let hmaxNan : is_nan maxXf ≡ false =
+      ap is_nan hmax ∙ is_nan-of_int binary32 (pos maxN) in
+  bilinearCoordF_abs32 xf sx maxXf mapX hxf hsxA hmaxA hmaxN hmaxNan hmap
+
+pub bilinearFracF_abs_bounded : (coord idxf fx : Float) (idx : ℕ)
+    → AbsBounded (2 ^ 32) coord
+    → AbsBounded (2 ^ 32) idxf
+    → idxf ≡ of_int binary32 (pos idx)
+    → fx ≡ bilinearFracF coord idx
+    → AbsBounded kFracAbsBound fx
+unfolding bilinearFracF AbsBounded
+bilinearFracF_abs_bounded coord idxf fx idx hc hi hieq hfx =
+  let q = sub binary32 coord idxf in
+  let h0 : AbsBounded (2 * (2 ^ 32 + 2 ^ 32)) q =
+      abs_bounded_sub (2 ^ 32) (2 ^ 32) coord idxf (omega only) (omega only) hc hi in
+  let hq : AbsBounded kFracAbsBound q =
+      abs_bounded_mono (2 * (2 ^ 32 + 2 ^ 32)) kFracAbsBound q (omega only) h0 in
+  let fxEq : fx ≡ q = hfx ∙ ap (λ z. sub binary32 coord z) (sym hieq) in
+  subst (λ z. AbsBounded kFracAbsBound z) (sym fxEq) hq
+
+pub bilinearBottomF_eq_top : (s01 s11 fx : Float)
+    → bilinearBottomF s01 s11 fx ≡ bilinearTopF s01 s11 fx
+unfolding bilinearBottomF bilinearTopF
+bilinearBottomF_eq_top s01 s11 fx = refl
+
 pub bilinearVertF_notnan : (top bottom fy : Float)
     → AbsBounded kRowAbsBound top → AbsBounded kRowAbsBound bottom
     → AbsBounded kFracAbsBound fy
@@ -8984,3 +9090,267 @@ imapply-fill_hrow-hval_row-v-requires-clause-fx_ok known =
         known.element-xtf.value
         hgmw hgmwlt hw hwlt hx sxEq maxEq hx0lt hfxEq in
   hres
+
+
+-- ---- Bounded scalar geometry / channel branch eliminations -----------------
+
+pub imapply-make_x_geom-bilinear_frac_fast-fx-requires-clause-coord_ok {𝓁} :
+    imapply-make_x_geom-bilinear_frac_fast-fx-requires-clause-coord_ok-goal {𝓁}
+unfolding XGeomArgs
+imapply-make_x_geom-bilinear_frac_fast-fx-requires-clause-coord_ok known =
+  let x = known.args.x in
+  let width = known.args.width in
+  let gm_w = known.args.gm_w in
+  let sx = known.args.geom.now.sx in
+  let maxxf = known.args.geom.now.max_xf in
+  let xf = known.u32_to_f32-xf.result in
+  let mapx = known.bilinear_coord_fast-map_x.result in
+  let xfEq : xf ≡ of_int binary32 (pos x) =
+      known.u32_to_f32-xf.ensures.value in
+  let mapEq0 : mapx ≡ bilinearCoordF xf sx maxxf =
+      known.bilinear_coord_fast-map_x.ensures.value in
+  let mapEq : mapx ≡ bilinearCoordF (of_int binary32 (pos x)) sx maxxf =
+      mapEq0 ∙ ap (λ z. bilinearCoordF z sx maxxf) xfEq in
+  let (sxEq, maxEq) = known.requires.xgeom_args in
+  bilinearCoordF_map_abs32 x gm_w width sx maxxf mapx
+    known.requires.gm_w_pos known.requires.gm_w_lt
+    known.requires.width_pos known.requires.width_lt
+    known.requires.x_lt sxEq maxEq mapEq
+
+pub imapply-make_row_geom-bilinear_frac_fast-fy-requires-clause-coord_ok {𝓁} :
+    imapply-make_row_geom-bilinear_frac_fast-fy-requires-clause-coord_ok-goal {𝓁}
+unfolding GainGeomOut
+imapply-make_row_geom-bilinear_frac_fast-fy-requires-clause-coord_ok known =
+  let y = known.args.y in
+  let height = known.args.height in
+  let gm_h = known.args.gm_h in
+  let sy = known.args.geom.now.sy in
+  let maxyf = known.args.geom.now.max_yf in
+  let yf = known.u32_to_f32-yf.result in
+  let mapy = known.bilinear_coord_fast-map_y.result in
+  let yfEq : yf ≡ of_int binary32 (pos y) =
+      known.u32_to_f32-yf.ensures.value in
+  let mapEq0 : mapy ≡ bilinearCoordF yf sy maxyf =
+      known.bilinear_coord_fast-map_y.ensures.value in
+  let mapEq : mapy ≡ bilinearCoordF (of_int binary32 (pos y)) sy maxyf =
+      mapEq0 ∙ ap (λ z. bilinearCoordF z sy maxyf) yfEq in
+  let (sxEq, syEq, maxxEq, maxyEq) = known.requires.geom_ok in
+  bilinearCoordF_map_abs32 y gm_h height sy maxyf mapy
+    known.requires.gm_h_pos known.requires.gm_h_lt
+    known.requires.height_pos known.requires.height_lt
+    known.requires.y_lt syEq maxyEq mapEq
+
+pub imapply-bilinear_channel_fast-returns {𝓁} :
+    imapply-bilinear_channel_fast-returns-goal {𝓁}
+unfolding bilinearChannelF bilinearTopF bilinearBottomF bilinearVertF AbsBounded Bounded
+imapply-bilinear_channel_fast-returns known =
+  let s00 = known.args.s00 in
+  let s10 = known.args.s10 in
+  let s01 = known.args.s01 in
+  let s11 = known.args.s11 in
+  let fx = known.args.fx in
+  let fy = known.args.fy in
+  let hs = known.requires.s00_ok in
+  let ht = known.requires.s10_ok in
+  let h01 = known.requires.s01_ok in
+  let h11 = known.requires.s11_ok in
+  let hf = known.requires.fx_ok in
+  let hy = known.requires.fy_ok in
+  let d = sub binary32 gsOneF fx in
+  let hd : AbsBounded (2 * (kFracAbsBound + 1)) d =
+      abs_bounded_sub_one kFracAbsBound fx (omega only) (omega only) hf in
+  let r1 = known.sub_raw-one_minus_fx.result in
+  let H1 : forget_nan_bits r1 ≡ d =
+      known.sub_raw-one_minus_fx.ensures.value
+        ∙ ap (λ z. sub binary32 z fx) lit_gsOne_eq in
+  let eq1 : r1 ≡ d =
+      forget_eq_notnan r1 d H1 (finite_no_nan d (vfinite_is d hd.0)) in
+  let p = mul binary32 s00 d in
+  let hp : AbsBounded (2 * (1 * (2 * (kFracAbsBound + 1)))) p =
+      abs_bounded_mul 1 (2 * (kFracAbsBound + 1)) s00 d (omega only) (omega only)
+        (bounded_to_abs 1 s00 hs) hd in
+  let r2 = known.mul_raw.result in
+  let H2 : forget_nan_bits r2 ≡ p =
+      known.mul_raw.ensures.value ∙ ap (λ z. mul binary32 s00 z) eq1 in
+  let eq2 : r2 ≡ p =
+      forget_eq_notnan r2 p H2 (finite_no_nan p (vfinite_is p hp.0)) in
+  let q = mul binary32 s10 fx in
+  let hq : AbsBounded (2 * (1 * kFracAbsBound)) q =
+      abs_bounded_mul 1 kFracAbsBound s10 fx (omega only) (omega only)
+        (bounded_to_abs 1 s10 ht) hf in
+  let r3 = known.mul_raw-2.result in
+  let H3 : forget_nan_bits r3 ≡ q =
+      known.mul_raw-2.ensures.value ∙ ap (λ z. mul binary32 s10 z) refl in
+  let eq3 : r3 ≡ q =
+      forget_eq_notnan r3 q H3 (finite_no_nan q (vfinite_is q hq.0)) in
+  let top = add binary32 p q in
+  let htop : AbsBounded kRowAbsBound top =
+      bilinearTopF_abs_bounded s00 s10 fx hs ht hf in
+  let r4 = known.add_raw-top.result in
+  let H4 : forget_nan_bits r4 ≡ top =
+      known.add_raw-top.ensures.value
+        ∙ ap₂ (λ a b. add binary32 a b) eq2 eq3 in
+  let eq4 : r4 ≡ top =
+      forget_eq_notnan r4 top H4 (finite_no_nan top (vfinite_is top htop.0)) in
+  let p2 = mul binary32 s01 d in
+  let hp2 : AbsBounded (2 * (1 * (2 * (kFracAbsBound + 1)))) p2 =
+      abs_bounded_mul 1 (2 * (kFracAbsBound + 1)) s01 d (omega only) (omega only)
+        (bounded_to_abs 1 s01 h01) hd in
+  let r5 = known.mul_raw-3.result in
+  let H5 : forget_nan_bits r5 ≡ p2 =
+      known.mul_raw-3.ensures.value ∙ ap (λ z. mul binary32 s01 z) eq1 in
+  let eq5 : r5 ≡ p2 =
+      forget_eq_notnan r5 p2 H5 (finite_no_nan p2 (vfinite_is p2 hp2.0)) in
+  let q2 = mul binary32 s11 fx in
+  let hq2 : AbsBounded (2 * (1 * kFracAbsBound)) q2 =
+      abs_bounded_mul 1 kFracAbsBound s11 fx (omega only) (omega only)
+        (bounded_to_abs 1 s11 h11) hf in
+  let r6 = known.mul_raw-4.result in
+  let H6 : forget_nan_bits r6 ≡ q2 = known.mul_raw-4.ensures.value in
+  let eq6 : r6 ≡ q2 =
+      forget_eq_notnan r6 q2 H6 (finite_no_nan q2 (vfinite_is q2 hq2.0)) in
+  let bot = add binary32 p2 q2 in
+  let hbot : AbsBounded kRowAbsBound bot =
+      bilinearTopF_abs_bounded s01 s11 fx h01 h11 hf in
+  let r7 = known.add_raw-bottom.result in
+  let H7 : forget_nan_bits r7 ≡ bot =
+      known.add_raw-bottom.ensures.value
+        ∙ ap₂ (λ a b. add binary32 a b) eq5 eq6 in
+  let eq7 : r7 ≡ bot =
+      forget_eq_notnan r7 bot H7 (finite_no_nan bot (vfinite_is bot hbot.0)) in
+  let d2 = sub binary32 gsOneF fy in
+  let hd2 : AbsBounded (2 * (kFracAbsBound + 1)) d2 =
+      abs_bounded_sub_one kFracAbsBound fy (omega only) (omega only) hy in
+  let r8 = known.sub_raw.result in
+  let H8 : forget_nan_bits r8 ≡ d2 =
+      known.sub_raw.ensures.value
+        ∙ ap (λ z. sub binary32 z fy) lit_gsOne_eq in
+  let eq8 : r8 ≡ d2 =
+      forget_eq_notnan r8 d2 H8 (finite_no_nan d2 (vfinite_is d2 hd2.0)) in
+  let pt = mul binary32 top d2 in
+  let hpt : AbsBounded (2 * (kRowAbsBound * (2 * (kFracAbsBound + 1)))) pt =
+      abs_bounded_mul kRowAbsBound (2 * (kFracAbsBound + 1)) top d2
+        (omega only) (omega only) htop hd2 in
+  let r9 = known.mul_raw-5.result in
+  let H9 : forget_nan_bits r9 ≡ pt =
+      known.mul_raw-5.ensures.value
+        ∙ ap₂ (λ a b. mul binary32 a b) eq4 eq8 in
+  let eq9 : r9 ≡ pt =
+      forget_eq_notnan r9 pt H9 (finite_no_nan pt (vfinite_is pt hpt.0)) in
+  let qt = mul binary32 bot fy in
+  let hqt : AbsBounded (2 * (kRowAbsBound * kFracAbsBound)) qt =
+      abs_bounded_mul kRowAbsBound kFracAbsBound bot fy
+        (omega only) (omega only) hbot hy in
+  let r10 = known.mul_raw-6.result in
+  let H10 : forget_nan_bits r10 ≡ qt =
+      known.mul_raw-6.ensures.value
+        ∙ ap₂ (λ a b. mul binary32 a b) eq7 refl in
+  let eq10 : r10 ≡ qt =
+      forget_eq_notnan r10 qt H10 (finite_no_nan qt (vfinite_is qt hqt.0)) in
+  let sum = add binary32 pt qt in
+  let hsum : AbsBounded kVertAbsBound sum =
+      bilinearVertF_abs_bounded top bot fy htop hbot hy in
+  let r11 = known.add_raw-out.result in
+  let H11 : forget_nan_bits r11 ≡ sum =
+      known.add_raw-out.ensures.value
+        ∙ ap₂ (λ a b. add binary32 a b) eq9 eq10 in
+  let eq11 : r11 ≡ sum =
+      forget_eq_notnan r11 sum H11 (finite_no_nan sum (vfinite_is sum hsum.0)) in
+  eq11
+
+pub imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s00_ok {𝓁} :
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s00_ok-goal {𝓁}
+unfolding Bounded
+imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s00_ok known =
+  let idx = known.byte_at.result in
+  let hlt : idx < 2 ^ 8 = known.byte_at.range in
+  let hle : idx ≤ 255 = omega only hlt in
+  let hb : Bounded 1 (normY8f idx) = normY8_bounded idx hle in
+  let eq : known.norm_lut_at-s00.result ≡ normY8f idx =
+      known.norm_lut_at-s00.ensures.value in
+  subst (λ z. Bounded 1 z) (sym eq) hb
+
+pub imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s10_ok {𝓁} :
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s10_ok-goal {𝓁}
+unfolding Bounded
+imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s10_ok known =
+  let idx = known.byte_at-2.result in
+  let hlt : idx < 2 ^ 8 = known.byte_at-2.range in
+  let hle : idx ≤ 255 = omega only hlt in
+  let hb : Bounded 1 (normY8f idx) = normY8_bounded idx hle in
+  let eq : known.norm_lut_at-s10.result ≡ normY8f idx =
+      known.norm_lut_at-s10.ensures.value in
+  subst (λ z. Bounded 1 z) (sym eq) hb
+
+pub imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s01_ok {𝓁} :
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s01_ok-goal {𝓁}
+unfolding Bounded
+imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s01_ok known =
+  let idx = known.byte_at-3.result in
+  let hlt : idx < 2 ^ 8 = known.byte_at-3.range in
+  let hle : idx ≤ 255 = omega only hlt in
+  let hb : Bounded 1 (normY8f idx) = normY8_bounded idx hle in
+  let eq : known.norm_lut_at-s01.result ≡ normY8f idx =
+      known.norm_lut_at-s01.ensures.value in
+  subst (λ z. Bounded 1 z) (sym eq) hb
+
+pub imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s11_ok {𝓁} :
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s11_ok-goal {𝓁}
+unfolding Bounded
+imapply-sample_gain_row-bilinear_channel_fast-requires-clause-s11_ok known =
+  let idx = known.byte_at-4.result in
+  let hlt : idx < 2 ^ 8 = known.byte_at-4.range in
+  let hle : idx ≤ 255 = omega only hlt in
+  let hb : Bounded 1 (normY8f idx) = normY8_bounded idx hle in
+  let eq : known.norm_lut_at-s11.result ≡ normY8f idx =
+      known.norm_lut_at-s11.ensures.value in
+  subst (λ z. Bounded 1 z) (sym eq) hb
+
+pub imapply-sample_gain_row-bilinear_channel_fast-requires-clause-fx_ok {𝓁} :
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-fx_ok-goal {𝓁}
+unfolding GainGeomOut XGeomOut
+imapply-sample_gain_row-bilinear_channel_fast-requires-clause-fx_ok known =
+  let x = known.args.x in
+  let width = known.args.width in
+  let gm_w = known.args.gm_w in
+  let x0 = known.args.x0 in
+  let sx = known.args.geom.now.sx in
+  let maxxf = known.args.geom.now.max_xf in
+  let maxx = gm_w - 1 in
+  let (sxEq, syEq, maxxEq, maxyEq) = known.requires.geom_ok in
+  let (gx0eq, gx1eq, gfgeq) = known.requires.xgeom_ok in
+  let mapx = bilinearCoordF (of_int binary32 (pos x)) sx maxxf in
+  let hX0 : bilinearIndexF mapx maxx ≤ maxx = bilinearIndexF_le mapx maxx in
+  let hx0le : x0 ≤ maxx = subst (λ z. z ≤ maxx) (sym gx0eq) hX0 in
+  let hx0lt : x0 < 2 ^ 32 =
+      omega only (hx0le, known.requires.gm_w_pos, known.requires.gm_w_lt) in
+  let hfxEq : known.args.fx ≡ bilinearFracF mapx x0 = gfgeq in
+  xgeom_fx_abs_bounded x gm_w width x0 sx maxxf known.args.fx
+    known.requires.gm_w_pos known.requires.gm_w_lt
+    known.requires.width_pos known.requires.width_lt
+    known.requires.x_lt_width sxEq maxxEq hx0lt hfxEq
+
+pub imapply-sample_gain_row-bilinear_channel_fast-requires-clause-fy_ok {𝓁} :
+    imapply-sample_gain_row-bilinear_channel_fast-requires-clause-fy_ok-goal {𝓁}
+unfolding GainGeomOut GainRowPreOut GainRowOut
+imapply-sample_gain_row-bilinear_channel_fast-requires-clause-fy_ok known =
+  let y = known.args.y in
+  let height = known.args.height in
+  let gm_h = known.args.gm_h in
+  let y0 = known.args.row.now.y0 in
+  let sy = known.args.geom.now.sy in
+  let maxyf = known.args.geom.now.max_yf in
+  let maxy = gm_h - 1 in
+  let (sxEq, syEq, maxxEq, maxyEq) = known.requires.geom_ok in
+  let ((ry0eq, ry1eq, rfyeq), rb0eq, rb1eq) = known.requires.row_ok in
+  let mapy = bilinearCoordF (of_int binary32 (pos y)) sy maxyf in
+  let hY0 : bilinearIndexF mapy maxy ≤ maxy = bilinearIndexF_le mapy maxy in
+  let hy0le : y0 ≤ maxy = subst (λ z. z ≤ maxy) (sym ry0eq) hY0 in
+  let hy0lt : y0 < 2 ^ 32 =
+      omega only (hy0le, known.requires.gm_h_pos, known.requires.gm_h_lt) in
+  let hfyEq : known.args.row.now.fy ≡ bilinearFracF mapy y0 = rfyeq in
+  xgeom_fx_abs_bounded y gm_h height y0 sy maxyf known.args.row.now.fy
+    known.requires.gm_h_pos known.requires.gm_h_lt
+    known.requires.height_pos known.requires.height_lt
+    known.requires.y_lt_height syEq maxyEq hy0lt hfyEq
+
