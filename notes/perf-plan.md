@@ -1898,3 +1898,56 @@ s=8: 468750 map px, 2 iters).
   remaining 1ch cost is now ~82% (115/140), making the LUT sampler the clear
   next target; the gamma-1 bypass and direct 3ch path account for the
   measured ~9-19% reductions above.
+
+## 20. Decode pass 8: high-AC gradient AC decode, honest gradient/fill 420/422/444 comparison (branch `decfast8`, 2026-12-21)
+
+Base `dd498d7` (pass 7).  Sources touched: `src/jpegcolordec.rt` (AC decode
+only: left-aligned 64-bit AC bit buffer inside `fill_ac_fast`, split
+`lut_len`/`lut_sym` tables in `DecHuff`, 10-bit combined AC code+magnitude
+lookup `ac10: [u32; 1024]` built per table, safe exit guards, new small
+helpers `refill_left_slow`/`huff_left_slow_fallback`/`huff_left_64`;
+`jpegbits`/`jpeggraydec`/`imapply`/`jpegcolorenc` untouched), `proofs/
+Invariants.antt` (new loop records), `proofs/JpegColorDec.antt`
+(`div-pow64-lt`/`div-pow64-le` lemmas + goal answers; no ensures weakened, no
+axioms), and benchmark/docs only (`bench/purepipeline/src/main.rt`,
+`gen422.c`, `run.sh`, READMEs, this section, `notes/dec420-pass8-report.md`).
+Exactness: `verify/jpegcolordec` all 420/444/422/440 + all DRI fixtures exact
+(diff_bytes=0), `verify/purerun` exact 1024/884 `guards_ok=true`,
+`verify/colordiff` 96 cases A420/A444 exact=96 diffbytes=0, full `bazel build //:uhdr` green.
+
+Fixture reconciliation: `bench/purepipeline` now times **both** the pipeline
+gradient fixture and the dense `make_fill` fixture for 420, 444 and 422
+(libjpeg-generated 422 JPEGs consumed by both pure and shim decoders on the
+same bytes), plus shim controls for each fixture.  Gradient 4:2:0 has 43.28
+nonzero AC/block (270,360 AC symbols, 98.16% code length <=8); dense fill has
+6.66 AC/block (47,040 symbols, 38.37% code length >8, 34.4% length 16).  This
+quantifies why pipeline gradient decode is ~3.3x the dense fixture and why
+the old pipeline-vs-standalone gap was fixture skew.
+
+15 interleaved pinned-core (core 9) before/after, O3 whole-program, same
+updated bench source; host load ~20-50 so raw absolute medians drift with CPU
+frequency but paired per-round ratios are primary; untouched shim controls
+flat 0.996-1.006.  Raw:
+`/home/mgt/.hermes/cache/scratch/decfast8/final_ab_15_raw.json`.
+
+| Line | Before med | After med | Paired B/A | Change |
+|---|---:|---:|---:|---:|
+| `dec_pure` (420 pipeline E2E) | 13.896 ns/px (3.643 ms) | 12.630 ns/px (3.311 ms) | 1.1105 | **-9.6%** |
+| `dec_pure_444` (444 pipeline E2E) | 23.9 ns/px (6.27 ms) | 21.5 ns/px (5.64 ms) | 1.1068 | **-9.8%** |
+| `dec_color_pure420` (gradient) | 2.596 ms | 2.242 ms | 1.1587 | **-13.7%** |
+| `dec_color_pure420_fill` (dense) | 0.760 ms | 0.718 ms | 1.0522 | **-5.5%** |
+| `dec_color_pure` (444 gradient) | 5.186 ms | 4.604 ms | 1.1213 | **-11.2%** |
+| `dec_color_pure_fill` (444 dense) | 1.699 ms | 1.636 ms | 1.0420 | **-3.7%** |
+| `dec_color_pure422_grad` (gradient) | 3.826 ms | 3.415 ms | 1.1186 | **-10.8%** |
+| `dec_color_pure422_fill` (dense) | 1.298 ms | 1.283 ms | 1.0098 | **-1.2%** |
+| `dec_color_shim` / `_fill` (controls) | 2.002 / 0.670 ms | 1.995 / 0.669 ms | 1.003 / 1.001 | flat |
+| `dec_color_shim422_grad/fill` | 2.592 / 0.802 ms | 2.580 / 0.802 ms | 1.006 / 0.996 | flat |
+
+All `chk`, `len_sum`, `bad=0`, stream lengths identical before/after.  All
+420/422/444 paths improve or stay non-regressing on dense; 422/444 benefit via
+the shared `fill_ac_fast` AC decode though their generic MCU dispatch and
+per-block `write_plane_block` were not ratio-specialised.  Remaining shares on
+gradient 420 (~2.24 ms): AC entropy/block decode ~55-60%, IDCT ~18% (~0.40 ms),
+fixed parse+plane/pixel alloc+render ~17% (~0.39 ms); dense (~0.72 ms) is
+dominated by those fixed costs and sparse row-only IDCT.  Full details and
+reverted experiments: `notes/dec420-pass8-report.md`.

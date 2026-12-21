@@ -16,7 +16,7 @@ from std.Option use some, none, Option
 from std.Logic use inl, inr
 from native.List use get_or, get_elem?, get_elem?-eq-get_or
 from native.Bool use ltb, ltb-eq-true_iff, ltb-eq-false_iff
-from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-le_left
+from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, bit_and-le_left, bit_and-le_right
 from native.Nat use mod-eq_of_lt, pow-suc, pow-add, div-lt_iff_lt-mul
 from Rattle.uhdr.specs.JpegGrayDec use extendF, sumFromIdx
 from Rattle.uhdr.specs.JpegBits use sumCounts
@@ -45,7 +45,18 @@ from Rattle.uhdr.crate.needs use
     jpegcolordec-gcr_term_at-returns-goal,
     jpegcolordec-read_ext64_nz-take_low32-val-requires-goal,
     jpegcolordec-read_ext64_nz-extend_signed_nz-diff-requires-clause-value_lim-goal,
-    jpegcolordec-read_ext64_nz-extend_signed_nz-diff-requires-clause-value_bits-goal
+    jpegcolordec-read_ext64_nz-extend_signed_nz-diff-requires-clause-value_bits-goal,
+    jpegcolordec-refill_left_slow-refill64-r-requires-goal,
+    jpegcolordec-huff_left_slow_fallback-huff_decode_dec_slow64-s-requires-goal,
+    jpegcolordec-fill_ac_fast-returns-else-run-eq15-goal,
+    jpegcolordec-fill_ac_fast-returns-else-run-eq15-2-goal,
+    jpegcolordec-fill_ac_fast-returns-goal,
+    jpegcolordec-fill_ac_fast-extend_signed_nz-diff-requires-clause-value_lim-goal,
+    jpegcolordec-fill_ac_fast-extend_signed_nz-diff-requires-clause-value_bits-goal,
+    jpegcolordec-fill_ac_fast-extend_signed_nz-diff-else-size-eq0-requires-clause-value_lim-goal,
+    jpegcolordec-fill_ac_fast-extend_signed_nz-diff-else-size-eq0-requires-clause-value_bits-goal,
+    jpegcolordec-fill_ac_fast-cast-vbits-goal,
+    jpegcolordec-fill_ac_fast-cast-val-goal
 
 -- ---- Fancy upsampling blend vectors (exact natural arithmetic) ------------
 
@@ -708,3 +719,231 @@ jpegcolordec-read_ext64_nz-extend_signed_nz-diff-requires-clause-value_bits know
     known.take_low32-val.ensures.value in
   let hpowpos : 0 < 2 ^ size = two-pow-pos size in
   omega only (valLt, eqv, hpowpos)
+
+
+-- ---- Left-aligned bit-buffer shift bounds and fill_ac_fast goals -------------
+
+pub div-pow64-lt : (x : ℕ) (n : ℕ) → n ≤ 64 → x < 2 ^ 64 → x / 2 ^ (64 - n) < 2 ^ n
+div-pow64-lt x n hn hx =
+  let heq : 64 ≡ n + (64 - n) = omega only hn in
+  let hpow : 2 ^ 64 ≡ 2 ^ n * 2 ^ (64 - n) =
+    ap (λ k. 2 ^ k) heq ∙ pow-add 2 n (64 - n) in
+  let hmul : x < 2 ^ n * 2 ^ (64 - n) =
+    subst (λ z. x < z) hpow hx in
+  (div-lt_iff_lt-mul (two-pow-pos (64 - n))).1 hmul
+
+pub div-pow64-le : (x : ℕ) (n : ℕ) → n ≤ 64 → x < 2 ^ 64 → x / 2 ^ (64 - n) ≤ 2 ^ n - 1
+div-pow64-le x n hn hx =
+  omega only (div-pow64-lt x n hn hx, two-pow-pos n)
+
+
+pub jpegcolordec-refill_left_slow-refill64-r-requires {𝓁} :
+    jpegcolordec-refill_left_slow-refill64-r-requires-goal {𝓁}
+jpegcolordec-refill_left_slow-refill64-r-requires known =
+  let (hp, hn) = known.requires in
+  let hb0 : known.args.b0 < 2 ^ 64 = known.ranges.b0 in
+  elim known.if-n0-eq0.branch [
+    | inl way ↦
+        let hpos : known.if-n0-eq0.rb.pos ≤ length known.args.bytes.now =
+          subst (λ r. r.pos ≤ length known.args.bytes.now) (sym way.rb-is) hp in
+        let hbits : known.if-n0-eq0.rb.nbits ≤ 64 =
+          subst (λ r. r.nbits ≤ 64) (sym way.rb-is) (omega only (way.if-n0-eq0.is)) in
+        let hbuf : known.if-n0-eq0.rb.buf < 2 ^ known.if-n0-eq0.rb.nbits =
+          subst (λ r. r.buf < 2 ^ r.nbits) (sym way.rb-is) (two-pow-pos 0) in
+        grind only (hpos, hbits, hbuf)
+    | inr way ↦
+        let hpos : known.if-n0-eq0.rb.pos ≤ length known.args.bytes.now =
+          subst (λ r. r.pos ≤ length known.args.bytes.now) (sym way.rb-is) hp in
+        let hbits : known.if-n0-eq0.rb.nbits ≤ 64 =
+          subst (λ r. r.nbits ≤ 64) (sym way.rb-is) hn in
+        let hdiv : known.args.b0 / 2 ^ (64 - known.args.n0) < 2 ^ known.args.n0 =
+          div-pow64-lt known.args.b0 known.args.n0 hn hb0 in
+        let hbuf : known.if-n0-eq0.rb.buf < 2 ^ known.if-n0-eq0.rb.nbits =
+          subst (λ r. r.buf < 2 ^ r.nbits) (sym way.rb-is) hdiv in
+        grind only (hpos, hbits, hbuf)
+  ]
+
+pub jpegcolordec-huff_left_slow_fallback-huff_decode_dec_slow64-s-requires {𝓁} :
+    jpegcolordec-huff_left_slow_fallback-huff_decode_dec_slow64-s-requires-goal {𝓁}
+jpegcolordec-huff_left_slow_fallback-huff_decode_dec_slow64-s-requires known =
+  let (hp, hn) = known.requires in
+  let hb0 : known.args.b0 < 2 ^ 64 = known.ranges.b0 in
+  elim known.if-n0-eq0.branch [
+    | inl way ↦
+        let hpos : known.if-n0-eq0.rb.pos ≤ length known.args.bytes.now =
+          subst (λ r. r.pos ≤ length known.args.bytes.now) (sym way.rb-is) hp in
+        let hbits : known.if-n0-eq0.rb.nbits ≤ 64 =
+          subst (λ r. r.nbits ≤ 64) (sym way.rb-is) (omega only (way.if-n0-eq0.is)) in
+        let hbuf : known.if-n0-eq0.rb.buf < 2 ^ known.if-n0-eq0.rb.nbits =
+          subst (λ r. r.buf < 2 ^ r.nbits) (sym way.rb-is) (two-pow-pos 0) in
+        grind only (hpos, hbits, hbuf)
+    | inr way ↦
+        let hpos : known.if-n0-eq0.rb.pos ≤ length known.args.bytes.now =
+          subst (λ r. r.pos ≤ length known.args.bytes.now) (sym way.rb-is) hp in
+        let hbits : known.if-n0-eq0.rb.nbits ≤ 64 =
+          subst (λ r. r.nbits ≤ 64) (sym way.rb-is) hn in
+        let hdiv : known.args.b0 / 2 ^ (64 - known.args.n0) < 2 ^ known.args.n0 =
+          div-pow64-lt known.args.b0 known.args.n0 hn hb0 in
+        let hbuf : known.if-n0-eq0.rb.buf < 2 ^ known.if-n0-eq0.rb.nbits =
+          subst (λ r. r.buf < 2 ^ r.nbits) (sym way.rb-is) hdiv in
+        grind only (hpos, hbits, hbuf)
+  ]
+
+pub jpegcolordec-fill_ac_fast-returns-else-run-eq15 {𝓁} :
+    jpegcolordec-fill_ac_fast-returns-else-run-eq15-goal {𝓁}
+jpegcolordec-fill_ac_fast-returns-else-run-eq15 known =
+  let hlen : known.if-n_l-lt32.p_l ≤ length known.args.bytes.now =
+    subst (λ z. known.if-n_l-lt32.p_l ≤ z)
+      known.len-else-run-eq15.ensures.value
+      known.if-p_l-len-else-run-eq15.is in
+  let hn : known.n_l.result ≤ 64 = known.if-n_l-gt64.is in
+  let hbraw : known.wrapping_shl-b_l-then-cons-ne0.result < 2 ^ 64 =
+    known.wrapping_shl-b_l-then-cons-ne0.range in
+  let hbuf : known.if-n_l-eq0-else-run-eq15.outb < 2 ^ known.n_l.result =
+    elim known.if-n_l-eq0-else-run-eq15.branch [
+      | inl way ↦
+          subst (λ z. z < 2 ^ known.n_l.result) (sym way.outb-is)
+            (subst (λ k. 0 < 2 ^ k) (sym way.if-n_l-eq0-else-run-eq15.is) (two-pow-pos 0))
+      | inr way ↦
+          let hdiv : known.wrapping_shl-b_l-then-cons-ne0.result / 2 ^ (64 - known.n_l.result)
+              < 2 ^ known.n_l.result =
+            div-pow64-lt known.wrapping_shl-b_l-then-cons-ne0.result known.n_l.result hn hbraw in
+          subst (λ z. z < 2 ^ known.n_l.result) (sym way.outb-is)
+            (subst (λ v. v < 2 ^ known.n_l.result) (sym way.outb.is) hdiv)
+    ] in
+  grind only (hlen, hn, hbuf)
+
+pub jpegcolordec-fill_ac_fast-returns-else-run-eq15-2 {𝓁} :
+    jpegcolordec-fill_ac_fast-returns-else-run-eq15-2-goal {𝓁}
+jpegcolordec-fill_ac_fast-returns-else-run-eq15-2 known =
+  let hlen : known.in-Some.field-0.3 ≤ length known.args.bytes.now =
+    subst (λ z. known.in-Some.field-0.3 ≤ z)
+      known.len-else-run-eq15-2.ensures.value
+      known.if-p_l-len-else-run-eq15-2.is in
+  let hn : known.in-Some.field-0.2 ≤ 64 = known.if-n_l-gt64-else-run-eq15.is in
+  let hbraw : known.in-Some.field-0.1 < 2 ^ 64 = known.ranges-b1.b1 in
+  let hbuf : known.if-n_l-eq0-else-run-eq15-2.outb < 2 ^ known.in-Some.field-0.2 =
+    elim known.if-n_l-eq0-else-run-eq15-2.branch [
+      | inl way ↦
+          subst (λ z. z < 2 ^ known.in-Some.field-0.2) (sym way.outb-is)
+            (subst (λ k. 0 < 2 ^ k) (sym way.if-n_l-eq0-else-run-eq15-2.is) (two-pow-pos 0))
+      | inr way ↦
+          let hdiv : known.in-Some.field-0.1 / 2 ^ (64 - known.in-Some.field-0.2)
+              < 2 ^ known.in-Some.field-0.2 =
+            div-pow64-lt known.in-Some.field-0.1 known.in-Some.field-0.2 hn hbraw in
+          subst (λ z. z < 2 ^ known.in-Some.field-0.2) (sym way.outb-is)
+            (subst (λ v. v < 2 ^ known.in-Some.field-0.2) (sym way.outb.is) hdiv)
+    ] in
+  grind only (hlen, hn, hbuf)
+
+pub jpegcolordec-fill_ac_fast-returns {𝓁} :
+    jpegcolordec-fill_ac_fast-returns-goal {𝓁}
+jpegcolordec-fill_ac_fast-returns known =
+  let hlen : known.loop-kk.p_l ≤ length known.args.bytes.now =
+    subst (λ z. known.loop-kk.p_l ≤ z)
+      known.len-2.ensures.value
+      known.if-p_l-len-2.is in
+  let hn : known.loop-kk.n_l ≤ 64 = known.if-n_l-gt64-2.is in
+  let hbraw : known.loop-kk.b_l < 2 ^ 64 = known.ranges-loop-kk.b_l in
+  let hbuf : known.if-n_l-eq0-2.outb < 2 ^ known.loop-kk.n_l =
+    elim known.if-n_l-eq0-2.branch [
+      | inl way ↦
+          subst (λ z. z < 2 ^ known.loop-kk.n_l) (sym way.outb-is)
+            (subst (λ k. 0 < 2 ^ k) (sym way.if-n_l-eq0-2.is) (two-pow-pos 0))
+      | inr way ↦
+          let hdiv : known.loop-kk.b_l / 2 ^ (64 - known.loop-kk.n_l)
+              < 2 ^ known.loop-kk.n_l =
+            div-pow64-lt known.loop-kk.b_l known.loop-kk.n_l hn hbraw in
+          subst (λ z. z < 2 ^ known.loop-kk.n_l) (sym way.outb-is)
+            (subst (λ v. v < 2 ^ known.loop-kk.n_l) (sym way.outb.is) hdiv)
+    ] in
+  grind only (hlen, hn, hbuf)
+
+pub jpegcolordec-fill_ac_fast-extend_signed_nz-diff-requires-clause-value_bits {𝓁} :
+    jpegcolordec-fill_ac_fast-extend_signed_nz-diff-requires-clause-value_bits-goal {𝓁}
+jpegcolordec-fill_ac_fast-extend_signed_nz-diff-requires-clause-value_bits known =
+  let hb : known.wrapping_shl-b_l-then-cons-ne0.result < 2 ^ 64 =
+    known.wrapping_shl-b_l-then-cons-ne0.range in
+  let sz = known.size.result in
+  let szle : sz ≤ 15 =
+    subst (λ z. z ≤ 15) (sym known.size.is)
+      (bit_and-le_right (known.element-ac-ac10.value / (2 ^ 20)) 15) in
+  let hlt_expr : known.wrapping_shl-b_l-then-cons-ne0.result / 2 ^ (64 - sz) < 2 ^ sz =
+    div-pow64-lt known.wrapping_shl-b_l-then-cons-ne0.result sz (omega only szle) hb in
+  let hlt : known.vbits.result < 2 ^ sz =
+    subst (λ z. z < 2 ^ sz) (sym known.vbits.is) hlt_expr in
+  omega only (hlt, two-pow-pos sz)
+
+pub jpegcolordec-fill_ac_fast-extend_signed_nz-diff-requires-clause-value_lim {𝓁} :
+    jpegcolordec-fill_ac_fast-extend_signed_nz-diff-requires-clause-value_lim-goal {𝓁}
+jpegcolordec-fill_ac_fast-extend_signed_nz-diff-requires-clause-value_lim known =
+  let hb : known.wrapping_shl-b_l-then-cons-ne0.result < 2 ^ 64 =
+    known.wrapping_shl-b_l-then-cons-ne0.range in
+  let sz = known.size.result in
+  let szle : sz ≤ 15 =
+    subst (λ z. z ≤ 15) (sym known.size.is)
+      (bit_and-le_right (known.element-ac-ac10.value / (2 ^ 20)) 15) in
+  let hlt_expr : known.wrapping_shl-b_l-then-cons-ne0.result / 2 ^ (64 - sz) < 2 ^ sz =
+    div-pow64-lt known.wrapping_shl-b_l-then-cons-ne0.result sz (omega only szle) hb in
+  let hlt : known.vbits.result < 2 ^ sz =
+    subst (λ z. z < 2 ^ sz) (sym known.vbits.is) hlt_expr in
+  let hp15 : 2 ^ sz ≤ 2 ^ 15 = two-pow-le-two-pow sz 15 szle in
+  let hp15c : 2 ^ sz ≤ 32768 = subst (λ z. 2 ^ sz ≤ z) refl hp15 in
+  omega only (hlt, hp15c)
+
+pub jpegcolordec-fill_ac_fast-extend_signed_nz-diff-else-size-eq0-requires-clause-value_bits {𝓁} :
+    jpegcolordec-fill_ac_fast-extend_signed_nz-diff-else-size-eq0-requires-clause-value_bits-goal {𝓁}
+jpegcolordec-fill_ac_fast-extend_signed_nz-diff-else-size-eq0-requires-clause-value_bits known =
+  let hb : known.in-Some.field-0.1 < 2 ^ 64 = known.ranges-b1.b1 in
+  let sz = known.size.result in
+  let szle : sz ≤ 15 =
+    subst (λ z. z ≤ 15) (sym known.size.is)
+      (bit_and-le_right known.in-Some.field-0.0 15) in
+  let hlt_expr : known.in-Some.field-0.1 / 2 ^ (64 - sz) < 2 ^ sz =
+    div-pow64-lt known.in-Some.field-0.1 sz (omega only szle) hb in
+  let hlt : known.val.result < 2 ^ sz =
+    subst (λ z. z < 2 ^ sz) (sym known.val.is) hlt_expr in
+  omega only (hlt, two-pow-pos sz)
+
+pub jpegcolordec-fill_ac_fast-extend_signed_nz-diff-else-size-eq0-requires-clause-value_lim {𝓁} :
+    jpegcolordec-fill_ac_fast-extend_signed_nz-diff-else-size-eq0-requires-clause-value_lim-goal {𝓁}
+jpegcolordec-fill_ac_fast-extend_signed_nz-diff-else-size-eq0-requires-clause-value_lim known =
+  let hb : known.in-Some.field-0.1 < 2 ^ 64 = known.ranges-b1.b1 in
+  let sz = known.size.result in
+  let szle : sz ≤ 15 =
+    subst (λ z. z ≤ 15) (sym known.size.is)
+      (bit_and-le_right known.in-Some.field-0.0 15) in
+  let hlt_expr : known.in-Some.field-0.1 / 2 ^ (64 - sz) < 2 ^ sz =
+    div-pow64-lt known.in-Some.field-0.1 sz (omega only szle) hb in
+  let hlt : known.val.result < 2 ^ sz =
+    subst (λ z. z < 2 ^ sz) (sym known.val.is) hlt_expr in
+  let hp15 : 2 ^ sz ≤ 2 ^ 15 = two-pow-le-two-pow sz 15 szle in
+  let hp15c : 2 ^ sz ≤ 32768 = subst (λ z. 2 ^ sz ≤ z) refl hp15 in
+  omega only (hlt, hp15c)
+
+pub jpegcolordec-fill_ac_fast-cast-vbits {𝓁} :
+    jpegcolordec-fill_ac_fast-cast-vbits-goal {𝓁}
+jpegcolordec-fill_ac_fast-cast-vbits known =
+  let hb : known.wrapping_shl-b_l-then-cons-ne0.result < 2 ^ 64 =
+    known.wrapping_shl-b_l-then-cons-ne0.range in
+  let sz = known.size.result in
+  let szle : sz ≤ 15 =
+    subst (λ z. z ≤ 15) (sym known.size.is)
+      (bit_and-le_right (known.element-ac-ac10.value / (2 ^ 20)) 15) in
+  let hlt : known.wrapping_shl-b_l-then-cons-ne0.result / 2 ^ (64 - sz) < 2 ^ sz =
+    div-pow64-lt known.wrapping_shl-b_l-then-cons-ne0.result sz (omega only szle) hb in
+  let hp32 : 2 ^ sz < 2 ^ 32 = two-pow-lt-two-pow sz 32 (omega only szle) in
+  grind only (hlt, hp32)
+
+pub jpegcolordec-fill_ac_fast-cast-val {𝓁} :
+    jpegcolordec-fill_ac_fast-cast-val-goal {𝓁}
+jpegcolordec-fill_ac_fast-cast-val known =
+  let hb : known.in-Some.field-0.1 < 2 ^ 64 = known.ranges-b1.b1 in
+  let sz = known.size.result in
+  let szle : sz ≤ 15 =
+    subst (λ z. z ≤ 15) (sym known.size.is)
+      (bit_and-le_right known.in-Some.field-0.0 15) in
+  let hlt : known.in-Some.field-0.1 / 2 ^ (64 - sz) < 2 ^ sz =
+    div-pow64-lt known.in-Some.field-0.1 sz (omega only szle) hb in
+  let hp32 : 2 ^ sz < 2 ^ 32 = two-pow-lt-two-pow sz 32 (omega only szle) in
+  grind only (hlt, hp32)
