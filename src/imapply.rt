@@ -61,7 +61,7 @@ ghost {
         BlockRowOut, BlockGamutOut, BlockApplyQuantOut, BlockClampQuantOut, BlockWordsOut,
         RowTapsOut, BlockXGeomOut, BlockPixelWordOut,
         BlockBilinearVertOut, bilinearVertF,
-        HRowValF, HRowSegOut, HRowAppendOut, HTableAppendOut, HTableOut
+        HRowValF, HRowSegOut, HRowAppendOut, HTableAppendOut, HTableOut, BlockInClip
 };
 ghost { from Rattle.uhdr.specs.GainF use GainFactorOut, applyGainWithFactorF };
 ghost { from Rattle.uhdr.specs.GainFlow use ApplyGainPixelOut };
@@ -293,32 +293,6 @@ fn canon8(x: f32x8) -> f32x8
     bad.select(fixed, x)
 }
 
-/// Eight bilinear channel blends at once; same operation order as
-/// `bilinearChannelF` in each lane.
-#[total]
-#[inline(always)]
-fn bilinear8(
-    s00: f32x8, s10: f32x8, s01: f32x8, s11: f32x8, fxs: f32x8, fy: f32,
-) -> f32x8
-    ensures {
-        BlockBilinearOut (floats s00) (floats s10) (floats s01) (floats s11) (floats fxs) fy (floats result)
-    }
-{
-    let one = f32x8::splat(1.0);
-    let one_minus_fx = one - fxs;
-    let top_l = s00 * one_minus_fx;
-    let top_r = s10 * fxs;
-    let top = top_l + top_r;
-    let bottom_l = s01 * one_minus_fx;
-    let bottom_r = s11 * fxs;
-    let bottom = bottom_l + bottom_r;
-    let fyv = f32x8::splat(fy);
-    let one_minus_fy = one - fyv;
-    let out_l = top * one_minus_fy;
-    let out_r = bottom * fyv;
-    out_l + out_r
-}
-
 /// Eight vertical bilinear blends `top*(1-fy)+bottom*fy` at once (same
 /// operation order as `bilinearVertF`).
 #[total]
@@ -394,57 +368,6 @@ fn apply_factor8_raw(
     let scaled = shifted * f;
     let out = scaled - f32x8::splat(off_hdr);
     out
-}
-
-/// Eight `(ec + off_sdr) * f - off_hdr` values at once.
-#[total]
-#[inline(always)]
-fn apply_factor8(
-    ec: f32x8, f: f32x8, off_sdr: f32, off_hdr: f32,
-) -> f32x8
-    ensures {
-        BlockApplyFactorOut (floats ec) (floats f) off_sdr off_hdr (floats result)
-    }
-    ensures { floats result ≡ result }
-{
-    canon8(apply_factor8_raw(ec, f, off_sdr, off_hdr))
-}
-
-/// Eight linear-output clamps at once (gamut-identity canonicalisation then
-/// the C++ ternary clamp, NaN passes through as canonical NaN).
-#[total]
-#[inline(always)]
-fn clamp_linear8(x: f32x8) -> f32x8
-    ensures {
-        BlockClampLinearOut (floats x) (floats result)
-    }
-    ensures { floats result ≡ result }
-{
-    let zero = f32x8::splat(f32::from_bits(0));
-    let top = f32x8::splat(f32::from_bits(1111821146));
-    let is_neg = x.simd_lt(zero);
-    let is_big = x.simd_gt(top);
-    let clipped = is_big.select(top, x);
-    let out = is_neg.select(zero, clipped);
-    canon8(out)
-}
-
-/// Eight quantisation scalings at once: `clip((x*255)+0.5, 0, 255)`.
-#[total]
-#[inline(always)]
-fn quant_scale8(x: f32x8) -> f32x8
-    ensures {
-        BlockQuantScaleOut (floats x) (floats result)
-    }
-    ensures { floats result ≡ result }
-{
-    let scaled = x * f32x8::splat(f32::from_bits(1132396544));
-    let biased = scaled + f32x8::splat(f32::from_bits(1056964608));
-    let hi = f32x8::splat(f32::from_bits(1132396544));
-    let lo = f32x8::splat(f32::from_bits(0));
-    let least = biased.simd_min(hi);
-    let clipped = least.simd_max(lo);
-    canon8(clipped)
 }
 
 /// Eight 3x3 row blends `a*x + b*y + c*z` (left-to-right order as `rowF`).
@@ -587,28 +510,19 @@ fn clamp_quant8(x: f32x8) -> f32x8
 #[total]
 #[inline(always)]
 fn cast_words8(qr: f32x8, qg: f32x8, qb: f32x8) -> [u32; 8]
+    requires clipped_ok { BlockInClip (floats qr) (floats qg) (floats qb) }
     ensures { BlockWordsOut (floats qr) (floats qg) (floats qb) result }
 {
-    // Vector f32 -> u8 saturating conversion (same binary32 clamp then
-    // truncation as scalar `FloatCast::cast` per lane): clamp into [0, 255]
-    // through `simd_max`/`simd_min` (NaN -> 0, matching `float_as_unsigned`),
-    // round toward zero with `trunc`, then add 2^23 (`0x4B000000`) so the
-    // integer lands in the low mantissa bits exactly for 0..255, and subtract
-    // the base exponent pattern to recover the lane integer. Shifts and ORs
-    // are lane-wise wrapping bit operations.
-    let zero = f32x8::splat(f32::from_bits(0));
-    let hi = f32x8::splat(f32::from_bits(1132396544));
+    // Vector f32 -> u8 conversion for lanes already inside the [0,255] clip
+    // (the callers' `BlockInClip` requires): round toward zero with `trunc`,
+    // then add 2^23 (`0x4B000000`) so the integer lands in the low mantissa bits
+    // exactly for 0..255, and subtract the base exponent pattern to recover the
+    // lane integer. Shifts and ORs are lane-wise wrapping bit operations.
     let mag = f32x8::splat(f32::from_bits(1258291200));
     let bias = u32x8::splat(1258291200);
-    let rmax = qr.simd_max(zero);
-    let gmax = qg.simd_max(zero);
-    let bmax = qb.simd_max(zero);
-    let rclip = rmax.simd_min(hi);
-    let gclip = gmax.simd_min(hi);
-    let bclip = bmax.simd_min(hi);
-    let rtc = rclip.trunc();
-    let gtc = gclip.trunc();
-    let btc = bclip.trunc();
+    let rtc = qr.trunc();
+    let gtc = qg.trunc();
+    let btc = qb.trunc();
     let rtr = rtc + mag;
     let gtr = gtc + mag;
     let btr = btc + mag;
@@ -1419,141 +1333,6 @@ fn taps_row(
     let s01 = norm_lut_at(nlut, byte_at(gm, x0 + row.base1) as usize);
     let s11 = norm_lut_at(nlut, byte_at(gm, x1 + row.base1) as usize);
     RowTaps { s00, s10, s01, s11 }
-}
-
-/// Eight output pixels at x..x+7 on row y, vectorised in 8 f32 lanes.
-#[total]
-fn apply_block8(
-    x: usize, y: usize,
-    base: &[u8], gm: &[u8],
-    width: usize, height: usize, gm_w: usize, gm_h: usize,
-    meta: &GainMapMetaReal, src_cg: u32, dst_cg: u32, weight: f32,
-    pre: &GainPre, geom: &GainGeom, row: &GainRowGeom,
-    xt0: &[usize], xt1: &[usize], xtf: &[f32],
-    lut: &[f32], nlut: &[f32],
-    out: &mut Vec<u8>,
-) -> ()
-    requires { 0 < width }
-    requires { 0 < height }
-    requires { 0 < gm_w }
-    requires { 0 < gm_h }
-    requires { width < 4294967296 }
-    requires { height < 4294967296 }
-    requires { gm_w < 4294967296 }
-    requires { gm_h < 4294967296 }
-    requires block_fit { x + 8 ≤ width }
-    requires { length xt0.now ≡ width }
-    requires { length xt1.now ≡ width }
-    requires { length xtf.now ≡ width }
-    requires xtable_ok {
-        XTableOut gm_w geom.now.sx geom.now.max_xf 0 width
-            xt0.now xt1.now xtf.now
-    }
-    requires { y < height }
-    requires { gm_w * gm_h < 18446744073709551616 }
-    requires gm_cover { gm_w * gm_h ≤ length gm.now }
-    requires { (y * width + x) * 4 + 32 ≤ length base.now }
-    requires { src_cg < 3 }
-    requires { dst_cg < 3 }
-    requires { 256 ≤ length lut.now }
-    requires { 256 ≤ length nlut.now }
-    requires gain_pre {
-        GainPreMetaOut meta.now weight
-            pre.now.gamma pre.now.min_b pre.now.max_b
-            pre.now.off_sdr pre.now.off_hdr pre.now.weight
-            pre.now.log_min pre.now.log_max pre.now.gamma_inv
-    }
-    requires geom_ok {
-        GainGeomOut width height gm_w gm_h
-            geom.now.sx geom.now.sy geom.now.max_xf geom.now.max_yf
-    }
-    requires row_ok {
-        GainRowPreOut y gm_w gm_h geom.now.sy geom.now.max_yf
-            row.now.y0 row.now.y1 row.now.fy row.now.base0 row.now.base1
-    }
-    requires srgb_lut { SrgbLutOut 0 256 lut.now }
-    requires norm_lut { NormLutOut 0 256 nlut.now }
-    ensures {
-        ApplyRowAppendOut base.now gm.now width height gm_w gm_h y x 8
-            meta.now src_cg dst_cg weight out.old out.new
-    }
-    ensures { length out.new ≡ length out.old + 32 }
-{
-    let xi0 = x + 0;
-    let xi1 = x + 1;
-    let xi2 = x + 2;
-    let xi3 = x + 3;
-    let xi4 = x + 4;
-    let xi5 = x + 5;
-    let xi6 = x + 6;
-    let xi7 = x + 7;
-    let wb0 = rd32_le(base, (y * width + xi0) * 4);
-    let lin0 = linear_from_word(wb0, lut);
-    let wb1 = rd32_le(base, (y * width + xi1) * 4);
-    let lin1 = linear_from_word(wb1, lut);
-    let wb2 = rd32_le(base, (y * width + xi2) * 4);
-    let lin2 = linear_from_word(wb2, lut);
-    let wb3 = rd32_le(base, (y * width + xi3) * 4);
-    let lin3 = linear_from_word(wb3, lut);
-    let wb4 = rd32_le(base, (y * width + xi4) * 4);
-    let lin4 = linear_from_word(wb4, lut);
-    let wb5 = rd32_le(base, (y * width + xi5) * 4);
-    let lin5 = linear_from_word(wb5, lut);
-    let wb6 = rd32_le(base, (y * width + xi6) * 4);
-    let lin6 = linear_from_word(wb6, lut);
-    let wb7 = rd32_le(base, (y * width + xi7) * 4);
-    let lin7 = linear_from_word(wb7, lut);
-    let tap0 = taps_row(gm, width, height, gm_w, gm_h, xi0, y, geom, row, xt0[xi0], xt1[xi0], xtf[xi0], nlut);
-    let tap1 = taps_row(gm, width, height, gm_w, gm_h, xi1, y, geom, row, xt0[xi1], xt1[xi1], xtf[xi1], nlut);
-    let tap2 = taps_row(gm, width, height, gm_w, gm_h, xi2, y, geom, row, xt0[xi2], xt1[xi2], xtf[xi2], nlut);
-    let tap3 = taps_row(gm, width, height, gm_w, gm_h, xi3, y, geom, row, xt0[xi3], xt1[xi3], xtf[xi3], nlut);
-    let tap4 = taps_row(gm, width, height, gm_w, gm_h, xi4, y, geom, row, xt0[xi4], xt1[xi4], xtf[xi4], nlut);
-    let tap5 = taps_row(gm, width, height, gm_w, gm_h, xi5, y, geom, row, xt0[xi5], xt1[xi5], xtf[xi5], nlut);
-    let tap6 = taps_row(gm, width, height, gm_w, gm_h, xi6, y, geom, row, xt0[xi6], xt1[xi6], xtf[xi6], nlut);
-    let tap7 = taps_row(gm, width, height, gm_w, gm_h, xi7, y, geom, row, xt0[xi7], xt1[xi7], xtf[xi7], nlut);
-    let a_s00 = [tap0.s00, tap1.s00, tap2.s00, tap3.s00, tap4.s00, tap5.s00, tap6.s00, tap7.s00];
-    let a_s10 = [tap0.s10, tap1.s10, tap2.s10, tap3.s10, tap4.s10, tap5.s10, tap6.s10, tap7.s10];
-    let a_s01 = [tap0.s01, tap1.s01, tap2.s01, tap3.s01, tap4.s01, tap5.s01, tap6.s01, tap7.s01];
-    let a_s11 = [tap0.s11, tap1.s11, tap2.s11, tap3.s11, tap4.s11, tap5.s11, tap6.s11, tap7.s11];
-    let a_fx = [xtf[xi0], xtf[xi1], xtf[xi2], xtf[xi3], xtf[xi4], xtf[xi5], xtf[xi6], xtf[xi7]];
-    let v_s00 = f32x8::from_array(a_s00);
-    let v_s10 = f32x8::from_array(a_s10);
-    let v_s01 = f32x8::from_array(a_s01);
-    let v_s11 = f32x8::from_array(a_s11);
-    let v_fx = f32x8::from_array(a_fx);
-    let gv = bilinear8(v_s00, v_s10, v_s01, v_s11, v_fx, row.fy);
-    let gvc = canon8(gv);
-    let fv = gain_factor8(
-        gvc, pre.gamma, pre.min_b, pre.max_b,
-        pre.log_min, pre.log_max, pre.gamma_inv, pre.weight,
-    );
-    let a_lr = [lin0.r, lin1.r, lin2.r, lin3.r, lin4.r, lin5.r, lin6.r, lin7.r];
-    let a_lg = [lin0.g, lin1.g, lin2.g, lin3.g, lin4.g, lin5.g, lin6.g, lin7.g];
-    let a_lb = [lin0.b, lin1.b, lin2.b, lin3.b, lin4.b, lin5.b, lin6.b, lin7.b];
-    let v_lr = f32x8::from_array(a_lr);
-    let v_lg = f32x8::from_array(a_lg);
-    let v_lb = f32x8::from_array(a_lb);
-    let out_words: [u32; 8] = if src_cg == dst_cg {
-        cast_words8(
-            apply_quant8(v_lr, fv, pre.off_sdr, pre.off_hdr),
-            apply_quant8(v_lg, fv, pre.off_sdr, pre.off_hdr),
-            apply_quant8(v_lb, fv, pre.off_sdr, pre.off_hdr),
-        )
-    } else {
-        let rv = apply_factor8_raw(v_lr, fv, pre.off_sdr, pre.off_hdr);
-        let gcv = apply_factor8_raw(v_lg, fv, pre.off_sdr, pre.off_hdr);
-        let bv = apply_factor8_raw(v_lb, fv, pre.off_sdr, pre.off_hdr);
-        let (gr, gg, gb) = gamut_convert8(rv, gcv, bv, src_cg, dst_cg);
-        cast_words8(clamp_quant8(gr), clamp_quant8(gg), clamp_quant8(gb))
-    };
-    push_le32(out, out_words[0]);
-    push_le32(out, out_words[1]);
-    push_le32(out, out_words[2]);
-    push_le32(out, out_words[3]);
-    push_le32(out, out_words[4]);
-    push_le32(out, out_words[5]);
-    push_le32(out, out_words[6]);
-    push_le32(out, out_words[7]);
 }
 
 /// Load eight `f32` lanes starting at offset `off` in a slice.

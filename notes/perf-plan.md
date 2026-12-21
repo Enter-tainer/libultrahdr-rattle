@@ -1951,3 +1951,83 @@ gradient 420 (~2.24 ms): AC entropy/block decode ~55-60%, IDCT ~18% (~0.40 ms),
 fixed parse+plane/pixel alloc+render ~17% (~0.39 ms); dense (~0.72 ms) is
 dominated by those fixed costs and sparse row-only IDCT.  Full details and
 reverted experiments: `notes/dec420-pass8-report.md`.
+## 21. Apply stage pass 4: clip-free cast and dead-block cleanup (branch applyfast4)
+
+### 21.1 Changes kept
+
+- **`cast_words8` drops the per-lane float clamps entirely.** Callers already
+  return lanes inside the [0,255] quantisation clip, so the vector cast now
+  runs `trunc` + the `2^23` (`0x4B000000`) magic add and integer subtraction
+  directly: removed the `simd_min`/`simd_max` clip and the pre-cast clamp
+  sets per channel (the previous pass's `vminps/vmaxps/vcmpltps/vpblendvb`
+  chains around the pack).  A new `requires clipped_ok { BlockInClip ... }`
+  states the lane contract:
+  `InClip x = least (greatest x kZeroF) k255F ≡ x` (`specs/ImApply.antt`).
+  New proof lemmas `quantScaled_inclip` (the `quantScaledF k255F` output is
+  fixed by that clip), `raw_if_inclip` (an `InClip` lane is non-NaN and equals
+  its `floats`/forgotten self), `zero_lt_255` / `inclip_zero` / `inclip_255`
+  and `lane_magic_clip` close the bit proof; the cast proof uses
+  `clamp_trunc_eq` + `magicBits` per lane and no longer needs the
+  clamp-select facts.  Note this is the "redundant clamp before magic cast"
+  fusion that can be proven without a finiteness contract; the earlier linear
+  clamp in `apply_quant8` is separate and kept (see §21.3).
+- **Dead scalar/vector apply blocks removed.** `apply_block8` (the old scalar
+  per-pixel 8-block wrapper), `bilinear8`, `apply_factor8`, `clamp_linear8`
+  and `quant_scale8` had no remaining callers after `apply_block8_ht`; deleting
+  them removes ~2.4k lines of stale proof answers, their `needs` imports and
+  `taps_row` requires goals.  Remaining hot vector helpers (`bilinear_vert8`,
+  `gain_factor8`, `apply_factor8_raw`, `row8`, `gamut_convert8`,
+  `apply_quant8`, `clamp_quant8`, `cast_words8`) and the scalar fallback path
+  stay.  `canon8` stays after `bilinear_vert8`, and `canon_f32` stays in
+  `bilinear_top_fast` / geometry helpers.
+- Specs comments record the two unresolved closure gaps: (1) removing the
+  first linear clamp in `apply_quant8` needs a `quantU8f` clamp-absorption
+  lemma (`float_as_unsigned 8` equal for `quantScaledF 255 x` and
+  `quantScaledF 255 (clampPixelFloatLinearF x)` across negative finite lanes
+  and f32 overflow); (2) removing `canon8` after the vertical blend /
+  `canon_f32` in `bilinear_top_fast` needs `HTableOut` rows `VIsFinite` and
+  bounded in [0,1] (from `NormLutOut` values and `bilinearTopF` bounds) plus
+  `XTableOut` `fx` finite in [0,1], so the raw lane is non-NaN and
+  `forget_eq_notnan` identifies it with the canonical lane.  Neither bound is
+  currently in `HTableOut` / `NormLutOut` / `XTableOut`.
+
+### 21.2 Before/after measurements (15 interleaved, taskset -c 9)
+
+Pinned-core 15 interleaved rounds of `purepipeline_perf` (before = HEAD
+`dd498d7`; after = this commit).  Each round ran before then after
+back-to-back on the same host load; values are median (min in parentheses).
+
+| Metric | Before | After | Change |
+|---|---:|---:|---:|
+| `COMP dec_apply` (ms/call) | 0.9607 (0.9111) | **0.8130 (0.7896)** | **-15.4% (1.18x)** |
+| `E2E dec_pure` (ns/px) | 13.9866 | **13.2293** | **-5.4%** |
+| `E2E dec_pure_444` (ns/px) | 23.7228 | **23.1950** | **-2.2%** |
+
+All 30 runs had `bad=0 len_sum=5242880 chk=2630` (and chk=2640 for 444);
+the remaining gap on the apply stage is dominated by work still proven under
+the original contracts: the linear clamp in `apply_quant8`, the `canon8` after
+the vertical blend, `canon_f32` in table prep, and scalar `fill_hrow` /
+table prep; earlier unproved scratch variants that also dropped the linear
+clamp and the canon/table-canon branches reached ~0.65 ms/call on the same
+benchmark, so those two closures are the main remaining apply headroom.
+
+### 21.3 Verification and remaining gaps
+
+- Full `bazel build //:uhdr` exit 0 (theorem/typing verdict green; no new
+  axioms, no weakened ensures).  Proof file shrank by ~3.4k lines from dead
+  answer removal; new lemmas are in `proofs/ImApply.antt`.
+- `verify/purerun` exit 0: 420 16x16 len=2942, 17x13 len=2983; 444 3123/3117;
+  every pure-vs-shim case exact (`exact=1024`/`884`, `total=0`),
+  `guards_ok=true`.
+- `verify/diff` O3 run output (`/tmp/rattle_new.tsv`, 3115 lines) is
+  byte-identical to the saved baseline
+  `/home/mgt/.hermes/cache/scratch/diff-run/rattle_out.tsv`.
+- Remaining apply cost breakdown (disassembly + binary comparisons): the
+  per-lane linear clamp in `apply_quant8` and its dependency chain is the
+  largest proven-away-able chunk (scratch no-clamp variant ~0.14 ms/call
+  combined with the canon removals); `canon8` and `canon_f32` NaN branches
+  are small per-lane/per-entry checks; `fill_hrow`/table prep is a scalar
+  recursive push loop (vectorising it would need a `HTableOut` vector-segment
+  spec/proof); gamma≠1 still takes the exact lane-wise `powf` library path
+  (gamma==1 fast path already proved in #145); width % 8 tail remains the
+  existing no-alloc slice path.
