@@ -368,6 +368,126 @@ fn rgba_channel(
     }
 }
 
+/// RGB888 -> YCbCr with libjpeg-turbo's exact 16-bit fixed-point tables
+/// (`jccolor.c`: `SCALEBITS=16`, `ONE_HALF`, `CBCR_OFFSET`, FIX constants).
+/// The luma row rounds half up (`+32768`); the chroma rows use the C
+/// `0.5 - epsilon` bias (`CBCR_OFFSET + ONE_HALF - 1`).  For all 8-bit RGB
+/// inputs the three sums are nonnegative and the shifted results stay in
+/// 0..255 (libjpeg relies on the same bound, no range limit is applied).
+#[total]
+#[inline(always)]
+fn rgb_to_ycbcr_exact(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let ri: i32 = i32::from(r);
+    let gi: i32 = i32::from(g);
+    let bi: i32 = i32::from(b);
+    let yv: i32 =
+        (ri * 19595i32 + gi * 38470i32 + bi * 7471i32 + 32768i32) >> 16i32;
+    let cbv: i32 =
+        (ri * (-11059i32) + gi * (-21709i32) + bi * 32768i32 + 8421375i32) >> 16i32;
+    let crv: i32 =
+        (ri * 32768i32 + gi * (-27439i32) + bi * (-5329i32) + 8421375i32) >> 16i32;
+    (yv as u8, cbv as u8, crv as u8)
+}
+
+/// Exact eight-pixel SIMD RGB->YCbCr (libjpeg fixed-point constants), returning
+/// level-shifted `byte - 128` lanes.  All intermediates fit signed 32 bits and
+/// the arithmetic is identical to `rgb_to_ycbcr_exact`, so no guard/fallback is
+/// needed.
+#[total]
+#[inline(always)]
+fn ycbcr8_row_exact_levels(
+    rgba: &[u8], base: usize,
+) -> (i32x8, i32x8, i32x8)
+    requires { base + 32 ≤ length rgba.now }
+{
+    let raw: u8x32 = Simd::from_slice(&rgba[base..base + 32]);
+    let px: u32x8 = u32x8::from_le_bytes(raw);
+    let m8: u32x8 = u32x8::splat(0xFFu32);
+    let r: u32x8 = px & m8;
+    let g: u32x8 = (px >> u32x8::splat(8u32)) & m8;
+    let b: u32x8 = (px >> u32x8::splat(16u32)) & m8;
+    let ri: i32x8 = r.cast::<i32>();
+    let gi: i32x8 = g.cast::<i32>();
+    let bi: i32x8 = b.cast::<i32>();
+    let sh16: i32x8 = i32x8::splat(16i32);
+    let yv: i32x8 = (ri * i32x8::splat(19595i32)
+        + gi * i32x8::splat(38470i32)
+        + bi * i32x8::splat(7471i32)
+        + i32x8::splat(32768i32)) >> sh16;
+    let cbv: i32x8 = (ri * i32x8::splat(-11059i32)
+        + gi * i32x8::splat(-21709i32)
+        + bi * i32x8::splat(32768i32)
+        + i32x8::splat(8421375i32)) >> sh16;
+    let crv: i32x8 = (ri * i32x8::splat(32768i32)
+        + gi * i32x8::splat(-27439i32)
+        + bi * i32x8::splat(-5329i32)
+        + i32x8::splat(8421375i32)) >> sh16;
+    let b128: i32x8 = i32x8::splat(128i32);
+    (yv - b128, cbv - b128, crv - b128)
+}
+
+/// Edge-replicated RGBA pixel at (x, y) converted with the exact libjpeg
+/// fixed-point RGB->YCbCr tables.
+#[total]
+#[inline(always)]
+fn pixel_ycbcr_exact_at(
+    rgba: &[u8], width: usize, height: usize, x: usize, y: usize,
+) -> (u8, u8, u8)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+{
+    let sx: usize = if x < width { x } else { width - 1 };
+    let sy: usize = if y < height { y } else { height - 1 };
+    let base: usize = (sy * width + sx) * 4;
+    rgb_to_ycbcr_exact(rgba[base], rgba[base + 1], rgba[base + 2])
+}
+
+/// Fill 8x8 level-shifted Y/Cb/Cr sample blocks at pixel origin (x0, y0) with
+/// the exact libjpeg fixed-point conversion (`fill_blocks_color` variant).
+/// Interior blocks use the 8-lane exact SIMD row kernel; edge blocks clamp
+/// coordinates to the last real row/column.
+#[total]
+#[inline(always)]
+fn fill_blocks_color_exact(
+    rgba: &[u8], width: usize, height: usize, x0: usize, y0: usize,
+    yb: &mut JIBlock32, cbb: &mut JIBlock32, crb: &mut JIBlock32,
+) -> ()
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+{
+    if let Some(xe) = x0.checked_add(8) {
+        if let Some(ye) = y0.checked_add(8) {
+            if xe <= width && ye <= height {
+                let rstep: usize = width * 4;
+                let mut rb: usize = (y0 * width + x0) * 4;
+                let mut y: usize = 0;
+                while y < 8 {
+                    let (yv, cbv, crv) = ycbcr8_row_exact_levels(rgba, rb);
+                    let yi: usize = y * 8;
+                    store_levels8_i32(&mut yb[yi..yi + 8], yv);
+                    store_levels8_i32(&mut cbb[yi..yi + 8], cbv);
+                    store_levels8_i32(&mut crb[yi..yi + 8], crv);
+                    rb = rb.wrapping_add(rstep);
+                    y = y + 1;
+                }
+                return;
+            }
+        }
+    }
+    let mut i: usize = 0;
+    while i < 64 {
+        let x: usize = i % 8;
+        let y: usize = i / 8;
+        let (yv, cbv, crv) = pixel_ycbcr_exact_at(
+            rgba, width, height, x0.wrapping_add(x), y0.wrapping_add(y),
+        );
+        yb[i] = i32::from(yv) - 128i32;
+        cbb[i] = i32::from(cbv) - 128i32;
+        crb[i] = i32::from(crv) - 128i32;
+        i = i + 1;
+    }
+}
+
 /// Integer level-shifted (byte - 128) component sample at pixel (x, y).
 #[total]
 fn sample_at_color(
@@ -2706,6 +2826,70 @@ fn ac_run_terms_bits(
     (bytes, acc, nacc)
 }
 
+/// Library-faithful AC run-length emission for the exact encoder: same ZRL /
+/// run-category / amplitude coding as `ac_run_terms_bits`, but trailing zeros
+/// after the last nonzero emit one EOB directly (no trailing ZRL symbols).
+/// libjpeg's jchuff.c never encodes trailing-zero runs.
+#[total]
+#[inline(always)]
+fn ac_run_terms_bits_exact(
+    qcz: &[i32; 64],
+    table: &CombHuff,
+    state: (Vec<u8>, u64, u32),
+) -> (Vec<u8>, u64, u32)
+    requires { length qcz.now ≡ 64 }
+    requires { state.2 ≤ 64 }
+    ensures { result.2 ≤ 64 }
+{
+    let (b0, ab0, nb0) = state;
+    let mut bytes = b0;
+    let mut acc: u64 = ab0;
+    let mut nacc: u32 = nb0;
+    let mut zmask: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < 64 {
+        let v: i32x8 = Simd::from_slice(&qcz[i..i + 8]);
+        let nz: u64 = v.simd_ne(i32x8::splat(0i32)).to_bitmask();
+        let nz8: u64 = nz & 0xFFu64;
+        zmask = zmask | k_chunk_zmask[i * 4 + (nz8 & 15u64) as usize]
+            | k_chunk_zmask[i * 4 + 16usize + (nz8 >> 4u64) as usize];
+        i = i + 8;
+    }
+    let mut prevp: u32 = 1u32;
+    while zmask != 0u64 {
+        let pos: u32 = zmask.trailing_zeros();
+        zmask = zmask & (zmask - 1u64);
+        let mut gap: u32 = pos.wrapping_sub(prevp);
+        while gap >= 16u32 {
+            let r = put_symbol_acc_fast(bytes, acc, nacc, table, 0xF0u8, 0u32, 0u32);
+            bytes = r.0;
+            acc = r.1;
+            nacc = r.2;
+            gap = gap - 16u32;
+        }
+        let nat: usize = zigzag_nat(pos as usize);
+        let qc: i32 = qcz[nat];
+        let idx: i32 = qc & 2047i32;
+        let pk2: u32 = k_ac_info[idx as usize];
+        let cat: u32 = pk2 & 15u32;
+        let amp: u32 = pk2 >> 4u32;
+        let sym: u8 = ((gap << 4) | cat) as u8;
+        let r = put_symbol_acc_fast(bytes, acc, nacc, table, sym, amp, cat);
+        bytes = r.0;
+        acc = r.1;
+        nacc = r.2;
+        prevp = pos.wrapping_add(1u32);
+    }
+    let tail: u32 = 64u32 - prevp;
+    if tail > 0u32 {
+        let r = put_symbol_acc_fast(bytes, acc, nacc, table, 0u8, 0u32, 0u32);
+        bytes = r.0;
+        acc = r.1;
+        nacc = r.2;
+    }
+    (bytes, acc, nacc)
+}
+
 /// Encode one 8x8 block for component `comp` at pixel origin (x0, y0): FDCT,
 /// component quantization table, DC differential from `prev_dc` (per
 /// component predictor), AC run terms with the component AC table.
@@ -2799,6 +2983,37 @@ fn encode_block_blk32(
     ((f.0, f.1 as u64, f.2), dc32)
 }
 
+/// Same i32-lane block encode as `encode_block_blk32`, emitting libjpeg's
+/// trailing-EOB-only AC tail (`ac_run_terms_bits_exact`).
+#[total]
+#[inline(never)]
+fn encode_block_blk32_exact(
+    blk: &JIBlock32,
+    qt: &[u32],
+    dc_table: &CombHuff,
+    ac_table: &CombHuff,
+    scratch: &mut [i32; 64],
+    state: (Vec<u8>, u64, u32),
+    prev_dc: i32,
+) -> ((Vec<u8>, u64, u32), i32)
+    requires { length qt.now ≡ 320 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
+{
+    fdct_islow_fast_i32_quant_into(blk, qt, scratch);
+    let dc32: i32 = scratch[0];
+    let diff: i32 = dc32.wrapping_sub(prev_dc);
+    let cat = dc_category(diff);
+    let sy: u32 = cat & 0xFF;
+    let sym: u8 = sy as u8;
+    let amp: u32 = value_bits_fast(diff, cat);
+    let (b0, a0, n0) = state;
+    let st2 = put_symbol_acc_fast(b0, a0, n0, dc_table, sym, amp, cat);
+    let st3 = ac_run_terms_bits_exact(scratch, ac_table, st2);
+    let f = flush_acc(st3.0, st3.1, st3.2);
+    ((f.0, f.1 as u64, f.2), dc32)
+}
+
 /// Encode one 8x8 chroma block for 4:2:0 component `comp` at chroma-plane
 /// origin (cx0, cy0): downsampled chroma block, FDCT, component quantization,
 /// DC differential and AC run terms.
@@ -2870,6 +3085,136 @@ fn encode_mcu_color(
         &crb, qchrom, dc_chrom, ac_chrom, &mut scratch, st2, prev_cr,
     );
     (st3, p1, p2, p3)
+}
+
+/// Encode one exact-conversion 4:4:4 MCU: sample blocks use libjpeg's fixed
+/// RGB->YCbCr tables (`fill_blocks_color_exact`), then the shared DCT/quant/
+/// entropy block encoder runs unchanged.
+#[total]
+#[inline(always)]
+fn encode_mcu_color_exact(
+    x0: usize,
+    y0: usize,
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    qlum: &[u32],
+    qchrom: &[u32],
+    dc_lum: &CombHuff,
+    ac_lum: &CombHuff,
+    dc_chrom: &CombHuff,
+    ac_chrom: &CombHuff,
+    state: (Vec<u8>, u64, u32),
+    prev_y: i32,
+    prev_cb: i32,
+    prev_cr: i32,
+) -> ((Vec<u8>, u64, u32), i32, i32, i32)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { length qlum.now ≡ 320 }
+    requires { length qchrom.now ≡ 320 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
+{
+    let mut yb: JIBlock32 = [0i32; 64];
+    let mut cbb: JIBlock32 = [0i32; 64];
+    let mut crb: JIBlock32 = [0i32; 64];
+    let mut scratch: [i32; 64] = [0i32; 64];
+    fill_blocks_color_exact(rgba, width, height, x0, y0, &mut yb, &mut cbb, &mut crb);
+    let (st1, p1) = encode_block_blk32_exact(
+        &yb, qlum, dc_lum, ac_lum, &mut scratch, state, prev_y,
+    );
+    let (st2, p2) = encode_block_blk32_exact(
+        &cbb, qchrom, dc_chrom, ac_chrom, &mut scratch, st1, prev_cb,
+    );
+    let (st3, p3) = encode_block_blk32_exact(
+        &crb, qchrom, dc_chrom, ac_chrom, &mut scratch, st2, prev_cr,
+    );
+    (st3, p1, p2, p3)
+}
+
+/// Encode `rem` exact-conversion 4:4:4 MCUs in one MCU row.
+#[total]
+fn scan_row_color_exact(
+    rem: usize,
+    bx: usize,
+    by: usize,
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    qlum: &[u32],
+    qchrom: &[u32],
+    dc_lum: &CombHuff,
+    ac_lum: &CombHuff,
+    dc_chrom: &CombHuff,
+    ac_chrom: &CombHuff,
+    state: (Vec<u8>, u64, u32),
+    prev_y: i32,
+    prev_cb: i32,
+    prev_cr: i32,
+) -> ((Vec<u8>, u64, u32), i32, i32, i32)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { length qlum.now ≡ 320 }
+    requires { length qchrom.now ≡ 320 }
+    requires { bx + rem ≡ mcuCountF width }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
+{
+    if rem == 0 {
+        return (state, prev_y, prev_cb, prev_cr);
+    }
+    let x0: usize = bx.wrapping_mul(8);
+    let y0: usize = by.wrapping_mul(8);
+    let (st1, py, pcb, pcr) = encode_mcu_color_exact(
+        x0, y0, rgba, width, height, qlum, qchrom,
+        dc_lum, ac_lum, dc_chrom, ac_chrom, state, prev_y, prev_cb, prev_cr,
+    );
+    scan_row_color_exact(
+        rem - 1, bx + 1, by, rgba, width, height, qlum, qchrom,
+        dc_lum, ac_lum, dc_chrom, ac_chrom, st1, py, pcb, pcr,
+    )
+}
+
+/// Encode `rem_y` exact-conversion 4:4:4 MCU rows starting at MCU row `by`.
+#[total]
+fn scan_rows_color_exact(
+    rem_y: usize,
+    by: usize,
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    qlum: &[u32],
+    qchrom: &[u32],
+    dc_lum: &CombHuff,
+    ac_lum: &CombHuff,
+    dc_chrom: &CombHuff,
+    ac_chrom: &CombHuff,
+    state: (Vec<u8>, u64, u32),
+    prev_y: i32,
+    prev_cb: i32,
+    prev_cr: i32,
+) -> ((Vec<u8>, u64, u32), i32, i32, i32)
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    requires { length rgba.now ≡ width * height * 4 }
+    requires { length qlum.now ≡ 320 }
+    requires { length qchrom.now ≡ 320 }
+    requires { by + rem_y ≡ mcuCountF height }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
+{
+    if rem_y == 0 {
+        return (state, prev_y, prev_cb, prev_cr);
+    }
+    let mcu_x: usize = mcu_count(width);
+    let (st1, py, pcb, pcr) = scan_row_color_exact(
+        mcu_x, 0, by, rgba, width, height, qlum, qchrom,
+        dc_lum, ac_lum, dc_chrom, ac_chrom, state, prev_y, prev_cb, prev_cr,
+    );
+    scan_rows_color_exact(
+        rem_y - 1, by + 1, rgba, width, height, qlum, qchrom,
+        dc_lum, ac_lum, dc_chrom, ac_chrom, st1, py, pcb, pcr,
+    )
 }
 
 /// Encode one 4:2:0 MCU at 16x16 pixel origin (x0, y0): four Y 8x8 blocks in
@@ -3257,6 +3602,74 @@ pub fn encode_color_jpeg(
     write_eoi(&mut out);
     Some(out)
 }
+
+/// Pure-Rattle baseline color JPEG encoder (4:4:4) with libjpeg's exact
+/// fixed-point RGB->YCbCr conversion.  Same guards/header/DCT/quant/entropy as
+/// `encode_color_jpeg`; only the pixel conversion uses the 16-bit integer
+/// tables (`rgb_to_ycbcr_exact`) so output matches libjpeg-turbo byte-for-byte
+/// for any size/quality.
+#[total]
+pub fn encode_color_jpeg_exact(
+    rgba: &[u8], width: usize, height: usize, quality: u32,
+) -> Option<Vec<u8>> {
+    if width == 0 {
+        return None;
+    }
+    if width > 65535 {
+        return None;
+    }
+    if height == 0 {
+        return None;
+    }
+    if height > 65535 {
+        return None;
+    }
+    if quality == 0 {
+        return None;
+    }
+    if quality > 100 {
+        return None;
+    }
+    if rgba.len() != width * height * 4 {
+        return None;
+    }
+    let lbase = std_lum_quant();
+    let qchrombase = std_chrom_quant();
+    let mut qlum: Vec<u8> = Vec::new();
+    build_qtable(&lbase, quality, 0, 64, &mut qlum);
+    let mut qchrom: Vec<u8> = Vec::new();
+    build_qtable(&qchrombase, quality, 0, 64, &mut qchrom);
+    let ldb = std_lum_dc_bits();
+    let ldv = std_lum_dc_vals();
+    let dc_lum = std_comb_lum_dc();
+    let lab = std_lum_ac_bits();
+    let lav = std_lum_ac_vals();
+    let ac_lum = std_comb_lum_ac();
+    let cdb = std_chrom_dc_bits();
+    let cdv = std_chrom_dc_vals();
+    let dc_chrom = std_comb_chrom_dc();
+    let cab = std_chrom_ac_bits();
+    let cav = std_chrom_ac_vals();
+    let ac_chrom = std_comb_chrom_ac();
+    let state: (Vec<u8>, u64, u32) = (Vec::with_capacity(width * height), 0u64, 0);
+    let mut qt_lum: [u32; 320] = [0u32; 320];
+    build_nat_qtab(&qlum, &mut qt_lum);
+    let mut qt_chrom: [u32; 320] = [0u32; 320];
+    build_nat_qtab(&qchrom, &mut qt_chrom);
+    let mcu_y: usize = mcu_count(height);
+    let (st1, _py, _pcb, _pcr) = scan_rows_color_exact(
+        mcu_y, 0, rgba, width, height, &qt_lum, &qt_chrom,
+        &dc_lum, &ac_lum, &dc_chrom, &ac_chrom, state, 0, 0, 0,
+    );
+    let stf = flush_acc(st1.0, st1.1, st1.2);
+    let (ent, _bn, _rem) = crate::jpegbits::flush_bits(stf);
+    let mut out: Vec<u8> = Vec::with_capacity(ent.len() + 1024);
+    write_headers_color(&mut out, width, height, &qlum, &qchrom);
+    out.extend_from_bytes(&ent);
+    write_eoi(&mut out);
+    Some(out)
+}
+
 /// Pure-Rattle baseline color JPEG encoder with 4:2:0 chroma subsampling.
 /// `rgba` is RGBA8888 (alpha ignored); Cb/Cr are box-downsampled 2x2 with
 /// `(sum + 2) / 4` rounding and edge replication on odd dimensions, and each
