@@ -61,7 +61,8 @@ ghost {
         BlockRowOut, BlockGamutOut, BlockApplyQuantOut, BlockClampQuantOut, BlockWordsOut,
         RowTapsOut, BlockXGeomOut, BlockPixelWordOut,
         BlockBilinearVertOut, bilinearVertF,
-        HRowValF, HRowSegOut, HRowAppendOut, HTableAppendOut, HTableOut, BlockInClip
+        HRowValF, HRowSegOut, HRowAppendOut, HTableAppendOut, HTableOut, BlockInClip,
+        Bounded, AbsBounded, kFracAbsBound, kRowAbsBound, kVertAbsBound
 };
 ghost { from Rattle.uhdr.specs.GainF use GainFactorOut, applyGainWithFactorF };
 ghost { from Rattle.uhdr.specs.GainFlow use ApplyGainPixelOut };
@@ -265,11 +266,15 @@ fn bilinear_channel_fast(
 #[total]
 #[inline(always)]
 fn bilinear_top_fast(s00: f32, s10: f32, fx: f32) -> f32
+    requires s00_ok { Bounded 1 s00 }
+    requires s10_ok { Bounded 1 s10 }
+    requires fx_ok { AbsBounded kFracAbsBound fx }
     ensures { result ≡ bilinearTopF s00 s10 fx }
+    ensures bounded { AbsBounded kRowAbsBound result }
 {
     let one_minus_fx = sub_raw(1.0, fx);
     let out = add_raw(mul_raw(s00, one_minus_fx), mul_raw(s10, fx));
-    canon_f32(out)
+    out
 }
 
 /// `putRgba8888Pixel` packing on arbitrary channels; equals `outputRgba8888F`.
@@ -977,7 +982,9 @@ fn hval_row(
     requires gm_cover { gm_w * gm_h ≤ length gm.now }
     requires { 256 ≤ length nlut.now }
     requires norm_lut { NormLutOut 0 256 nlut.now }
+    requires fx_ok { AbsBounded kFracAbsBound fx }
     ensures { result ≡ HRowValF gm.now gm_w r x0 x1 fx }
+    ensures bounded { AbsBounded kRowAbsBound result }
 {
     let s00 = norm_lut_at(nlut, byte_at(gm, x0 + r * gm_w) as usize);
     let s10 = norm_lut_at(nlut, byte_at(gm, x1 + r * gm_w) as usize);
@@ -1420,7 +1427,7 @@ fn apply_block8_ht(
     let v_top = load8_f32_at(ht, ht_top);
     let v_bot = load8_f32_at(ht, ht_bot);
     let gv = bilinear_vert8(v_top, v_bot, row.fy);
-    let gvc = canon8(gv);
+    let gvc = gv;
     let fv = gain_factor8(
         gvc, pre.gamma, pre.min_b, pre.max_b,
         pre.log_min, pre.log_max, pre.gamma_inv, pre.weight,
