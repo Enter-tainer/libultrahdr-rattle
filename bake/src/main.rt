@@ -1232,6 +1232,35 @@ fn compute_gain_fast(sdr_nits: f32, hdr_nits: f32, logtab: &[f32]) -> f32 {
     gain
 }
 
+/// Same as `compute_gain_fast`, also returning the input ratio (or `-1.0`
+/// when the dark-pixel clamp binds) so callers can recompute exact libm log2
+/// at the extrema only; the fast-l2 table error is at most 1 ulp and the
+/// reference metadata `log2(exp2(extremum))` needs the exact f32 extrema.
+#[inline(always)]
+fn compute_gain_ratio_fast(sdr_nits: f32, hdr_nits: f32, logtab: &[f32]) -> (f32, f32) {
+    let ratio: f32 = (hdr_nits + 1e-7) / (sdr_nits + 1e-7);
+    let mut gain: f32 = log2_fast(ratio, logtab);
+    let mut out_ratio: f32 = ratio;
+    if sdr_nits < 2.0 / 255.0 {
+        if gain > 2.3 {
+            gain = 2.3;
+            out_ratio = -1.0;
+        }
+    }
+    (gain, out_ratio)
+}
+
+/// Exact log2 evaluated from a tracked extreme ratio (`-1.0` means the dark
+/// clamp produced 2.3).
+#[inline(always)]
+fn exact_extreme_gain(r: f32) -> f32 {
+    if r <= 0.0 {
+        2.3
+    } else {
+        r.log2()
+    }
+}
+
 /// Reference libultrahdr v2.0.2 metadata offsets (`kSdrOffset = kHdrOffset =
 /// 1e-7f` in the vendored reference `gainmapmath.h`).  The locked core
 /// `meta_two_pass_from_extremes` implements newer libultrahdr (e9d95e2)
@@ -1380,6 +1409,19 @@ fn compute_gain8(sdr_nits: f32x8, hdr_nits: f32x8, logtab: &[f32]) -> f32x8 {
     mask.select(f32x8::splat(2.3), gain)
 }
 
+/// Eight `compute_gain_fast` channels returning both gain and tracked ratio.
+#[inline(always)]
+fn compute_gain_ratio8(sdr_nits: f32x8, hdr_nits: f32x8, logtab: &[f32]) -> (f32x8, f32x8) {
+    let eps = f32x8::splat(1e-7);
+    let ratio: f32x8 = (hdr_nits + eps) / (sdr_nits + eps);
+    let gain: f32x8 = log2_fast8(ratio, logtab);
+    let dark = sdr_nits.simd_lt(f32x8::splat(2.0 / 255.0));
+    let over = gain.simd_gt(f32x8::splat(2.3));
+    let mask = dark & over;
+    let out_ratio = mask.select(f32x8::splat(-1.0), ratio);
+    (mask.select(f32x8::splat(2.3), gain), out_ratio)
+}
+
 /// Eight BT.709 -> Display P3 gamut conversions with negative clipping in the
 /// same left-associative binary32 order as `hdr_conv_fast`.
 fn hdr_conv_709_p3_8(hr: f32x8, hg: f32x8, hb: f32x8) -> (f32x8, f32x8, f32x8) {
@@ -1462,8 +1504,15 @@ fn prepare_two_pass_multi_f(
     let mut mx0: f32 = -128.0;
     let mut mx1: f32 = -128.0;
     let mut mx2: f32 = -128.0;
+    let mut mn0rs: f32 = 1.0;
+    let mut mn1rs: f32 = 1.0;
+    let mut mn2rs: f32 = 1.0;
+    let mut mx0rs: f32 = 1.0;
+    let mut mx1rs: f32 = 1.0;
+    let mut mx2rs: f32 = 1.0;
     let mut gains: Vec<f32> = vec![0.0f32; mw * mh * 3];
     let mut goff: usize = 0;
+    let mut meta_exact: bool = false;
     let k_block: f32 = (s * s) as f32;
     let ident_ok: bool = hdr_cg == sdr_cg || hdr_cg > 2 || sdr_cg > 2;
     let rh0: usize = sdr_ycc.rh;
@@ -1666,6 +1715,12 @@ fn prepare_two_pass_multi_f(
         let mut mx0v = f32x8::splat(-128.0);
         let mut mx1v = f32x8::splat(-128.0);
         let mut mx2v = f32x8::splat(-128.0);
+        let mut mn0rv = f32x8::splat(1.0);
+        let mut mn1rv = f32x8::splat(1.0);
+        let mut mn2rv = f32x8::splat(1.0);
+        let mut mx0rv = f32x8::splat(1.0);
+        let mut mx1rv = f32x8::splat(1.0);
+        let mut mx2rv = f32x8::splat(1.0);
         let mut y: usize = 0;
         while y < mh {
             let cy: usize = y >> sh_v;
@@ -1735,15 +1790,27 @@ fn prepare_two_pass_multi_f(
                 let srn: f32x8 = srv * f32x8::splat(203.0);
                 let sgn: f32x8 = sgv * f32x8::splat(203.0);
                 let sbn: f32x8 = sbv * f32x8::splat(203.0);
-                let gr: f32x8 = compute_gain8(srn, hrn, logtab_sl);
-                let gg8: f32x8 = compute_gain8(sgn, hgn, logtab_sl);
-                let gb: f32x8 = compute_gain8(sbn, hbn, logtab_sl);
-                mn0v = gr.simd_lt(mn0v).select(gr, mn0v);
-                mx0v = mx0v.simd_lt(gr).select(gr, mx0v);
-                mn1v = gg8.simd_lt(mn1v).select(gg8, mn1v);
-                mx1v = mx1v.simd_lt(gg8).select(gg8, mx1v);
-                mn2v = gb.simd_lt(mn2v).select(gb, mn2v);
-                mx2v = mx2v.simd_lt(gb).select(gb, mx2v);
+                let (gr, rrq) = compute_gain_ratio8(srn, hrn, logtab_sl);
+                let (gg8, grq) = compute_gain_ratio8(sgn, hgn, logtab_sl);
+                let (gb, gbq) = compute_gain_ratio8(sbn, hbn, logtab_sl);
+                let m0 = gr.simd_lt(mn0v);
+                let x0 = mx0v.simd_lt(gr);
+                mn0v = m0.select(gr, mn0v);
+                mx0v = x0.select(gr, mx0v);
+                mn0rv = m0.select(rrq, mn0rv);
+                mx0rv = x0.select(rrq, mx0rv);
+                let m1 = gg8.simd_lt(mn1v);
+                let x1 = mx1v.simd_lt(gg8);
+                mn1v = m1.select(gg8, mn1v);
+                mx1v = x1.select(gg8, mx1v);
+                mn1rv = m1.select(grq, mn1rv);
+                mx1rv = x1.select(grq, mx1rv);
+                let m2 = gb.simd_lt(mn2v);
+                let x2 = mx2v.simd_lt(gb);
+                mn2v = m2.select(gb, mn2v);
+                mx2v = x2.select(gb, mx2v);
+                mn2rv = m2.select(gbq, mn2rv);
+                mx2rv = x2.select(gbq, mx2rv);
                 let gra: [f32; 8] = gr.to_array();
                 let gga: [f32; 8] = gg8.to_array();
                 let gba: [f32; 8] = gb.to_array();
@@ -1800,19 +1867,31 @@ fn prepare_two_pass_multi_f(
                 let srn = sdr.r * 203.0;
                 let sgn = sdr.g * 203.0;
                 let sbn = sdr.b * 203.0;
-                let g0 = compute_gain_fast(srn, hrn, logtab_sl);
-                let g1 = compute_gain_fast(sgn, hgn, logtab_sl);
-                let g2 = compute_gain_fast(sbn, hbn, logtab_sl);
+                let (g0, r0) = compute_gain_ratio_fast(srn, hrn, logtab_sl);
+                let (g1, r1) = compute_gain_ratio_fast(sgn, hgn, logtab_sl);
+                let (g2, r2) = compute_gain_ratio_fast(sbn, hbn, logtab_sl);
                 wr_f32(gains_sl, goff, g0);
                 wr_f32(gains_sl, goff + 1, g1);
                 wr_f32(gains_sl, goff + 2, g2);
                 goff = goff + 3;
-                mn0 = fmin_step(mn0, g0);
-                mx0 = fmax_step(mx0, g0);
-                mn1 = fmin_step(mn1, g1);
-                mx1 = fmax_step(mx1, g1);
-                mn2 = fmin_step(mn2, g2);
-                mx2 = fmax_step(mx2, g2);
+                let om0 = mn0;
+                let ox0 = mx0;
+                let om1 = mn1;
+                let ox1 = mx1;
+                let om2 = mn2;
+                let ox2 = mx2;
+                mn0 = fmin_step(om0, g0);
+                mx0 = fmax_step(ox0, g0);
+                mn1 = fmin_step(om1, g1);
+                mx1 = fmax_step(ox1, g1);
+                mn2 = fmin_step(om2, g2);
+                mx2 = fmax_step(ox2, g2);
+                if !(om0 < g0) { mn0rs = r0; }
+                if !(g0 < ox0) { mx0rs = r0; }
+                if !(om1 < g1) { mn1rs = r1; }
+                if !(g1 < ox1) { mx1rs = r1; }
+                if !(om2 < g2) { mn2rs = r2; }
+                if !(g2 < ox2) { mx2rs = r2; }
                 x = x + 1;
             }
             y = y + 1;
@@ -1823,16 +1902,35 @@ fn prepare_two_pass_multi_f(
         let b0: [f32; 8] = mx0v.to_array();
         let b1: [f32; 8] = mx1v.to_array();
         let b2: [f32; 8] = mx2v.to_array();
+        let ar0: [f32; 8] = mn0rv.to_array();
+        let ar1: [f32; 8] = mn1rv.to_array();
+        let ar2: [f32; 8] = mn2rv.to_array();
+        let br0: [f32; 8] = mx0rv.to_array();
+        let br1: [f32; 8] = mx1rv.to_array();
+        let br2: [f32; 8] = mx2rv.to_array();
         let mut j: usize = 0;
         while j < 8 {
-            mn0 = fmin_step(mn0, a0[j]);
-            mn1 = fmin_step(mn1, a1[j]);
-            mn2 = fmin_step(mn2, a2[j]);
-            mx0 = fmax_step(mx0, b0[j]);
-            mx1 = fmax_step(mx1, b1[j]);
-            mx2 = fmax_step(mx2, b2[j]);
+            let om0 = mn0;
+            let ox0 = mx0;
+            let om1 = mn1;
+            let ox1 = mx1;
+            let om2 = mn2;
+            let ox2 = mx2;
+            mn0 = fmin_step(om0, a0[j]);
+            mn1 = fmin_step(om1, a1[j]);
+            mn2 = fmin_step(om2, a2[j]);
+            mx0 = fmax_step(ox0, b0[j]);
+            mx1 = fmax_step(ox1, b1[j]);
+            mx2 = fmax_step(ox2, b2[j]);
+            if !(om0 < a0[j]) { mn0rs = ar0[j]; }
+            if !(om1 < a1[j]) { mn1rs = ar1[j]; }
+            if !(om2 < a2[j]) { mn2rs = ar2[j]; }
+            if !(b0[j] < ox0) { mx0rs = br0[j]; }
+            if !(b1[j] < ox1) { mx1rs = br1[j]; }
+            if !(b2[j] < ox2) { mx2rs = br2[j]; }
             j = j + 1;
         }
+        meta_exact = true;
     } else {
     let mut y: usize = 0;
     while y < mh {
@@ -1899,9 +1997,15 @@ fn prepare_two_pass_multi_f(
     let flt_max: f32 = 3.4028234663852886e38;
     let mmin: f32 = fmin_step(fmin_step(mn0, mn1), mn2);
     let mmax: f32 = fmax_step(fmax_step(mx0, mx1), mx2);
+    let emn0: f32 = if meta_exact { exact_extreme_gain(mn0rs) } else { mn0 };
+    let emn1: f32 = if meta_exact { exact_extreme_gain(mn1rs) } else { mn1 };
+    let emn2: f32 = if meta_exact { exact_extreme_gain(mn2rs) } else { mn2 };
+    let emx0: f32 = if meta_exact { exact_extreme_gain(mx0rs) } else { mx0 };
+    let emx1: f32 = if meta_exact { exact_extreme_gain(mx1rs) } else { mx1 };
+    let emx2: f32 = if meta_exact { exact_extreme_gain(mx2rs) } else { mx2 };
     let meta = with_ref_offsets(meta_two_pass_from_extremes(
         true, true,
-        mn0, mn1, mn2, mx0, mx1, mx2,
+        emn0, emn1, emn2, emx0, emx1, emx2,
         flt_min, flt_max,
         1.0, target, target, true,
     ));
