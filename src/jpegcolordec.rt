@@ -3552,6 +3552,419 @@ fn decode_mcus_420_fast(
     Some(fb_l)
 }
 
+/// Streamlined 4:4:4 no-restart MCU decode: every MCU is a single Y, Cb and Cr
+/// 8x8 block, placed directly with `write_plane_block` after validating the
+/// padded plane extents once at entry.
+#[total]
+#[inline(always)]
+fn decode_mcus_444_fast(
+    rem: usize,
+    mcu_idx: usize,
+    bytes: &[u8],
+    wb: Bits64,
+    dc0p: i16,
+    dc1p: i16,
+    dc2p: i16,
+    q0: &[u8],
+    q1: &[u8],
+    q2: &[u8],
+    dc0: &DecHuff,
+    ac0: &DecHuff,
+    dc1: &DecHuff,
+    ac1: &DecHuff,
+    dc2: &DecHuff,
+    ac2: &DecHuff,
+    wide0: &[u16],
+    wide1: &[u16],
+    wide2: &[u16],
+    g0: CompGeom,
+    g1: CompGeom,
+    g2: CompGeom,
+    nx: usize,
+    nmy: usize,
+    plane0: &mut Vec<u8>,
+    plane1: &mut Vec<u8>,
+    plane2: &mut Vec<u8>,
+) -> Option<Bits64>
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+        × length q0.now ≡ 64
+        × length q1.now ≡ 64
+        × length q2.now ≡ 64
+        × length wide0.now ≡ 65536
+        × length wide1.now ≡ 65536
+        × length wide2.now ≡ 65536
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+                × (r.nbits ≤ 64)
+                × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if nx == 0 || nmy == 0 {
+        return None;
+    }
+    let Some(x8max) = nx.checked_mul(8) else { return None; };
+    let Some(y8max) = nmy.checked_mul(8) else { return None; };
+    let Some(need0) = g0.pw.checked_mul(g0.ph) else { return None; };
+    let Some(need1) = g1.pw.checked_mul(g1.ph) else { return None; };
+    let Some(need2) = g2.pw.checked_mul(g2.ph) else { return None; };
+    if x8max > g0.pw || y8max > g0.ph || need0 > plane0.len()
+        || x8max > g1.pw || y8max > g1.ph || need1 > plane1.len()
+        || x8max > g2.pw || y8max > g2.ph || need2 > plane2.len()
+    {
+        return None;
+    }
+    let mut rem_l: usize = rem;
+    let mut mx_l: usize = mcu_idx % nx;
+    let mut my_l: usize = mcu_idx / nx;
+    if mx_l >= nx || my_l >= nmy {
+        return None;
+    }
+    let mut fb_l: Bits64 = wb;
+    let mut dc0_l: i16 = dc0p;
+    let mut dc1_l: i16 = dc1p;
+    let mut dc2_l: i16 = dc2p;
+    let mut blk: [u8; 64] = [0u8; 64];
+    let pw0 = g0.pw;
+    let pw1 = g1.pw;
+    let pw2 = g2.pw;
+    while rem_l > 0 {
+        if mx_l >= nx || my_l >= nmy {
+            return None;
+        }
+        let Some(mx8) = mx_l.checked_mul(8) else { return None; };
+        let Some(my8) = my_l.checked_mul(8) else { return None; };
+        let Some((d, fb1)) = decode_block_fast(
+            bytes, fb_l, dc0_l, q0, dc0, ac0, wide0, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane0, pw0, g0.ph, mx8, my8);
+        dc0_l = d;
+        fb_l = fb1;
+        let Some((d1, fb2)) = decode_block_fast(
+            bytes, fb_l, dc1_l, q1, dc1, ac1, wide1, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane1, pw1, g1.ph, mx8, my8);
+        dc1_l = d1;
+        fb_l = fb2;
+        let Some((d2, fb3)) = decode_block_fast(
+            bytes, fb_l, dc2_l, q2, dc2, ac2, wide2, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane2, pw2, g2.ph, mx8, my8);
+        dc2_l = d2;
+        fb_l = fb3;
+        rem_l = rem_l - 1;
+        if rem_l > 0 {
+            if mx_l + 1 >= nx {
+                mx_l = 0;
+                let Some(nmy2) = my_l.checked_add(1) else { return None; };
+                if nmy2 >= nmy {
+                    return None;
+                }
+                my_l = nmy2;
+            } else {
+                mx_l = mx_l + 1;
+            }
+        }
+    }
+    Some(fb_l)
+}
+
+/// Streamlined 4:2:2 no-restart MCU decode: two horizontally adjacent Y
+/// blocks (2x1 sampling) plus one Cb and one Cr block per MCU, each placed
+/// directly with `write_plane_block` after validating padded plane extents once.
+#[total]
+#[inline(always)]
+fn decode_mcus_422_fast(
+    rem: usize,
+    mcu_idx: usize,
+    bytes: &[u8],
+    wb: Bits64,
+    dc0p: i16,
+    dc1p: i16,
+    dc2p: i16,
+    q0: &[u8],
+    q1: &[u8],
+    q2: &[u8],
+    dc0: &DecHuff,
+    ac0: &DecHuff,
+    dc1: &DecHuff,
+    ac1: &DecHuff,
+    dc2: &DecHuff,
+    ac2: &DecHuff,
+    wide0: &[u16],
+    wide1: &[u16],
+    wide2: &[u16],
+    g0: CompGeom,
+    g1: CompGeom,
+    g2: CompGeom,
+    nx: usize,
+    nmy: usize,
+    plane0: &mut Vec<u8>,
+    plane1: &mut Vec<u8>,
+    plane2: &mut Vec<u8>,
+) -> Option<Bits64>
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+        × length q0.now ≡ 64
+        × length q1.now ≡ 64
+        × length q2.now ≡ 64
+        × length wide0.now ≡ 65536
+        × length wide1.now ≡ 65536
+        × length wide2.now ≡ 65536
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≤ 64)
+              × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if nx == 0 || nmy == 0 {
+        return None;
+    }
+    let Some(x16max) = nx.checked_mul(16) else { return None; };
+    let Some(y8max) = nmy.checked_mul(8) else { return None; };
+    let Some(c8xmax) = nx.checked_mul(8) else { return None; };
+    let Some(c8ymax) = nmy.checked_mul(8) else { return None; };
+    let Some(need0) = g0.pw.checked_mul(g0.ph) else { return None; };
+    let Some(need1) = g1.pw.checked_mul(g1.ph) else { return None; };
+    let Some(need2) = g2.pw.checked_mul(g2.ph) else { return None; };
+    if x16max > g0.pw || y8max > g0.ph || need0 > plane0.len()
+        || c8xmax > g1.pw || c8ymax > g1.ph || need1 > plane1.len()
+        || c8xmax > g2.pw || c8ymax > g2.ph || need2 > plane2.len()
+    {
+        return None;
+    }
+    let mut rem_l: usize = rem;
+    let mut mx_l: usize = mcu_idx % nx;
+    let mut my_l: usize = mcu_idx / nx;
+    if mx_l >= nx || my_l >= nmy {
+        return None;
+    }
+    let mut fb_l: Bits64 = wb;
+    let mut dc0_l: i16 = dc0p;
+    let mut dc1_l: i16 = dc1p;
+    let mut dc2_l: i16 = dc2p;
+    let mut blk: [u8; 64] = [0u8; 64];
+    let pw0 = g0.pw;
+    let pw1 = g1.pw;
+    let pw2 = g2.pw;
+    while rem_l > 0 {
+        if mx_l >= nx || my_l >= nmy {
+            return None;
+        }
+        let Some(mx16) = mx_l.checked_mul(16) else { return None; };
+        let Some(my8) = my_l.checked_mul(8) else { return None; };
+        let Some(mx8) = mx_l.checked_mul(8) else { return None; };
+        let Some(mx16b) = mx16.checked_add(8) else { return None; };
+        let Some((d, fb1)) = decode_block_fast(
+            bytes, fb_l, dc0_l, q0, dc0, ac0, wide0, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane0, pw0, g0.ph, mx16, my8);
+        dc0_l = d;
+        fb_l = fb1;
+        let Some((d1y, fb1b)) = decode_block_fast(
+            bytes, fb_l, dc0_l, q0, dc0, ac0, wide0, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane0, pw0, g0.ph, mx16b, my8);
+        dc0_l = d1y;
+        fb_l = fb1b;
+        let Some((d1, fb2)) = decode_block_fast(
+            bytes, fb_l, dc1_l, q1, dc1, ac1, wide1, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane1, pw1, g1.ph, mx8, my8);
+        dc1_l = d1;
+        fb_l = fb2;
+        let Some((d2, fb3)) = decode_block_fast(
+            bytes, fb_l, dc2_l, q2, dc2, ac2, wide2, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane2, pw2, g2.ph, mx8, my8);
+        dc2_l = d2;
+        fb_l = fb3;
+        rem_l = rem_l - 1;
+        if rem_l > 0 {
+            if mx_l + 1 >= nx {
+                mx_l = 0;
+                let Some(nmy2) = my_l.checked_add(1) else { return None; };
+                if nmy2 >= nmy {
+                    return None;
+                }
+                my_l = nmy2;
+            } else {
+                mx_l = mx_l + 1;
+            }
+        }
+    }
+    Some(fb_l)
+}
+
+/// Streamlined 4:4:0 no-restart MCU decode: two vertically adjacent Y blocks
+/// (1x2 sampling) plus one Cb and one Cr block per MCU, each placed directly
+/// with `write_plane_block` after validating padded plane extents once.
+#[total]
+#[inline(always)]
+fn decode_mcus_440_fast(
+    rem: usize,
+    mcu_idx: usize,
+    bytes: &[u8],
+    wb: Bits64,
+    dc0p: i16,
+    dc1p: i16,
+    dc2p: i16,
+    q0: &[u8],
+    q1: &[u8],
+    q2: &[u8],
+    dc0: &DecHuff,
+    ac0: &DecHuff,
+    dc1: &DecHuff,
+    ac1: &DecHuff,
+    dc2: &DecHuff,
+    ac2: &DecHuff,
+    wide0: &[u16],
+    wide1: &[u16],
+    wide2: &[u16],
+    g0: CompGeom,
+    g1: CompGeom,
+    g2: CompGeom,
+    nx: usize,
+    nmy: usize,
+    plane0: &mut Vec<u8>,
+    plane1: &mut Vec<u8>,
+    plane2: &mut Vec<u8>,
+) -> Option<Bits64>
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+        × length q0.now ≡ 64
+        × length q1.now ≡ 64
+        × length q2.now ≡ 64
+        × length wide0.now ≡ 65536
+        × length wide1.now ≡ 65536
+        × length wide2.now ≡ 65536
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≤ 64)
+              × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if nx == 0 || nmy == 0 {
+        return None;
+    }
+    let Some(x8max) = nx.checked_mul(8) else { return None; };
+    let Some(y16max) = nmy.checked_mul(16) else { return None; };
+    let Some(c8ymax) = nmy.checked_mul(8) else { return None; };
+    let Some(need0) = g0.pw.checked_mul(g0.ph) else { return None; };
+    let Some(need1) = g1.pw.checked_mul(g1.ph) else { return None; };
+    let Some(need2) = g2.pw.checked_mul(g2.ph) else { return None; };
+    if x8max > g0.pw || y16max > g0.ph || need0 > plane0.len()
+        || x8max > g1.pw || c8ymax > g1.ph || need1 > plane1.len()
+        || x8max > g2.pw || c8ymax > g2.ph || need2 > plane2.len()
+    {
+        return None;
+    }
+    let mut rem_l: usize = rem;
+    let mut mx_l: usize = mcu_idx % nx;
+    let mut my_l: usize = mcu_idx / nx;
+    if mx_l >= nx || my_l >= nmy {
+        return None;
+    }
+    let mut fb_l: Bits64 = wb;
+    let mut dc0_l: i16 = dc0p;
+    let mut dc1_l: i16 = dc1p;
+    let mut dc2_l: i16 = dc2p;
+    let mut blk: [u8; 64] = [0u8; 64];
+    let pw0 = g0.pw;
+    let pw1 = g1.pw;
+    let pw2 = g2.pw;
+    while rem_l > 0 {
+        if mx_l >= nx || my_l >= nmy {
+            return None;
+        }
+        let Some(mx8) = mx_l.checked_mul(8) else { return None; };
+        let Some(my16) = my_l.checked_mul(16) else { return None; };
+        let Some(my8) = my_l.checked_mul(8) else { return None; };
+        let Some(my16b) = my16.checked_add(8) else { return None; };
+        let Some((d, fb1)) = decode_block_fast(
+            bytes, fb_l, dc0_l, q0, dc0, ac0, wide0, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane0, pw0, g0.ph, mx8, my16);
+        dc0_l = d;
+        fb_l = fb1;
+        let Some((d1y, fb1b)) = decode_block_fast(
+            bytes, fb_l, dc0_l, q0, dc0, ac0, wide0, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane0, pw0, g0.ph, mx8, my16b);
+        dc0_l = d1y;
+        fb_l = fb1b;
+        let Some((d1, fb2)) = decode_block_fast(
+            bytes, fb_l, dc1_l, q1, dc1, ac1, wide1, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane1, pw1, g1.ph, mx8, my8);
+        dc1_l = d1;
+        fb_l = fb2;
+        let Some((d2, fb3)) = decode_block_fast(
+            bytes, fb_l, dc2_l, q2, dc2, ac2, wide2, &mut blk,
+        ) else {
+            return None;
+        };
+        write_plane_block(0, &blk, plane2, pw2, g2.ph, mx8, my8);
+        dc2_l = d2;
+        fb_l = fb3;
+        rem_l = rem_l - 1;
+        if rem_l > 0 {
+            if mx_l + 1 >= nx {
+                mx_l = 0;
+                let Some(nmy2) = my_l.checked_add(1) else { return None; };
+                if nmy2 >= nmy {
+                    return None;
+                }
+                my_l = nmy2;
+            } else {
+                mx_l = mx_l + 1;
+            }
+        }
+    }
+    Some(fb_l)
+}
+
 /// Decode all MCUs over the wider bit state, matching `decode_mcus`.
 #[total]
 #[inline(always)]
@@ -3615,6 +4028,42 @@ fn decode_mcus_fast(
         && g2.h == 1 && g2.v == 1
     {
         return decode_mcus_420_fast(
+            rem, mcu_idx, bytes, wb, dc0p, dc1p, dc2p,
+            q0, q1, q2, dc0, ac0, dc1, ac1, dc2, ac2,
+            wide0, wide1, wide2, g0, g1, g2, nx, nmy,
+            plane0, plane1, plane2,
+        );
+    }
+    if restart_interval == 0
+        && g0.h == 1 && g0.v == 1
+        && g1.h == 1 && g1.v == 1
+        && g2.h == 1 && g2.v == 1
+    {
+        return decode_mcus_444_fast(
+            rem, mcu_idx, bytes, wb, dc0p, dc1p, dc2p,
+            q0, q1, q2, dc0, ac0, dc1, ac1, dc2, ac2,
+            wide0, wide1, wide2, g0, g1, g2, nx, nmy,
+            plane0, plane1, plane2,
+        );
+    }
+    if restart_interval == 0
+        && g0.h == 2 && g0.v == 1
+        && g1.h == 1 && g1.v == 1
+        && g2.h == 1 && g2.v == 1
+    {
+        return decode_mcus_422_fast(
+            rem, mcu_idx, bytes, wb, dc0p, dc1p, dc2p,
+            q0, q1, q2, dc0, ac0, dc1, ac1, dc2, ac2,
+            wide0, wide1, wide2, g0, g1, g2, nx, nmy,
+            plane0, plane1, plane2,
+        );
+    }
+    if restart_interval == 0
+        && g0.h == 1 && g0.v == 2
+        && g1.h == 1 && g1.v == 1
+        && g2.h == 1 && g2.v == 1
+    {
+        return decode_mcus_440_fast(
             rem, mcu_idx, bytes, wb, dc0p, dc1p, dc2p,
             q0, q1, q2, dc0, ac0, dc1, ac1, dc2, ac2,
             wide0, wide1, wide2, g0, g1, g2, nx, nmy,
@@ -4400,9 +4849,39 @@ fn render_rows(
 
 // ---- Fast 4:4:4 / 4:2:2 / 4:4:0 row renderers ------------------------------
 
+/// Fused RGB->RGBA conversion and 64-byte store for 16 pixels of a 4:4:4 row:
+/// 16-lane loads of Y/Cb/Cr followed by `rgb_pack16`, byte-identical to
+/// sixteen `rgb_fast_i32` scalar pixels.
+#[total]
+#[inline(always)]
+fn render_444_block16(
+    plane0: &[u8],
+    ybase: usize,
+    plane1: &[u8],
+    cbase1: usize,
+    plane2: &[u8],
+    cbase2: usize,
+    out: &mut Vec<u8>,
+    obase: usize,
+) -> ()
+    requires {
+        ybase + 16 ≤ length plane0.now
+        × cbase1 + 16 ≤ length plane1.now
+        × cbase2 + 16 ≤ length plane2.now
+        × obase + 64 ≤ length out.old
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let yv: u8x16 = Simd::from_slice(&plane0[ybase..ybase + 16]);
+    let cbv: u8x16 = Simd::from_slice(&plane1[cbase1..cbase1 + 16]);
+    let crv: u8x16 = Simd::from_slice(&plane2[cbase2..cbase2 + 16]);
+    let p = rgb_pack16(yv, cbv, crv);
+    p.copy_to_slice(&mut out[obase..obase + 64]);
+}
+
 /// Fast row renderer for 4:4:4 (all components 1x1 sampling): direct flat
-/// row reads, RGB conversion and RGBA store with no per-pixel upsampling
-/// dispatch or row-index multiplication.
+/// row reads, 16-pixel SIMD RGB->RGBA blocks plus scalar tail, with no
+/// per-pixel upsampling dispatch or row-index multiplication.
 #[total]
 fn render_rows_444(
     width: usize,
@@ -4442,7 +4921,22 @@ fn render_rows_444(
             && w4 <= out.len()
             && oi <= out.len() - w4
         {
-            for x in 0..width {
+            let mut xb: usize = 0;
+            while xb + 16 <= width {
+                render_444_block16(
+                    plane0,
+                    row0 + xb,
+                    plane1,
+                    row1 + xb,
+                    plane2,
+                    row2 + xb,
+                    out,
+                    oi + xb * 4,
+                );
+                xb = xb + 16;
+            }
+            let mut x: usize = xb;
+            while x < width {
                 let yy = plane0[row0 + x];
                 let cb = plane1[row1 + x];
                 let cr = plane2[row2 + x];
@@ -4452,6 +4946,7 @@ fn render_rows_444(
                 out[o + 1] = g;
                 out[o + 2] = b;
                 out[o + 3] = 255u8;
+                x = x + 1;
             }
         }
         oi = oi.wrapping_add(w4);
@@ -4459,10 +4954,41 @@ fn render_rows_444(
     }
 }
 
+/// Fused RGB->RGBA conversion and 64-byte store for 16 pixels of a 4:2:2 row
+/// using precomputed per-row chroma buffers: 16-lane loads and `rgb_pack16`,
+/// byte-identical to sixteen `rgb_fast_i32` scalar pixels.
+#[total]
+#[inline(always)]
+fn render_422_block16(
+    plane0: &[u8],
+    ybase: usize,
+    cbrow: &[u8],
+    cbase: usize,
+    crrow: &[u8],
+    cbase2: usize,
+    out: &mut Vec<u8>,
+    obase: usize,
+) -> ()
+    requires {
+        ybase + 16 ≤ length plane0.now
+        × cbase + 16 ≤ length cbrow.now
+        × cbase2 + 16 ≤ length crrow.now
+        × obase + 64 ≤ length out.old
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let yv: u8x16 = Simd::from_slice(&plane0[ybase..ybase + 16]);
+    let cbv: u8x16 = Simd::from_slice(&cbrow[cbase..cbase + 16]);
+    let crv: u8x16 = Simd::from_slice(&crrow[cbase2..cbase2 + 16]);
+    let p = rgb_pack16(yv, cbv, crv);
+    p.copy_to_slice(&mut out[obase..obase + 64]);
+}
+
 /// Fast row renderer for 4:2:2 (chroma 2x1, `dw > 2`): h2v1 horizontal
 /// fancy-blend into per-row chroma buffers with 8-pair SIMD blocks (plus
-/// scalar tail/boundaries), then a counted 8-lane RGB->RGBA row loop, all
-/// byte-identical to `upsample_at` and `render_row` with hoisted row guards.
+/// scalar tail/boundaries), then a 16-pixel SIMD RGB->RGBA row loop plus
+/// scalar tail, all byte-identical to `upsample_at` and `render_row` with
+/// hoisted row guards.
 #[total]
 fn render_rows_422(
     width: usize,
@@ -4580,7 +5106,22 @@ fn render_rows_422(
                         }
                     }
                 }
-                for x in 0..width {
+                let mut xb: usize = 0;
+                while xb + 16 <= width {
+                    render_422_block16(
+                        plane0,
+                        row0 + xb,
+                        &cbrow,
+                        xb,
+                        &crrow,
+                        xb,
+                        out,
+                        oi + xb * 4,
+                    );
+                    xb = xb + 16;
+                }
+                let mut x: usize = xb;
+                while x < width {
                     let yy = plane0[row0 + x];
                     let cb = cbrow[x];
                     let cr = crrow[x];
@@ -4590,6 +5131,7 @@ fn render_rows_422(
                     out[o + 1] = gg;
                     out[o + 2] = bb;
                     out[o + 3] = 255u8;
+                    x = x + 1;
                 }
             }
         }
@@ -4598,9 +5140,51 @@ fn render_rows_422(
     }
 }
 
+/// Fused 4:4:0 vertical h1v2 triangle blend + RGB->RGBA store for 16 pixels:
+/// 16-lane u16 vertical blend (3*near + far + bias >> 2) and `rgb_pack16`,
+/// byte-identical to sixteen scalar `render_rows_440` pixels.
+#[total]
+#[inline(always)]
+fn render_440_block16(
+    plane0: &[u8],
+    ybase: usize,
+    plane1: &[u8],
+    row1a: usize,
+    row1b: usize,
+    plane2: &[u8],
+    row2a: usize,
+    row2b: usize,
+    bias: u16,
+    out: &mut Vec<u8>,
+    obase: usize,
+) -> ()
+    requires {
+        ybase + 16 ≤ length plane0.now
+        × row1a + 16 ≤ length plane1.now
+        × row1b + 16 ≤ length plane1.now
+        × row2a + 16 ≤ length plane2.now
+        × row2b + 16 ≤ length plane2.now
+        × obase + 64 ≤ length out.old
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let three16 = u16x16::splat(3u16);
+    let sh2 = u16x16::splat(2u16);
+    let bias16 = u16x16::splat(bias);
+    let a1: u16x16 = Simd::from_slice(&plane1[row1a..row1a + 16]).cast::<u16>();
+    let b1: u16x16 = Simd::from_slice(&plane1[row1b..row1b + 16]).cast::<u16>();
+    let a2: u16x16 = Simd::from_slice(&plane2[row2a..row2a + 16]).cast::<u16>();
+    let b2: u16x16 = Simd::from_slice(&plane2[row2b..row2b + 16]).cast::<u16>();
+    let cbv: u8x16 = ((a1 * three16 + b1 + bias16) >> sh2).cast::<u8>();
+    let crv: u8x16 = ((a2 * three16 + b2 + bias16) >> sh2).cast::<u8>();
+    let yv: u8x16 = Simd::from_slice(&plane0[ybase..ybase + 16]);
+    let p = rgb_pack16(yv, cbv, crv);
+    p.copy_to_slice(&mut out[obase..obase + 64]);
+}
+
 /// Fast row renderer for 4:4:0 (chroma 1x2): libjpeg h1v2 fancy vertical
-/// triangle filter with hoisted chroma row bases as a branch-free counted
-/// loop over x, direct slice reads/writes behind one row-range guard.
+/// triangle filter with hoisted chroma row bases, 16-pixel SIMD vertical
+/// blend + RGB->RGBA blocks plus scalar tail behind one row-range guard.
 #[total]
 fn render_rows_440(
     width: usize,
@@ -4654,7 +5238,8 @@ fn render_rows_440(
         let Some(row2b) = other2.checked_mul(g2.pw) else {
             return;
         };
-        let bias: u32 = if y % 2 == 0 { 1u32 } else { 2u32 };
+        let bias: u16 = if y % 2 == 0 { 1u16 } else { 2u16 };
+        let bias32: u32 = bias as u32;
         if width > 0
             && width <= plane0.len()
             && row0 <= plane0.len() - width
@@ -4667,16 +5252,34 @@ fn render_rows_440(
             && w4 <= out.len()
             && oi <= out.len() - w4
         {
-            for x in 0..width {
+            let mut xb: usize = 0;
+            while xb + 16 <= width {
+                render_440_block16(
+                    plane0,
+                    row0 + xb,
+                    plane1,
+                    row1a + xb,
+                    row1b + xb,
+                    plane2,
+                    row2a + xb,
+                    row2b + xb,
+                    bias,
+                    out,
+                    oi + xb * 4,
+                );
+                xb = xb + 16;
+            }
+            let mut x: usize = xb;
+            while x < width {
                 let a1 = plane1[row1a + x] as u32;
                 let b1 = plane1[row1b + x] as u32;
                 let a2 = plane2[row2a + x] as u32;
                 let b2 = plane2[row2b + x] as u32;
                 let cb = narrow_u32(
-                    a1.wrapping_mul(3).wrapping_add(b1).wrapping_add(bias).wrapping_shr(2),
+                    a1.wrapping_mul(3).wrapping_add(b1).wrapping_add(bias32).wrapping_shr(2),
                 );
                 let cr = narrow_u32(
-                    a2.wrapping_mul(3).wrapping_add(b2).wrapping_add(bias).wrapping_shr(2),
+                    a2.wrapping_mul(3).wrapping_add(b2).wrapping_add(bias32).wrapping_shr(2),
                 );
                 let yy = plane0[row0 + x];
                 let (r, g, b) = rgb_fast_i32(yy, cb, cr);
@@ -4685,6 +5288,7 @@ fn render_rows_440(
                 out[o + 1] = g;
                 out[o + 2] = b;
                 out[o + 3] = 255u8;
+                x = x + 1;
             }
         }
         oi = oi.wrapping_add(w4);

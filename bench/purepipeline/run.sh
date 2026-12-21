@@ -29,20 +29,33 @@ g++ -O3 -std=c++17 \
     "$DIR/bench.cpp" "$LIBDIR/libuhdr.a" \
     -L/usr/lib/x86_64-linux-gnu -l:libjpeg.so.8 -lpthread -lm -o "$CPPBIN"
 
-GEN422=${GEN422:-/home/mgt/.hermes/cache/scratch/purepipeline_gen422}
-gcc -O2 -I "$ROOT/third_party/jpeg/include" "$DIR/gen422.c" \
-    -L/usr/lib/x86_64-linux-gnu -l:libjpeg.so.8 -lm -o "$GEN422"
-FIX422DIR=$(dirname "$RAW")
-FIX422G="$FIX422DIR/422_grad.jpg"
-FIX422D="$FIX422DIR/422_fill.jpg"
-"$GEN422" "$FIX422G" "$FIX422D"
+GENR=${GENR:-/home/mgt/.hermes/cache/scratch/purepipeline_genratios}
+gcc -O2 -I "$ROOT/third_party/jpeg/include" "$DIR/genratios.c" \
+    -L/usr/lib/x86_64-linux-gnu -l:libjpeg.so.8 -lm -o "$GENR"
+FIXDIR=$(dirname "$RAW")
+FIX422G="$FIXDIR/422_grad.jpg"
+FIX422D="$FIXDIR/422_fill.jpg"
+FIX440G="$FIXDIR/440_grad.jpg"
+FIX440D="$FIXDIR/440_fill.jpg"
+"$GENR" "$FIX422G" "$FIX422D" "$FIX440G" "$FIX440D"
+REALSRC=${REALSRC:-}
+REAL_ARGS=()
+if [[ -n "$REALSRC" ]]; then
+    GENREAL=${GENREAL:-/home/mgt/.hermes/cache/scratch/purepipeline_genreal}
+    gcc -O2 -I "$ROOT/third_party/jpeg/include" "$DIR/genreal.c" \
+        -L/usr/lib/x86_64-linux-gnu -l:libjpeg.so.8 -lm -o "$GENREAL"
+    "$GENREAL" "$REALSRC" \
+        "$FIXDIR/real420.jpg" "$FIXDIR/real444.jpg" \
+        "$FIXDIR/real422.jpg" "$FIXDIR/real440.jpg"
+    REAL_ARGS=("$FIXDIR/real420.jpg" "$FIXDIR/real444.jpg" "$FIXDIR/real422.jpg" "$FIXDIR/real440.jpg")
+fi
 
 O3="$ROOT/bazel-bin/bench/purepipeline/purepipeline_perf"
 
 emit() {
     local tag=$1 exe=$2 round=$3
     if [[ "$exe" == "$O3" ]]; then
-        taskset -c "$CORE" "$exe" "$FIX422G" "$FIX422D" | sed "s/^/RUN $round TAG $tag /" >> "$RAW"
+        taskset -c "$CORE" "$exe" "$FIX422G" "$FIX422D" "$FIX440G" "$FIX440D" "${REAL_ARGS[@]}" | sed "s/^/RUN $round TAG $tag /" >> "$RAW"
     else
         taskset -c "$CORE" "$exe" | sed "s/^/RUN $round TAG $tag /" >> "$RAW"
     fi
@@ -101,8 +114,15 @@ for name in [
     "enc_prepare", "enc_imggen", "enc_color_pure", "enc_color_pure420", "enc_color_pure_fill", "enc_color_pure420_fill", "enc_gray_pure", "enc_finalize",
     "enc_color_shim", "enc_gray_shim",
     "dec_probe", "dec_color_pure", "dec_color_pure420", "dec_color_pure420_fill", "dec_color_pure_fill",
-    "dec_color_pure422_grad", "dec_color_pure422_fill", "dec_gray_pure", "dec_apply",
-    "dec_color_shim", "dec_color_shim_fill", "dec_color_shim422_grad", "dec_color_shim422_fill", "dec_gray_shim",
+    "dec_color_pure422_grad", "dec_color_pure422_fill",
+    "dec_color_pure440_grad", "dec_color_pure440_fill",
+    "dec_color_pure420_real", "dec_color_pure444_real",
+    "dec_color_pure422_real", "dec_color_pure440_real", "dec_gray_pure", "dec_apply",
+    "dec_color_shim", "dec_color_shim_fill",
+    "dec_color_shim422_grad", "dec_color_shim422_fill",
+    "dec_color_shim440_grad", "dec_color_shim440_fill",
+    "dec_color_shim420_real", "dec_color_shim444_real",
+    "dec_color_shim422_real", "dec_color_shim440_real", "dec_gray_shim",
 ]:
     for tag in ["o3", "c"]:
         vals = comp.get((tag, name))
