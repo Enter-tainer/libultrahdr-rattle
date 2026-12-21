@@ -137,10 +137,26 @@ Source of truth for math: `notes/gainmap-math.md`, `notes/formats-metadata.md`, 
   `wide_lut_entry` and `fb_lut_zero_of_long`; `fb_long_walk_canon` proves the
   `huff_decode_long_walk` model `fbLongWalkM` equal to the canonical bit walk
   for a canonical long code (`level_hit_canon16`, `no_prefix_canon`,
-  `fb_top_len_of_tail`).  Remaining exact gaps: arbitrary wide-miss /
-  nonzero-wide-entry converse tails and no-hit `None` equivalence of
-  `fbLongWalkM`; plus Q20-vs-binary32 byte equality (composed row error bound
-  + chroma tie-side lemma, hence `fill_blocks_color_420` per-block equality).
+  `fb_top_len_of_tail`).  New in wideproof2: `fillWideHit_true`,
+  `fillWideLutM_nonzero`, `wide_lut_nonzero_code` and
+  `wide_lut_entry_nonzero` invert a nonzero canonical wide-table entry to a
+  canonical code/block for arbitrary tails; `fb_wide_arm_nonzero_eq` proves
+  the wide-arm equality for any nonzero-entry tail (Some symbol outcome);
+  `huff_none16` and `fb_long_walk_none_eq` prove the no-hit `fbLongWalkM`
+  `None` equivalence and `huffDecodeBits` `None` for wide-miss tails (with
+  `wide_entry_zero_no_hits` deriving no-prefix hits from a zero wide entry);
+  `fb_wide_decode_large_tail_eq`, `fb_wide_decode_arbitrary_eq` (all tails,
+  <8/>=8 split) and `fb_wide_decode_arbitrary_from_eq` (BitReader join) give
+  the complete arbitrary-tail `fbWideDecodeM` equality with
+  `huffDecodeBits`/`huffDecodeFrom`, covering nonzero-wide-entry Some,
+  no-wide-hit None and non-canonical/out-of-range symbol tails.  Malformed
+  nonzero table entries outside the canonical table model (length 0 or
+  outside 1..8 / 1..16, or symbol >=256) are explicitly out of model; the
+  modeled `decLutTable`/`wideLutTable` entries are always canonical
+  `decEntry l sym` values under `decValid`/`decValid16` and the byte-symbol
+  assumption.  Remaining exact gap: Q20-vs-binary32 byte equality (composed
+  row error bound + chroma tie-side lemma, hence `fill_blocks_color_420`
+  per-block equality).
   Exhaustive 2^24 testing (not machine-checked) gives worst Q20-vs-
   binary32 value gaps 108/2^20 Y, 130 Cb, 60 Cr, with Q20 Cb/Cr bytes matching
   the scalar chain on all triples and Y's 6803 mismatches all inside the
