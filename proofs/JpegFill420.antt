@@ -1,0 +1,1862 @@
+-- Structural block-fill equality for `fill_blocks_color_420`.
+--
+-- The scalar reference is `specs/JpegColorEnc.antt`: Y blocks are
+-- `colorBlockZF` (clamped RGBA reads through `colorChannelAtF`) and the two
+-- 4:2:0 chroma blocks are `colorChromaBlockZ420F` (2x2 byte box averages).
+-- This module builds a structural model of the fast fill function
+-- (`fill_blocks_color_420` with its interior band path, edge quadrant path,
+-- row-pair guard fallback and chroma cell averaging) and proves that every
+-- output block equals the scalar model block for every valid image geometry,
+-- using the Q20 lane-byte equalities from `JpegQ20` and the scalar chain
+-- equality from `JpegFast`.
+--
+-- The model is at the block-fill level: outputs are lists of i32/i64 sample
+-- levels in row-major block order (`buildZ` style), matching the scalar spec
+-- block lists; each source array/vector row store corresponds to that list's
+-- element range.  Source `wrapping_add` coordinate arithmetic coincides with
+-- plain natural arithmetic under the explicit `x0 < 65536`, `y0 < 65536`
+-- hypotheses (the actual MCU caller satisfies them from `width,height <= 65535`).
+--
+-- Proved here:
+--   * scalar block-list indexed reads (`blockZFrom_get`, `chromaBlockZ420From_get`,
+--     `colorBlockZF_get`, `colorChromaBlockZ420F_get`, length lemmas);
+--   * Q20 row-level bridge: source Y level `floor_div(rowY - 127.5*2^20,2^20)`
+--     equals `q20YLevel`, source chroma clamp levels equal `q20B/RClampLevel`,
+--     scalar binary32 bytes equal `q20B/RByte` unconditionally and `q20YByte`
+--     off the near guard (`q20Y_non_near_byte`), all via JpegQ20/JpegFast
+--     arithmetic lemmas;
+--   * interior 4:2:0 model: row-pair near flags (`nearRowFrom_false`,
+--     `pairFlag_false_row_any`), per-quadrant Y/chroma cell values
+--     (`quadYModel_eq`, `quadChromaB/RModel_eq`), 2x2 level averaging equals
+--     the spec byte average (`fastAvgLevelB/R_q20_eq`, `q20_chroma_avg_eq`),
+--     and full 8x8 MCU blocks (`quadYBlockM_eq`, `interiorChromaB/RBlockM_eq`);
+--   * edge 4:2:0 model: clamped fast scalar bytes equal `colorChannelAtF`
+--     (`edgeFastByte_eq` using `rgb_fast_chain_eq_bytes`), per-pixel level and
+--     chroma-average equalities (`edgeY/B/RLevelAt_eq_spec`,
+--     `edgeChromaLevelAt_eq`), block/quadrant assemblies (`edgeYBlockM_eq`,
+--     `edgeChromaCellB/RModel_eq`);
+--   * top-level branch model and six output block equalities for every valid
+--     image geometry, parity (even `x0,y0`) and interior/edge split
+--     (`fill_blocks_color_420_model_eq`).
+--
+-- Remaining exact seam (honest partial): the Rattle source function
+-- `fill_blocks_color_420` (and its band/quadrant helpers) still has no
+-- machine-checked `ensures` contract tying its concrete `Vec`/`[i32;64]`
+-- store operations and SIMD lane extraction to these block-list models; the
+-- model-to-scalar equality and the Q20/scalar arithmetic inside it are closed,
+-- but the source-to-model store/Vec contract lift remains outside this module.
+-- No axioms or weakened contracts are used.
+
+from RattleGenerated.Prelude use ThisTarget
+mod JpegFill420 ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, ◌≢◌, ◌⊎◌, ◌≥◌, cond
+from Prim.Native.Nat use
+    zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, ◌∣◌
+from RattleIntegers.Integer use
+    pos, negsuc, negative, positive_part, magnitude, neg_ℤ, floor_div,
+    ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌, leb_ℤ, ltb_ℤ, eqb_ℤ
+from std.Bool use not, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff
+from std.Path use refl, sym, ap, ap₂, subst, ◌∙◌
+from std.Logic use inl, inr
+from std.Option use some, none
+from native.List use get_elem?, get_or, set, length, length-set, get_elem?-eq-get_or, get_elem?-eq-none
+from Rattle.uhdr.specs.JpegIfdct use buildZ
+from Rattle.uhdr.crate.proofs.JpegIfdct use buildZ_get, buildZ_len, and_false_left, and_false_right
+from native.Nat use
+    mod-add-mod, mod-mul-mod, div-add-mod', mod-lt, min-eq_left, min-eq_right,
+    le_refl, div-eq_of_lt, mod-eq_of_lt, div-lt_iff_lt-mul, add-mul-mod_self_left,
+    add-mul-mod_self_right, mul-add, mul_comm, add_comm, add_assoc,
+    zero-add, mul-one, mod-one, add-div_left, add-mod_right, sub-add-eq,
+    mul_assoc, le_trans
+from native.Decide use dec_lt, dec_le
+from native.Bool use eqb, leb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
+    ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    same_elements, at_bound, at_set_same, at_set_other, at_set, same_or_not
+from Rattle.uhdr.specs.JpegGrayEnc use clampX, levelShiftZ
+from Rattle.uhdr.specs.JpegColor use rgbToYcbcrF, rgbToYF, rgbToCbF, rgbToCrF, kYRF, kYGF, kYBF, kCbRF, kCbGF, kCbBF, kCrRF, kCrGF, kCrBF, k128F
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use binary32
+from Rattle.uhdr.specs.JpegColorEnc use
+    colorChannelAtF, colorSampleAtF, colorBlockZFrom, colorBlockZF,
+    colorChroma420AtF, colorChroma420SampleF, colorChromaBlockZ420From,
+    colorChromaBlockZ420F
+from Rattle.uhdr.crate.proofs.JpegFast use
+    q20Near, q20SumY, q20RowY, q20RowB, q20RowR, q20BLevel, q20RLevel,
+    q20BClampLevel, q20RClampLevel, q20BByte, q20RByte,
+    q20_rowY_linear, q20_rowB_signed, q20_rowR_signed,
+    q20_B_clamp_bounds, q20_R_clamp_bounds, q20_B_byte_bounds, q20_R_byte_bounds,
+    q20_chroma_avg_eq, fastRoundU8F, fastRgbChainF, rgb_fast_chain_eq_bytes,
+    q20_B_byte_cast, q20_R_byte_cast
+from Rattle.uhdr.crate.proofs.JpegQ20 use
+    floor_div_add_M, floor_div_pos_eq,
+    q20B_byte_eq_all, q20R_byte_eq_all, q20Y_non_near_byte
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
+
+-- ---- Small Boolean / list helpers ------------------------------------------
+
+pub cond_true_eq {𝓁} : {A : Type 𝓁} → (x y : A) → cond true x y ≡ x
+cond_true_eq x y = refl
+
+pub cond_false_eq {𝓁} : {A : Type 𝓁} → (x y : A) → cond false x y ≡ y
+cond_false_eq x y = refl
+
+pub cond_false_parts : (b r : Bool) → cond b true r ≡ false
+    → (b ≡ false) × (r ≡ false)
+cond_false_parts true r h = absurd (false≢true (sym h))
+cond_false_parts false true h = absurd (false≢true (sym h))
+cond_false_parts false false h = (refl, refl)
+
+pub bool_or_false_parts : (a b : Bool) → (a || b) ≡ false
+    → (a ≡ false) × (b ≡ false)
+bool_or_false_parts true b h = absurd (false≢true (sym h))
+bool_or_false_parts false true h = absurd (false≢true (sym h))
+bool_or_false_parts false false h = (refl, refl)
+
+pub or_eq_true_right : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or_eq_true_right true b _ = refl
+or_eq_true_right false b h = absurd (false≢true h)
+
+-- ---------------------------------------------------------------------------
+-- ---- Indexed reads of the scalar reference block lists --------------------
+-- ---------------------------------------------------------------------------
+
+pub blockZFrom_get : (rgba : List ℕ) (w h comp x0 y0 i k n : ℕ)
+    → k < n
+    → get_elem? (colorBlockZFrom rgba w h comp x0 y0 i n) k
+      ≡ some (colorSampleAtF rgba w h comp (x0 + (i + k) % 8) (y0 + (i + k) / 8))
+unfolding colorBlockZFrom
+blockZFrom_get rgba w h comp x0 y0 i k zero hk =
+    absurd (omega only hk)
+blockZFrom_get rgba w h comp x0 y0 i k (suc m) hk =
+    elim (same_or_not k 0) [ inl k0 ↦
+      let hmod : (i + 0) % 8 ≡ i % 8 = omega in
+      let hdiv : (i + 0) / 8 ≡ i / 8 = omega in
+      let heq : colorSampleAtF rgba w h comp (x0 + i % 8) (y0 + i / 8)
+          ≡ colorSampleAtF rgba w h comp (x0 + (i + 0) % 8) (y0 + (i + 0) / 8) =
+        rw (hmod, hdiv) refl in
+      let hk0 : get_elem?
+          (colorSampleAtF rgba w h comp (x0 + i % 8) (y0 + i / 8)
+            ∷ colorBlockZFrom rgba w h comp x0 y0 (i + 1) m) 0
+          ≡ some (colorSampleAtF rgba w h comp (x0 + (i + 0) % 8)
+              (y0 + (i + 0) / 8)) =
+        ap some heq in
+      subst (λ j. get_elem?
+          (colorSampleAtF rgba w h comp (x0 + i % 8) (y0 + i / 8)
+            ∷ colorBlockZFrom rgba w h comp x0 y0 (i + 1) m) j
+          ≡ some (colorSampleAtF rgba w h comp (x0 + (i + j) % 8)
+              (y0 + (i + j) / 8))) (sym k0) hk0
+    | inr kne ↦
+      let kp : ℕ = k - 1 in
+      let hkpos : suc kp ≡ k = omega only kne in
+      let hkpm : kp < m = omega only (hk, hkpos) in
+      let ih = blockZFrom_get rgba w h comp x0 y0 (i + 1) kp m hkpm in
+      let hidx : (i + 1) + kp ≡ i + k = omega only hkpos in
+      let hstep : get_elem?
+          (colorSampleAtF rgba w h comp (x0 + i % 8) (y0 + i / 8)
+            ∷ colorBlockZFrom rgba w h comp x0 y0 (i + 1) m) (suc kp)
+          ≡ get_elem? (colorBlockZFrom rgba w h comp x0 y0 (i + 1) m) kp = refl in
+      let htarget : some (colorSampleAtF rgba w h comp
+            (x0 + ((i + 1) + kp) % 8) (y0 + ((i + 1) + kp) / 8))
+          ≡ some (colorSampleAtF rgba w h comp (x0 + (i + k) % 8)
+            (y0 + (i + k) / 8)) =
+        ap (λ j. some (colorSampleAtF rgba w h comp (x0 + j % 8) (y0 + j / 8)))
+          hidx in
+      ap (λ z. get_elem?
+          (colorSampleAtF rgba w h comp (x0 + i % 8) (y0 + i / 8)
+            ∷ colorBlockZFrom rgba w h comp x0 y0 (i + 1) m) z) (sym hkpos)
+        ∙ hstep ∙ ih ∙ htarget
+    ]
+
+pub chroma_block_from_get : (rgba : List ℕ) (w h comp cx0 cy0 i k n : ℕ)
+    → k < n
+    → get_elem? (colorChromaBlockZ420From rgba w h comp cx0 cy0 i n) k
+      ≡ some (colorChroma420SampleF rgba w h comp
+          (cx0 + (i + k) % 8) (cy0 + (i + k) / 8))
+unfolding colorChromaBlockZ420From
+chroma_block_from_get rgba w h comp cx0 cy0 i k zero hk =
+    absurd (omega only hk)
+chroma_block_from_get rgba w h comp cx0 cy0 i k (suc m) hk =
+    elim (same_or_not k 0) [ inl k0 ↦
+      let hmod : (i + 0) % 8 ≡ i % 8 = omega in
+      let hdiv : (i + 0) / 8 ≡ i / 8 = omega in
+      let heq : colorChroma420SampleF rgba w h comp (cx0 + i % 8) (cy0 + i / 8)
+          ≡ colorChroma420SampleF rgba w h comp (cx0 + (i + 0) % 8)
+              (cy0 + (i + 0) / 8) =
+        rw (hmod, hdiv) refl in
+      let hk0 : get_elem?
+          (colorChroma420SampleF rgba w h comp (cx0 + i % 8) (cy0 + i / 8)
+            ∷ colorChromaBlockZ420From rgba w h comp cx0 cy0 (i + 1) m) 0
+          ≡ some (colorChroma420SampleF rgba w h comp
+              (cx0 + (i + 0) % 8) (cy0 + (i + 0) / 8)) =
+        ap some heq in
+      subst (λ j. get_elem?
+          (colorChroma420SampleF rgba w h comp (cx0 + i % 8) (cy0 + i / 8)
+            ∷ colorChromaBlockZ420From rgba w h comp cx0 cy0 (i + 1) m) j
+          ≡ some (colorChroma420SampleF rgba w h comp (cx0 + (i + j) % 8)
+              (cy0 + (i + j) / 8))) (sym k0) hk0
+    | inr kne ↦
+      let kp : ℕ = k - 1 in
+      let hkpos : suc kp ≡ k = omega only kne in
+      let hkpm : kp < m = omega only (hk, hkpos) in
+      let ih = chroma_block_from_get rgba w h comp cx0 cy0 (i + 1) kp m hkpm in
+      let hidx : (i + 1) + kp ≡ i + k = omega only hkpos in
+      let hstep : get_elem?
+          (colorChroma420SampleF rgba w h comp (cx0 + i % 8) (cy0 + i / 8)
+            ∷ colorChromaBlockZ420From rgba w h comp cx0 cy0 (i + 1) m) (suc kp)
+          ≡ get_elem? (colorChromaBlockZ420From rgba w h comp cx0 cy0 (i + 1) m) kp = refl in
+      let htarget : some (colorChroma420SampleF rgba w h comp
+            (cx0 + ((i + 1) + kp) % 8) (cy0 + ((i + 1) + kp) / 8))
+          ≡ some (colorChroma420SampleF rgba w h comp (cx0 + (i + k) % 8)
+            (cy0 + (i + k) / 8)) =
+        ap (λ j. some (colorChroma420SampleF rgba w h comp
+          (cx0 + j % 8) (cy0 + j / 8))) hidx in
+      ap (λ z. get_elem?
+          (colorChroma420SampleF rgba w h comp (cx0 + i % 8) (cy0 + i / 8)
+            ∷ colorChromaBlockZ420From rgba w h comp cx0 cy0 (i + 1) m) z) (sym hkpos)
+        ∙ hstep ∙ ih ∙ htarget
+    ]
+
+pub colorBlockZF_get : (rgba : List ℕ) (w h comp x0 y0 k : ℕ)
+  → k < 64
+  → get_elem? (colorBlockZF rgba w h comp x0 y0) k
+    ≡ some (colorSampleAtF rgba w h comp (x0 + k % 8) (y0 + k / 8))
+colorBlockZF_get rgba w h comp x0 y0 k hk =
+  let hraw = blockZFrom_get rgba w h comp x0 y0 0 k 64 hk in
+  let h0k : 0 + k ≡ k = omega in
+  hraw ∙ ap some (ap (λ j. colorSampleAtF rgba w h comp (x0 + j % 8) (y0 + j / 8)) h0k)
+
+pub colorChromaBlockZ420F_get : (rgba : List ℕ) (w h comp cx0 cy0 k : ℕ)
+  → k < 64
+  → get_elem? (colorChromaBlockZ420F rgba w h comp cx0 cy0) k
+    ≡ some (colorChroma420SampleF rgba w h comp (cx0 + k % 8) (cy0 + k / 8))
+colorChromaBlockZ420F_get rgba w h comp cx0 cy0 k hk =
+  let h0 : 0 + k ≡ k = omega in
+  chroma_block_from_get rgba w h comp cx0 cy0 0 k 64 hk
+    ∙ ap some (ap (λ j. colorChroma420SampleF rgba w h comp (cx0 + j % 8) (cy0 + j / 8)) h0)
+
+-- ---------------------------------------------------------------------------
+-- ---- Q20 lane-level arithmetic bridge -------------------------------------
+-- ---------------------------------------------------------------------------
+
+pub pos_of_nonneg_int : (z : ℤ) → pos 0 ≤ℤ z → z ≡ pos (positive_part z)
+unfolding positive_part
+pos_of_nonneg_int (pos n) h = refl
+pos_of_nonneg_int (negsuc n) h = absurd (grind only h)
+
+pub q20B_byte_pos : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → pos (q20BByte r g b) ≡ q20BClampLevel r g b +ℤ pos 128
+unfolding q20BByte
+q20B_byte_pos r g b hr hg hb =
+  let lvl = q20BClampLevel r g b in
+  let hb = q20_B_clamp_bounds r g b hr hg hb in
+  let z = lvl +ℤ pos 128 in
+  let hloZ : pos 0 ≤ℤ z = grind only (hb.0) in
+  let h = pos_of_nonneg_int z hloZ in
+  sym h
+
+pub q20R_byte_pos : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → pos (q20RByte r g b) ≡ q20RClampLevel r g b +ℤ pos 128
+unfolding q20RByte
+q20R_byte_pos r g b hr hg hb =
+  let lvl = q20RClampLevel r g b in
+  let hb = q20_R_clamp_bounds r g b hr hg hb in
+  let z = lvl +ℤ pos 128 in
+  let hloZ : pos 0 ≤ℤ z = grind only (hb.0) in
+  let h = pos_of_nonneg_int z hloZ in
+  sym h
+
+pub rgbYByte_eq_q20_non_near : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20Near (q20SumY r g b % 1048576) ≡ false
+  → rgbToYF r g b ≡ (q20SumY r g b + 524288) / 1048576
+unfolding rgbToYF rgbToYcbcrF fastRgbChainF fastRoundU8F
+rgbYByte_eq_q20_non_near r g b hr hg hb hfar =
+  let rf = of_int binary32 (pos r) in
+  let gf = of_int binary32 (pos g) in
+  let bf = of_int binary32 (pos b) in
+  let hchain = rgb_fast_chain_eq_bytes r g b hr hg hb in
+  let hq = q20Y_non_near_byte r g b hr hg hb hfar in
+  sym hchain.0 ∙ hq
+
+pub rgbY_level_eq_q20 : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → q20Near (q20SumY r g b % 1048576) ≡ false
+  → pos (rgbToYF r g b) -ℤ pos 128
+    ≡ pos ((q20SumY r g b + 524288) / 1048576) -ℤ pos 128
+unfolding levelShiftZ
+rgbY_level_eq_q20 r g b hr hg hb hfar =
+  ap (λ v. pos v -ℤ pos 128) (rgbYByte_eq_q20_non_near r g b hr hg hb hfar)
+
+pub rgbCb_eq_q20 : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → rgbToCbF r g b ≡ q20BByte r g b
+unfolding rgbToCbF rgbToYcbcrF fastRgbChainF fastRoundU8F
+rgbCb_eq_q20 r g b hr hg hb =
+  let rf = of_int binary32 (pos r) in
+  let gf = of_int binary32 (pos g) in
+  let bf = of_int binary32 (pos b) in
+  let hchain = rgb_fast_chain_eq_bytes r g b hr hg hb in
+  let hq = q20B_byte_eq_all r g b hr hg hb in
+  sym hchain.1 ∙ hq
+
+pub rgbCr_eq_q20 : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → rgbToCrF r g b ≡ q20RByte r g b
+unfolding rgbToCrF rgbToYcbcrF fastRgbChainF fastRoundU8F
+rgbCr_eq_q20 r g b hr hg hb =
+  let rf = of_int binary32 (pos r) in
+  let gf = of_int binary32 (pos g) in
+  let bf = of_int binary32 (pos b) in
+  let hchain = rgb_fast_chain_eq_bytes r g b hr hg hb in
+  let hq = q20R_byte_eq_all r g b hr hg hb in
+  sym hchain.2 ∙ hq
+
+pub rgbCb_level_eq_q20 : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → pos (rgbToCbF r g b) -ℤ pos 128 ≡ q20BClampLevel r g b
+rgbCb_level_eq_q20 r g b hr hg hb =
+  let h1 : pos (rgbToCbF r g b) -ℤ pos 128
+      ≡ pos (q20BByte r g b) -ℤ pos 128 =
+    ap (λ v. pos v -ℤ pos 128) (rgbCb_eq_q20 r g b hr hg hb) in
+  let h2 = q20B_byte_pos r g b hr hg hb in
+  let h3 : (q20BClampLevel r g b +ℤ pos 128) -ℤ pos 128
+      ≡ q20BClampLevel r g b = grind only in
+  h1 ∙ ap (λ z. z -ℤ pos 128) h2 ∙ h3
+
+pub rgbCr_level_eq_q20 : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → pos (rgbToCrF r g b) -ℤ pos 128 ≡ q20RClampLevel r g b
+rgbCr_level_eq_q20 r g b hr hg hb =
+  let h1 : pos (rgbToCrF r g b) -ℤ pos 128
+      ≡ pos (q20RByte r g b) -ℤ pos 128 =
+    ap (λ v. pos v -ℤ pos 128) (rgbCr_eq_q20 r g b hr hg hb) in
+  let h2 = q20R_byte_pos r g b hr hg hb in
+  let h3 : (q20RClampLevel r g b +ℤ pos 128) -ℤ pos 128
+      ≡ q20RClampLevel r g b = grind only in
+  h1 ∙ ap (λ z. z -ℤ pos 128) h2 ∙ h3
+
+abbrev q20YLevel : (r g b : ℕ) → ℤ
+q20YLevel r g b = pos ((q20SumY r g b + 524288) / 1048576) -ℤ pos 128
+
+abbrev fastYLevel : (r g b : ℕ) → ℤ
+fastYLevel r g b =
+  floor_div (pos (q20RowY r g b) -ℤ pos 133693440) 1048576
+
+pub fastYLevel_eq_q20 : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → fastYLevel r g b ≡ q20YLevel r g b
+unfolding fastYLevel q20YLevel
+fastYLevel_eq_q20 r g b hr hg hb =
+  let M : ℕ = 1048576 in
+  let S : ℕ = q20SumY r g b in
+  let W : ℕ = S + 524288 in
+  let hrow = q20_rowY_linear r g b hr hg hb in
+  let z : ℤ = pos W -ℤ pos (128 * M) in
+  let h13 : pos (q20RowY r g b) -ℤ pos 133693440 ≡ z =
+    let hp = ap pos hrow in
+    grind only (hp) in
+  let hsh = floor_div_add_M z 128 M (omega only) in
+  let hzadd : z +ℤ pos (128 * M) ≡ pos W = grind only in
+  let hpos = floor_div_pos_eq W M (omega only) in
+  let hF : floor_div z M +ℤ pos 128 ≡ pos (W / M) =
+    sym hsh ∙ ap (λ x. floor_div x M) hzadd ∙ hpos in
+  let hz : floor_div z M ≡ pos (W / M) -ℤ pos 128 =
+    grind only (hF) in
+  ap (λ x. floor_div x M) h13 ∙ hz
+
+-- ---------------------------------------------------------------------------
+-- ---- Interior pixel reads through the scalar model -------------------------
+-- ---------------------------------------------------------------------------
+
+abbrev pixBase : (w x y : ℕ) → ℕ
+pixBase w x y = 4 * (y * w + x)
+
+abbrev pixR : (rgba : List ℕ) (w x y : ℕ) → ℕ
+pixR rgba w x y = get_or rgba (pixBase w x y) 0
+
+abbrev pixG : (rgba : List ℕ) (w x y : ℕ) → ℕ
+pixG rgba w x y = get_or rgba (pixBase w x y + 1) 0
+
+abbrev pixB : (rgba : List ℕ) (w x y : ℕ) → ℕ
+pixB rgba w x y = get_or rgba (pixBase w x y + 2) 0
+
+pub clampX_lt : (x w : ℕ) → x < w → clampX x w ≡ x
+unfolding clampX
+clampX_lt x w hx =
+  let ht : ltb x w ≡ true = (ltb-eq-true_iff x w).1 hx in
+  rw ht refl
+
+pub colorChannelAtF_interior : (rgba : List ℕ) (w h comp x y : ℕ)
+  → x < w → y < h
+  → colorChannelAtF rgba w h comp x y
+    ≡ cond (eqb comp 0) (rgbToYcbcrF (pixR rgba w x y) (pixG rgba w x y)
+          (pixB rgba w x y)).0
+        (cond (eqb comp 1) (rgbToYcbcrF (pixR rgba w x y) (pixG rgba w x y)
+            (pixB rgba w x y)).1
+          (rgbToYcbcrF (pixR rgba w x y) (pixG rgba w x y)
+            (pixB rgba w x y)).2)
+unfolding colorChannelAtF clampX pixR pixG pixB pixBase
+colorChannelAtF_interior rgba w h comp x y hx hy =
+  let hxt : ltb x w ≡ true = (ltb-eq-true_iff x w).1 hx in
+  let hyt : ltb y h ≡ true = (ltb-eq-true_iff y h).1 hy in
+  rw (hyt, hxt) refl
+
+pub eqb_self_true : (n : ℕ) → eqb n n ≡ true
+eqb_self_true n = (eqb-eq-true_iff n n).1 refl
+
+pub colorChannelAtF_interior_0 : (rgba : List ℕ) (w h x y : ℕ)
+  → x < w → y < h
+  → colorChannelAtF rgba w h 0 x y
+    ≡ rgbToYF (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+unfolding rgbToYcbcrF
+colorChannelAtF_interior_0 rgba w h x y hx hy =
+  let ycb = rgbToYcbcrF (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y) in
+  let rest = cond (eqb 0 1) ycb.1 ycb.2 in
+  let h = colorChannelAtF_interior rgba w h 0 x y hx hy in
+  let ht = eqb_self_true 0 in
+  let c : cond (eqb 0 0) ycb.0 rest
+        ≡ rgbToYF (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y) =
+    ap (λ b. cond b ycb.0 rest) ht ∙ cond_true_eq ycb.0 rest in
+  h ∙ c
+
+pub colorChannelAtF_interior_1 : (rgba : List ℕ) (w h x y : ℕ)
+  → x < w → y < h
+  → colorChannelAtF rgba w h 1 x y
+    ≡ rgbToCbF (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+unfolding rgbToYcbcrF
+colorChannelAtF_interior_1 rgba w h x y hx hy =
+  let ycb = rgbToYcbcrF (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y) in
+  let rest = cond (eqb 1 1) ycb.1 ycb.2 in
+  let h = colorChannelAtF_interior rgba w h 1 x y hx hy in
+  let hf : eqb 1 0 ≡ false = (eqb-eq-false_iff 1 0).1 (omega only) in
+  let ht : eqb 1 1 ≡ true = eqb_self_true 1 in
+  let c1 : cond (eqb 1 0) ycb.0 rest ≡ rest =
+    ap (λ b. cond b ycb.0 rest) hf ∙ cond_false_eq ycb.0 rest in
+  let c2 : cond (eqb 1 1) ycb.1 ycb.2
+        ≡ rgbToCbF (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y) =
+    ap (λ b. cond b ycb.1 ycb.2) ht ∙ cond_true_eq ycb.1 ycb.2 in
+  h ∙ c1 ∙ c2
+
+pub colorChannelAtF_interior_2 : (rgba : List ℕ) (w h x y : ℕ)
+  → x < w → y < h
+  → colorChannelAtF rgba w h 2 x y
+    ≡ rgbToCrF (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+unfolding rgbToYcbcrF
+colorChannelAtF_interior_2 rgba w h x y hx hy =
+  let ycb = rgbToYcbcrF (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y) in
+  let rest = cond (eqb 2 1) ycb.1 ycb.2 in
+  let h = colorChannelAtF_interior rgba w h 2 x y hx hy in
+  let hf0 : eqb 2 0 ≡ false = (eqb-eq-false_iff 2 0).1 (omega only) in
+  let hf1 : eqb 2 1 ≡ false = (eqb-eq-false_iff 2 1).1 (omega only) in
+  let c1 : cond (eqb 2 0) ycb.0 rest ≡ rest =
+    ap (λ b. cond b ycb.0 rest) hf0 ∙ cond_false_eq ycb.0 rest in
+  let c2 : cond (eqb 2 1) ycb.1 ycb.2
+        ≡ rgbToCrF (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y) =
+    ap (λ b. cond b ycb.1 ycb.2) hf1 ∙ cond_false_eq ycb.1 ycb.2 in
+  h ∙ c1 ∙ c2
+
+pub colorSampleAtF_interior_Y : (rgba : List ℕ) (w h x y : ℕ)
+  → x < w → y < h
+  → pixR rgba w x y < 256 → pixG rgba w x y < 256
+  → pixB rgba w x y < 256
+  → q20Near (q20SumY (pixR rgba w x y) (pixG rgba w x y)
+        (pixB rgba w x y) % 1048576) ≡ false
+  → colorSampleAtF rgba w h 0 x y
+    ≡ q20YLevel (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+unfolding colorSampleAtF levelShiftZ q20YLevel
+colorSampleAtF_interior_Y rgba w h x y hx hy hr hg hb hfar =
+  let hc = colorChannelAtF_interior_0 rgba w h x y hx hy in
+  let h1 : pos (colorChannelAtF rgba w h 0 x y) -ℤ pos 128
+      ≡ pos (rgbToYF (pixR rgba w x y) (pixG rgba w x y)
+          (pixB rgba w x y)) -ℤ pos 128 =
+    ap (λ v. pos v -ℤ pos 128) hc in
+  h1 ∙ rgbY_level_eq_q20 (pixR rgba w x y) (pixG rgba w x y)
+    (pixB rgba w x y) hr hg hb hfar
+
+pub colorSampleAtF_interior_B : (rgba : List ℕ) (w h x y : ℕ)
+  → x < w → y < h
+  → pixR rgba w x y < 256 → pixG rgba w x y < 256
+  → pixB rgba w x y < 256
+  → colorSampleAtF rgba w h 1 x y
+    ≡ q20BClampLevel (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+unfolding colorSampleAtF levelShiftZ
+colorSampleAtF_interior_B rgba w h x y hx hy hr hg hb =
+  let hc = colorChannelAtF_interior_1 rgba w h x y hx hy in
+  let h1 : pos (colorChannelAtF rgba w h 1 x y) -ℤ pos 128
+      ≡ pos (rgbToCbF (pixR rgba w x y) (pixG rgba w x y)
+          (pixB rgba w x y)) -ℤ pos 128 =
+    ap (λ v. pos v -ℤ pos 128) hc in
+  h1 ∙ rgbCb_level_eq_q20 (pixR rgba w x y) (pixG rgba w x y)
+    (pixB rgba w x y) hr hg hb
+
+pub colorSampleAtF_interior_R : (rgba : List ℕ) (w h x y : ℕ)
+  → x < w → y < h
+  → pixR rgba w x y < 256 → pixG rgba w x y < 256
+  → pixB rgba w x y < 256
+  → colorSampleAtF rgba w h 2 x y
+    ≡ q20RClampLevel (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+unfolding colorSampleAtF levelShiftZ
+colorSampleAtF_interior_R rgba w h x y hx hy hr hg hb =
+  let hc = colorChannelAtF_interior_2 rgba w h x y hx hy in
+  let h1 : pos (colorChannelAtF rgba w h 2 x y) -ℤ pos 128
+      ≡ pos (rgbToCrF (pixR rgba w x y) (pixG rgba w x y)
+          (pixB rgba w x y)) -ℤ pos 128 =
+    ap (λ v. pos v -ℤ pos 128) hc in
+  h1 ∙ rgbCr_level_eq_q20 (pixR rgba w x y) (pixG rgba w x y)
+    (pixB rgba w x y) hr hg hb
+
+-- ---------------------------------------------------------------------------
+-- ---- Q20 level / byte helpers at interior pixels --------------------------
+-- ---------------------------------------------------------------------------
+
+pub q20B_clamp_pos_eq : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → pos (q20BByte r g b) -ℤ pos 128 ≡ q20BClampLevel r g b
+q20B_clamp_pos_eq r g b hr hg hb =
+  let h = q20B_byte_pos r g b hr hg hb in
+  let h3 : (q20BClampLevel r g b +ℤ pos 128) -ℤ pos 128
+      ≡ q20BClampLevel r g b = grind only in
+  ap (λ z. z -ℤ pos 128) h ∙ h3
+
+pub q20R_clamp_pos_eq : (r g b : ℕ) → r < 256 → g < 256 → b < 256
+  → pos (q20RByte r g b) -ℤ pos 128 ≡ q20RClampLevel r g b
+q20R_clamp_pos_eq r g b hr hg hb =
+  let h = q20R_byte_pos r g b hr hg hb in
+  let h3 : (q20RClampLevel r g b +ℤ pos 128) -ℤ pos 128
+      ≡ q20RClampLevel r g b = grind only in
+  ap (λ z. z -ℤ pos 128) h ∙ h3
+
+abbrev q20YLevelAt : (rgba : List ℕ) (w x y : ℕ) → ℤ
+q20YLevelAt rgba w x y =
+  q20YLevel (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+
+abbrev q20BLevelAt : (rgba : List ℕ) (w x y : ℕ) → ℤ
+q20BLevelAt rgba w x y =
+  q20BClampLevel (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+
+abbrev q20RLevelAt : (rgba : List ℕ) (w x y : ℕ) → ℤ
+q20RLevelAt rgba w x y =
+  q20RClampLevel (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+
+abbrev q20BByteAt : (rgba : List ℕ) (w x y : ℕ) → ℕ
+q20BByteAt rgba w x y =
+  q20BByte (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+
+abbrev q20RByteAt : (rgba : List ℕ) (w x y : ℕ) → ℕ
+q20RByteAt rgba w x y =
+  q20RByte (pixR rgba w x y) (pixG rgba w x y) (pixB rgba w x y)
+
+abbrev q20NearAt : (rgba : List ℕ) (w x y : ℕ) → Bool
+q20NearAt rgba w x y =
+  q20Near (q20SumY (pixR rgba w x y) (pixG rgba w x y)
+    (pixB rgba w x y) % 1048576)
+
+-- Spec 4:2:0 chroma sample written at explicit full-resolution pixel origin.
+abbrev colorChromaAtPixelF : (rgba : List ℕ) (w h comp x0 y0 : ℕ) → ℤ
+colorChromaAtPixelF rgba w h comp x0 y0 =
+  levelShiftZ ((colorChannelAtF rgba w h comp x0 y0
+    + colorChannelAtF rgba w h comp (x0 + 1) y0
+    + colorChannelAtF rgba w h comp x0 (y0 + 1)
+    + colorChannelAtF rgba w h comp (x0 + 1) (y0 + 1) + 2) / 4)
+
+pub colorChroma420SampleF_pixel_origin : (rgba : List ℕ) (w h comp cx cy : ℕ)
+  → colorChroma420SampleF rgba w h comp cx cy
+    ≡ colorChromaAtPixelF rgba w h comp (2 * cx) (2 * cy)
+unfolding colorChroma420SampleF colorChroma420AtF colorChromaAtPixelF
+colorChroma420SampleF_pixel_origin rgba w h comp cx cy = refl
+
+-- ---- 2x2 box averages of Q20 chroma levels --------------------------------
+
+abbrev fastAvgLevel : (l00 l01 l10 l11 : ℤ) → ℤ
+fastAvgLevel l00 l01 l10 l11 =
+  floor_div (l00 +ℤ l01 +ℤ l10 +ℤ l11 +ℤ pos 2) 4
+
+abbrev avgBytesM : (b00 b01 b10 b11 : ℕ) → ℤ
+avgBytesM b00 b01 b10 b11 =
+  pos ((b00 + b01 + b10 + b11 + 2) / 4) -ℤ pos 128
+
+abbrev q20ChromaAvgBAtPixel : (rgba : List ℕ) (w x0 y0 : ℕ) → ℤ
+q20ChromaAvgBAtPixel rgba w x0 y0 =
+  fastAvgLevel (q20BLevelAt rgba w x0 y0)
+    (q20BLevelAt rgba w (x0 + 1) y0)
+    (q20BLevelAt rgba w x0 (y0 + 1))
+    (q20BLevelAt rgba w (x0 + 1) (y0 + 1))
+
+abbrev q20ChromaAvgRAtPixel : (rgba : List ℕ) (w x0 y0 : ℕ) → ℤ
+q20ChromaAvgRAtPixel rgba w x0 y0 =
+  fastAvgLevel (q20RLevelAt rgba w x0 y0)
+    (q20RLevelAt rgba w (x0 + 1) y0)
+    (q20RLevelAt rgba w x0 (y0 + 1))
+    (q20RLevelAt rgba w (x0 + 1) (y0 + 1))
+
+abbrev avgQ20BytesBAtPixel : (rgba : List ℕ) (w x0 y0 : ℕ) → ℤ
+avgQ20BytesBAtPixel rgba w x0 y0 =
+  avgBytesM (q20BByteAt rgba w x0 y0)
+    (q20BByteAt rgba w (x0 + 1) y0)
+    (q20BByteAt rgba w x0 (y0 + 1))
+    (q20BByteAt rgba w (x0 + 1) (y0 + 1))
+
+abbrev avgQ20BytesRAtPixel : (rgba : List ℕ) (w x0 y0 : ℕ) → ℤ
+avgQ20BytesRAtPixel rgba w x0 y0 =
+  avgBytesM (q20RByteAt rgba w x0 y0)
+    (q20RByteAt rgba w (x0 + 1) y0)
+    (q20RByteAt rgba w x0 (y0 + 1))
+    (q20RByteAt rgba w (x0 + 1) (y0 + 1))
+
+pub fastAvgLevelB_q20_eq : (rgba : List ℕ) (w x0 y0 : ℕ)
+  → pixR rgba w x0 y0 < 256 → pixG rgba w x0 y0 < 256
+  → pixB rgba w x0 y0 < 256
+  → pixR rgba w (x0 + 1) y0 < 256 → pixG rgba w (x0 + 1) y0 < 256
+  → pixB rgba w (x0 + 1) y0 < 256
+  → pixR rgba w x0 (y0 + 1) < 256 → pixG rgba w x0 (y0 + 1) < 256
+  → pixB rgba w x0 (y0 + 1) < 256
+  → pixR rgba w (x0 + 1) (y0 + 1) < 256
+  → pixG rgba w (x0 + 1) (y0 + 1) < 256
+  → pixB rgba w (x0 + 1) (y0 + 1) < 256
+  → q20ChromaAvgBAtPixel rgba w x0 y0
+    ≡ avgQ20BytesBAtPixel rgba w x0 y0
+unfolding q20ChromaAvgBAtPixel avgQ20BytesBAtPixel avgBytesM q20BLevelAt fastAvgLevel
+fastAvgLevelB_q20_eq rgba w x0 y0 hr0 hg0 hb0 hr1 hg1 hb1
+    hr2 hg2 hb2 hr3 hg3 hb3 =
+  let l00 = q20BClampLevel (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+    (pixB rgba w x0 y0) in
+  let l01 = q20BClampLevel (pixR rgba w (x0 + 1) y0) (pixG rgba w (x0 + 1) y0)
+    (pixB rgba w (x0 + 1) y0) in
+  let l10 = q20BClampLevel (pixR rgba w x0 (y0 + 1)) (pixG rgba w x0 (y0 + 1))
+    (pixB rgba w x0 (y0 + 1)) in
+  let l11 = q20BClampLevel (pixR rgba w (x0 + 1) (y0 + 1))
+    (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1)) in
+  let b00 = q20BByte (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+    (pixB rgba w x0 y0) in
+  let b01 = q20BByte (pixR rgba w (x0 + 1) y0) (pixG rgba w (x0 + 1) y0)
+    (pixB rgba w (x0 + 1) y0) in
+  let b10 = q20BByte (pixR rgba w x0 (y0 + 1)) (pixG rgba w x0 (y0 + 1))
+    (pixB rgba w x0 (y0 + 1)) in
+  let b11 = q20BByte (pixR rgba w (x0 + 1) (y0 + 1))
+    (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1)) in
+  let hb00 = (q20_B_byte_bounds (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+    (pixB rgba w x0 y0) hr0 hg0 hb0).0 in
+  let hb01 = (q20_B_byte_bounds (pixR rgba w (x0 + 1) y0)
+    (pixG rgba w (x0 + 1) y0) (pixB rgba w (x0 + 1) y0) hr1 hg1 hb1).0 in
+  let hb10 = (q20_B_byte_bounds (pixR rgba w x0 (y0 + 1))
+    (pixG rgba w x0 (y0 + 1)) (pixB rgba w x0 (y0 + 1)) hr2 hg2 hb2).0 in
+  let hb11 = (q20_B_byte_bounds (pixR rgba w (x0 + 1) (y0 + 1))
+    (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1))
+    hr3 hg3 hb3).0 in
+  let hl00 = q20B_clamp_pos_eq (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+    (pixB rgba w x0 y0) hr0 hg0 hb0 in
+  let hl01 = q20B_clamp_pos_eq (pixR rgba w (x0 + 1) y0)
+    (pixG rgba w (x0 + 1) y0) (pixB rgba w (x0 + 1) y0) hr1 hg1 hb1 in
+  let hl10 = q20B_clamp_pos_eq (pixR rgba w x0 (y0 + 1))
+    (pixG rgba w x0 (y0 + 1)) (pixB rgba w x0 (y0 + 1)) hr2 hg2 hb2 in
+  let hl11 = q20B_clamp_pos_eq (pixR rgba w (x0 + 1) (y0 + 1))
+    (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1))
+    hr3 hg3 hb3 in
+  let hq = q20_chroma_avg_eq b00 b01 b10 b11 hb00 hb01 hb10 hb11 in
+  let hsum : (l00 +ℤ l01 +ℤ l10 +ℤ l11 +ℤ pos 2)
+      ≡ ((pos b00 -ℤ pos 128) +ℤ (pos b01 -ℤ pos 128)
+        +ℤ (pos b10 -ℤ pos 128) +ℤ (pos b11 -ℤ pos 128) +ℤ pos 2) =
+    grind only (hl00, hl01, hl10, hl11) in
+  ap (λ z. floor_div z 4) hsum ∙ hq
+
+-- Same for the R (Cr) component.
+pub fastAvgLevelR_q20_eq : (rgba : List ℕ) (w x0 y0 : ℕ)
+  → pixR rgba w x0 y0 < 256 → pixG rgba w x0 y0 < 256
+  → pixB rgba w x0 y0 < 256
+  → pixR rgba w (x0 + 1) y0 < 256 → pixG rgba w (x0 + 1) y0 < 256
+  → pixB rgba w (x0 + 1) y0 < 256
+  → pixR rgba w x0 (y0 + 1) < 256 → pixG rgba w x0 (y0 + 1) < 256
+  → pixB rgba w x0 (y0 + 1) < 256
+  → pixR rgba w (x0 + 1) (y0 + 1) < 256
+  → pixG rgba w (x0 + 1) (y0 + 1) < 256
+  → pixB rgba w (x0 + 1) (y0 + 1) < 256
+  → q20ChromaAvgRAtPixel rgba w x0 y0
+    ≡ avgQ20BytesRAtPixel rgba w x0 y0
+unfolding q20ChromaAvgRAtPixel avgQ20BytesRAtPixel avgBytesM q20RLevelAt fastAvgLevel
+fastAvgLevelR_q20_eq rgba w x0 y0 hr0 hg0 hb0 hr1 hg1 hb1
+    hr2 hg2 hb2 hr3 hg3 hb3 =
+  let l00 = q20RClampLevel (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+    (pixB rgba w x0 y0) in
+  let l01 = q20RClampLevel (pixR rgba w (x0 + 1) y0) (pixG rgba w (x0 + 1) y0)
+    (pixB rgba w (x0 + 1) y0) in
+  let l10 = q20RClampLevel (pixR rgba w x0 (y0 + 1)) (pixG rgba w x0 (y0 + 1))
+    (pixB rgba w x0 (y0 + 1)) in
+  let l11 = q20RClampLevel (pixR rgba w (x0 + 1) (y0 + 1))
+    (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1)) in
+  let b00 = q20RByte (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+    (pixB rgba w x0 y0) in
+  let b01 = q20RByte (pixR rgba w (x0 + 1) y0) (pixG rgba w (x0 + 1) y0)
+    (pixB rgba w (x0 + 1) y0) in
+  let b10 = q20RByte (pixR rgba w x0 (y0 + 1)) (pixG rgba w x0 (y0 + 1))
+    (pixB rgba w x0 (y0 + 1)) in
+  let b11 = q20RByte (pixR rgba w (x0 + 1) (y0 + 1))
+    (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1)) in
+  let hb00 = (q20_R_byte_bounds (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+    (pixB rgba w x0 y0) hr0 hg0 hb0).0 in
+  let hb01 = (q20_R_byte_bounds (pixR rgba w (x0 + 1) y0)
+    (pixG rgba w (x0 + 1) y0) (pixB rgba w (x0 + 1) y0) hr1 hg1 hb1).0 in
+  let hb10 = (q20_R_byte_bounds (pixR rgba w x0 (y0 + 1))
+    (pixG rgba w x0 (y0 + 1)) (pixB rgba w x0 (y0 + 1)) hr2 hg2 hb2).0 in
+  let hb11 = (q20_R_byte_bounds (pixR rgba w (x0 + 1) (y0 + 1))
+    (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1))
+    hr3 hg3 hb3).0 in
+  let hl00 = q20R_clamp_pos_eq (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+    (pixB rgba w x0 y0) hr0 hg0 hb0 in
+  let hl01 = q20R_clamp_pos_eq (pixR rgba w (x0 + 1) y0)
+    (pixG rgba w (x0 + 1) y0) (pixB rgba w (x0 + 1) y0) hr1 hg1 hb1 in
+  let hl10 = q20R_clamp_pos_eq (pixR rgba w x0 (y0 + 1))
+    (pixG rgba w x0 (y0 + 1)) (pixB rgba w x0 (y0 + 1)) hr2 hg2 hb2 in
+  let hl11 = q20R_clamp_pos_eq (pixR rgba w (x0 + 1) (y0 + 1))
+    (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1))
+    hr3 hg3 hb3 in
+  let hq = q20_chroma_avg_eq b00 b01 b10 b11 hb00 hb01 hb10 hb11 in
+  let hsum : (l00 +ℤ l01 +ℤ l10 +ℤ l11 +ℤ pos 2)
+      ≡ ((pos b00 -ℤ pos 128) +ℤ (pos b01 -ℤ pos 128)
+        +ℤ (pos b10 -ℤ pos 128) +ℤ (pos b11 -ℤ pos 128) +ℤ pos 2) =
+    grind only (hl00, hl01, hl10, hl11) in
+  ap (λ z. floor_div z 4) hsum ∙ hq
+
+pub colorChromaAtPixelF_interior_B : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → x0 + 1 < w → y0 + 1 < h
+  → pixR rgba w x0 y0 < 256 → pixG rgba w x0 y0 < 256
+  → pixB rgba w x0 y0 < 256
+  → pixR rgba w (x0 + 1) y0 < 256 → pixG rgba w (x0 + 1) y0 < 256
+  → pixB rgba w (x0 + 1) y0 < 256
+  → pixR rgba w x0 (y0 + 1) < 256 → pixG rgba w x0 (y0 + 1) < 256
+  → pixB rgba w x0 (y0 + 1) < 256
+  → pixR rgba w (x0 + 1) (y0 + 1) < 256
+  → pixG rgba w (x0 + 1) (y0 + 1) < 256
+  → pixB rgba w (x0 + 1) (y0 + 1) < 256
+  → colorChromaAtPixelF rgba w h 1 x0 y0
+    ≡ avgQ20BytesBAtPixel rgba w x0 y0
+unfolding colorChromaAtPixelF levelShiftZ avgQ20BytesBAtPixel avgBytesM q20BByteAt
+colorChromaAtPixelF_interior_B rgba w h x0 y0 hx hy
+    hr0 hg0 hb0 hr1 hg1 hb1 hr2 hg2 hb2 hr3 hg3 hb3 =
+  let hx0 : x0 < w = omega only (hx) in
+  let hy0 : y0 < h = omega only (hy) in
+  let hx1 : x0 + 1 < w = hx in
+  let hy1 : y0 + 1 < h = hy in
+  let c00 = colorChannelAtF rgba w h 1 x0 y0 in
+  let c01 = colorChannelAtF rgba w h 1 (x0 + 1) y0 in
+  let c10 = colorChannelAtF rgba w h 1 x0 (y0 + 1) in
+  let c11 = colorChannelAtF rgba w h 1 (x0 + 1) (y0 + 1) in
+  let h00 : c00 ≡ rgbToCbF (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+      (pixB rgba w x0 y0) =
+    colorChannelAtF_interior_1 rgba w h x0 y0 hx0 hy0 in
+  let h01 : c01 ≡ rgbToCbF (pixR rgba w (x0 + 1) y0) (pixG rgba w (x0 + 1) y0)
+      (pixB rgba w (x0 + 1) y0) =
+    colorChannelAtF_interior_1 rgba w h (x0 + 1) y0 hx1 hy0 in
+  let h10 : c10 ≡ rgbToCbF (pixR rgba w x0 (y0 + 1)) (pixG rgba w x0 (y0 + 1))
+      (pixB rgba w x0 (y0 + 1)) =
+    colorChannelAtF_interior_1 rgba w h x0 (y0 + 1) hx0 hy1 in
+  let h11 : c11 ≡ rgbToCbF (pixR rgba w (x0 + 1) (y0 + 1))
+      (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1)) =
+    colorChannelAtF_interior_1 rgba w h (x0 + 1) (y0 + 1) hx1 hy1 in
+  let q00 : rgbToCbF (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+      (pixB rgba w x0 y0) ≡ q20BByteAt rgba w x0 y0 =
+    rgbCb_eq_q20 _ _ _ hr0 hg0 hb0 in
+  let q01 : rgbToCbF (pixR rgba w (x0 + 1) y0) (pixG rgba w (x0 + 1) y0)
+      (pixB rgba w (x0 + 1) y0) ≡ q20BByteAt rgba w (x0 + 1) y0 =
+    rgbCb_eq_q20 _ _ _ hr1 hg1 hb1 in
+  let q10 : rgbToCbF (pixR rgba w x0 (y0 + 1)) (pixG rgba w x0 (y0 + 1))
+      (pixB rgba w x0 (y0 + 1)) ≡ q20BByteAt rgba w x0 (y0 + 1) =
+    rgbCb_eq_q20 _ _ _ hr2 hg2 hb2 in
+  let q11 : rgbToCbF (pixR rgba w (x0 + 1) (y0 + 1))
+      (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1))
+      ≡ q20BByteAt rgba w (x0 + 1) (y0 + 1) =
+    rgbCb_eq_q20 _ _ _ hr3 hg3 hb3 in
+  let e00 : c00 ≡ q20BByteAt rgba w x0 y0 = h00 ∙ q00 in
+  let e01 : c01 ≡ q20BByteAt rgba w (x0 + 1) y0 = h01 ∙ q01 in
+  let e10 : c10 ≡ q20BByteAt rgba w x0 (y0 + 1) = h10 ∙ q10 in
+  let e11 : c11 ≡ q20BByteAt rgba w (x0 + 1) (y0 + 1) = h11 ∙ q11 in
+  let hsum : (c00 + c01 + c10 + c11 + 2)
+      ≡ (q20BByteAt rgba w x0 y0 + q20BByteAt rgba w (x0 + 1) y0
+        + q20BByteAt rgba w x0 (y0 + 1)
+        + q20BByteAt rgba w (x0 + 1) (y0 + 1) + 2) =
+    grind only (e00, e01, e10, e11) in
+  ap (λ t. pos (t / 4) -ℤ pos 128) hsum
+
+pub colorChromaAtPixelF_interior_R : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → x0 + 1 < w → y0 + 1 < h
+  → pixR rgba w x0 y0 < 256 → pixG rgba w x0 y0 < 256
+  → pixB rgba w x0 y0 < 256
+  → pixR rgba w (x0 + 1) y0 < 256 → pixG rgba w (x0 + 1) y0 < 256
+  → pixB rgba w (x0 + 1) y0 < 256
+  → pixR rgba w x0 (y0 + 1) < 256 → pixG rgba w x0 (y0 + 1) < 256
+  → pixB rgba w x0 (y0 + 1) < 256
+  → pixR rgba w (x0 + 1) (y0 + 1) < 256
+  → pixG rgba w (x0 + 1) (y0 + 1) < 256
+  → pixB rgba w (x0 + 1) (y0 + 1) < 256
+  → colorChromaAtPixelF rgba w h 2 x0 y0
+    ≡ avgQ20BytesRAtPixel rgba w x0 y0
+unfolding colorChromaAtPixelF levelShiftZ avgQ20BytesRAtPixel avgBytesM q20RByteAt
+colorChromaAtPixelF_interior_R rgba w h x0 y0 hx hy
+    hr0 hg0 hb0 hr1 hg1 hb1 hr2 hg2 hb2 hr3 hg3 hb3 =
+  let hx0 : x0 < w = omega only (hx) in
+  let hy0 : y0 < h = omega only (hy) in
+  let hx1 : x0 + 1 < w = hx in
+  let hy1 : y0 + 1 < h = hy in
+  let c00 = colorChannelAtF rgba w h 2 x0 y0 in
+  let c01 = colorChannelAtF rgba w h 2 (x0 + 1) y0 in
+  let c10 = colorChannelAtF rgba w h 2 x0 (y0 + 1) in
+  let c11 = colorChannelAtF rgba w h 2 (x0 + 1) (y0 + 1) in
+  let h00 : c00 ≡ rgbToCrF (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+      (pixB rgba w x0 y0) =
+    colorChannelAtF_interior_2 rgba w h x0 y0 hx0 hy0 in
+  let h01 : c01 ≡ rgbToCrF (pixR rgba w (x0 + 1) y0) (pixG rgba w (x0 + 1) y0)
+      (pixB rgba w (x0 + 1) y0) =
+    colorChannelAtF_interior_2 rgba w h (x0 + 1) y0 hx1 hy0 in
+  let h10 : c10 ≡ rgbToCrF (pixR rgba w x0 (y0 + 1)) (pixG rgba w x0 (y0 + 1))
+      (pixB rgba w x0 (y0 + 1)) =
+    colorChannelAtF_interior_2 rgba w h x0 (y0 + 1) hx0 hy1 in
+  let h11 : c11 ≡ rgbToCrF (pixR rgba w (x0 + 1) (y0 + 1))
+      (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1)) =
+    colorChannelAtF_interior_2 rgba w h (x0 + 1) (y0 + 1) hx1 hy1 in
+  let q00 : rgbToCrF (pixR rgba w x0 y0) (pixG rgba w x0 y0)
+      (pixB rgba w x0 y0) ≡ q20RByteAt rgba w x0 y0 =
+    rgbCr_eq_q20 _ _ _ hr0 hg0 hb0 in
+  let q01 : rgbToCrF (pixR rgba w (x0 + 1) y0) (pixG rgba w (x0 + 1) y0)
+      (pixB rgba w (x0 + 1) y0) ≡ q20RByteAt rgba w (x0 + 1) y0 =
+    rgbCr_eq_q20 _ _ _ hr1 hg1 hb1 in
+  let q10 : rgbToCrF (pixR rgba w x0 (y0 + 1)) (pixG rgba w x0 (y0 + 1))
+      (pixB rgba w x0 (y0 + 1)) ≡ q20RByteAt rgba w x0 (y0 + 1) =
+    rgbCr_eq_q20 _ _ _ hr2 hg2 hb2 in
+  let q11 : rgbToCrF (pixR rgba w (x0 + 1) (y0 + 1))
+      (pixG rgba w (x0 + 1) (y0 + 1)) (pixB rgba w (x0 + 1) (y0 + 1))
+      ≡ q20RByteAt rgba w (x0 + 1) (y0 + 1) =
+    rgbCr_eq_q20 _ _ _ hr3 hg3 hb3 in
+  let e00 : c00 ≡ q20RByteAt rgba w x0 y0 = h00 ∙ q00 in
+  let e01 : c01 ≡ q20RByteAt rgba w (x0 + 1) y0 = h01 ∙ q01 in
+  let e10 : c10 ≡ q20RByteAt rgba w x0 (y0 + 1) = h10 ∙ q10 in
+  let e11 : c11 ≡ q20RByteAt rgba w (x0 + 1) (y0 + 1) = h11 ∙ q11 in
+  let hsum : (c00 + c01 + c10 + c11 + 2)
+      ≡ (q20RByteAt rgba w x0 y0 + q20RByteAt rgba w (x0 + 1) y0
+        + q20RByteAt rgba w x0 (y0 + 1)
+        + q20RByteAt rgba w (x0 + 1) (y0 + 1) + 2) =
+    grind only (e00, e01, e10, e11) in
+  ap (λ t. pos (t / 4) -ℤ pos 128) hsum
+
+pub q20ChromaAvgBAtPixel_eq_interior : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → x0 + 1 < w → y0 + 1 < h
+  → pixR rgba w x0 y0 < 256 → pixG rgba w x0 y0 < 256
+  → pixB rgba w x0 y0 < 256
+  → pixR rgba w (x0 + 1) y0 < 256 → pixG rgba w (x0 + 1) y0 < 256
+  → pixB rgba w (x0 + 1) y0 < 256
+  → pixR rgba w x0 (y0 + 1) < 256 → pixG rgba w x0 (y0 + 1) < 256
+  → pixB rgba w x0 (y0 + 1) < 256
+  → pixR rgba w (x0 + 1) (y0 + 1) < 256
+  → pixG rgba w (x0 + 1) (y0 + 1) < 256
+  → pixB rgba w (x0 + 1) (y0 + 1) < 256
+  → q20ChromaAvgBAtPixel rgba w x0 y0
+    ≡ colorChromaAtPixelF rgba w h 1 x0 y0
+q20ChromaAvgBAtPixel_eq_interior rgba w h x0 y0 hx hy
+    hr0 hg0 hb0 hr1 hg1 hb1 hr2 hg2 hb2 hr3 hg3 hb3 =
+  let hf = fastAvgLevelB_q20_eq rgba w x0 y0 hr0 hg0 hb0 hr1 hg1 hb1
+    hr2 hg2 hb2 hr3 hg3 hb3 in
+  let hs = colorChromaAtPixelF_interior_B rgba w h x0 y0 hx hy
+    hr0 hg0 hb0 hr1 hg1 hb1 hr2 hg2 hb2 hr3 hg3 hb3 in
+  hf ∙ sym hs
+
+pub q20ChromaAvgRAtPixel_eq_interior : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → x0 + 1 < w → y0 + 1 < h
+  → pixR rgba w x0 y0 < 256 → pixG rgba w x0 y0 < 256
+  → pixB rgba w x0 y0 < 256
+  → pixR rgba w (x0 + 1) y0 < 256 → pixG rgba w (x0 + 1) y0 < 256
+  → pixB rgba w (x0 + 1) y0 < 256
+  → pixR rgba w x0 (y0 + 1) < 256 → pixG rgba w x0 (y0 + 1) < 256
+  → pixB rgba w x0 (y0 + 1) < 256
+  → pixR rgba w (x0 + 1) (y0 + 1) < 256
+  → pixG rgba w (x0 + 1) (y0 + 1) < 256
+  → pixB rgba w (x0 + 1) (y0 + 1) < 256
+  → q20ChromaAvgRAtPixel rgba w x0 y0
+    ≡ colorChromaAtPixelF rgba w h 2 x0 y0
+q20ChromaAvgRAtPixel_eq_interior rgba w h x0 y0 hx hy
+    hr0 hg0 hb0 hr1 hg1 hb1 hr2 hg2 hb2 hr3 hg3 hb3 =
+  let hf = fastAvgLevelR_q20_eq rgba w x0 y0 hr0 hg0 hb0 hr1 hg1 hb1
+    hr2 hg2 hb2 hr3 hg3 hb3 in
+  let hs = colorChromaAtPixelF_interior_R rgba w h x0 y0 hx hy
+    hr0 hg0 hb0 hr1 hg1 hb1 hr2 hg2 hb2 hr3 hg3 hb3 in
+  hf ∙ sym hs
+
+-- ---------------------------------------------------------------------------
+-- ---- Row-pair near guard model --------------------------------------------
+-- ---------------------------------------------------------------------------
+
+abbrev nearLaneAt : (rgba : List ℕ) (w px0 py0 row lane : ℕ) → Bool
+nearLaneAt rgba w px0 py0 row lane =
+  q20NearAt rgba w (px0 + lane) (py0 + row)
+
+abbrev nearRowFrom : (rgba : List ℕ) (w px0 py0 row lane n : ℕ) → Bool
+nearRowFrom rgba w px0 py0 row lane zero = false
+nearRowFrom rgba w px0 py0 row lane (suc m) =
+  cond (nearLaneAt rgba w px0 py0 row lane) true
+    (nearRowFrom rgba w px0 py0 row (lane + 1) m)
+
+pub nearRowFrom_false : (rgba : List ℕ) (w px0 py0 row lane k n : ℕ)
+  → k < n
+  → nearRowFrom rgba w px0 py0 row lane n ≡ false
+  → nearLaneAt rgba w px0 py0 row (lane + k) ≡ false
+nearRowFrom_false rgba w px0 py0 row lane k zero hk hfalse =
+  absurd (omega only hk)
+nearRowFrom_false rgba w px0 py0 row lane k (suc m) hk hfalse =
+  let hp = cond_false_parts (nearLaneAt rgba w px0 py0 row lane)
+    (nearRowFrom rgba w px0 py0 row (lane + 1) m) hfalse in
+  elim (same_or_not k 0) [ inl k0 ↦
+    let hz : lane + 0 ≡ lane = omega in
+    let h0 : nearLaneAt rgba w px0 py0 row (lane + 0) ≡ false =
+      subst (λ j. nearLaneAt rgba w px0 py0 row j ≡ false) (sym hz) hp.0 in
+    subst (λ j. nearLaneAt rgba w px0 py0 row (lane + j) ≡ false)
+      (sym k0) h0
+  | inr kne ↦
+    let kp : ℕ = k - 1 in
+    let hkpos : suc kp ≡ k = omega only kne in
+    let hkp : kp < m = omega only (hk, hkpos) in
+    let ih = nearRowFrom_false rgba w px0 py0 row (lane + 1) kp m hkp hp.1 in
+    let hidx : (lane + 1) + kp ≡ lane + k = omega only hkpos in
+    subst (λ j. nearLaneAt rgba w px0 py0 row j ≡ false) hidx ih
+  ]
+
+pub nearRow8_false : (rgba : List ℕ) (w px0 py0 row lane : ℕ)
+  → lane < 8
+  → nearRowFrom rgba w px0 py0 row 0 8 ≡ false
+  → nearLaneAt rgba w px0 py0 row lane ≡ false
+nearRow8_false rgba w px0 py0 row lane hlane hfalse =
+  let h = nearRowFrom_false rgba w px0 py0 row 0 lane 8 hlane hfalse in
+  let h0 : 0 + lane ≡ lane = zero-add lane in
+  subst (λ j. nearLaneAt rgba w px0 py0 row j ≡ false) h0 h
+
+abbrev nearPairFlag : (rgba : List ℕ) (w px0 py0 cy : ℕ) → Bool
+nearPairFlag rgba w px0 py0 cy =
+  nearRowFrom rgba w px0 py0 (2 * cy) 0 8
+  || nearRowFrom rgba w px0 py0 (2 * cy + 1) 0 8
+
+pub pairFlag_false_row0 : (rgba : List ℕ) (w px0 py0 cy lane : ℕ)
+  → lane < 8
+  → nearPairFlag rgba w px0 py0 cy ≡ false
+  → nearLaneAt rgba w px0 py0 (2 * cy) lane ≡ false
+pairFlag_false_row0 rgba w px0 py0 cy lane hl hflag =
+  let hp = bool_or_false_parts
+    (nearRowFrom rgba w px0 py0 (2 * cy) 0 8)
+    (nearRowFrom rgba w px0 py0 (2 * cy + 1) 0 8) hflag in
+  nearRow8_false rgba w px0 py0 (2 * cy) lane hl hp.0
+
+pub pairFlag_false_row1 : (rgba : List ℕ) (w px0 py0 cy lane : ℕ)
+  → lane < 8
+  → nearPairFlag rgba w px0 py0 cy ≡ false
+  → nearLaneAt rgba w px0 py0 (2 * cy + 1) lane ≡ false
+pairFlag_false_row1 rgba w px0 py0 cy lane hl hflag =
+  let hp = bool_or_false_parts
+    (nearRowFrom rgba w px0 py0 (2 * cy) 0 8)
+    (nearRowFrom rgba w px0 py0 (2 * cy + 1) 0 8) hflag in
+  nearRow8_false rgba w px0 py0 (2 * cy + 1) lane hl hp.1
+
+pub pairFlag_false_row_any : (rgba : List ℕ) (w px0 py0 ry lane : ℕ)
+  → ry < 8 → lane < 8
+  → nearPairFlag rgba w px0 py0 (ry / 2) ≡ false
+  → nearLaneAt rgba w px0 py0 ry lane ≡ false
+pairFlag_false_row_any rgba w px0 py0 ry lane hry hl hflag =
+  let cy = ry / 2 in
+  let rem = ry % 2 in
+  let hlt : rem < 2 = mod-lt ry (omega only) in
+  elim (dec_lt rem 1) [ yes h0 ↦
+    let hrem0 : rem ≡ 0 = omega only h0 in
+    let hdiv : cy * 2 + rem ≡ ry = div-add-mod' ry 2 in
+    let heq : 2 * cy ≡ ry = grind only (hdiv, hrem0) in
+    let hrow = pairFlag_false_row0 rgba w px0 py0 cy lane hl hflag in
+    subst (λ j. nearLaneAt rgba w px0 py0 j lane ≡ false) heq hrow
+  | no hno ↦
+    let hrem1 : rem ≡ 1 = omega only (hno, hlt) in
+    let hdiv : cy * 2 + rem ≡ ry = div-add-mod' ry 2 in
+    let heq : 2 * cy + 1 ≡ ry = grind only (hdiv, hrem1) in
+    let hrow = pairFlag_false_row1 rgba w px0 py0 cy lane hl hflag in
+    subst (λ j. nearLaneAt rgba w px0 py0 j lane ≡ false) heq hrow
+  ]
+
+-- ---------------------------------------------------------------------------
+-- ---- Interior quadrant structural model ------------------------------------
+-- ---------------------------------------------------------------------------
+
+abbrev PixelsOk : (rgba : List ℕ) (w h : ℕ) → Type 0
+PixelsOk rgba w h =
+  (x y : ℕ) → x < w → y < h →
+    (pixR rgba w x y < 256) × (pixG rgba w x y < 256)
+      × (pixB rgba w x y < 256)
+
+abbrev quadYModel : (rgba : List ℕ) (w h px0 py0 ry cx : ℕ) → ℤ
+quadYModel rgba w h px0 py0 ry cx =
+  cond (nearPairFlag rgba w px0 py0 (ry / 2))
+    (colorSampleAtF rgba w h 0 (px0 + cx) (py0 + ry))
+    (fastYLevel (pixR rgba w (px0 + cx) (py0 + ry))
+      (pixG rgba w (px0 + cx) (py0 + ry))
+      (pixB rgba w (px0 + cx) (py0 + ry)))
+
+abbrev quadChromaBModel : (rgba : List ℕ) (w h px0 py0 cy cx : ℕ) → ℤ
+quadChromaBModel rgba w h px0 py0 cy cx =
+  cond (nearPairFlag rgba w px0 py0 cy)
+    (colorChromaAtPixelF rgba w h 1 (px0 + 2 * cx) (py0 + 2 * cy))
+    (q20ChromaAvgBAtPixel rgba w (px0 + 2 * cx) (py0 + 2 * cy))
+
+abbrev quadChromaRModel : (rgba : List ℕ) (w h px0 py0 cy cx : ℕ) → ℤ
+quadChromaRModel rgba w h px0 py0 cy cx =
+  cond (nearPairFlag rgba w px0 py0 cy)
+    (colorChromaAtPixelF rgba w h 2 (px0 + 2 * cx) (py0 + 2 * cy))
+    (q20ChromaAvgRAtPixel rgba w (px0 + 2 * cx) (py0 + 2 * cy))
+
+pub quadYModel_eq : (rgba : List ℕ) (w h px0 py0 ry cx : ℕ)
+  → px0 + 8 ≤ w → py0 + 8 ≤ h
+  → ry < 8 → cx < 8
+  → PixelsOk rgba w h
+  → quadYModel rgba w h px0 py0 ry cx
+    ≡ colorSampleAtF rgba w h 0 (px0 + cx) (py0 + ry)
+quadYModel_eq rgba w h px0 py0 ry cx hxw hyh hry hcx pixok =
+  let x = px0 + cx in
+  let y = py0 + ry in
+  let hx : x < w = omega only (hxw, hcx) in
+  let hy : y < h = omega only (hyh, hry) in
+  let b = nearPairFlag rgba w px0 py0 (ry / 2) in
+  elim b as (λ k. b ≡ k → quadYModel rgba w h px0 py0 ry cx
+      ≡ colorSampleAtF rgba w h 0 x y) [
+    | true ↦ λ hk.
+        let hcond : cond b (colorSampleAtF rgba w h 0 x y)
+            (fastYLevel (pixR rgba w x y) (pixG rgba w x y)
+              (pixB rgba w x y)) ≡ colorSampleAtF rgba w h 0 x y =
+          rw hk (cond_true_eq (colorSampleAtF rgba w h 0 x y)
+            (fastYLevel (pixR rgba w x y) (pixG rgba w x y)
+              (pixB rgba w x y))) in
+        hcond
+    | false ↦ λ hk.
+        let hflag : nearPairFlag rgba w px0 py0 (ry / 2) ≡ false = hk in
+        let hnear : nearLaneAt rgba w px0 py0 ry cx ≡ false =
+          pairFlag_false_row_any rgba w px0 py0 ry cx hry hcx hflag in
+        let hfar : q20NearAt rgba w x y ≡ false = hnear in
+        let (hr, hg, hb) = pixok x y hx hy in
+        let hfast : fastYLevel (pixR rgba w x y) (pixG rgba w x y)
+            (pixB rgba w x y) ≡ q20YLevelAt rgba w x y =
+          fastYLevel_eq_q20 (pixR rgba w x y) (pixG rgba w x y)
+            (pixB rgba w x y) hr hg hb in
+        let hscal : colorSampleAtF rgba w h 0 x y ≡ q20YLevelAt rgba w x y =
+          colorSampleAtF_interior_Y rgba w h x y hx hy hr hg hb hfar in
+        let hcond : cond b (colorSampleAtF rgba w h 0 x y)
+            (fastYLevel (pixR rgba w x y) (pixG rgba w x y)
+              (pixB rgba w x y)) ≡ fastYLevel (pixR rgba w x y)
+              (pixG rgba w x y) (pixB rgba w x y) =
+          rw hk (cond_false_eq (colorSampleAtF rgba w h 0 x y)
+            (fastYLevel (pixR rgba w x y) (pixG rgba w x y)
+              (pixB rgba w x y))) in
+        hcond ∙ hfast ∙ sym hscal
+  ] refl
+
+-- Chroma origin parity rewrites: an even pixel origin x0 = 2*q maps the
+-- chroma coordinate q + cx to pixel x0 + 2*cx.
+pub chromaPixelOrigin_even : (q cx : ℕ) → 2 * (q + cx) ≡ 2 * q + 2 * cx
+chromaPixelOrigin_even q cx = grind only
+
+pub chromaPixelOrigin_eq : (px0 cx : ℕ)
+  → px0 ≡ 2 * (px0 / 2)
+  → 2 * (px0 / 2 + cx) ≡ px0 + 2 * cx
+chromaPixelOrigin_eq px0 cx heq =
+  let h1 : 2 * (px0 / 2 + cx) ≡ 2 * (px0 / 2) + 2 * cx =
+    chromaPixelOrigin_even (px0 / 2) cx in
+  let h2 : 2 * (px0 / 2) + 2 * cx ≡ px0 + 2 * cx =
+    ap (λ z. z + 2 * cx) (sym heq) in
+  h1 ∙ h2
+
+pub quadChromaBModel_eq : (rgba : List ℕ) (w h px0 py0 cy cx : ℕ)
+  → px0 + 8 ≤ w → py0 + 8 ≤ h
+  → cy < 4 → cx < 4
+  → px0 ≡ 2 * (px0 / 2) → py0 ≡ 2 * (py0 / 2)
+  → PixelsOk rgba w h
+  → quadChromaBModel rgba w h px0 py0 cy cx
+    ≡ colorChroma420SampleF rgba w h 1 (px0 / 2 + cx) (py0 / 2 + cy)
+quadChromaBModel_eq rgba w h px0 py0 cy cx hxw hyh hcy hcx
+    hpxe hpy pixok =
+  let x0 = px0 + 2 * cx in
+  let y0 = py0 + 2 * cy in
+  let hxrow : x0 + 1 < w = omega only (hxw, hcx) in
+  let hyrow : y0 + 1 < h = omega only (hyh, hcy) in
+  let hx0 : x0 < w = omega only (hxrow) in
+  let hy0 : y0 < h = omega only (hyrow) in
+  let hx1 : x0 + 1 < w = hxrow in
+  let hy1 : y0 + 1 < h = hyrow in
+  let bx00 = pixok x0 y0 hx0 hy0 in
+  let bx01 = pixok (x0 + 1) y0 hx1 hy0 in
+  let bx10 = pixok x0 (y0 + 1) hx0 hy1 in
+  let bx11 = pixok (x0 + 1) (y0 + 1) hx1 hy1 in
+  let hspec : colorChroma420SampleF rgba w h 1 (px0 / 2 + cx)
+      (py0 / 2 + cy) ≡ colorChromaAtPixelF rgba w h 1 x0 y0 =
+    let hp = colorChroma420SampleF_pixel_origin rgba w h 1
+        (px0 / 2 + cx) (py0 / 2 + cy) in
+    let hxeq : 2 * (px0 / 2 + cx) ≡ x0 = chromaPixelOrigin_eq px0 cx hpxe in
+    let hyeq : 2 * (py0 / 2 + cy) ≡ y0 = chromaPixelOrigin_eq py0 cy hpy in
+    hp ∙ ap₂ (λ a b. colorChromaAtPixelF rgba w h 1 a b) hxeq hyeq in
+  let b = nearPairFlag rgba w px0 py0 cy in
+  elim b as (λ k. b ≡ k → quadChromaBModel rgba w h px0 py0 cy cx
+      ≡ colorChroma420SampleF rgba w h 1 (px0 / 2 + cx) (py0 / 2 + cy)) [
+    | true ↦ λ hk.
+        let hcond : quadChromaBModel rgba w h px0 py0 cy cx
+            ≡ colorChromaAtPixelF rgba w h 1 x0 y0 =
+          rw hk (cond_true_eq (colorChromaAtPixelF rgba w h 1 x0 y0)
+            (q20ChromaAvgBAtPixel rgba w x0 y0)) in
+        hcond ∙ sym hspec
+    | false ↦ λ hk.
+        let hflag : nearPairFlag rgba w px0 py0 cy ≡ false = hk in
+        let hnear = q20ChromaAvgBAtPixel_eq_interior rgba w h x0 y0
+            hxrow hyrow bx00.0 bx00.1 bx00.2 bx01.0 bx01.1 bx01.2
+            bx10.0 bx10.1 bx10.2 bx11.0 bx11.1 bx11.2 in
+        let hcond : quadChromaBModel rgba w h px0 py0 cy cx
+            ≡ q20ChromaAvgBAtPixel rgba w x0 y0 =
+          rw hk (cond_false_eq (colorChromaAtPixelF rgba w h 1 x0 y0)
+            (q20ChromaAvgBAtPixel rgba w x0 y0)) in
+        hcond ∙ hnear ∙ sym hspec
+  ] refl
+
+pub quadChromaRModel_eq : (rgba : List ℕ) (w h px0 py0 cy cx : ℕ)
+  → px0 + 8 ≤ w → py0 + 8 ≤ h
+  → cy < 4 → cx < 4
+  → px0 ≡ 2 * (px0 / 2) → py0 ≡ 2 * (py0 / 2)
+  → PixelsOk rgba w h
+  → quadChromaRModel rgba w h px0 py0 cy cx
+    ≡ colorChroma420SampleF rgba w h 2 (px0 / 2 + cx) (py0 / 2 + cy)
+quadChromaRModel_eq rgba w h px0 py0 cy cx hxw hyh hcy hcx
+    hpxe hpy pixok =
+  let x0 = px0 + 2 * cx in
+  let y0 = py0 + 2 * cy in
+  let hxrow : x0 + 1 < w = omega only (hxw, hcx) in
+  let hyrow : y0 + 1 < h = omega only (hyh, hcy) in
+  let hx0 : x0 < w = omega only (hxrow) in
+  let hy0 : y0 < h = omega only (hyrow) in
+  let hx1 : x0 + 1 < w = hxrow in
+  let hy1 : y0 + 1 < h = hyrow in
+  let bx00 = pixok x0 y0 hx0 hy0 in
+  let bx01 = pixok (x0 + 1) y0 hx1 hy0 in
+  let bx10 = pixok x0 (y0 + 1) hx0 hy1 in
+  let bx11 = pixok (x0 + 1) (y0 + 1) hx1 hy1 in
+  let hspec : colorChroma420SampleF rgba w h 2 (px0 / 2 + cx)
+      (py0 / 2 + cy) ≡ colorChromaAtPixelF rgba w h 2 x0 y0 =
+    let hp = colorChroma420SampleF_pixel_origin rgba w h 2
+        (px0 / 2 + cx) (py0 / 2 + cy) in
+    let hxeq : 2 * (px0 / 2 + cx) ≡ x0 = chromaPixelOrigin_eq px0 cx hpxe in
+    let hyeq : 2 * (py0 / 2 + cy) ≡ y0 = chromaPixelOrigin_eq py0 cy hpy in
+    hp ∙ ap₂ (λ a b. colorChromaAtPixelF rgba w h 2 a b) hxeq hyeq in
+  let b = nearPairFlag rgba w px0 py0 cy in
+  elim b as (λ k. b ≡ k → quadChromaRModel rgba w h px0 py0 cy cx
+      ≡ colorChroma420SampleF rgba w h 2 (px0 / 2 + cx) (py0 / 2 + cy)) [
+    | true ↦ λ hk.
+        let hcond : quadChromaRModel rgba w h px0 py0 cy cx
+            ≡ colorChromaAtPixelF rgba w h 2 x0 y0 =
+          rw hk (cond_true_eq (colorChromaAtPixelF rgba w h 2 x0 y0)
+            (q20ChromaAvgRAtPixel rgba w x0 y0)) in
+        hcond ∙ sym hspec
+    | false ↦ λ hk.
+        let hflag : nearPairFlag rgba w px0 py0 cy ≡ false = hk in
+        let hnear = q20ChromaAvgRAtPixel_eq_interior rgba w h x0 y0
+            hxrow hyrow bx00.0 bx00.1 bx00.2 bx01.0 bx01.1 bx01.2
+            bx10.0 bx10.1 bx10.2 bx11.0 bx11.1 bx11.2 in
+        let hcond : quadChromaRModel rgba w h px0 py0 cy cx
+            ≡ q20ChromaAvgRAtPixel rgba w x0 y0 =
+          rw hk (cond_false_eq (colorChromaAtPixelF rgba w h 2 x0 y0)
+            (q20ChromaAvgRAtPixel rgba w x0 y0)) in
+        hcond ∙ hnear ∙ sym hspec
+  ] refl
+
+-- ---- Lengths of the scalar block lists ------------------------------------
+
+pub blockZFrom_len : (rgba : List ℕ) (w h comp x0 y0 i n : ℕ)
+  → length (colorBlockZFrom rgba w h comp x0 y0 i n) ≡ n
+unfolding colorBlockZFrom
+blockZFrom_len rgba w h comp x0 y0 i zero = refl
+blockZFrom_len rgba w h comp x0 y0 i (suc m) =
+  ap suc (blockZFrom_len rgba w h comp x0 y0 (i + 1) m)
+
+pub chromaBlockZFrom_len : (rgba : List ℕ) (w h comp cx0 cy0 i n : ℕ)
+  → length (colorChromaBlockZ420From rgba w h comp cx0 cy0 i n) ≡ n
+unfolding colorChromaBlockZ420From
+chromaBlockZFrom_len rgba w h comp cx0 cy0 i zero = refl
+chromaBlockZFrom_len rgba w h comp cx0 cy0 i (suc m) =
+  ap suc (chromaBlockZFrom_len rgba w h comp cx0 cy0 (i + 1) m)
+
+pub colorBlockZF_len : (rgba : List ℕ) (w h comp x0 y0 : ℕ)
+  → length (colorBlockZF rgba w h comp x0 y0) ≡ 64
+colorBlockZF_len rgba w h comp x0 y0 =
+  blockZFrom_len rgba w h comp x0 y0 0 64
+
+pub colorChromaBlockZ420F_len : (rgba : List ℕ) (w h comp cx0 cy0 : ℕ)
+  → length (colorChromaBlockZ420F rgba w h comp cx0 cy0) ≡ 64
+colorChromaBlockZ420F_len rgba w h comp cx0 cy0 =
+  chromaBlockZFrom_len rgba w h comp cx0 cy0 0 64
+
+-- ---- Y quadrant block list model ------------------------------------------
+
+abbrev quadYBlockM : (rgba : List ℕ) (w h px0 py0 : ℕ) → List ℤ
+quadYBlockM rgba w h px0 py0 =
+  buildZ (λ k. quadYModel rgba w h px0 py0 (k / 8) (k % 8)) 64
+
+pub lt64_div8 : (k : ℕ) → k < 64 → k / 8 < 8
+lt64_div8 k hk =
+  (div-lt_iff_lt-mul {k = 8} {x = k} {y = 8} (omega only)).1
+    (grind only hk)
+
+pub lt64_mod8 : (k : ℕ) → k < 64 → k % 8 < 8
+lt64_mod8 k hk = mod-lt k (omega only)
+
+pub block_list_eq : (a b : List ℤ) → length a ≡ 64 → length b ≡ 64
+  → ((k : ℕ) → k < 64 → get_elem? a k ≡ get_elem? b k)
+  → a ≡ b
+block_list_eq a b la lb h =
+  same_elements a b λ k.
+    elim (dec_lt k 64) [ yes hk ↦ h k hk
+    | no hno ↦
+      let hleA : length a ≤ k =
+        omega only (la, hno) in
+      let hleB : length b ≤ k =
+        omega only (lb, hno) in
+      get_elem?-eq-none a hleA ∙ sym (get_elem?-eq-none b hleB)
+    ]
+
+pub quadYBlockM_eq : (rgba : List ℕ) (w h px0 py0 : ℕ)
+  → px0 + 8 ≤ w → py0 + 8 ≤ h
+  → PixelsOk rgba w h
+  → quadYBlockM rgba w h px0 py0
+    ≡ colorBlockZF rgba w h 0 px0 py0
+quadYBlockM_eq rgba w h px0 py0 hxw hyh pixok =
+  let f : ℕ → ℤ = λ k. quadYModel rgba w h px0 py0 (k / 8) (k % 8) in
+  block_list_eq (quadYBlockM rgba w h px0 py0)
+    (colorBlockZF rgba w h 0 px0 py0)
+    (buildZ_len f 64) (colorBlockZF_len rgba w h 0 px0 py0)
+    (λ k hk.
+      let hry : k / 8 < 8 = lt64_div8 k hk in
+      let hcx : k % 8 < 8 = lt64_mod8 k hk in
+      let h1 : get_elem? (quadYBlockM rgba w h px0 py0) k ≡ some (f k) =
+        buildZ_get f k 64 hk in
+      let h2 : get_elem? (colorBlockZF rgba w h 0 px0 py0) k
+          ≡ some (colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8)) =
+        colorBlockZF_get rgba w h 0 px0 py0 k hk in
+      let h3 : f k ≡ colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8) =
+        quadYModel_eq rgba w h px0 py0 (k / 8) (k % 8) hxw hyh hry hcx pixok in
+      h1 ∙ ap some h3 ∙ sym h2)
+
+-- ---- Full 8x8 chroma block models assembled from four quadrants -----------
+
+abbrev interiorChromaBModel : (rgba : List ℕ) (w h x0 y0 k : ℕ) → ℤ
+interiorChromaBModel rgba w h x0 y0 k =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  let lx = gx % 4 in
+  let ly = gy % 4 in
+  quadChromaBModel rgba w h (x0 + 8 * qx) (y0 + 8 * qy) ly lx
+
+abbrev interiorChromaRModel : (rgba : List ℕ) (w h x0 y0 k : ℕ) → ℤ
+interiorChromaRModel rgba w h x0 y0 k =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  let lx = gx % 4 in
+  let ly = gy % 4 in
+  quadChromaRModel rgba w h (x0 + 8 * qx) (y0 + 8 * qy) ly lx
+
+pub even_plus8 : (x q : ℕ) → x ≡ 2 * (x / 2) → x + 8 * q ≡ 2 * ((x + 8 * q) / 2)
+even_plus8 x q hx =
+  let a = x / 2 in
+  let hx' : x ≡ 2 * a = hx in
+  let hd : (2 * (a + 4 * q)) / 2 ≡ a + 4 * q =
+    grind only in
+  let h1 : x + 8 * q ≡ 2 * (a + 4 * q) = omega only (hx') in
+  let h2 : 2 * (a + 4 * q) ≡ 2 * ((x + 8 * q) / 2) =
+    sym (ap (λ z. 2 * z) hd) ∙ ap (λ z. 2 * (z / 2)) (sym h1) in
+  h1 ∙ h2
+
+pub quadChromaBModel_eq_full : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+  → x0 + 16 ≤ w → y0 + 16 ≤ h
+  → k < 64
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → PixelsOk rgba w h
+  → interiorChromaBModel rgba w h x0 y0 k
+    ≡ colorChroma420SampleF rgba w h 1 (x0 / 2 + k % 8) (y0 / 2 + k / 8)
+quadChromaBModel_eq_full rgba w h x0 y0 k hxw hyh hk hx0e hy0e pixok =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  let lx = gx % 4 in
+  let ly = gy % 4 in
+  let hgxlt : gx < 8 = lt64_mod8 k hk in
+  let hgylt : gy < 8 = lt64_div8 k hk in
+  let hqxlt : qx < 2 = omega only (hgxlt) in
+  let hqylt : qy < 2 = omega only (hgylt) in
+  let hlxlt : lx < 4 = mod-lt gx {m = 4} (omega only) in
+  let hlylt : ly < 4 = mod-lt gy {m = 4} (omega only) in
+  let px0 = x0 + 8 * qx in
+  let py0 = y0 + 8 * qy in
+  let hpxw : px0 + 8 ≤ w = omega only (hxw, hqxlt) in
+  let hpyh : py0 + 8 ≤ h = omega only (hyh, hqylt) in
+  let hpxe : px0 ≡ 2 * (px0 / 2) = even_plus8 x0 qx hx0e in
+  let hpye : py0 ≡ 2 * (py0 / 2) = even_plus8 y0 qy hy0e in
+  let hmodel : quadChromaBModel rgba w h px0 py0 ly lx
+      ≡ colorChroma420SampleF rgba w h 1 (px0 / 2 + lx) (py0 / 2 + ly) =
+    quadChromaBModel_eq rgba w h px0 py0 ly lx hpxw hpyh hlylt hlxlt
+      hpxe hpye pixok in
+  -- index mapping: x0/2 + k%8 = px0/2 + lx and y0/2 + k/8 = py0/2 + ly
+  let hxidx : x0 / 2 + gx ≡ px0 / 2 + lx =
+    let hgx : gx ≡ 4 * qx + lx = grind only (div-add-mod' gx 4) in
+    let hp : 2 * (px0 / 2) ≡ 2 * (x0 / 2) + 8 * qx = grind only (hpxe, hqxlt, hx0e) in
+    grind only (hx0e, hpxe, hgx) in
+  let hyidx : y0 / 2 + gy ≡ py0 / 2 + ly =
+    let hgy : gy ≡ 4 * qy + ly = grind only (div-add-mod' gy 4) in
+    grind only (hy0e, hpye, hgy) in
+  hmodel ∙ ap₂ (λ a b. colorChroma420SampleF rgba w h 1 a b) (sym hxidx) (sym hyidx)
+
+pub quadChromaRModel_eq_full : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+  → x0 + 16 ≤ w → y0 + 16 ≤ h
+  → k < 64
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → PixelsOk rgba w h
+  → interiorChromaRModel rgba w h x0 y0 k
+    ≡ colorChroma420SampleF rgba w h 2 (x0 / 2 + k % 8) (y0 / 2 + k / 8)
+quadChromaRModel_eq_full rgba w h x0 y0 k hxw hyh hk hx0e hy0e pixok =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  let lx = gx % 4 in
+  let ly = gy % 4 in
+  let hgxlt : gx < 8 = lt64_mod8 k hk in
+  let hgylt : gy < 8 = lt64_div8 k hk in
+  let hqxlt : qx < 2 = omega only (hgxlt) in
+  let hqylt : qy < 2 = omega only (hgylt) in
+  let hlxlt : lx < 4 = mod-lt gx {m = 4} (omega only) in
+  let hlylt : ly < 4 = mod-lt gy {m = 4} (omega only) in
+  let px0 = x0 + 8 * qx in
+  let py0 = y0 + 8 * qy in
+  let hpxw : px0 + 8 ≤ w = omega only (hxw, hqxlt) in
+  let hpyh : py0 + 8 ≤ h = omega only (hyh, hqylt) in
+  let hpxe : px0 ≡ 2 * (px0 / 2) = even_plus8 x0 qx hx0e in
+  let hpye : py0 ≡ 2 * (py0 / 2) = even_plus8 y0 qy hy0e in
+  let hmodel : quadChromaRModel rgba w h px0 py0 ly lx
+      ≡ colorChroma420SampleF rgba w h 2 (px0 / 2 + lx) (py0 / 2 + ly) =
+    quadChromaRModel_eq rgba w h px0 py0 ly lx hpxw hpyh hlylt hlxlt
+      hpxe hpye pixok in
+  let hxidx : x0 / 2 + gx ≡ px0 / 2 + lx =
+    let hgx : gx ≡ 4 * qx + lx = grind only (div-add-mod' gx 4) in
+    grind only (hx0e, hpxe, hgx) in
+  let hyidx : y0 / 2 + gy ≡ py0 / 2 + ly =
+    let hgy : gy ≡ 4 * qy + ly = grind only (div-add-mod' gy 4) in
+    grind only (hy0e, hpye, hgy) in
+  hmodel ∙ ap₂ (λ a b. colorChroma420SampleF rgba w h 2 a b) (sym hxidx) (sym hyidx)
+
+-- ---------------------------------------------------------------------------
+-- ---- Edge quadrant structural model ----------------------------------------
+-- ---------------------------------------------------------------------------
+
+pub clampX_lt_width : (x w : ℕ) → 0 < w → clampX x w < w
+unfolding clampX
+clampX_lt_width x w hw =
+  elim (dec_lt x w) [ yes hlt ↦
+    let ht : ltb x w ≡ true = (ltb-eq-true_iff x w).1 hlt in
+    rw ht hlt
+  | no hno ↦
+    let hge : w ≤ x = omega only hno in
+    let hf : ltb x w ≡ false = (ltb-eq-false_iff x w).1 hge in
+    let hle : w - 1 < w = omega only hw in
+    rw hf hle
+  ]
+
+abbrev edgeFastByte : (rgba : List ℕ) (w h comp x y : ℕ) → ℕ
+edgeFastByte rgba w h comp x y =
+  let sx = clampX x w in
+  let sy = clampX y h in
+  let r = pixR rgba w sx sy in
+  let g = pixG rgba w sx sy in
+  let b = pixB rgba w sx sy in
+  let ycb = fastRgbChainF r g b in
+  cond (eqb comp 0) ycb.0 (cond (eqb comp 1) ycb.1 ycb.2)
+
+pub edgeFastByte_eq : (rgba : List ℕ) (w h comp x y : ℕ)
+  → 0 < w → 0 < h
+  → PixelsOk rgba w h
+  → edgeFastByte rgba w h comp x y
+    ≡ colorChannelAtF rgba w h comp x y
+unfolding edgeFastByte colorChannelAtF clampX pixR pixG pixB pixBase
+edgeFastByte_eq rgba w h comp x y hw hh pixok =
+  let sx = clampX x w in
+  let sy = clampX y h in
+  let hsx : sx < w = clampX_lt_width x w hw in
+  let hsy : sy < h = clampX_lt_width y h hh in
+  let bx = pixok sx sy hsx hsy in
+  let r = pixR rgba w sx sy in
+  let g = pixG rgba w sx sy in
+  let b = pixB rgba w sx sy in
+  let hchain = rgb_fast_chain_eq_bytes r g b bx.0 bx.1 bx.2 in
+  let hy : (fastRgbChainF r g b).0 ≡ rgbToYF r g b = hchain.0 in
+  let hcb : (fastRgbChainF r g b).1 ≡ rgbToCbF r g b = hchain.1 in
+  let hcr : (fastRgbChainF r g b).2 ≡ rgbToCrF r g b = hchain.2 in
+  -- both conditionals now have the same byte triple
+  rw (hy, hcb, hcr) refl
+
+-- Model of `pixel_ycbcr_at` at one source level-shifted output sample.
+abbrev edgeYLevelAt : (rgba : List ℕ) (w h x y : ℕ) → ℤ
+edgeYLevelAt rgba w h x y =
+  pos (edgeFastByte rgba w h 0 x y) -ℤ pos 128
+
+abbrev edgeBLevelAt : (rgba : List ℕ) (w h x y : ℕ) → ℤ
+edgeBLevelAt rgba w h x y =
+  pos (edgeFastByte rgba w h 1 x y) -ℤ pos 128
+
+abbrev edgeRLevelAt : (rgba : List ℕ) (w h x y : ℕ) → ℤ
+edgeRLevelAt rgba w h x y =
+  pos (edgeFastByte rgba w h 2 x y) -ℤ pos 128
+
+pub edgeYLevelAt_eq_spec : (rgba : List ℕ) (w h x y : ℕ)
+  → 0 < w → 0 < h
+  → PixelsOk rgba w h
+  → edgeYLevelAt rgba w h x y ≡ colorSampleAtF rgba w h 0 x y
+unfolding edgeYLevelAt colorSampleAtF levelShiftZ
+edgeYLevelAt_eq_spec rgba w h x y hw hh pixok =
+  ap (λ v. pos v -ℤ pos 128) (edgeFastByte_eq rgba w h 0 x y hw hh pixok)
+
+pub edgeBLevelAt_eq_spec : (rgba : List ℕ) (w h x y : ℕ)
+  → 0 < w → 0 < h
+  → PixelsOk rgba w h
+  → edgeBLevelAt rgba w h x y ≡ colorSampleAtF rgba w h 1 x y
+unfolding edgeBLevelAt colorSampleAtF levelShiftZ
+edgeBLevelAt_eq_spec rgba w h x y hw hh pixok =
+  ap (λ v. pos v -ℤ pos 128) (edgeFastByte_eq rgba w h 1 x y hw hh pixok)
+
+pub edgeRLevelAt_eq_spec : (rgba : List ℕ) (w h x y : ℕ)
+  → 0 < w → 0 < h
+  → PixelsOk rgba w h
+  → edgeRLevelAt rgba w h x y ≡ colorSampleAtF rgba w h 2 x y
+unfolding edgeRLevelAt colorSampleAtF levelShiftZ
+edgeRLevelAt_eq_spec rgba w h x y hw hh pixok =
+  ap (λ v. pos v -ℤ pos 128) (edgeFastByte_eq rgba w h 2 x y hw hh pixok)
+
+abbrev edgeChromaLevelAt : (rgba : List ℕ) (w h comp x0 y0 : ℕ) → ℤ
+edgeChromaLevelAt rgba w h comp x0 y0 =
+  pos ((edgeFastByte rgba w h comp x0 y0
+    + edgeFastByte rgba w h comp (x0 + 1) y0
+    + edgeFastByte rgba w h comp x0 (y0 + 1)
+    + edgeFastByte rgba w h comp (x0 + 1) (y0 + 1) + 2) / 4) -ℤ pos 128
+
+pub edgeChromaLevelAt_eq : (rgba : List ℕ) (w h comp x0 y0 : ℕ)
+  → 0 < w → 0 < h
+  → PixelsOk rgba w h
+  → edgeChromaLevelAt rgba w h comp x0 y0
+    ≡ colorChromaAtPixelF rgba w h comp x0 y0
+unfolding edgeChromaLevelAt colorChromaAtPixelF levelShiftZ
+edgeChromaLevelAt_eq rgba w h comp x0 y0 hw hh pixok =
+  let h00 = edgeFastByte_eq rgba w h comp x0 y0 hw hh pixok in
+  let h01 = edgeFastByte_eq rgba w h comp (x0 + 1) y0 hw hh pixok in
+  let h10 = edgeFastByte_eq rgba w h comp x0 (y0 + 1) hw hh pixok in
+  let h11 = edgeFastByte_eq rgba w h comp (x0 + 1) (y0 + 1) hw hh pixok in
+  ap (λ t. pos (t / 4) -ℤ pos 128) (grind only (h00, h01, h10, h11))
+
+abbrev edgeQuadYModel : (rgba : List ℕ) (w h px0 py0 ry cx : ℕ) → ℤ
+edgeQuadYModel rgba w h px0 py0 ry cx =
+  edgeYLevelAt rgba w h (px0 + cx) (py0 + ry)
+
+abbrev edgeQuadChromaBModel : (rgba : List ℕ) (w h px0 py0 cy cx : ℕ) → ℤ
+edgeQuadChromaBModel rgba w h px0 py0 cy cx =
+  edgeChromaLevelAt rgba w h 1 (px0 + 2 * cx) (py0 + 2 * cy)
+
+abbrev edgeQuadChromaRModel : (rgba : List ℕ) (w h px0 py0 cy cx : ℕ) → ℤ
+edgeQuadChromaRModel rgba w h px0 py0 cy cx =
+  edgeChromaLevelAt rgba w h 2 (px0 + 2 * cx) (py0 + 2 * cy)
+
+abbrev edgeYBlockM : (rgba : List ℕ) (w h px0 py0 : ℕ) → List ℤ
+edgeYBlockM rgba w h px0 py0 =
+  buildZ (λ k. edgeQuadYModel rgba w h px0 py0 (k / 8) (k % 8)) 64
+
+pub edgeYBlockM_eq : (rgba : List ℕ) (w h px0 py0 : ℕ)
+  → 0 < w → 0 < h
+  → PixelsOk rgba w h
+  → edgeYBlockM rgba w h px0 py0
+    ≡ colorBlockZF rgba w h 0 px0 py0
+edgeYBlockM_eq rgba w h px0 py0 hw hh pixok =
+  let f : ℕ → ℤ = λ k. edgeQuadYModel rgba w h px0 py0 (k / 8) (k % 8) in
+  block_list_eq (edgeYBlockM rgba w h px0 py0)
+    (colorBlockZF rgba w h 0 px0 py0)
+    (buildZ_len f 64) (colorBlockZF_len rgba w h 0 px0 py0)
+    (λ k hk.
+      let h1 : get_elem? (edgeYBlockM rgba w h px0 py0) k ≡ some (f k) =
+        buildZ_get f k 64 hk in
+      let h2 : get_elem? (colorBlockZF rgba w h 0 px0 py0) k
+          ≡ some (colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8)) =
+        colorBlockZF_get rgba w h 0 px0 py0 k hk in
+      let h3 : f k ≡ colorSampleAtF rgba w h 0 (px0 + k % 8) (py0 + k / 8) =
+        edgeYLevelAt_eq_spec rgba w h (px0 + k % 8) (py0 + k / 8)
+          hw hh pixok in
+      h1 ∙ ap some h3 ∙ sym h2)
+
+abbrev edgeChromaCellBModel : (rgba : List ℕ) (w h x0 y0 k : ℕ) → ℤ
+edgeChromaCellBModel rgba w h x0 y0 k =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  let lx = gx % 4 in
+  let ly = gy % 4 in
+  edgeQuadChromaBModel rgba w h (x0 + 8 * qx) (y0 + 8 * qy) ly lx
+
+abbrev edgeChromaCellRModel : (rgba : List ℕ) (w h x0 y0 k : ℕ) → ℤ
+edgeChromaCellRModel rgba w h x0 y0 k =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  let lx = gx % 4 in
+  let ly = gy % 4 in
+  edgeQuadChromaRModel rgba w h (x0 + 8 * qx) (y0 + 8 * qy) ly lx
+
+pub edgePixelOrigin_eq : (x0 q l : ℕ) → x0 ≡ 2 * (x0 / 2)
+  → x0 + 8 * q + 2 * l ≡ 2 * (x0 / 2 + (4 * q + l))
+edgePixelOrigin_eq x0 q l hx0 =
+  let a = x0 / 2 in
+  grind only (hx0)
+
+pub edgeChromaCellBModel_eq : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+  → 0 < w → 0 < h → k < 64
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → PixelsOk rgba w h
+  → edgeChromaCellBModel rgba w h x0 y0 k
+    ≡ colorChroma420SampleF rgba w h 1 (x0 / 2 + k % 8) (y0 / 2 + k / 8)
+edgeChromaCellBModel_eq rgba w h x0 y0 k hw hh hk hx0e hy0e pixok =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  let lx = gx % 4 in
+  let ly = gy % 4 in
+  let px = x0 + 8 * qx + 2 * lx in
+  let py = y0 + 8 * qy + 2 * ly in
+  let hmodel : edgeChromaCellBModel rgba w h x0 y0 k
+      ≡ colorChromaAtPixelF rgba w h 1 px py =
+    edgeChromaLevelAt_eq rgba w h 1 px py hw hh pixok in
+  let hgx : gx ≡ 4 * qx + lx = grind only (div-add-mod' gx 4) in
+  let hgy : gy ≡ 4 * qy + ly = grind only (div-add-mod' gy 4) in
+  let hp0 : px ≡ 2 * (x0 / 2 + (4 * qx + lx)) =
+    edgePixelOrigin_eq x0 qx lx hx0e in
+  let hy0 : py ≡ 2 * (y0 / 2 + (4 * qy + ly)) =
+    edgePixelOrigin_eq y0 qy ly hy0e in
+  let hpx : px ≡ 2 * (x0 / 2 + gx) =
+    hp0 ∙ ap (λ z. 2 * (x0 / 2 + z)) (sym hgx) in
+  let hpy : py ≡ 2 * (y0 / 2 + gy) =
+    hy0 ∙ ap (λ z. 2 * (y0 / 2 + z)) (sym hgy) in
+  let hspec : colorChroma420SampleF rgba w h 1 (x0 / 2 + gx) (y0 / 2 + gy)
+      ≡ colorChromaAtPixelF rgba w h 1 px py =
+    let hp = colorChroma420SampleF_pixel_origin rgba w h 1
+        (x0 / 2 + gx) (y0 / 2 + gy) in
+    hp ∙ ap₂ (λ a b. colorChromaAtPixelF rgba w h 1 a b) (sym hpx) (sym hpy) in
+  hmodel ∙ sym hspec
+
+pub edgeChromaCellRModel_eq : (rgba : List ℕ) (w h x0 y0 k : ℕ)
+  → 0 < w → 0 < h → k < 64
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → PixelsOk rgba w h
+  → edgeChromaCellRModel rgba w h x0 y0 k
+    ≡ colorChroma420SampleF rgba w h 2 (x0 / 2 + k % 8) (y0 / 2 + k / 8)
+edgeChromaCellRModel_eq rgba w h x0 y0 k hw hh hk hx0e hy0e pixok =
+  let gx = k % 8 in
+  let gy = k / 8 in
+  let qx = gx / 4 in
+  let qy = gy / 4 in
+  let lx = gx % 4 in
+  let ly = gy % 4 in
+  let px = x0 + 8 * qx + 2 * lx in
+  let py = y0 + 8 * qy + 2 * ly in
+  let hmodel : edgeChromaCellRModel rgba w h x0 y0 k
+      ≡ colorChromaAtPixelF rgba w h 2 px py =
+    edgeChromaLevelAt_eq rgba w h 2 px py hw hh pixok in
+  let hgx : gx ≡ 4 * qx + lx = grind only (div-add-mod' gx 4) in
+  let hgy : gy ≡ 4 * qy + ly = grind only (div-add-mod' gy 4) in
+  let hp0 : px ≡ 2 * (x0 / 2 + (4 * qx + lx)) =
+    edgePixelOrigin_eq x0 qx lx hx0e in
+  let hy0 : py ≡ 2 * (y0 / 2 + (4 * qy + ly)) =
+    edgePixelOrigin_eq y0 qy ly hy0e in
+  let hpx : px ≡ 2 * (x0 / 2 + gx) =
+    hp0 ∙ ap (λ z. 2 * (x0 / 2 + z)) (sym hgx) in
+  let hpy : py ≡ 2 * (y0 / 2 + gy) =
+    hy0 ∙ ap (λ z. 2 * (y0 / 2 + z)) (sym hgy) in
+  let hspec : colorChroma420SampleF rgba w h 2 (x0 / 2 + gx) (y0 / 2 + gy)
+      ≡ colorChromaAtPixelF rgba w h 2 px py =
+    let hp = colorChroma420SampleF_pixel_origin rgba w h 2
+        (x0 / 2 + gx) (y0 / 2 + gy) in
+    hp ∙ ap₂ (λ a b. colorChromaAtPixelF rgba w h 2 a b) (sym hpx) (sym hpy) in
+  hmodel ∙ sym hspec
+
+abbrev interiorChromaBBlockM : (rgba : List ℕ) (w h x0 y0 : ℕ) → List ℤ
+interiorChromaBBlockM rgba w h x0 y0 =
+  buildZ (λ k. interiorChromaBModel rgba w h x0 y0 k) 64
+
+abbrev interiorChromaRBlockM : (rgba : List ℕ) (w h x0 y0 : ℕ) → List ℤ
+interiorChromaRBlockM rgba w h x0 y0 =
+  buildZ (λ k. interiorChromaRModel rgba w h x0 y0 k) 64
+
+pub interiorChromaBBlockM_eq : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → x0 + 16 ≤ w → y0 + 16 ≤ h
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → PixelsOk rgba w h
+  → interiorChromaBBlockM rgba w h x0 y0
+    ≡ colorChromaBlockZ420F rgba w h 1 (x0 / 2) (y0 / 2)
+interiorChromaBBlockM_eq rgba w h x0 y0 hxw hyh hx0e hy0e pixok =
+  let f : ℕ → ℤ = λ k. interiorChromaBModel rgba w h x0 y0 k in
+  block_list_eq (interiorChromaBBlockM rgba w h x0 y0)
+    (colorChromaBlockZ420F rgba w h 1 (x0 / 2) (y0 / 2))
+    (buildZ_len f 64) (colorChromaBlockZ420F_len rgba w h 1 (x0 / 2) (y0 / 2))
+    (λ k hk.
+      let h1 : get_elem? (interiorChromaBBlockM rgba w h x0 y0) k
+          ≡ some (f k) = buildZ_get f k 64 hk in
+      let h2 : get_elem? (colorChromaBlockZ420F rgba w h 1 (x0 / 2) (y0 / 2)) k
+          ≡ some (colorChroma420SampleF rgba w h 1
+              (x0 / 2 + k % 8) (y0 / 2 + k / 8)) =
+        colorChromaBlockZ420F_get rgba w h 1 (x0 / 2) (y0 / 2) k hk in
+      let h3 : f k ≡ colorChroma420SampleF rgba w h 1
+          (x0 / 2 + k % 8) (y0 / 2 + k / 8) =
+        quadChromaBModel_eq_full rgba w h x0 y0 k hxw hyh hk hx0e hy0e pixok in
+      h1 ∙ ap some h3 ∙ sym h2)
+
+pub interiorChromaRBlockM_eq : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → x0 + 16 ≤ w → y0 + 16 ≤ h
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → PixelsOk rgba w h
+  → interiorChromaRBlockM rgba w h x0 y0
+    ≡ colorChromaBlockZ420F rgba w h 2 (x0 / 2) (y0 / 2)
+interiorChromaRBlockM_eq rgba w h x0 y0 hxw hyh hx0e hy0e pixok =
+  let f : ℕ → ℤ = λ k. interiorChromaRModel rgba w h x0 y0 k in
+  block_list_eq (interiorChromaRBlockM rgba w h x0 y0)
+    (colorChromaBlockZ420F rgba w h 2 (x0 / 2) (y0 / 2))
+    (buildZ_len f 64) (colorChromaBlockZ420F_len rgba w h 2 (x0 / 2) (y0 / 2))
+    (λ k hk.
+      let h1 : get_elem? (interiorChromaRBlockM rgba w h x0 y0) k
+          ≡ some (f k) = buildZ_get f k 64 hk in
+      let h2 : get_elem? (colorChromaBlockZ420F rgba w h 2 (x0 / 2) (y0 / 2)) k
+          ≡ some (colorChroma420SampleF rgba w h 2
+              (x0 / 2 + k % 8) (y0 / 2 + k / 8)) =
+        colorChromaBlockZ420F_get rgba w h 2 (x0 / 2) (y0 / 2) k hk in
+      let h3 : f k ≡ colorChroma420SampleF rgba w h 2
+          (x0 / 2 + k % 8) (y0 / 2 + k / 8) =
+        quadChromaRModel_eq_full rgba w h x0 y0 k hxw hyh hk hx0e hy0e pixok in
+      h1 ∙ ap some h3 ∙ sym h2)
+
+abbrev edgeChromaBBlockM : (rgba : List ℕ) (w h x0 y0 : ℕ) → List ℤ
+edgeChromaBBlockM rgba w h x0 y0 =
+  buildZ (λ k. edgeChromaCellBModel rgba w h x0 y0 k) 64
+
+abbrev edgeChromaRBlockM : (rgba : List ℕ) (w h x0 y0 : ℕ) → List ℤ
+edgeChromaRBlockM rgba w h x0 y0 =
+  buildZ (λ k. edgeChromaCellRModel rgba w h x0 y0 k) 64
+
+pub edgeChromaBBlockM_eq : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → 0 < w → 0 < h
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → PixelsOk rgba w h
+  → edgeChromaBBlockM rgba w h x0 y0
+    ≡ colorChromaBlockZ420F rgba w h 1 (x0 / 2) (y0 / 2)
+edgeChromaBBlockM_eq rgba w h x0 y0 hw hh hx0e hy0e pixok =
+  let f : ℕ → ℤ = λ k. edgeChromaCellBModel rgba w h x0 y0 k in
+  block_list_eq (edgeChromaBBlockM rgba w h x0 y0)
+    (colorChromaBlockZ420F rgba w h 1 (x0 / 2) (y0 / 2))
+    (buildZ_len f 64) (colorChromaBlockZ420F_len rgba w h 1 (x0 / 2) (y0 / 2))
+    (λ k hk.
+      let h1 : get_elem? (edgeChromaBBlockM rgba w h x0 y0) k
+          ≡ some (f k) = buildZ_get f k 64 hk in
+      let h2 : get_elem? (colorChromaBlockZ420F rgba w h 1 (x0 / 2) (y0 / 2)) k
+          ≡ some (colorChroma420SampleF rgba w h 1
+              (x0 / 2 + k % 8) (y0 / 2 + k / 8)) =
+        colorChromaBlockZ420F_get rgba w h 1 (x0 / 2) (y0 / 2) k hk in
+      let h3 : f k ≡ colorChroma420SampleF rgba w h 1
+          (x0 / 2 + k % 8) (y0 / 2 + k / 8) =
+        edgeChromaCellBModel_eq rgba w h x0 y0 k hw hh hk hx0e hy0e pixok in
+      h1 ∙ ap some h3 ∙ sym h2)
+
+pub edgeChromaRBlockM_eq : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → 0 < w → 0 < h
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → PixelsOk rgba w h
+  → edgeChromaRBlockM rgba w h x0 y0
+    ≡ colorChromaBlockZ420F rgba w h 2 (x0 / 2) (y0 / 2)
+edgeChromaRBlockM_eq rgba w h x0 y0 hw hh hx0e hy0e pixok =
+  let f : ℕ → ℤ = λ k. edgeChromaCellRModel rgba w h x0 y0 k in
+  block_list_eq (edgeChromaRBlockM rgba w h x0 y0)
+    (colorChromaBlockZ420F rgba w h 2 (x0 / 2) (y0 / 2))
+    (buildZ_len f 64) (colorChromaBlockZ420F_len rgba w h 2 (x0 / 2) (y0 / 2))
+    (λ k hk.
+      let h1 : get_elem? (edgeChromaRBlockM rgba w h x0 y0) k
+          ≡ some (f k) = buildZ_get f k 64 hk in
+      let h2 : get_elem? (colorChromaBlockZ420F rgba w h 2 (x0 / 2) (y0 / 2)) k
+          ≡ some (colorChroma420SampleF rgba w h 2
+              (x0 / 2 + k % 8) (y0 / 2 + k / 8)) =
+        colorChromaBlockZ420F_get rgba w h 2 (x0 / 2) (y0 / 2) k hk in
+      let h3 : f k ≡ colorChroma420SampleF rgba w h 2
+          (x0 / 2 + k % 8) (y0 / 2 + k / 8) =
+        edgeChromaCellRModel_eq rgba w h x0 y0 k hw hh hk hx0e hy0e pixok in
+      h1 ∙ ap some h3 ∙ sym h2)
+
+-- ---------------------------------------------------------------------------
+-- ---- Top-level fill model: interior/edge branch and six block outputs ------
+-- ---------------------------------------------------------------------------
+
+abbrev interiorBool : (w h x0 y0 : ℕ) → Bool
+interiorBool w h x0 y0 = leb (x0 + 16) w && leb (y0 + 16) h
+
+pub interiorBool_true : (w h x0 y0 : ℕ) → interiorBool w h x0 y0 ≡ true
+  → (x0 + 16 ≤ w) × (y0 + 16 ≤ h)
+interiorBool_true w h x0 y0 hb =
+  elim (dec_le (x0 + 16) w) [ yes hx ↦
+    elim (dec_le (y0 + 16) h) [ yes hy ↦ (hx, hy)
+    | no hno ↦
+        let hygt : h < y0 + 16 = omega only hno in
+        let hlf : leb (y0 + 16) h ≡ false =
+          (leb-eq-false_iff (y0 + 16) h).1 hygt in
+        let ht : leb (x0 + 16) w ≡ true =
+          (leb-eq-true_iff (x0 + 16) w).1 hx in
+        let hf : (leb (x0 + 16) w && leb (y0 + 16) h) ≡ false =
+          ap (λ z. leb (x0 + 16) w && z) hlf
+            ∙ and_false_right (leb (x0 + 16) w) in
+        absurd (false≢true (sym hf ∙ hb))
+    ]
+  | no hno ↦
+      let hxgt : w < x0 + 16 = omega only hno in
+      let hlf : leb (x0 + 16) w ≡ false =
+        (leb-eq-false_iff (x0 + 16) w).1 hxgt in
+      let hf : (leb (x0 + 16) w && leb (y0 + 16) h) ≡ false =
+        ap (λ z. z && leb (y0 + 16) h) hlf
+          ∙ and_false_left (leb (y0 + 16) h) in
+      absurd (false≢true (sym hf ∙ hb))
+  ]
+
+abbrev fillYBlockModel : (rgba : List ℕ) (w h x0 y0 qx qy : ℕ) → List ℤ
+fillYBlockModel rgba w h x0 y0 qx qy =
+  cond (interiorBool w h x0 y0)
+    (quadYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy))
+    (edgeYBlockM rgba w h (x0 + 8 * qx) (y0 + 8 * qy))
+
+abbrev fillChromaBModel : (rgba : List ℕ) (w h x0 y0 : ℕ) → List ℤ
+fillChromaBModel rgba w h x0 y0 =
+  cond (interiorBool w h x0 y0)
+    (interiorChromaBBlockM rgba w h x0 y0)
+    (edgeChromaBBlockM rgba w h x0 y0)
+
+abbrev fillChromaRModel : (rgba : List ℕ) (w h x0 y0 : ℕ) → List ℤ
+fillChromaRModel rgba w h x0 y0 =
+  cond (interiorBool w h x0 y0)
+    (interiorChromaRBlockM rgba w h x0 y0)
+    (edgeChromaRBlockM rgba w h x0 y0)
+
+pub fillYBlockModel_eq : (rgba : List ℕ) (w h x0 y0 qx qy : ℕ)
+  → 0 < w → 0 < h
+  → qx < 2 → qy < 2
+  → PixelsOk rgba w h
+  → fillYBlockModel rgba w h x0 y0 qx qy
+    ≡ colorBlockZF rgba w h 0 (x0 + 8 * qx) (y0 + 8 * qy)
+fillYBlockModel_eq rgba w h x0 y0 qx qy hw hh hqx hqy pixok =
+  let px0 = x0 + 8 * qx in
+  let py0 = y0 + 8 * qy in
+  let b = interiorBool w h x0 y0 in
+  elim b as (λ k. b ≡ k → fillYBlockModel rgba w h x0 y0 qx qy
+      ≡ colorBlockZF rgba w h 0 px0 py0) [
+    | true ↦ λ hk.
+      let hcond : fillYBlockModel rgba w h x0 y0 qx qy
+          ≡ quadYBlockM rgba w h px0 py0 =
+        rw hk (cond_true_eq (quadYBlockM rgba w h px0 py0)
+          (edgeYBlockM rgba w h px0 py0)) in
+      let hb = interiorBool_true w h x0 y0 hk in
+      let hpxw : px0 + 8 ≤ w = omega only (hb.0, hqx) in
+      let hpyh : py0 + 8 ≤ h = omega only (hb.1, hqy) in
+      hcond ∙ quadYBlockM_eq rgba w h px0 py0 hpxw hpyh pixok
+    | false ↦ λ hk.
+      let hcond : fillYBlockModel rgba w h x0 y0 qx qy
+          ≡ edgeYBlockM rgba w h px0 py0 =
+        rw hk (cond_false_eq (quadYBlockM rgba w h px0 py0)
+          (edgeYBlockM rgba w h px0 py0)) in
+      hcond ∙ edgeYBlockM_eq rgba w h px0 py0 hw hh pixok
+  ] refl
+
+pub fillChromaBModel_eq : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → 0 < w → 0 < h
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → PixelsOk rgba w h
+  → fillChromaBModel rgba w h x0 y0
+    ≡ colorChromaBlockZ420F rgba w h 1 (x0 / 2) (y0 / 2)
+fillChromaBModel_eq rgba w h x0 y0 hw hh hx0e hy0e pixok =
+  let b = interiorBool w h x0 y0 in
+  elim b as (λ k. b ≡ k → fillChromaBModel rgba w h x0 y0
+      ≡ colorChromaBlockZ420F rgba w h 1 (x0 / 2) (y0 / 2)) [
+    | true ↦ λ hk.
+      let hcond : fillChromaBModel rgba w h x0 y0
+          ≡ interiorChromaBBlockM rgba w h x0 y0 =
+        rw hk (cond_true_eq (interiorChromaBBlockM rgba w h x0 y0)
+          (edgeChromaBBlockM rgba w h x0 y0)) in
+      let hb = interiorBool_true w h x0 y0 hk in
+      hcond ∙ interiorChromaBBlockM_eq rgba w h x0 y0 hb.0 hb.1 hx0e hy0e pixok
+    | false ↦ λ hk.
+      let hcond : fillChromaBModel rgba w h x0 y0
+          ≡ edgeChromaBBlockM rgba w h x0 y0 =
+        rw hk (cond_false_eq (interiorChromaBBlockM rgba w h x0 y0)
+          (edgeChromaBBlockM rgba w h x0 y0)) in
+      hcond ∙ edgeChromaBBlockM_eq rgba w h x0 y0 hw hh hx0e hy0e pixok
+  ] refl
+
+pub fillChromaRModel_eq : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → 0 < w → 0 < h
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → PixelsOk rgba w h
+  → fillChromaRModel rgba w h x0 y0
+    ≡ colorChromaBlockZ420F rgba w h 2 (x0 / 2) (y0 / 2)
+fillChromaRModel_eq rgba w h x0 y0 hw hh hx0e hy0e pixok =
+  let b = interiorBool w h x0 y0 in
+  elim b as (λ k. b ≡ k → fillChromaRModel rgba w h x0 y0
+      ≡ colorChromaBlockZ420F rgba w h 2 (x0 / 2) (y0 / 2)) [
+    | true ↦ λ hk.
+      let hcond : fillChromaRModel rgba w h x0 y0
+          ≡ interiorChromaRBlockM rgba w h x0 y0 =
+        rw hk (cond_true_eq (interiorChromaRBlockM rgba w h x0 y0)
+          (edgeChromaRBlockM rgba w h x0 y0)) in
+      let hb = interiorBool_true w h x0 y0 hk in
+      hcond ∙ interiorChromaRBlockM_eq rgba w h x0 y0 hb.0 hb.1 hx0e hy0e pixok
+    | false ↦ λ hk.
+      let hcond : fillChromaRModel rgba w h x0 y0
+          ≡ edgeChromaRBlockM rgba w h x0 y0 =
+        rw hk (cond_false_eq (interiorChromaRBlockM rgba w h x0 y0)
+          (edgeChromaRBlockM rgba w h x0 y0)) in
+      hcond ∙ edgeChromaRBlockM_eq rgba w h x0 y0 hw hh hx0e hy0e pixok
+  ] refl
+
+pub fill_blocks_color_420_model_eq : (rgba : List ℕ) (w h x0 y0 : ℕ)
+  → 0 < w → 0 < h → w ≤ 256 * 256 - 1 → h ≤ 256 * 256 - 1
+  → length rgba ≡ w * h * 4
+  → PixelsOk rgba w h
+  → x0 < 65536 → y0 < 65536
+  → x0 ≡ 2 * (x0 / 2) → y0 ≡ 2 * (y0 / 2)
+  → (fillYBlockModel rgba w h x0 y0 0 0
+        ≡ colorBlockZF rgba w h 0 x0 y0)
+    × (fillYBlockModel rgba w h x0 y0 1 0
+        ≡ colorBlockZF rgba w h 0 (x0 + 8) y0)
+    × (fillYBlockModel rgba w h x0 y0 0 1
+        ≡ colorBlockZF rgba w h 0 x0 (y0 + 8))
+    × (fillYBlockModel rgba w h x0 y0 1 1
+        ≡ colorBlockZF rgba w h 0 (x0 + 8) (y0 + 8))
+    × (fillChromaBModel rgba w h x0 y0
+        ≡ colorChromaBlockZ420F rgba w h 1 (x0 / 2) (y0 / 2))
+    × (fillChromaRModel rgba w h x0 y0
+        ≡ colorChromaBlockZ420F rgba w h 2 (x0 / 2) (y0 / 2))
+fill_blocks_color_420_model_eq rgba w h x0 y0 hw hh hwlim hhlim hlen pixok
+    hxlim hylim hx0e hy0e =
+  let e0 = fillYBlockModel_eq rgba w h x0 y0 0 0 hw hh (omega only)
+    (omega only) pixok in
+  let e1 = fillYBlockModel_eq rgba w h x0 y0 1 0 hw hh (omega only)
+    (omega only) pixok in
+  let e2 = fillYBlockModel_eq rgba w h x0 y0 0 1 hw hh (omega only)
+    (omega only) pixok in
+  let e3 = fillYBlockModel_eq rgba w h x0 y0 1 1 hw hh (omega only)
+    (omega only) pixok in
+  let eb = fillChromaBModel_eq rgba w h x0 y0 hw hh hx0e hy0e pixok in
+  let er = fillChromaRModel_eq rgba w h x0 y0 hw hh hx0e hy0e pixok in
+  let hx00 : x0 + 8 * 0 ≡ x0 = omega in
+  let hy00 : y0 + 8 * 0 ≡ y0 = omega in
+  let hx10 : x0 + 8 * 1 ≡ x0 + 8 = omega in
+  let hy01 : y0 + 8 * 1 ≡ y0 + 8 = omega in
+  let e0n = e0 ∙ ap₂ (λ a b. colorBlockZF rgba w h 0 a b) hx00 hy00 in
+  let e1n = e1 ∙ ap₂ (λ a b. colorBlockZF rgba w h 0 a b) hx10 hy00 in
+  let e2n = e2 ∙ ap₂ (λ a b. colorBlockZF rgba w h 0 a b) hx00 hy01 in
+  let e3n = e3 ∙ ap₂ (λ a b. colorBlockZF rgba w h 0 a b) hx10 hy01 in
+  (e0n, e1n, e2n, e3n, eb, er)
