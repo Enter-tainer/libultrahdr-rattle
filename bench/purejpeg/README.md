@@ -454,5 +454,46 @@ layout trade-off.  Since the collapse is in `ac_run_terms_bits`'s bit packing,
 the residual gradient colour cost is the per-symbol lookup chain
 (`zigzag_nat` -> `qcz` -> `k_ac_info` -> `fast_len/shifted`) plus fixed
 FDCT/quant/fill.  `verify/jpegcolorenc` all 4:4:4/4:2:0 hashes unchanged and
-`simd_rgb_exhaustive_2p24_bad=0`; `verify/purerun` exact 1024/884; full
-`bazel build //:uhdr` theorem+typing green (300.5 s), no proof/axiom edits.
+`simd_rgb_exhaustive_2p24_bad=0`; `verify/purerun` exact 1024/884; `bazel build
+//:uhdr` theorem+typing green (300.5 s), no proof/axiom edits.
+
+## Final reproducible refresh on master `ab9b73f` (branch `bench5`, 2026-12-21)
+
+15 interleaved pinned-core (core 5) rounds of O3 whole-program, dev, C shim
+and direct libjpeg (512x512 q90 fill fixture; gradient kernels use the matched
+pipeline gradient fixture).  `run.sh` now sets `ulimit -s unlimited` so the
+dev build's recursive 512x512 gradient decode does not SIGTRAP; O3 is
+unaffected.  Host load ~7 during this run; raw
+`/home/mgt/.hermes/cache/scratch/bench5/purejpeg_raw.txt`, full discussion
+`notes/perf-plan.md` §22.  O3 ns/px min / med (med ms/img):
+
+| Kernel | min / med ns/px | med ms | vs §18/§19 | vs libjpeg/shim med |
+|---|---:|---:|---:|---:|
+| `dec_gray_pure` | 3.303 / **3.352** | 0.879 | -1.2% (flat control) | 2.59x slower than libjpeg 1.292 (shimc 1.310) |
+| `dec_color_pure` (420 fill) | 2.175 / **2.190** | 0.574 | **-19.4%** vs §18 2.717 | **0.945x libjpeg** 2.318 (shimc 2.366) — faster |
+| `dec_color_pure_fill` (dense) | 2.308 / **2.325** | 0.609 | — | 1.003x libjpeg 2.318 (parity) |
+| `dec_color_pure_grad` (420 gradient) | 7.471 / **7.496** | 1.965 | matches pipeline 7.738 | 1.072x shim grad 6.994 |
+| `dec_color_pure_grad_lj` | 7.468 / **7.500** | 1.966 | libjpeg fixture, same pure decoder | — |
+| `enc_gray_pure` | 3.475 / **3.564** | 0.934 | +0.8% vs §18 3.536 (flat) | 2.26x slower than libjpeg 1.636 (shim 1.575) |
+| `enc_color_pure` (444 fill) | 4.129 / **4.171** | 1.093 | **-20.5%** vs §18 5.246 | 1.99x slower than libjpeg 2.147 (shim 2.076) |
+| `enc_color420_pure` (fill) | 2.408 / **2.426** | 0.636 | **-22.4%** vs §18 3.128 | 1.13x slower than libjpeg 2.147 (shim 2.076) |
+| `enc_color_pure_grad` (444) | 9.245 / **9.283** | 2.433 | -9.1% vs §19 10.211 | matches pipeline 9.283 |
+| `enc_color420_pure_grad` | 5.306 / **5.312** | 1.392 | -4.3% vs §19 5.549 | matches pipeline 5.341 |
+
+Dev med ns/px: `dec_color_pure` 5.683 (1.490 ms), `enc_color_pure` 7.540
+(1.977 ms), `enc_color420_pure` 4.443 (1.165 ms) — O3 2.59x/1.81x/1.83x
+faster.  C controls: `dec_color_shimc` 2.366, `dec_color_libjpeg` 2.318,
+`enc_color_shimc` 2.097, `enc_color_libjpeg` 2.147.  Micro O3 med ns/call:
+`fdct` 1478.07, `ifdct_islow` 70.96, `idct_islow` 279.66, `quantize_safe`
+1.79, `rgb_to_ycbcr` 4.70, `ycbcr_to_rgb` 4.08, `huff_encode_symbol` 1.06,
+`huff_decode_fast` 5.21, `huff_decode_slow` 7.51, `huff_put` 4.42, `put_bits`
+1.79, `level_shift` 0.65.
+
+Checksums/lengths unchanged across all 15 rounds and identical to
+`purejpeg_raw_bench4_clean.txt` on all common lines: `dec_gray` chk=1260,
+`dec_color` chk=2615, `dec_color_pure_grad` chk=2200,
+`dec_color_pure_grad_lj`/`dec_color_shim_grad` chk=2205, fill encoders
+chk=2360 with warm_len/len_sum unchanged (gray 80586/402930, 444
+206127/1030635, 420 105748/528740), gradient encoders chk=2360
+(397042/1985210 and 208931/1044655), all shim/C `bad=0`, fixtures
+`gray_bytes=66762 color_bytes=86478`.  Exact rows: `last_run_summary.txt`.

@@ -217,3 +217,71 @@ interleaved pinned-core before/after raw data:
 `/home/mgt/.hermes/cache/scratch/decfast9/final_ab_15_raw.json`; all
 `chk`, lengths and `bad=0` matched before/after.  Details:
 `notes/dec420-pass9-report.md`.
+
+## Final reproducible refresh on master `ab9b73f` (branch `bench5`, 2026-12-21)
+
+15 interleaved pinned-core (core 5) rounds of O3 whole-program vs
+g++ `-O3` C++ (fresh static `libuhdr.a` v2.0.2, host `libjpeg.so.8`) and
+libjpeg shim drivers, with all optional fixtures enabled: 422/440
+gradient+dense (`genratios.c`) and real 420/444/422/440 (`genreal.c` from
+`REALSRC=/home/mgt/.hermes/cache/scratch/gallery-primary.jpg`).  Host load
+~12-32 with sibling proof builds active, so interleaved min/median and paired
+ratios are primary; raw `/home/mgt/.hermes/cache/scratch/bench5/purepipeline_raw.txt`,
+full discussion `notes/perf-plan.md` §22.  E2E ns/px min / med (med ms/img):
+
+| Pipeline | min / med ns/px | med ms | Comparator |
+|---|---:|---:|---|
+| `enc_pure` (420) | 7.926 / **7.983** | 2.093 | 1.058x slower shim (7.546, 1.978 ms); **4.20x faster C++** (33.517, 8.786 ms) |
+| `enc_pure_444` | 11.803 / **11.883** | 3.115 | 4.68x slower shim; 2.82x faster C++ |
+| `enc_shim` | 7.485 / **7.546** | 1.978 | control |
+| `enc_cpp` | 33.317 / **33.517** | 8.786 | control |
+| `dec_pure` (420) | 10.421 / **10.457** | 2.741 | 1.058x slower shim (9.881, 2.590 ms); **6.47x faster C++** (67.708, 17.749 ms) |
+| `dec_pure_444` | 17.032 / **17.080** | 4.477 | 1.73x slower shim; 3.96x faster C++ |
+| `dec_shim` | 9.845 / **9.881** | 2.590 | control |
+| `dec_cpp` | 67.061 / **67.708** | 17.749 | control |
+
+vs §18: `enc_pure` 13.487 -> 7.983 (1.69x faster), `enc_pure_444` 22.573 ->
+11.883 (1.90x), `dec_pure` 20.167 -> 10.457 (1.93x), `dec_pure_444` 34.237 ->
+17.080 (2.01x); vs §19/§21 after: enc 8.548 -> 7.983 (-6.6%), enc444 13.201 ->
+11.883 (-10.0%), dec 13.229 -> 10.457 (-20.9%), dec444 23.195 -> 17.080
+(-26.4%).  Component medians (ms): `enc_prepare` 0.559 (imggen 0.557),
+`enc_color_pure420` 1.400 (5.341 ns/px, 1.173x shim colour, 66.9% of enc),
+`enc_color_pure` 444 gradient 2.433 (9.283 ns/px, 2.04x shim), dense fill
+0.641 / 1.078, `enc_gray_pure` 0.045, `enc_finalize` 0.048; `dec_color_pure420`
+2.029 (7.738 ns/px, 1.108x shim, 74.0% of dec), `dec_color_pure` 444 gradient
+3.768 (14.374 ns/px, 2.06x shim), `dec_apply` **0.688** (2.626 ns/px, -15.4% vs
+§21 after 0.813, -58.2% vs §18 1.646), `dec_gray_pure` 0.048.  Component sums
+encode 2.052 vs E2E 2.093 ms (+2.0%), decode 2.765 vs 2.741 (-0.024 noise).
+
+Per-sampling / fixture decode component medians (min / med ns/px, med ms) with
+same-fixture shim control:
+
+| Ratio/fixture | Pure min / med ns/px | med ms | Shim med ns/px (ms) | Pure/shim |
+|---|---:|---:|---:|---:|
+| 420 gradient | 7.701 / **7.738** | 2.029 | 6.986 (1.831) | 1.108x |
+| 420 dense | 2.515 / **2.528** | 0.663 | 2.336 (0.612) | 1.082x |
+| 420 real | 7.015 / **7.037** | 1.845 | 6.308 (1.654) | 1.116x |
+| 444 gradient | 14.350 / **14.374** | 3.768 | 6.986 (1.831) | 2.057x |
+| 444 dense | 3.946 / **3.969** | 1.040 | 2.336 (0.612) | 1.699x |
+| 444 real | 11.414 / **11.441** | 2.999 | 10.119 (2.653) | 1.131x |
+| 422 gradient | 10.134 / **10.171** | 2.666 | 9.053 (2.373) | 1.123x |
+| 422 dense | 2.689 / **2.703** | 0.709 | 2.817 (0.738) | **0.960x** |
+| 422 real | 8.529 / **8.567** | 2.246 | 7.542 (1.977) | 1.136x |
+| 440 gradient | 9.560 / **9.600** | 2.517 | 9.669 (2.535) | **0.993x** |
+| 440 dense | 2.636 / **2.658** | 0.697 | 3.653 (0.958) | **0.728x** |
+| 440 real | 8.380 / **8.408** | 2.204 | 8.251 (2.166) | 1.017x |
+
+Streams: 422/440 gradient/dense 273470/111217 and 268160/115250 B (same bytes
+pure and shim); real 420/444/422/440 177901/276354/209480/206252 B; 420/444
+pure JPEGR 213046/401157 B vs shim 212694 B.  Checksums/lengths unchanged:
+all common fields byte-identical to `purepipeline_raw_bench4_clean.txt`;
+`bad=0` on every line all 15 rounds; gradient/dense/real pure and shim `chk`
+match per fixture (420 grad 2200, 420 dense 2610, 420 real 2280; 444 grad
+2650, 444 dense 2145, 444 real 2225; 422 grad 2575, dense 2615, real 2325;
+440 gradient 2225, dense 2145, real 2250; apply 2630); E2E chk unchanged
+(enc 2360, dec_pure 2630, dec_pure_444 2640, dec_shim 2635, dec_cpp 1800);
+fixture bytes `pure_bytes=213046 pure444_bytes=401157 shim_bytes=212694
+cpp_bytes=399974`.  `purerun_verify` passes (420 2942/2983, 444 3123/3117,
+exact 1024/884, guards_ok=true).  Raw/summary under
+`/home/mgt/.hermes/cache/scratch/bench5/`; `last_run_summary.txt` holds this
+run.

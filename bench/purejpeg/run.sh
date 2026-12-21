@@ -11,6 +11,9 @@
 #       //bench/purejpeg:purejpeg_perf_dev --jobs=1'
 # Set SKIP_BUILD=1 to reuse existing binaries.
 set -euo pipefail
+# The dev build's recursive decode path needs an unlimited stack for 512x512
+# gradient decode (otherwise it trap-crashes); O3 is unaffected.
+ulimit -s unlimited
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DIR=$(cd "$(dirname "$0")" && pwd)
