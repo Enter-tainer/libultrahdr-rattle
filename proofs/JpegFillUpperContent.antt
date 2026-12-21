@@ -1,0 +1,2230 @@
+-- Content invariants for the upper 4:2:0 fill helpers.
+--
+-- Proved here (no axioms, no weakened contracts):
+--   * buildZ/get_or list bridge for lane-valued stores;
+--   * wrapped i32 four-level chroma average equals the plain sum under
+--     Q20 clamp bounds `[-127, 127]`, and `fillChromaAvgLevelCell` of the
+--     fast row lanes equals `fillChromaAvgBAt` / `fillChromaAvgRAt`;
+--   * row-level to pixel-level level bridges for Y/Cb/Cr.
+from RattleGenerated.Prelude use ThisTarget
+mod JpegFillUpperContent ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, cond, ◌&&◌, ◌⊎◌, inl, inr, ◌≢◌
+from Prim.Native.Nat use
+    zero, suc, min, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use
+    pos, neg_ℤ, floor_div, modulo, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌, leb_ℤ, ltb_ℤ
+from std.Bool use cond, not, ◌&&◌, ◌||◌, and-eq-true_iff
+from std.Path use refl, sym, ap, ap₂, subst, ◌∙◌
+from std.Option use some, none
+from native.List use
+    get_or, get_elem?, set, get_elem?-eq-get_or, get_elem?-eq-none, length,
+    length-set, get_or-append, get_or-append_right, get_or-take, get_or-drop
+from native.Bool use ltb, leb, eqb, ltb-eq-true_iff, ltb-eq-false_iff,
+    leb-eq-true_iff, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Nat use
+    mul_comm, add_comm, add-mul, mul-add, zero-add, mul-one, one-mul,
+    mod-eq_of_lt, div-eq_of_lt, min-eq_left, mod-lt, le_refl, div-add-mod',
+    mod-mod_of_dvd, dvd-mul_right
+from native.Decide use dec_lt
+from Rattle.core.specs.Numbers.Int use Fits, least, greatest
+from RattleLanguage.Target use address_space
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    same_elements, same_or_not, at_set_same, at_set_other, at_set, at_bound
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use width, from_bits, to_bits
+from Rattle.uhdr.specs.JpegIfdct use buildZ
+from Rattle.uhdr.crate.proofs.JpegIfdct use buildZ_len, buildZ_get
+from Rattle.uhdr.specs.JpegFill use
+    fillI32Add, fillChromaAvgLevelCell, fillChromaAvgDupLane, fillFastAvgLevel,
+    fillChromaAvgBAt, fillChromaAvgRAt,
+    fillPixR, fillPixG, fillPixB,
+    fillPixYLevelAt, fillPixBLevelAt, fillPixRLevelAt,
+    fillRowR, fillRowG, fillRowB,
+    fillRowYLevelAt, fillRowBLevelAt, fillRowRLevelAt, fillRowNearBitAt,
+    fillQ20YLevel, fillQ20BLevel, fillQ20BClampLevel, fillQ20RLevel,
+    fillQ20RClampLevel, fillQ20BExact, fillQ20RExact,
+    fillClampFastByte, fillEdgeYLevelAt, fillEdgeChromaLevelAt,
+    fillEdgeQuadYModel, fillEdgeQuadChromaBModel, fillEdgeQuadChromaRModel,
+    fillEdgeYBlockM, fillEdgeChromaBBlockM, fillEdgeChromaRBlockM,
+    fillEdgeYPrefix, fillEdgeYInnerPrefix, fillEdgeBQuadPrefix,
+    fillEdgeRQuadPrefix, fillEdgeBInnerPrefix, fillEdgeRInnerPrefix,
+    fillEdgeYCond, fillEdgeCellCond,
+    fillQuadCellIn, fillQuadCellCy, fillQuadCellCx
+from Rattle.uhdr.crate.proofs.JpegFast use
+    q20BClampLevel, q20RClampLevel, q20BLevel, q20RLevel,
+    q20BExact, q20RExact, q20_B_clamp_bounds, q20_R_clamp_bounds
+from Rattle.uhdr.crate.proofs.JpegFillFastContent use wrap_i32_fits
+from Rattle.uhdr.specs.JpegColorEnc use fastRgbChainF, fastRoundU8F
+from Rattle.uhdr.specs.JpegColor use rowF, kYRF, kYGF, kYBF, kCbRF, kCbGF, kCbBF,
+    kCrRF, kCrGF, kCrBF, k128F
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use binary32
+from RattleIeee.Arithmetic use add
+from Rattle.uhdr.specs.JpegGrayEnc use clampX, levelShiftZ
+from Rattle.uhdr.crate.proofs.JpegVec use
+    get_or_of_get_elem, fastRoundU8F_lt256,
+    aligned_cell_cy, aligned_cell_cx, aligned_cell_in, aligned_cell_form,
+    aligned_mod8, div8_lt8, mod8_lt8, and_false_r, and_true_r, cond_same,
+    div16_mul_add, div8_mul16_add, mod8_mul16_add, div8_ge8, mod8_ge8
+from Rattle.uhdr.crate.needs use
+    jpegcolorenc-fill_quadrant_color_420_edge-loop-cy-init-goal,
+    jpegcolorenc-fill_quadrant_color_420_edge-loop-cy-preserved-goal,
+    jpegcolorenc-fill_quadrant_color_420_edge-loop-cx-init-goal,
+    jpegcolorenc-fill_quadrant_color_420_edge-loop-cx-preserved-goal
+
+pub ruleset default_tactic = auto
+
+pub fillQ20BClampLevel_q20 : (r g b : ℕ)
+    → fillQ20BClampLevel r g b ≡ q20BClampLevel r g b
+unfolding fillQ20BClampLevel fillQ20BLevel fillQ20BExact
+  q20BClampLevel q20BLevel q20BExact
+fillQ20BClampLevel_q20 r g b = refl
+
+pub fillQ20RClampLevel_q20 : (r g b : ℕ)
+    → fillQ20RClampLevel r g b ≡ q20RClampLevel r g b
+unfolding fillQ20RClampLevel fillQ20RLevel fillQ20RExact
+  q20RClampLevel q20RLevel q20RExact
+fillQ20RClampLevel_q20 r g b = refl
+
+-- ---- Lane list / buildZ bridge --------------------------------------------
+
+pub buildZ_get_or : (vals : List ℤ) (n : ℕ)
+    → length vals ≡ n
+    → buildZ (λ k. get_or vals k (pos 0)) n ≡ vals
+buildZ_get_or vals n hlen =
+  same_elements (buildZ (λ k. get_or vals k (pos 0)) n) vals λ k.
+    elim (dec_lt k (length vals)) [
+    | yes hk ↦
+        let hk2 : k < n = subst (λ z. k < z) hlen hk in
+        let hb : get_elem? (buildZ (λ k. get_or vals k (pos 0)) n) k
+            ≡ some (get_or vals k (pos 0)) =
+          buildZ_get (λ k. get_or vals k (pos 0)) k n hk2 in
+        let hg : get_elem? vals k ≡ some (get_or vals k (pos 0)) =
+          get_elem?-eq-get_or vals (pos 0) hk in
+        hb ∙ sym hg
+    | no hn ↦
+        let hk : length vals ≤ k = omega only hn in
+        let hk2 : n ≤ k = subst (λ z. z ≤ k) hlen hk in
+        let hk2b : length (buildZ (λ k. get_or vals k (pos 0)) n) ≤ k =
+          subst (λ z. z ≤ k) (sym (buildZ_len (λ k. get_or vals k (pos 0)) n)) hk2 in
+        get_elem?-eq-none (buildZ (λ k. get_or vals k (pos 0)) n) hk2b
+          ∙ sym (get_elem?-eq-none vals hk)
+    ]
+
+-- ---- Bounded wrapped i32 sum ----------------------------------------------
+
+pub fits_of_range : (z : ℤ) (n : ℕ) → n < 2 ^ 31
+    → neg_ℤ (pos n) ≤ℤ z → z ≤ℤ pos n → Fits 32 z
+unfolding Fits least greatest
+fits_of_range z n hn hlo hhi = grind only (hn, hlo, hhi)
+
+pub wrap_of_range : (z : ℤ) (n : ℕ) → n < 2 ^ 31
+    → neg_ℤ (pos n) ≤ℤ z → z ≤ℤ pos n → wrap i32 z ≡ z
+wrap_of_range z n hn hlo hhi =
+  wrap_i32_fits z (fits_of_range z n hn hlo hhi)
+
+pub fillChromaAvgLevelCell_plain : (a0 a1 b0 b1 : ℤ) →
+    (neg_ℤ (pos 127) ≤ℤ a0) × (a0 ≤ℤ pos 127) →
+    (neg_ℤ (pos 127) ≤ℤ a1) × (a1 ≤ℤ pos 127) →
+    (neg_ℤ (pos 127) ≤ℤ b0) × (b0 ≤ℤ pos 127) →
+    (neg_ℤ (pos 127) ≤ℤ b1) × (b1 ≤ℤ pos 127) →
+    fillI32Add (fillI32Add (fillI32Add (fillI32Add a0 a1) b0) b1) (pos 2)
+      ≡ a0 +ℤ a1 +ℤ b0 +ℤ b1 +ℤ pos 2
+unfolding fillI32Add
+fillChromaAvgLevelCell_plain a0 a1 b0 b1 h0 h1 h2 h3 =
+  let s01 = a0 +ℤ a1 in
+  let s02 = s01 +ℤ b0 in
+  let s03 = s02 +ℤ b1 in
+  let s04 = s03 +ℤ pos 2 in
+  let r01 : (neg_ℤ (pos 1024) ≤ℤ s01) × (s01 ≤ℤ pos 1024) =
+    grind only (h0, h1) in
+  let r02 : (neg_ℤ (pos 1024) ≤ℤ s02) × (s02 ≤ℤ pos 1024) =
+    grind only (h0, h1, h2) in
+  let r03 : (neg_ℤ (pos 1024) ≤ℤ s03) × (s03 ≤ℤ pos 1024) =
+    grind only (h0, h1, h2, h3) in
+  let r04 : (neg_ℤ (pos 1024) ≤ℤ s04) × (s04 ≤ℤ pos 1024) =
+    grind only (h0, h1, h2, h3) in
+  let w01 : wrap i32 s01 ≡ s01 =
+    wrap_of_range s01 1024 (grind only) r01.0 r01.1 in
+  let w02 : wrap i32 s02 ≡ s02 =
+    wrap_of_range s02 1024 (grind only) r02.0 r02.1 in
+  let w03 : wrap i32 s03 ≡ s03 =
+    wrap_of_range s03 1024 (grind only) r03.0 r03.1 in
+  let w04 : wrap i32 s04 ≡ s04 =
+    wrap_of_range s04 1024 (grind only) r04.0 r04.1 in
+  let e1 : wrap i32 (a0 +ℤ a1) ≡ s01 = w01 in
+  let e2 : wrap i32 (wrap i32 (a0 +ℤ a1) +ℤ b0) ≡ s02 =
+    ap (λ z. wrap i32 (z +ℤ b0)) e1 ∙ w02 in
+  let e3 : wrap i32 (wrap i32 (wrap i32 (a0 +ℤ a1) +ℤ b0) +ℤ b1) ≡ s03 =
+    ap (λ z. wrap i32 (z +ℤ b1)) e2 ∙ w03 in
+  let e4 : wrap i32 (wrap i32 (wrap i32 (wrap i32 (a0 +ℤ a1) +ℤ b0) +ℤ b1)
+        +ℤ pos 2) ≡ s04 =
+    ap (λ z. wrap i32 (z +ℤ pos 2)) e3 ∙ w04 in
+  e4 ∙ grind only (refl)
+
+pub fillChromaAvgLevelCell_bounded : (a b : List ℤ) (k : ℕ) →
+    (neg_ℤ (pos 127) ≤ℤ get_or a (2 * k) (pos 0))
+      × (get_or a (2 * k) (pos 0) ≤ℤ pos 127) →
+    (neg_ℤ (pos 127) ≤ℤ get_or a (2 * k + 1) (pos 0))
+      × (get_or a (2 * k + 1) (pos 0) ≤ℤ pos 127) →
+    (neg_ℤ (pos 127) ≤ℤ get_or b (2 * k) (pos 0))
+      × (get_or b (2 * k) (pos 0) ≤ℤ pos 127) →
+    (neg_ℤ (pos 127) ≤ℤ get_or b (2 * k + 1) (pos 0))
+      × (get_or b (2 * k + 1) (pos 0) ≤ℤ pos 127) →
+    fillChromaAvgLevelCell a b k
+      ≡ floor_div (get_or a (2 * k) (pos 0) +ℤ get_or a (2 * k + 1) (pos 0)
+        +ℤ get_or b (2 * k) (pos 0) +ℤ get_or b (2 * k + 1) (pos 0)
+        +ℤ pos 2) 4
+unfolding fillChromaAvgLevelCell
+fillChromaAvgLevelCell_bounded a b k h0 h1 h2 h3 =
+  ap (λ z. floor_div z 4)
+    (fillChromaAvgLevelCell_plain (get_or a (2 * k) (pos 0))
+      (get_or a (2 * k + 1) (pos 0)) (get_or b (2 * k) (pos 0))
+      (get_or b (2 * k + 1) (pos 0)) h0 h1 h2 h3)
+
+-- ---- Row level bounds and row-to-pixel bridges ----------------------------
+
+pub fillRowBLevelAt_bounds : (rgba : List ℕ) (base k : ℕ)
+    → get_or rgba (base + 4 * k) 0 < 256
+    → get_or rgba (base + 4 * k + 1) 0 < 256
+    → get_or rgba (base + 4 * k + 2) 0 < 256
+    → (neg_ℤ (pos 127) ≤ℤ fillRowBLevelAt rgba base k)
+      × (fillRowBLevelAt rgba base k ≤ℤ pos 127)
+unfolding fillRowBLevelAt fillRowR fillRowG fillRowB
+fillRowBLevelAt_bounds rgba base k hr hg hb =
+  let hEq : fillRowBLevelAt rgba base k
+      ≡ q20BClampLevel (get_or rgba (base + 4 * k) 0)
+          (get_or rgba (base + 4 * k + 1) 0)
+          (get_or rgba (base + 4 * k + 2) 0) =
+    fillQ20BClampLevel_q20 (get_or rgba (base + 4 * k) 0)
+      (get_or rgba (base + 4 * k + 1) 0)
+      (get_or rgba (base + 4 * k + 2) 0) in
+  let hb2 = q20_B_clamp_bounds (get_or rgba (base + 4 * k) 0)
+    (get_or rgba (base + 4 * k + 1) 0) (get_or rgba (base + 4 * k + 2) 0)
+    hr hg hb in
+  rw hEq hb2
+
+pub fillRowRLevelAt_bounds : (rgba : List ℕ) (base k : ℕ)
+    → get_or rgba (base + 4 * k) 0 < 256
+    → get_or rgba (base + 4 * k + 1) 0 < 256
+    → get_or rgba (base + 4 * k + 2) 0 < 256
+    → (neg_ℤ (pos 127) ≤ℤ fillRowRLevelAt rgba base k)
+      × (fillRowRLevelAt rgba base k ≤ℤ pos 127)
+unfolding fillRowRLevelAt fillRowR fillRowG fillRowB
+fillRowRLevelAt_bounds rgba base k hr hg hb =
+  let hEq : fillRowRLevelAt rgba base k
+      ≡ q20RClampLevel (get_or rgba (base + 4 * k) 0)
+          (get_or rgba (base + 4 * k + 1) 0)
+          (get_or rgba (base + 4 * k + 2) 0) =
+    fillQ20RClampLevel_q20 (get_or rgba (base + 4 * k) 0)
+      (get_or rgba (base + 4 * k + 1) 0)
+      (get_or rgba (base + 4 * k + 2) 0) in
+  let hb2 = q20_R_clamp_bounds (get_or rgba (base + 4 * k) 0)
+    (get_or rgba (base + 4 * k + 1) 0) (get_or rgba (base + 4 * k + 2) 0)
+    hr hg hb in
+  rw hEq hb2
+
+pub fillRowBLevelAt_pix : (rgba : List ℕ) (w x0 y j base : ℕ)
+    → base ≡ (y * w + x0) * 4
+    → fillRowBLevelAt rgba base j ≡ fillPixBLevelAt rgba w (x0 + j) y
+unfolding fillRowBLevelAt fillPixBLevelAt fillRowR fillRowG fillRowB
+  fillPixR fillPixG fillPixB
+fillRowBLevelAt_pix rgba w x0 y j base hbase =
+  let hIdx : base + 4 * j ≡ 4 * (y * w + (x0 + j)) =
+  ap (λ z. z + 4 * j) hbase
+    ∙ ap (λ z. (y * w + x0) * 4 + z) (mul_comm 4 j)
+    ∙ sym (add-mul (y * w + x0) j 4)
+    ∙ ap (λ z. z * 4) (grind only)
+    ∙ mul_comm (y * w + (x0 + j)) 4 in
+  grind only (hIdx)
+
+pub fillRowRLevelAt_pix : (rgba : List ℕ) (w x0 y j base : ℕ)
+    → base ≡ (y * w + x0) * 4
+    → fillRowRLevelAt rgba base j ≡ fillPixRLevelAt rgba w (x0 + j) y
+unfolding fillRowRLevelAt fillPixRLevelAt fillRowR fillRowG fillRowB
+  fillPixR fillPixG fillPixB
+fillRowRLevelAt_pix rgba w x0 y j base hbase =
+  let hIdx : base + 4 * j ≡ 4 * (y * w + (x0 + j)) =
+  ap (λ z. z + 4 * j) hbase
+    ∙ ap (λ z. (y * w + x0) * 4 + z) (mul_comm 4 j)
+    ∙ sym (add-mul (y * w + x0) j 4)
+    ∙ ap (λ z. z * 4) (grind only)
+    ∙ mul_comm (y * w + (x0 + j)) 4 in
+  grind only (hIdx)
+
+pub fillRowYLevelAt_pix : (rgba : List ℕ) (w x0 y j base : ℕ)
+    → base ≡ (y * w + x0) * 4
+    → fillRowYLevelAt rgba base j ≡ fillPixYLevelAt rgba w (x0 + j) y
+unfolding fillRowYLevelAt fillPixYLevelAt fillRowR fillRowG fillRowB
+  fillPixR fillPixG fillPixB
+fillRowYLevelAt_pix rgba w x0 y j base hbase =
+  let hIdx : base + 4 * j ≡ 4 * (y * w + (x0 + j)) =
+  ap (λ z. z + 4 * j) hbase
+    ∙ ap (λ z. (y * w + x0) * 4 + z) (mul_comm 4 j)
+    ∙ sym (add-mul (y * w + x0) j 4)
+    ∙ ap (λ z. z * 4) (grind only)
+    ∙ mul_comm (y * w + (x0 + j)) 4 in
+  grind only (hIdx)
+
+-- ---- Chroma-average row bridge --------------------------------------------
+
+pub fillChromaAvgLevelCell_BAt : (rgba : List ℕ) (w px0 py0 cy j : ℕ)
+    (a b : List ℤ) (baseA baseB : ℕ)
+    → j < 4
+    → length a ≡ 8 → length b ≡ 8
+    → ((i : ℕ) → i < 8 → get_elem? a i ≡ some (fillRowBLevelAt rgba baseA i))
+    → ((i : ℕ) → i < 8 → get_elem? b i ≡ some (fillRowBLevelAt rgba baseB i))
+    → baseA ≡ ((py0 + 2 * cy) * w + px0) * 4
+    → baseB ≡ ((py0 + 2 * cy + 1) * w + px0) * 4
+    → (neg_ℤ (pos 127) ≤ℤ fillRowBLevelAt rgba baseA (2 * j))
+      × (fillRowBLevelAt rgba baseA (2 * j) ≤ℤ pos 127) →
+    (neg_ℤ (pos 127) ≤ℤ fillRowBLevelAt rgba baseA (2 * j + 1))
+      × (fillRowBLevelAt rgba baseA (2 * j + 1) ≤ℤ pos 127) →
+    (neg_ℤ (pos 127) ≤ℤ fillRowBLevelAt rgba baseB (2 * j))
+      × (fillRowBLevelAt rgba baseB (2 * j) ≤ℤ pos 127) →
+    (neg_ℤ (pos 127) ≤ℤ fillRowBLevelAt rgba baseB (2 * j + 1))
+      × (fillRowBLevelAt rgba baseB (2 * j + 1) ≤ℤ pos 127) →
+    fillChromaAvgLevelCell a b j
+      ≡ fillChromaAvgBAt rgba w (px0 + 2 * j) (py0 + 2 * cy)
+unfolding fillChromaAvgBAt fillFastAvgLevel
+fillChromaAvgLevelCell_BAt rgba w px0 py0 cy j a b baseA baseB
+    hj hla hlb ha hb hbaseA hbaseB h0 h1 h2 h3 =
+  let ha2j : 2 * j < 8 = omega only (hj) in
+  let ha2j1 : 2 * j + 1 < 8 = omega only (hj) in
+  let hgetA : (i : ℕ) → i < 8 →
+      get_or a i (pos 0) ≡ fillRowBLevelAt rgba baseA i =
+    λ i hi. get_or_of_get_elem a i (omega only (hla, hi)) (ha i hi) in
+  let hgetB : (i : ℕ) → i < 8 →
+      get_or b i (pos 0) ≡ fillRowBLevelAt rgba baseB i =
+    λ i hi. get_or_of_get_elem b i (omega only (hlb, hi)) (hb i hi) in
+  let a0 : get_or a (2 * j) (pos 0)
+      ≡ fillPixBLevelAt rgba w (px0 + 2 * j) (py0 + 2 * cy) =
+    hgetA (2 * j) ha2j
+      ∙ fillRowBLevelAt_pix rgba w px0 (py0 + 2 * cy) (2 * j) baseA hbaseA in
+  let a1 : get_or a (2 * j + 1) (pos 0)
+      ≡ fillPixBLevelAt rgba w (px0 + 2 * j + 1) (py0 + 2 * cy) =
+    hgetA (2 * j + 1) ha2j1
+      ∙ fillRowBLevelAt_pix rgba w px0 (py0 + 2 * cy) (2 * j + 1) baseA hbaseA
+      ∙ ap (λ x. fillPixBLevelAt rgba w x (py0 + 2 * cy)) (grind only) in
+  let b0 : get_or b (2 * j) (pos 0)
+      ≡ fillPixBLevelAt rgba w (px0 + 2 * j) (py0 + 2 * cy + 1) =
+    hgetB (2 * j) ha2j
+      ∙ fillRowBLevelAt_pix rgba w px0 (py0 + 2 * cy + 1) (2 * j) baseB hbaseB in
+  let b1 : get_or b (2 * j + 1) (pos 0)
+      ≡ fillPixBLevelAt rgba w (px0 + 2 * j + 1) (py0 + 2 * cy + 1) =
+    hgetB (2 * j + 1) ha2j1
+      ∙ fillRowBLevelAt_pix rgba w px0 (py0 + 2 * cy + 1) (2 * j + 1) baseB hbaseB
+      ∙ ap (λ x. fillPixBLevelAt rgba w x (py0 + 2 * cy + 1)) (grind only) in
+  let hp0 : (neg_ℤ (pos 127) ≤ℤ fillPixBLevelAt rgba w (px0 + 2 * j)
+        (py0 + 2 * cy))
+      × (fillPixBLevelAt rgba w (px0 + 2 * j) (py0 + 2 * cy) ≤ℤ pos 127) =
+    subst (λ x. (neg_ℤ (pos 127) ≤ℤ x) × (x ≤ℤ pos 127))
+      (fillRowBLevelAt_pix rgba w px0 (py0 + 2 * cy) (2 * j) baseA hbaseA) h0 in
+  let h0' : (neg_ℤ (pos 127) ≤ℤ get_or a (2 * j) (pos 0))
+      × (get_or a (2 * j) (pos 0) ≤ℤ pos 127) =
+    subst (λ x. (neg_ℤ (pos 127) ≤ℤ x) × (x ≤ℤ pos 127)) (sym a0) hp0 in
+  let hp1 : (neg_ℤ (pos 127) ≤ℤ fillPixBLevelAt rgba w (px0 + 2 * j + 1)
+        (py0 + 2 * cy))
+      × (fillPixBLevelAt rgba w (px0 + 2 * j + 1) (py0 + 2 * cy) ≤ℤ pos 127) =
+    subst (λ x. (neg_ℤ (pos 127) ≤ℤ x) × (x ≤ℤ pos 127))
+      (fillRowBLevelAt_pix rgba w px0 (py0 + 2 * cy) (2 * j + 1) baseA hbaseA
+        ∙ ap (λ x. fillPixBLevelAt rgba w x (py0 + 2 * cy)) (grind only)) h1 in
+  let h1' : (neg_ℤ (pos 127) ≤ℤ get_or a (2 * j + 1) (pos 0))
+      × (get_or a (2 * j + 1) (pos 0) ≤ℤ pos 127) =
+    subst (λ x. (neg_ℤ (pos 127) ≤ℤ x) × (x ≤ℤ pos 127)) (sym a1) hp1 in
+  let hp2 : (neg_ℤ (pos 127) ≤ℤ fillPixBLevelAt rgba w (px0 + 2 * j)
+        (py0 + 2 * cy + 1))
+      × (fillPixBLevelAt rgba w (px0 + 2 * j) (py0 + 2 * cy + 1) ≤ℤ pos 127) =
+    subst (λ x. (neg_ℤ (pos 127) ≤ℤ x) × (x ≤ℤ pos 127))
+      (fillRowBLevelAt_pix rgba w px0 (py0 + 2 * cy + 1) (2 * j) baseB hbaseB) h2 in
+  let h2' : (neg_ℤ (pos 127) ≤ℤ get_or b (2 * j) (pos 0))
+      × (get_or b (2 * j) (pos 0) ≤ℤ pos 127) =
+    subst (λ x. (neg_ℤ (pos 127) ≤ℤ x) × (x ≤ℤ pos 127)) (sym b0) hp2 in
+  let hp3 : (neg_ℤ (pos 127) ≤ℤ fillPixBLevelAt rgba w (px0 + 2 * j + 1)
+        (py0 + 2 * cy + 1))
+      × (fillPixBLevelAt rgba w (px0 + 2 * j + 1) (py0 + 2 * cy + 1) ≤ℤ pos 127) =
+    subst (λ x. (neg_ℤ (pos 127) ≤ℤ x) × (x ≤ℤ pos 127))
+      (fillRowBLevelAt_pix rgba w px0 (py0 + 2 * cy + 1) (2 * j + 1) baseB hbaseB
+        ∙ ap (λ x. fillPixBLevelAt rgba w x (py0 + 2 * cy + 1)) (grind only)) h3 in
+  let h3' : (neg_ℤ (pos 127) ≤ℤ get_or b (2 * j + 1) (pos 0))
+      × (get_or b (2 * j + 1) (pos 0) ≤ℤ pos 127) =
+    subst (λ x. (neg_ℤ (pos 127) ≤ℤ x) × (x ≤ℤ pos 127)) (sym b1) hp3 in
+  let hsum : get_or a (2 * j) (pos 0) +ℤ get_or a (2 * j + 1) (pos 0)
+      +ℤ get_or b (2 * j) (pos 0) +ℤ get_or b (2 * j + 1) (pos 0)
+      +ℤ pos 2
+      ≡ fillPixBLevelAt rgba w (px0 + 2 * j) (py0 + 2 * cy)
+        +ℤ fillPixBLevelAt rgba w (px0 + 2 * j + 1) (py0 + 2 * cy)
+        +ℤ fillPixBLevelAt rgba w (px0 + 2 * j) (py0 + 2 * cy + 1)
+        +ℤ fillPixBLevelAt rgba w (px0 + 2 * j + 1) (py0 + 2 * cy + 1)
+        +ℤ pos 2 = grind only (a0, a1, b0, b1) in
+  fillChromaAvgLevelCell_bounded a b j h0' h1' h2' h3'
+    ∙ ap (λ z. floor_div z 4) hsum
+
+-- ---- Edge helper value bridges --------------------------------------------
+
+pub cond_bool_false {𝓁} : {A : Type 𝓁} → (x y : A) {b : Bool}
+    → b ≡ false → cond b x y ≡ y
+cond_bool_false x y e = ap (λ q. cond q x y) e
+
+pub cond_bool_true {𝓁} : {A : Type 𝓁} → (x y : A) {b : Bool}
+    → b ≡ true → cond b x y ≡ x
+cond_bool_true x y e = ap (λ q. cond q x y) e
+
+pub ltb_zero : (m : ℕ) → ltb m 0 ≡ false
+ltb_zero m = (ltb-eq-false_iff m 0).1 (omega only)
+
+pub ltb_succ_same : (m n : ℕ) → m ≢ n → ltb m n ≡ ltb m (n + 1)
+ltb_succ_same m n neq =
+  let cases : (m < n) ⊎ (n < m) = omega only neq in
+  elim cases [
+  | inl lt ↦
+      let t1 : ltb m n ≡ true = (ltb-eq-true_iff m n).1 lt in
+      let t2 : ltb m (n + 1) ≡ true =
+        (ltb-eq-true_iff m (n + 1)).1 (omega only lt) in
+      t1 ∙ sym t2
+  | inr gt ↦
+      let f1 : ltb m n ≡ false = (ltb-eq-false_iff m n).1 (omega only gt) in
+      let f2 : ltb m (n + 1) ≡ false =
+        (ltb-eq-false_iff m (n + 1)).1 (omega only gt) in
+      f1 ∙ sym f2
+  ]
+
+pub and_false_l : (b : Bool) → (false && b) ≡ false
+and_false_l true = refl
+and_false_l false = refl
+
+pub or_false_l : (b : Bool) → (false || b) ≡ b
+or_false_l true = refl
+or_false_l false = refl
+
+pub or_true_l : (b : Bool) → (true || b) ≡ true
+or_true_l true = refl
+or_true_l false = refl
+
+pub and_false_l2 : (b : Bool) → (b && false) ≡ false
+and_false_l2 true = refl
+and_false_l2 false = refl
+
+pub fastRgbChainF_lt256 : (r g b : ℕ)
+    → ((fastRgbChainF r g b).0 < 256)
+      × ((fastRgbChainF r g b).1 < 256)
+      × ((fastRgbChainF r g b).2 < 256)
+unfolding fastRgbChainF
+fastRgbChainF_lt256 r g b =
+  (fastRoundU8F_lt256 (rowF kYRF kYGF kYBF (of_int binary32 (pos r))
+      (of_int binary32 (pos g)) (of_int binary32 (pos b))),
+   fastRoundU8F_lt256 (add binary32 (rowF kCbRF kCbGF kCbBF
+      (of_int binary32 (pos r)) (of_int binary32 (pos g))
+      (of_int binary32 (pos b))) k128F),
+   fastRoundU8F_lt256 (add binary32 (rowF kCrRF kCrGF kCrBF
+      (of_int binary32 (pos r)) (of_int binary32 (pos g))
+      (of_int binary32 (pos b))) k128F))
+
+pub cond3_lt256 : (b1 b2 : Bool) (x0 x1 x2 : ℕ)
+    → x0 < 256 → x1 < 256 → x2 < 256
+    → cond b1 x0 (cond b2 x1 x2) < 256
+cond3_lt256 true b2 x0 x1 x2 h0 h1 h2 = h0
+cond3_lt256 false true x0 x1 x2 h0 h1 h2 = h1
+cond3_lt256 false false x0 x1 x2 h0 h1 h2 = h2
+
+pub fillClampFastByte_lt256 : (rgba : List ℕ) (w h comp x y : ℕ)
+    → fillClampFastByte rgba w h comp x y < 256
+unfolding fillClampFastByte
+fillClampFastByte_lt256 rgba w h comp x y =
+  let hb = fastRgbChainF_lt256 (fillPixR rgba w (clampX x w) (clampX y h))
+    (fillPixG rgba w (clampX x w) (clampX y h))
+    (fillPixB rgba w (clampX x w) (clampX y h)) in
+  cond3_lt256 (eqb comp 0) (eqb comp 1) _ _ _ hb.0 hb.1 hb.2
+
+pub fillClampFastByte_eq_triple : (rgba : List ℕ) (w h x y comp : ℕ)
+    (res : ℕ × ℕ × ℕ)
+    → (res.0 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).0)
+      × (res.1 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).1)
+      × (res.2 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).2)
+    → (cond (eqb comp 0) res.0 (cond (eqb comp 1) res.1 res.2))
+      ≡ fillClampFastByte rgba w h comp x y
+unfolding fillClampFastByte fillPixR fillPixG fillPixB
+fillClampFastByte_eq_triple rgba w h x y comp res hres =
+  let sx = clampX x w in
+  let sy = clampX y h in
+  let k = sy * w + sx in
+  let base = k * 4 in
+  let ycbB = fastRgbChainF (get_or rgba base 0) (get_or rgba (base + 1) 0)
+    (get_or rgba (base + 2) 0) in
+  let hbase : 4 * k ≡ base = sym (mul_comm k 4) in
+  let hg0 : get_or rgba (4 * k) 0 ≡ get_or rgba base 0 =
+    ap (λ i. get_or rgba i 0) hbase in
+  let hg1 : get_or rgba (4 * k + 1) 0 ≡ get_or rgba (base + 1) 0 =
+    ap (λ i. get_or rgba (i + 1) 0) hbase in
+  let hg2 : get_or rgba (4 * k + 2) 0 ≡ get_or rgba (base + 2) 0 =
+    ap (λ i. get_or rgba (i + 2) 0) hbase in
+  let ycbP = fastRgbChainF (get_or rgba (4 * k) 0)
+    (get_or rgba (4 * k + 1) 0) (get_or rgba (4 * k + 2) 0) in
+  let hp : ycbP ≡ ycbB =
+    ap (λ a. fastRgbChainF a (get_or rgba (4 * k + 1) 0)
+        (get_or rgba (4 * k + 2) 0)) hg0
+      ∙ ap (λ b. fastRgbChainF (get_or rgba base 0) b
+          (get_or rgba (4 * k + 2) 0)) hg1
+      ∙ ap (λ c. fastRgbChainF (get_or rgba base 0)
+          (get_or rgba (base + 1) 0) c) hg2 in
+  let h0 : res.0 ≡ ycbB.0 = hres.0 in
+  let h1 : res.1 ≡ ycbB.1 = hres.1 in
+  let h2 : res.2 ≡ ycbB.2 = hres.2 in
+  let e0 : cond (eqb comp 0) res.0 (cond (eqb comp 1) res.1 res.2)
+      ≡ cond (eqb comp 0) ycbB.0 (cond (eqb comp 1) res.1 res.2) =
+    ap (λ z. cond (eqb comp 0) z (cond (eqb comp 1) res.1 res.2)) h0 in
+  let e1 : cond (eqb comp 0) ycbB.0 (cond (eqb comp 1) res.1 res.2)
+      ≡ cond (eqb comp 0) ycbB.0 (cond (eqb comp 1) ycbB.1 res.2) =
+    ap (λ z. cond (eqb comp 0) ycbB.0 (cond (eqb comp 1) z res.2)) h1 in
+  let e2 : cond (eqb comp 0) ycbB.0 (cond (eqb comp 1) ycbB.1 res.2)
+      ≡ cond (eqb comp 0) ycbB.0 (cond (eqb comp 1) ycbB.1 ycbB.2) =
+    ap (λ z. cond (eqb comp 0) ycbB.0 (cond (eqb comp 1) ycbB.1 z)) h2 in
+  let e3 : cond (eqb comp 0) ycbP.0 (cond (eqb comp 1) ycbP.1 ycbP.2)
+      ≡ cond (eqb comp 0) ycbB.0 (cond (eqb comp 1) ycbB.1 ycbB.2) =
+    ap (λ t. cond (eqb comp 0) t.0 (cond (eqb comp 1) t.1 t.2)) hp in
+  e0 ∙ e1 ∙ e2 ∙ sym e3
+
+pub edge_y_written : (rgba : List ℕ) (w h x y : ℕ) (v : ℕ)
+    → v ≡ fillClampFastByte rgba w h 0 x y
+    → pos v -ℤ pos 128 ≡ fillEdgeYLevelAt rgba w h x y
+unfolding fillEdgeYLevelAt
+edge_y_written rgba w h x y v hv = ap (λ z. pos z -ℤ pos 128) hv
+
+pub edge_chroma_written : (rgba : List ℕ) (w h comp x0 y0 : ℕ)
+    (c00 c01 c10 c11 avg : ℕ)
+    → c00 ≡ fillClampFastByte rgba w h comp x0 y0
+    → c01 ≡ fillClampFastByte rgba w h comp (x0 + 1) y0
+    → c10 ≡ fillClampFastByte rgba w h comp x0 (y0 + 1)
+    → c11 ≡ fillClampFastByte rgba w h comp (x0 + 1) (y0 + 1)
+    → avg ≡ (c00 + c01 + c10 + c11 + 2) / 4
+    → pos avg -ℤ pos 128
+      ≡ fillEdgeChromaLevelAt rgba w h comp x0 y0
+unfolding fillEdgeChromaLevelAt
+edge_chroma_written rgba w h comp x0 y0 c00 c01 c10 c11 avg
+    h0 h1 h2 h3 havg =
+  let sumEq : c00 + c01 + c10 + c11 + 2
+      ≡ fillClampFastByte rgba w h comp x0 y0
+        + fillClampFastByte rgba w h comp (x0 + 1) y0
+        + fillClampFastByte rgba w h comp x0 (y0 + 1)
+        + fillClampFastByte rgba w h comp (x0 + 1) (y0 + 1) + 2 =
+    grind only (h0, h1, h2, h3) in
+  ap (λ z. pos z -ℤ pos 128) havg
+    ∙ ap (λ z. pos (z / 4) -ℤ pos 128) sumEq
+
+
+-- Inner boolean condition unfolding.
+pub fillEdgeYCond_unfold : (cy cx k : ℕ)
+    → fillEdgeYCond cy cx k
+      ≡ (ltb (k / 16) cy
+        || (eqb (k / 16) cy && ltb (k % 8) (2 * cx)))
+unfolding fillEdgeYCond
+fillEdgeYCond_unfold cy cx k = refl
+
+pub fillEdgeCellCond_unfold : (coff cy cx k : ℕ)
+    → fillEdgeCellCond coff cy cx k
+      ≡ (fillQuadCellIn coff k
+        && (ltb (fillQuadCellCy coff k) cy
+          || (eqb (fillQuadCellCy coff k) cy
+            && ltb (fillQuadCellCx coff k) cx)))
+unfolding fillEdgeCellCond
+fillEdgeCellCond_unfold coff cy cx k = refl
+
+-- Prefix-model unfolding equalities.
+pub fillEdgeYPrefix_unfold : (whole : List ℤ) (rgba : List ℕ)
+    (w h px0 py0 cy k : ℕ)
+    → fillEdgeYPrefix whole rgba w h px0 py0 cy k
+      ≡ cond (ltb (k / 16) cy)
+          (fillEdgeYLevelAt rgba w h (px0 + k % 8) (py0 + k / 8))
+          (get_or whole k (pos 0))
+unfolding fillEdgeYPrefix
+fillEdgeYPrefix_unfold whole rgba w h px0 py0 cy k = refl
+
+pub fillEdgeYInnerPrefix_unfold : (whole : List ℤ) (rgba : List ℕ)
+    (w h px0 py0 cy cx k : ℕ)
+    → fillEdgeYInnerPrefix whole rgba w h px0 py0 cy cx k
+      ≡ cond (fillEdgeYCond cy cx k)
+          (fillEdgeYLevelAt rgba w h (px0 + k % 8) (py0 + k / 8))
+          (get_or whole k (pos 0))
+unfolding fillEdgeYInnerPrefix
+fillEdgeYInnerPrefix_unfold whole rgba w h px0 py0 cy cx k = refl
+
+pub fillEdgeBQuadPrefix_unfold : (whole : List ℤ) (rgba : List ℕ)
+    (w h px0 py0 coff cy k : ℕ)
+    → fillEdgeBQuadPrefix whole rgba w h px0 py0 coff cy k
+      ≡ cond (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) cy)
+          (fillEdgeQuadChromaBModel rgba w h px0 py0
+            (fillQuadCellCy coff k) (fillQuadCellCx coff k))
+          (get_or whole k (pos 0))
+unfolding fillEdgeBQuadPrefix
+fillEdgeBQuadPrefix_unfold whole rgba w h px0 py0 coff cy k = refl
+
+pub fillEdgeRQuadPrefix_unfold : (whole : List ℤ) (rgba : List ℕ)
+    (w h px0 py0 coff cy k : ℕ)
+    → fillEdgeRQuadPrefix whole rgba w h px0 py0 coff cy k
+      ≡ cond (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) cy)
+          (fillEdgeQuadChromaRModel rgba w h px0 py0
+            (fillQuadCellCy coff k) (fillQuadCellCx coff k))
+          (get_or whole k (pos 0))
+unfolding fillEdgeRQuadPrefix
+fillEdgeRQuadPrefix_unfold whole rgba w h px0 py0 coff cy k = refl
+
+pub fillEdgeBInnerPrefix_unfold : (whole : List ℤ) (rgba : List ℕ)
+    (w h px0 py0 coff cy cx k : ℕ)
+    → fillEdgeBInnerPrefix whole rgba w h px0 py0 coff cy cx k
+      ≡ cond (fillEdgeCellCond coff cy cx k)
+          (fillEdgeQuadChromaBModel rgba w h px0 py0
+            (fillQuadCellCy coff k) (fillQuadCellCx coff k))
+          (get_or whole k (pos 0))
+unfolding fillEdgeBInnerPrefix
+fillEdgeBInnerPrefix_unfold whole rgba w h px0 py0 coff cy cx k = refl
+
+pub fillEdgeRInnerPrefix_unfold : (whole : List ℤ) (rgba : List ℕ)
+    (w h px0 py0 coff cy cx k : ℕ)
+    → fillEdgeRInnerPrefix whole rgba w h px0 py0 coff cy cx k
+      ≡ cond (fillEdgeCellCond coff cy cx k)
+          (fillEdgeQuadChromaRModel rgba w h px0 py0
+            (fillQuadCellCy coff k) (fillQuadCellCx coff k))
+          (get_or whole k (pos 0))
+unfolding fillEdgeRInnerPrefix
+fillEdgeRInnerPrefix_unfold whole rgba w h px0 py0 coff cy cx k = refl
+
+-- ---- Wrapping add, pixel byte, index and condition helpers ----------------
+
+pub wrap_add_plain : (self other r : ℕ)
+    → self < 2 ^ 17 → other < 16
+    → r ≤ self + other
+    → r % 2 ^ 32 ≡ (self + other) % 2 ^ 32
+    → r ≡ self + other
+wrap_add_plain self other r hs ho hmost hlow =
+  let hs' : self + other < 2 ^ 32 = omega only (hs, ho) in
+  let hrLt : r < 2 ^ 32 = omega only (hmost, hs') in
+  let hr' : r % 2 ^ 32 ≡ r = mod-eq_of_lt hrLt in
+  let hs2 : (self + other) % 2 ^ 32 ≡ self + other = mod-eq_of_lt hs' in
+  sym hr' ∙ hlow ∙ hs2
+
+pub pixel_edge0 : (rgba : List ℕ) (w h x y : ℕ) (res : ℕ × ℕ × ℕ)
+    → ((res.0 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).0)
+      × (res.1 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).1)
+      × (res.2 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).2))
+    → res.0 ≡ fillClampFastByte rgba w h 0 x y
+pixel_edge0 rgba w h x y res htr =
+  let h = fillClampFastByte_eq_triple rgba w h x y 0 res htr in
+  let hb : eqb 0 0 ≡ true = (eqb-eq-true_iff 0 0).1 refl in
+  let e : cond (eqb 0 0) res.0 (cond (eqb 0 1) res.1 res.2) ≡ res.0 =
+    cond_bool_true res.0 (cond (eqb 0 1) res.1 res.2) hb in
+  sym e ∙ h
+
+pub pixel_edge1 : (rgba : List ℕ) (w h x y : ℕ) (res : ℕ × ℕ × ℕ)
+    → ((res.0 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).0)
+      × (res.1 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).1)
+      × (res.2 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).2))
+    → res.1 ≡ fillClampFastByte rgba w h 1 x y
+pixel_edge1 rgba w h x y res htr =
+  let h = fillClampFastByte_eq_triple rgba w h x y 1 res htr in
+  let hf : eqb 1 0 ≡ false = (eqb-eq-false_iff 1 0).1 (grind only) in
+  let ht : eqb 1 1 ≡ true = (eqb-eq-true_iff 1 1).1 refl in
+  let e1 : cond (eqb 1 0) res.0 (cond (eqb 1 1) res.1 res.2)
+      ≡ cond (eqb 1 1) res.1 res.2 =
+    cond_bool_false res.0 (cond (eqb 1 1) res.1 res.2) hf in
+  let e2 : cond (eqb 1 1) res.1 res.2 ≡ res.1 =
+    cond_bool_true res.1 res.2 ht in
+  sym e2 ∙ sym e1 ∙ h
+
+pub pixel_edge2 : (rgba : List ℕ) (w h x y : ℕ) (res : ℕ × ℕ × ℕ)
+    → ((res.0 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).0)
+      × (res.1 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).1)
+      × (res.2 ≡ (fastRgbChainF
+          (get_or rgba ((clampX y h * w + clampX x w) * 4) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 1) 0)
+          (get_or rgba ((clampX y h * w + clampX x w) * 4 + 2) 0)).2))
+    → res.2 ≡ fillClampFastByte rgba w h 2 x y
+pixel_edge2 rgba w h x y res htr =
+  let h = fillClampFastByte_eq_triple rgba w h x y 2 res htr in
+  let hf0 : eqb 2 0 ≡ false = (eqb-eq-false_iff 2 0).1 (grind only) in
+  let hf1 : eqb 2 1 ≡ false = (eqb-eq-false_iff 2 1).1 (grind only) in
+  let e1 : cond (eqb 2 0) res.0 (cond (eqb 2 1) res.1 res.2)
+      ≡ cond (eqb 2 1) res.1 res.2 =
+    cond_bool_false res.0 (cond (eqb 2 1) res.1 res.2) hf0 in
+  let e2 : cond (eqb 2 1) res.1 res.2 ≡ res.2 =
+    cond_bool_false res.1 res.2 hf1 in
+  sym e2 ∙ sym e1 ∙ h
+
+pub fillEdgeQuadChromaBModel_unfold :
+    (rgba : List ℕ) (w h px0 py0 cy cx : ℕ)
+    → fillEdgeQuadChromaBModel rgba w h px0 py0 cy cx
+      ≡ fillEdgeChromaLevelAt rgba w h 1 (px0 + 2 * cx) (py0 + 2 * cy)
+unfolding fillEdgeQuadChromaBModel
+fillEdgeQuadChromaBModel_unfold rgba w h px0 py0 cy cx = refl
+
+pub fillEdgeQuadChromaRModel_unfold :
+    (rgba : List ℕ) (w h px0 py0 cy cx : ℕ)
+    → fillEdgeQuadChromaRModel rgba w h px0 py0 cy cx
+      ≡ fillEdgeChromaLevelAt rgba w h 2 (px0 + 2 * cx) (py0 + 2 * cy)
+unfolding fillEdgeQuadChromaRModel
+fillEdgeQuadChromaRModel_unfold rgba w h px0 py0 cy cx = refl
+
+pub div8_2cx : (cy cx : ℕ) → cx < 4 → (16 * cy + 2 * cx) / 8 ≡ 2 * cy
+div8_2cx cy cx hcx =
+  div8_mul16_add cy (2 * cx)
+    ∙ ap (λ z. 2 * cy + z) (div8_lt8 (2 * cx) (omega only (hcx)))
+    ∙ omega only
+
+pub mod8_2cx : (cy cx : ℕ) → cx < 4 → (16 * cy + 2 * cx) % 8 ≡ 2 * cx
+mod8_2cx cy cx hcx =
+  mod8_mul16_add cy (2 * cx)
+    ∙ mod8_lt8 (2 * cx) (omega only (hcx))
+
+pub div8_2cx1 : (cy cx : ℕ) → cx < 4 → (16 * cy + 2 * cx + 1) / 8 ≡ 2 * cy
+div8_2cx1 cy cx hcx =
+  let hcomm : 16 * cy + 2 * cx + 1 ≡ 16 * cy + (2 * cx + 1) = omega only in
+  ap (λ z. z / 8) hcomm ∙ div8_mul16_add cy (2 * cx + 1)
+    ∙ ap (λ z. 2 * cy + z) (div8_lt8 (2 * cx + 1) (omega only (hcx)))
+    ∙ omega only
+
+pub mod8_2cx1 : (cy cx : ℕ) → cx < 4 → (16 * cy + 2 * cx + 1) % 8 ≡ 2 * cx + 1
+mod8_2cx1 cy cx hcx =
+  let hcomm : 16 * cy + 2 * cx + 1 ≡ 16 * cy + (2 * cx + 1) = omega only in
+  ap (λ z. z % 8) hcomm ∙ mod8_mul16_add cy (2 * cx + 1)
+    ∙ mod8_lt8 (2 * cx + 1) (omega only (hcx))
+
+pub div8_2cx8 : (cy cx : ℕ) → cx < 4 → (16 * cy + 2 * cx + 8) / 8 ≡ 2 * cy + 1
+div8_2cx8 cy cx hcx =
+  let hcomm : 16 * cy + 2 * cx + 8 ≡ 16 * cy + (8 + 2 * cx) = omega only in
+  ap (λ z. z / 8) hcomm ∙ div8_mul16_add cy (8 + 2 * cx)
+    ∙ ap (λ z. 2 * cy + z) (div8_ge8 (8 + 2 * cx) (omega only (hcx))
+        (omega only (hcx)))
+    ∙ omega only
+
+pub mod8_2cx8 : (cy cx : ℕ) → cx < 4 → (16 * cy + 2 * cx + 8) % 8 ≡ 2 * cx
+mod8_2cx8 cy cx hcx =
+  let hcomm : 16 * cy + 2 * cx + 8 ≡ 16 * cy + (8 + 2 * cx) = omega only in
+  ap (λ z. z % 8) hcomm ∙ mod8_mul16_add cy (8 + 2 * cx)
+    ∙ mod8_ge8 (8 + 2 * cx) (omega only (hcx)) (omega only (hcx)) ∙ omega only
+
+pub div8_2cx9 : (cy cx : ℕ) → cx < 4 → (16 * cy + 2 * cx + 9) / 8 ≡ 2 * cy + 1
+div8_2cx9 cy cx hcx =
+  let hcomm : 16 * cy + 2 * cx + 9 ≡ 16 * cy + (8 + 2 * cx + 1) = omega only in
+  ap (λ z. z / 8) hcomm ∙ div8_mul16_add cy (8 + 2 * cx + 1)
+    ∙ ap (λ z. 2 * cy + z) (div8_ge8 (8 + 2 * cx + 1) (omega only (hcx))
+        (omega only (hcx)))
+    ∙ omega only
+
+pub mod8_2cx9 : (cy cx : ℕ) → cx < 4 → (16 * cy + 2 * cx + 9) % 8 ≡ 2 * cx + 1
+mod8_2cx9 cy cx hcx =
+  let hcomm : 16 * cy + 2 * cx + 9 ≡ 16 * cy + (8 + 2 * cx + 1) = omega only in
+  ap (λ z. z % 8) hcomm ∙ mod8_mul16_add cy (8 + 2 * cx + 1)
+    ∙ mod8_ge8 (8 + 2 * cx + 1) (omega only (hcx)) (omega only (hcx)) ∙ omega only
+
+pub div16_yi : (cy cx d : ℕ) → 2 * cx + d < 16
+    → (16 * cy + 2 * cx + d) / 16 ≡ cy
+div16_yi cy cx d hd =
+  let hcomm : 16 * cy + 2 * cx + d ≡ 16 * cy + (2 * cx + d) = omega only in
+  ap (λ z. z / 16) hcomm ∙ div16_mul_add cy (2 * cx + d) hd
+
+pub and_true_l : (b : Bool) → (true && b) ≡ b
+and_true_l true = refl
+and_true_l false = refl
+
+pub cellcond_not_in : (coff cy cx k : ℕ)
+    → fillQuadCellIn coff k ≡ false
+    → fillEdgeCellCond coff cy cx k ≡ false
+unfolding fillEdgeCellCond
+cellcond_not_in coff cy cx k hA =
+  ap (λ z. z && (ltb (fillQuadCellCy coff k) cy
+      || (eqb (fillQuadCellCy coff k) cy
+        && ltb (fillQuadCellCx coff k) cx))) hA
+    ∙ and_false_l (ltb (fillQuadCellCy coff k) cy
+        || (eqb (fillQuadCellCy coff k) cy
+          && ltb (fillQuadCellCx coff k) cx))
+
+pub cellcond_in_lt : (coff cy cx k : ℕ)
+    → fillQuadCellIn coff k ≡ true
+    → ltb (fillQuadCellCy coff k) cy ≡ true
+    → fillEdgeCellCond coff cy cx k ≡ true
+unfolding fillEdgeCellCond
+cellcond_in_lt coff cy cx k hA hlt =
+  let rest = eqb (fillQuadCellCy coff k) cy
+    && ltb (fillQuadCellCx coff k) cx in
+  let inner = ltb (fillQuadCellCy coff k) cy || rest in
+  ap (λ z. z && inner) hA
+    ∙ and_true_l inner
+    ∙ ap (λ z. z || rest) hlt
+    ∙ or_true_l rest
+
+pub cellcond_in_gt : (coff cy cx k : ℕ)
+    → fillQuadCellIn coff k ≡ true
+    → ltb (fillQuadCellCy coff k) cy ≡ false
+    → eqb (fillQuadCellCy coff k) cy ≡ false
+    → fillEdgeCellCond coff cy cx k ≡ false
+unfolding fillEdgeCellCond
+cellcond_in_gt coff cy cx k hA hlt heq =
+  let rest = eqb (fillQuadCellCy coff k) cy
+    && ltb (fillQuadCellCx coff k) cx in
+  let inner = ltb (fillQuadCellCy coff k) cy || rest in
+  ap (λ z. z && inner) hA
+    ∙ and_true_l inner
+    ∙ ap (λ z. z || rest) hlt
+    ∙ ap (λ z. false || (z && ltb (fillQuadCellCx coff k) cx)) heq
+    ∙ ap (λ z. false || z) (and_false_l (ltb (fillQuadCellCx coff k) cx))
+    ∙ or_false_l false
+
+pub cellcond_at_eq : (coff cy cx k : ℕ)
+    → fillQuadCellIn coff k ≡ true
+    → fillQuadCellCy coff k ≡ cy
+    → fillEdgeCellCond coff cy cx k
+      ≡ ltb (fillQuadCellCx coff k) cx
+unfolding fillEdgeCellCond
+cellcond_at_eq coff cy cx k hA hcy =
+  let hf : ltb cy cy ≡ false = (ltb-eq-false_iff cy cy).1 (grind only) in
+  let ht : eqb cy cy ≡ true = (eqb-eq-true_iff cy cy).1 refl in
+  let rest = ltb (fillQuadCellCx coff k) cx in
+  let innerOld = ltb (fillQuadCellCy coff k) cy
+    || (eqb (fillQuadCellCy coff k) cy && rest) in
+  ap (λ z. z && innerOld) hA
+    ∙ and_true_l innerOld
+    ∙ ap (λ z. ltb z cy || (eqb z cy && rest)) hcy
+    ∙ ap (λ z. z || (eqb cy cy && rest)) hf
+    ∙ or_false_l (eqb cy cy && rest)
+    ∙ ap (λ z. z && rest) ht
+    ∙ and_true_l rest
+
+pub cellcond_step_other : (coff cy cx k : ℕ)
+    → coff ≤ 36 → coff % 4 ≡ 0 → cy < 4 → cx < 4 → k < 64
+    → k ≢ coff + cy * 8 + cx
+    → fillEdgeCellCond coff cy (cx + 1) k ≡ fillEdgeCellCond coff cy cx k
+unfolding fillQuadCellCy fillQuadCellCx
+cellcond_step_other coff cy cx k hcoff h4 hcy hcx hk hne =
+  elim (fillQuadCellIn coff k) as (λ z. (fillQuadCellIn coff k ≡ z) →
+      fillEdgeCellCond coff cy (cx + 1) k ≡ fillEdgeCellCond coff cy cx k) [
+  | true ↦ λ hA.
+      elim (dec_lt (fillQuadCellCy coff k) cy) [
+      | yes hlt ↦
+          let hltT : ltb (fillQuadCellCy coff k) cy ≡ true =
+            (ltb-eq-true_iff _ _).1 hlt in
+          cellcond_in_lt coff cy (cx + 1) k hA hltT
+            ∙ sym (cellcond_in_lt coff cy cx k hA hltT)
+      | no hnlt ↦
+          elim (dec_lt cy (fillQuadCellCy coff k)) [
+          | yes hcylt ↦
+              let hf : ltb (fillQuadCellCy coff k) cy ≡ false =
+                (ltb-eq-false_iff _ _).1 (omega only hcylt) in
+              let he : eqb (fillQuadCellCy coff k) cy ≡ false =
+                (eqb-eq-false_iff _ _).1 (omega only hcylt) in
+              cellcond_in_gt coff cy (cx + 1) k hA hf he
+                ∙ sym (cellcond_in_gt coff cy cx k hA hf he)
+          | no hncylt ↦
+              let hce : fillQuadCellCy coff k ≡ cy = omega only (hnlt, hncylt) in
+              let q = coff / 8 in
+              let r = coff % 8 in
+              let ccy = fillQuadCellCy coff k in
+              let ccx = fillQuadCellCx coff k in
+              let hqle : q ≤ k / 8 =
+                grind only (hA, and-eq-true_iff, leb-eq-true_iff) in
+              let hrle : r ≤ k % 8 =
+                grind only (hA, and-eq-true_iff, leb-eq-true_iff) in
+              let hkdiv : k / 8 ≡ q + cy = omega only (hce, hqle) in
+              let hkmod : k % 8 ≡ r + ccx =
+                omega only hrle in
+              let hdecK : (k / 8) * 8 + k % 8 ≡ k = div-add-mod' k 8 in
+              let hdecC : q * 8 + r ≡ coff = div-add-mod' coff 8 in
+              let hform : k ≡ coff + cy * 8 + ccx =
+                sym hdecK
+                  ∙ ap₂ (λ a b. a * 8 + b) hkdiv hkmod
+                  ∙ grind only (hdecC) in
+              let hneqcx : ccx ≢ cx = λ e.
+                hne (hform ∙ ap (λ z. coff + cy * 8 + z) e) in
+              let hnew : fillEdgeCellCond coff cy (cx + 1) k
+                  ≡ ltb ccx (cx + 1) =
+                cellcond_at_eq coff cy (cx + 1) k hA hce in
+              let hold : fillEdgeCellCond coff cy cx k
+                  ≡ ltb ccx cx =
+                cellcond_at_eq coff cy cx k hA hce in
+              hnew ∙ sym (ltb_succ_same ccx cx hneqcx) ∙ sym hold
+          ]
+      ]
+  | false ↦ λ hA.
+      cellcond_not_in coff cy (cx + 1) k hA
+        ∙ sym (cellcond_not_in coff cy cx k hA)
+  ] refl
+
+pub cellcond_step_ci : (coff cy cx : ℕ)
+    → coff ≤ 36 → coff % 4 ≡ 0 → cy < 4 → cx < 4
+    → (fillEdgeCellCond coff cy (cx + 1) (coff + cy * 8 + cx) ≡ true)
+      × (fillEdgeCellCond coff cy cx (coff + cy * 8 + cx) ≡ false)
+cellcond_step_ci coff cy cx hcoff h4 hcy hcx =
+  let ci = coff + cy * 8 + cx in
+  let hA : fillQuadCellIn coff ci ≡ true =
+    aligned_cell_in coff cy cx hcoff h4 hcy hcx in
+  let hcyEq : fillQuadCellCy coff ci ≡ cy =
+    aligned_cell_cy coff cy cx hcoff h4 hcy hcx in
+  let hcxEq : fillQuadCellCx coff ci ≡ cx =
+    aligned_cell_cx coff cy cx hcoff h4 hcy hcx in
+  let hf : ltb cy cy ≡ false = (ltb-eq-false_iff cy cy).1 (grind only) in
+  let ht : eqb cy cy ≡ true = (eqb-eq-true_iff cy cy).1 refl in
+  let hl : ltb cx (cx + 1) ≡ true =
+    (ltb-eq-true_iff cx (cx + 1)).1 (omega only) in
+  let hlf : ltb cx cx ≡ false = (ltb-eq-false_iff cx cx).1 (grind only) in
+  let newV = ltb cy cy || (eqb cy cy && ltb cx (cx + 1)) in
+  let oldV = ltb cy cy || (eqb cy cy && ltb cx cx) in
+  let vNew : newV ≡ true =
+    let e1 : newV ≡ false || (eqb cy cy && ltb cx (cx + 1)) =
+        ap (λ z. z || (eqb cy cy && ltb cx (cx + 1))) hf in
+    let e2 : false || (eqb cy cy && ltb cx (cx + 1))
+        ≡ false || (true && ltb cx (cx + 1)) =
+        ap (λ z. false || (z && ltb cx (cx + 1))) ht in
+    let e3 : false || (true && ltb cx (cx + 1))
+        ≡ false || ltb cx (cx + 1) =
+        ap (λ z. false || z) (and_true_l (ltb cx (cx + 1))) in
+    let e4 : false || ltb cx (cx + 1) ≡ ltb cx (cx + 1) =
+        or_false_l (ltb cx (cx + 1)) in
+    e1 ∙ e2 ∙ e3 ∙ e4 ∙ hl in
+  let vOld : oldV ≡ false =
+    let e1 : oldV ≡ false || (eqb cy cy && ltb cx cx) =
+        ap (λ z. z || (eqb cy cy && ltb cx cx)) hf in
+    let e2 : false || (eqb cy cy && ltb cx cx)
+        ≡ false || (true && ltb cx cx) =
+        ap (λ z. false || (z && ltb cx cx)) ht in
+    let e3 : false || (true && ltb cx cx) ≡ false || ltb cx cx =
+        ap (λ z. false || z) (and_true_l (ltb cx cx)) in
+    let e4 : false || ltb cx cx ≡ ltb cx cx = or_false_l (ltb cx cx) in
+    e1 ∙ e2 ∙ e3 ∙ e4 ∙ hlf in
+  let eNew : fillEdgeCellCond coff cy (cx + 1) ci
+      ≡ true && newV =
+    let inner = ltb (fillQuadCellCy coff ci) cy
+      || (eqb (fillQuadCellCy coff ci) cy && ltb (fillQuadCellCx coff ci) (cx + 1)) in
+    let s1 : fillEdgeCellCond coff cy (cx + 1) ci ≡ true && inner =
+        ap (λ z. z && inner) hA in
+    let s2 : true && inner
+        ≡ true && (ltb cy cy || (eqb cy cy && ltb (fillQuadCellCx coff ci) (cx + 1))) =
+        ap (λ z. true && (ltb z cy || (eqb z cy && ltb (fillQuadCellCx coff ci) (cx + 1)))) hcyEq in
+    let s3 : true && (ltb cy cy || (eqb cy cy && ltb (fillQuadCellCx coff ci) (cx + 1)))
+        ≡ true && (ltb cy cy || (eqb cy cy && ltb cx (cx + 1))) =
+        ap (λ z. true && (ltb cy cy || (eqb cy cy && ltb z (cx + 1)))) hcxEq in
+    s1 ∙ s2 ∙ s3 in
+  let pNew : fillEdgeCellCond coff cy (cx + 1) ci ≡ true =
+    eNew ∙ ap (λ z. true && z) vNew ∙ and_true_l true in
+  let eOld : fillEdgeCellCond coff cy cx ci ≡ true && oldV =
+    let inner = ltb (fillQuadCellCy coff ci) cy
+      || (eqb (fillQuadCellCy coff ci) cy && ltb (fillQuadCellCx coff ci) cx) in
+    let s1 : fillEdgeCellCond coff cy cx ci ≡ true && inner =
+        ap (λ z. z && inner) hA in
+    let s2 : true && inner
+        ≡ true && (ltb cy cy || (eqb cy cy && ltb (fillQuadCellCx coff ci) cx)) =
+        ap (λ z. true && (ltb z cy || (eqb z cy && ltb (fillQuadCellCx coff ci) cx))) hcyEq in
+    let s3 : true && (ltb cy cy || (eqb cy cy && ltb (fillQuadCellCx coff ci) cx))
+        ≡ true && (ltb cy cy || (eqb cy cy && ltb cx cx)) =
+        ap (λ z. true && (ltb cy cy || (eqb cy cy && ltb z cx))) hcxEq in
+    s1 ∙ s2 ∙ s3 in
+  let pOld : fillEdgeCellCond coff cy cx ci ≡ false =
+    eOld ∙ ap (λ z. true && z) vOld ∙ and_true_l false in
+  (pNew, pOld)
+
+-- ---- Edge loop init goals -------------------------------------------------
+
+pub jpegcolorenc-fill_quadrant_color_420_edge-loop-cy-init {𝓁} :
+    jpegcolorenc-fill_quadrant_color_420_edge-loop-cy-init-goal {𝓁}
+unfolding fillEdgeYPrefix fillEdgeYInnerPrefix fillEdgeBQuadPrefix
+  fillEdgeRQuadPrefix fillEdgeBInnerPrefix fillEdgeRInnerPrefix
+jpegcolorenc-fill_quadrant_color_420_edge-loop-cy-init known =
+  let rgba = known.args.rgba.now in
+  let w = known.args.width in
+  let h = known.args.height in
+  let px0 = known.args.px0 in
+  let py0 = known.args.py0 in
+  let coff = known.args.coff in
+  let ybI = known.args.yb.old in
+  let cbI = known.args.cbb.old in
+  let crI = known.args.crb.old in
+  let hle : 0 ≤ 4 = omega only in
+  let hyl : length ybI ≡ 64 = known.ranges.yb-length in
+  let hcl : length cbI ≡ 64 = known.ranges.cbb-length in
+  let hrl : length crI ≡ 64 = known.ranges.crb-length in
+  let hY : (px0 < 65536 × py0 < 65536) → (k : ℕ) → k < 64 →
+      get_elem? ybI k ≡ some (fillEdgeYPrefix ybI rgba w h px0 py0 0 k) =
+    λ hpx k hk.
+      let hf : ltb (k / 16) 0 ≡ false = ltb_zero (k / 16) in
+      let c : fillEdgeYPrefix ybI rgba w h px0 py0 0 k
+          ≡ get_or ybI k (pos 0) =
+        cond_bool_false (fillEdgeYLevelAt rgba w h (px0 + k % 8)
+            (py0 + k / 8)) (get_or ybI k (pos 0)) hf in
+      get_elem?-eq-get_or ybI (pos 0) (omega only (hk, hyl))
+        ∙ ap some (sym c) in
+  let hC : (px0 < 65536 × py0 < 65536) → coff % 4 ≡ 0 →
+      (k : ℕ) → k < 64 →
+        (get_elem? cbI k ≡ some (fillEdgeBQuadPrefix cbI rgba w h px0 py0
+          coff 0 k))
+        × (get_elem? crI k ≡ some (fillEdgeRQuadPrefix crI rgba w h px0 py0
+          coff 0 k)) =
+    λ hpx hcoff k hk.
+      let hcy0 : ltb (fillQuadCellCy coff k) 0 ≡ false = ltb_zero _ in
+      let hbc : (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) 0)
+          ≡ false =
+        ap (λ z. fillQuadCellIn coff k && z) hcy0
+          ∙ and_false_r (fillQuadCellIn coff k) in
+      let cb : fillEdgeBQuadPrefix cbI rgba w h px0 py0 coff 0 k
+          ≡ get_or cbI k (pos 0) =
+        cond_bool_false (fillEdgeQuadChromaBModel rgba w h px0 py0
+            (fillQuadCellCy coff k) (fillQuadCellCx coff k))
+          (get_or cbI k (pos 0)) hbc in
+      let cr : fillEdgeRQuadPrefix crI rgba w h px0 py0 coff 0 k
+          ≡ get_or crI k (pos 0) =
+        cond_bool_false (fillEdgeQuadChromaRModel rgba w h px0 py0
+            (fillQuadCellCy coff k) (fillQuadCellCx coff k))
+          (get_or crI k (pos 0)) hbc in
+      (get_elem?-eq-get_or cbI (pos 0) (omega only (hk, hcl))
+          ∙ ap some (sym cb),
+       get_elem?-eq-get_or crI (pos 0) (omega only (hk, hrl))
+          ∙ ap some (sym cr)) in
+  (hle, hyl, hcl, hrl, hY, hC)
+
+pub cond_absorb {𝓁} : {A : Type 𝓁} → (b : Bool) (x y : A)
+    → cond b x (cond b x y) ≡ cond b x y
+cond_absorb true x y = refl
+cond_absorb false x y = refl
+
+pub or_false_r : (b : Bool) → (b || false) ≡ b
+or_false_r true = refl
+or_false_r false = refl
+
+pub jpegcolorenc-fill_quadrant_color_420_edge-loop-cx-init {𝓁} :
+    jpegcolorenc-fill_quadrant_color_420_edge-loop-cx-init-goal {𝓁}
+unfolding fillEdgeYPrefix fillEdgeYInnerPrefix fillEdgeBQuadPrefix
+  fillEdgeRQuadPrefix fillEdgeBInnerPrefix fillEdgeRInnerPrefix
+jpegcolorenc-fill_quadrant_color_420_edge-loop-cx-init known =
+  let rgba = known.args.rgba.now in
+  let w = known.args.width in
+  let h = known.args.height in
+  let px0 = known.args.px0 in
+  let py0 = known.args.py0 in
+  let coff = known.args.coff in
+  let cy = known.loop-cy.cy in
+  let ybO = known.loop-cy.yb in
+  let cbO = known.loop-cy.cbb in
+  let crO = known.loop-cy.crb in
+  let inv = known.loop-cy.invariant in
+  let hle : 0 ≤ 4 = omega only in
+  let hyl : length ybO ≡ 64 = inv.1 in
+  let hcl : length cbO ≡ 64 = inv.2 in
+  let hrl : length crO ≡ 64 = inv.3 in
+  let hY : (px0 < 65536 × py0 < 65536) → (k : ℕ) → k < 64 →
+      get_elem? ybO k ≡ some (fillEdgeYInnerPrefix ybO rgba w h px0 py0
+        cy 0 k) =
+    λ hpx k hk.
+      let q = k / 16 in
+      let col = k % 8 in
+      let m = fillEdgeYLevelAt rgba w h (px0 + k % 8) (py0 + k / 8) in
+      let oldv = get_or known.args.yb.old k (pos 0) in
+      let cur = get_or ybO k (pos 0) in
+      let b = ltb q cy in
+      let holdB : get_elem? ybO k ≡ some (fillEdgeYPrefix known.args.yb.old
+          rgba w h px0 py0 cy k) = inv.4 hpx k hk in
+      let hpre : fillEdgeYPrefix known.args.yb.old rgba w h px0 py0 cy k
+          ≡ cond b m oldv =
+        fillEdgeYPrefix_unfold known.args.yb.old rgba w h px0 py0 cy k in
+      let holdC : get_elem? ybO k ≡ some (cond b m oldv) =
+        holdB ∙ ap some hpre in
+      let hcur : cur ≡ cond b m oldv =
+        get_or_of_get_elem ybO k (omega only (hk, hyl)) holdC in
+      let hb : ltb (k % 8) 0 ≡ false = ltb_zero (k % 8) in
+      let hc : (eqb q cy && ltb col 0) ≡ false =
+        ap (λ z. eqb q cy && z) hb ∙ and_false_r (eqb q cy) in
+      let hnew : (ltb q cy || (eqb q cy && ltb col 0)) ≡ b =
+        ap (λ z. ltb q cy || z) hc ∙ or_false_r (ltb q cy) in
+      let hcond0 : fillEdgeYCond cy 0 k
+          ≡ (ltb q cy || (eqb q cy && ltb col 0)) =
+        fillEdgeYCond_unfold cy 0 k in
+      let hrhs : cond b m cur ≡ cond b m oldv =
+        ap (λ z. cond b m z) hcur ∙ cond_absorb b m oldv in
+      let hstep : cond (fillEdgeYCond cy 0 k) m cur
+          ≡ cond b m oldv =
+        ap (λ z. cond z m cur) (hcond0 ∙ hnew) ∙ hrhs in
+      let hinner : fillEdgeYInnerPrefix ybO rgba w h px0 py0 cy 0 k
+          ≡ cond (fillEdgeYCond cy 0 k) m cur =
+        fillEdgeYInnerPrefix_unfold ybO rgba w h px0 py0 cy 0 k in
+      holdC ∙ ap some (sym (hinner ∙ hstep)) in
+  let hC : (px0 < 65536 × py0 < 65536) → coff % 4 ≡ 0 →
+      (k : ℕ) → k < 64 →
+        (get_elem? cbO k ≡ some (fillEdgeBInnerPrefix cbO rgba w h px0 py0
+          coff cy 0 k))
+        × (get_elem? crO k ≡ some (fillEdgeRInnerPrefix crO rgba w h px0 py0
+          coff cy 0 k)) =
+    λ hpx hcoff k hk.
+      let cellcy = fillQuadCellCy coff k in
+      let cellcx = fillQuadCellCx coff k in
+      let mb = fillEdgeQuadChromaBModel rgba w h px0 py0 cellcy cellcx in
+      let mr = fillEdgeQuadChromaRModel rgba w h px0 py0 cellcy cellcx in
+      let inQuad = fillQuadCellIn coff k in
+      let oldN = fillQuadCellIn coff k && ltb cellcy cy in
+      let newR = ltb cellcy cy || (eqb cellcy cy && ltb cellcx 0) in
+      let newN = fillQuadCellIn coff k && newR in
+      let hcx0 : ltb cellcx 0 ≡ false = ltb_zero cellcx in
+      let hc : (eqb cellcy cy && ltb cellcx 0) ≡ false =
+        ap (λ z. eqb cellcy cy && z) hcx0 ∙ and_false_r (eqb cellcy cy) in
+      let hr : newR ≡ ltb cellcy cy =
+        ap (λ z. ltb cellcy cy || z) hc ∙ or_false_r (ltb cellcy cy) in
+      let hnew : newN ≡ oldN = ap (λ z. inQuad && z) hr in
+      let hcond0 : fillEdgeCellCond coff cy 0 k ≡ newN =
+        fillEdgeCellCond_unfold coff cy 0 k in
+      let o0 = inv.5 hpx hcoff k hk in
+      let mbv = get_or known.args.cbb.old k (pos 0) in
+      let mrv = get_or known.args.crb.old k (pos 0) in
+      let cbHoldO : get_elem? cbO k ≡ some (fillEdgeBQuadPrefix
+          known.args.cbb.old rgba w h px0 py0 coff cy k) = o0.0 in
+      let crHoldO : get_elem? crO k ≡ some (fillEdgeRQuadPrefix
+          known.args.crb.old rgba w h px0 py0 coff cy k) = o0.1 in
+      let cbPre : fillEdgeBQuadPrefix known.args.cbb.old rgba w h px0 py0
+          coff cy k ≡ cond oldN mb mbv =
+        fillEdgeBQuadPrefix_unfold known.args.cbb.old rgba w h px0 py0 coff cy k in
+      let crPre : fillEdgeRQuadPrefix known.args.crb.old rgba w h px0 py0
+          coff cy k ≡ cond oldN mr mrv =
+        fillEdgeRQuadPrefix_unfold known.args.crb.old rgba w h px0 py0 coff cy k in
+      let cbHold : get_elem? cbO k ≡ some (cond oldN mb mbv) =
+        cbHoldO ∙ ap some cbPre in
+      let crHold : get_elem? crO k ≡ some (cond oldN mr mrv) =
+        crHoldO ∙ ap some crPre in
+      let cbCur : get_or cbO k (pos 0) ≡ cond oldN mb mbv =
+        get_or_of_get_elem cbO k (omega only (hk, hcl)) cbHold in
+      let crCur : get_or crO k (pos 0) ≡ cond oldN mr mrv =
+        get_or_of_get_elem crO k (omega only (hk, hrl)) crHold in
+      let cbRhs : cond oldN mb (get_or cbO k (pos 0)) ≡ cond oldN mb mbv =
+        ap (λ z. cond oldN mb z) cbCur ∙ cond_absorb oldN mb mbv in
+      let crRhs : cond oldN mr (get_or crO k (pos 0)) ≡ cond oldN mr mrv =
+        ap (λ z. cond oldN mr z) crCur ∙ cond_absorb oldN mr mrv in
+      let cbStep : cond (fillEdgeCellCond coff cy 0 k) mb (get_or cbO k (pos 0)) ≡ cond oldN mb mbv =
+        ap (λ z. cond z mb (get_or cbO k (pos 0))) (hcond0 ∙ hnew) ∙ cbRhs in
+      let crStep : cond (fillEdgeCellCond coff cy 0 k) mr (get_or crO k (pos 0)) ≡ cond oldN mr mrv =
+        ap (λ z. cond z mr (get_or crO k (pos 0))) (hcond0 ∙ hnew) ∙ crRhs in
+      let cbInner : fillEdgeBInnerPrefix cbO rgba w h px0 py0 coff cy 0 k
+          ≡ cond (fillEdgeCellCond coff cy 0 k) mb (get_or cbO k (pos 0)) =
+        fillEdgeBInnerPrefix_unfold cbO rgba w h px0 py0 coff cy 0 k in
+      let crInner : fillEdgeRInnerPrefix crO rgba w h px0 py0 coff cy 0 k
+          ≡ cond (fillEdgeCellCond coff cy 0 k) mr (get_or crO k (pos 0)) =
+        fillEdgeRInnerPrefix_unfold crO rgba w h px0 py0 coff cy 0 k in
+      (cbHold ∙ ap some (sym (cbInner ∙ cbStep)),
+       crHold ∙ ap some (sym (crInner ∙ crStep))) in
+  (hle, hyl, hcl, hrl, hY, hC)
+
+
+pub ycond_true_lt : (cy cx k : ℕ) → ltb (k / 16) cy ≡ true
+    → fillEdgeYCond cy cx k ≡ true
+unfolding fillEdgeYCond
+ycond_true_lt cy cx k hlt =
+  ap (λ z. z || (eqb (k / 16) cy && ltb (k % 8) (2 * cx))) hlt
+    ∙ or_true_l (eqb (k / 16) cy && ltb (k % 8) (2 * cx))
+
+pub ycond_false_gt : (cy cx k : ℕ) → ltb (k / 16) cy ≡ false
+    → eqb (k / 16) cy ≡ false → fillEdgeYCond cy cx k ≡ false
+unfolding fillEdgeYCond
+ycond_false_gt cy cx k hlt heq =
+  let rest = ltb (k % 8) (2 * cx) in
+  let e1 : ltb (k / 16) cy || (eqb (k / 16) cy && rest)
+      ≡ false || (eqb (k / 16) cy && rest) =
+    ap (λ z. z || (eqb (k / 16) cy && rest)) hlt in
+  let e2 : false || (eqb (k / 16) cy && rest)
+      ≡ false || (false && rest) =
+    ap (λ z. false || (z && rest)) heq in
+  let e3 : false || (false && rest) ≡ false || false =
+    ap (λ z. false || z) (and_false_l rest) in
+  e1 ∙ e2 ∙ e3 ∙ or_false_l false
+
+pub ycond_at_eq : (cy cx k : ℕ) → k / 16 ≡ cy
+    → fillEdgeYCond cy cx k ≡ ltb (k % 8) (2 * cx)
+unfolding fillEdgeYCond
+ycond_at_eq cy cx k hq =
+  let rest = ltb (k % 8) (2 * cx) in
+  let e1 : ltb (k / 16) cy || (eqb (k / 16) cy && rest)
+      ≡ ltb cy cy || (eqb cy cy && rest) =
+    ap (λ z. ltb z cy || (eqb z cy && rest)) hq in
+  let hf : ltb cy cy ≡ false = (ltb-eq-false_iff cy cy).1 (grind only) in
+  let ht : eqb cy cy ≡ true = (eqb-eq-true_iff cy cy).1 refl in
+  let e2 : ltb cy cy || (eqb cy cy && rest) ≡ false || (eqb cy cy && rest) =
+    ap (λ z. z || (eqb cy cy && rest)) hf in
+  let e3 : false || (eqb cy cy && rest) ≡ eqb cy cy && rest = or_false_l _ in
+  let e4 : eqb cy cy && rest ≡ true && rest = ap (λ z. z && rest) ht in
+  let e5 : true && rest ≡ rest = and_true_l rest in
+  e1 ∙ e2 ∙ e3 ∙ e4 ∙ e5
+
+pub ltb_threshold_step2 : (col cx : ℕ) → col ≢ 2 * cx → col ≢ 2 * cx + 1
+    → ltb col (2 * (cx + 1)) ≡ ltb col (2 * cx)
+ltb_threshold_step2 col cx hn0 hn1 =
+  elim (dec_lt col (2 * cx)) [
+  | yes hlt ↦
+      let h0 : ltb col (2 * cx) ≡ true = (ltb-eq-true_iff col (2 * cx)).1 hlt in
+      let h1 : ltb col (2 * (cx + 1)) ≡ true =
+        (ltb-eq-true_iff col (2 * (cx + 1))).1 (omega only hlt) in
+      h1 ∙ sym h0
+  | no hnlt ↦
+      let hge : 2 * cx ≤ col = omega only hnlt in
+      let hgt0 : 2 * cx < col = omega only (hge, hn0) in
+      let hgt1 : 2 * cx + 1 < col = omega only (hgt0, hn1) in
+      let hge2 : 2 * (cx + 1) ≤ col = omega only hgt1 in
+      let hf0 : ltb col (2 * cx) ≡ false =
+        (ltb-eq-false_iff col (2 * cx)).1 (omega only hgt0) in
+      let hf1 : ltb col (2 * (cx + 1)) ≡ false =
+        (ltb-eq-false_iff col (2 * (cx + 1))).1 (omega only hge2) in
+      hf1 ∙ sym hf0
+  ]
+
+pub y_not_written_col : (cy cx k : ℕ) → cx < 4 → k / 16 ≡ cy → k < 64
+    → k ≢ 16 * cy + 2 * cx → k ≢ 16 * cy + 2 * cx + 1
+    → k ≢ 16 * cy + 2 * cx + 8 → k ≢ 16 * cy + 2 * cx + 9
+    → (k % 8 ≢ 2 * cx) × (k % 8 ≢ 2 * cx + 1)
+y_not_written_col cy cx k hcx hq hk hn0 hn1 hn8 hn9 =
+  let col = k % 8 in
+  let b = k % 16 / 8 in
+  let hdec : (k / 16) * 16 + k % 16 ≡ k = div-add-mod' k 16 in
+  let hmod8 : (k % 16) % 8 ≡ k % 8 =
+    mod-mod_of_dvd 8 {b = 16} k (dvd-mul_right 8 2) in
+  let hdec16 : (k % 16 / 8) * 8 + (k % 16) % 8 ≡ k % 16 =
+    div-add-mod' (k % 16) 8 in
+  let hmod16 : k % 16 ≡ b * 8 + col =
+    sym hdec16 ∙ ap₂ (λ a b. a * 8 + b) refl hmod8 in
+  let hkform : k ≡ 16 * cy + 8 * b + col =
+    sym hdec ∙ ap₂ (λ a b. a * 16 + b) hq hmod16 ∙ grind only in
+  let hm : col < 8 = mod-lt k (omega only) in
+  let hbLt : b < 2 = omega only (hmod16, hm) in
+  let hcases : (b ≡ 0) ⊎ (b ≡ 1) = omega only hbLt in
+  let hcol0 : col ≢ 2 * cx = λ hc.
+    elim hcases [
+    | inl hb0 ↦
+        let hk0 : k ≡ 16 * cy + 2 * cx + 0 =
+          hkform ∙ ap₂ (λ a b. 16 * cy + 8 * a + b) hb0 hc ∙ omega only in
+        hn0 (hk0 ∙ omega only)
+    | inr hb1 ↦
+        let hk1 : k ≡ 16 * cy + 2 * cx + 8 =
+          hkform ∙ ap₂ (λ a b. 16 * cy + 8 * a + b) hb1 hc ∙ omega only in
+        hn8 hk1
+    ] in
+  let hcol1 : col ≢ 2 * cx + 1 = λ hc.
+    elim hcases [
+    | inl hb0 ↦
+        let hk1 : k ≡ 16 * cy + 2 * cx + 1 =
+          hkform ∙ ap₂ (λ a b. 16 * cy + 8 * a + b) hb0 hc ∙ omega only in
+        hn1 (hk1 ∙ omega only)
+    | inr hb1 ↦
+        let hk9 : k ≡ 16 * cy + 2 * cx + 9 =
+          hkform ∙ ap₂ (λ a b. 16 * cy + 8 * a + b) hb1 hc ∙ omega only in
+        hn9 hk9
+    ] in
+  (hcol0, hcol1)
+
+pub ycond_step_other : (cy cx k : ℕ) → cx < 4 → k / 16 ≡ cy → k < 64
+    → k ≢ 16 * cy + 2 * cx → k ≢ 16 * cy + 2 * cx + 1
+    → k ≢ 16 * cy + 2 * cx + 8 → k ≢ 16 * cy + 2 * cx + 9
+    → fillEdgeYCond cy (cx + 1) k ≡ fillEdgeYCond cy cx k
+ycond_step_other cy cx k hcx hq hk hn0 hn1 hn8 hn9 =
+  let hnc = y_not_written_col cy cx k hcx hq hk hn0 hn1 hn8 hn9 in
+  let hstep : ltb (k % 8) (2 * (cx + 1)) ≡ ltb (k % 8) (2 * cx) =
+    ltb_threshold_step2 (k % 8) cx hnc.0 hnc.1 in
+  ycond_at_eq cy (cx + 1) k hq ∙ hstep ∙ sym (ycond_at_eq cy cx k hq)
+
+pub jpegcolorenc-fill_quadrant_color_420_edge-loop-cx-preserved {𝓁} :
+    jpegcolorenc-fill_quadrant_color_420_edge-loop-cx-preserved-goal {𝓁}
+unfolding fillEdgeYPrefix fillEdgeYInnerPrefix fillEdgeBQuadPrefix
+  fillEdgeRQuadPrefix fillEdgeBInnerPrefix fillEdgeRInnerPrefix
+  fillEdgeQuadChromaBModel fillEdgeQuadChromaRModel fillQuadCellCy fillQuadCellCx
+jpegcolorenc-fill_quadrant_color_420_edge-loop-cx-preserved known =
+  let inv = known.loop-cx.invariant in
+  let cx = known.loop-cx.cx in
+  let cx1 = known.cx.result in
+  let hNext : cx1 ≡ cx + 1 = known.cx.is in
+  let hcx4 : cx < 4 = known.loop-cx-test.is in
+  let cy = known.loop-cy.cy in
+  let hcy4 : cy < 4 = known.loop-cy-test.is in
+  let rgba = known.args.rgba.now in
+  let w = known.args.width in
+  let h = known.args.height in
+  let px0 = known.args.px0 in
+  let py0 = known.args.py0 in
+  let coff = known.args.coff in
+  let ybO = known.loop-cx.yb in
+  let cbO = known.loop-cx.cbb in
+  let crO = known.loop-cx.crb in
+  let baseY = known.loop-cy.yb in
+  let baseCB = known.loop-cy.cbb in
+  let baseCR = known.loop-cy.crb in
+  let yi = known.yi.result in
+  let hyi : yi ≡ cy * 16 + cx * 2 = known.yi.is in
+  let hyiF : yi ≡ 16 * cy + 2 * cx = hyi ∙ grind only in
+  let ci = known.ci.result in
+  let hci : ci ≡ (coff + cy * 8) + cx = known.ci.is in
+  let hciF : ci ≡ coff + cy * 8 + cx = hci ∙ grind only in
+  let v1 = known.from.result -ℤ pos 128 in
+  let v2 = known.from-2.result -ℤ pos 128 in
+  let v3 = known.from-3.result -ℤ pos 128 in
+  let v4 = known.from-4.result -ℤ pos 128 in
+  let vcb = known.from-5.result -ℤ pos 128 in
+  let vcr = known.from-6.result -ℤ pos 128 in
+  let s1 = set ybO yi v1 in
+  let s2 = set s1 (yi + 1) v2 in
+  let s3 = set s2 (yi + 8) v3 in
+  let ybN = set s3 (yi + 9) v4 in
+  let cbN = set cbO ci vcb in
+  let crN = set crO ci vcr in
+  let hle' : cx + 1 ≤ 4 = omega only (hcx4) in
+  let hle : cx1 ≤ 4 = subst (λ z. z ≤ 4) (sym hNext) hle' in
+  let hyl : length ybO ≡ 64 = inv.1 in
+  let hcl : length cbO ≡ 64 = inv.2 in
+  let hrl : length crO ≡ 64 = inv.3 in
+  let hylN : length ybN ≡ 64 =
+    length-set s3 (yi + 9) v4
+    ∙ length-set s2 (yi + 8) v3
+    ∙ length-set s1 (yi + 1) v2
+    ∙ length-set ybO yi v1
+    ∙ hyl in
+  let hclN : length cbN ≡ 64 = length-set cbO ci vcb ∙ hcl in
+  let hrlN : length crN ≡ 64 = length-set crO ci vcr ∙ hrl in
+  let wrapv : (self other r : ℕ) → self < 2 ^ 17 → other < 16
+      → r ≤ self + other → r % 2 ^ 32 ≡ (self + other) % 2 ^ 32
+      → r ≡ self + other =
+    λ self other r hs ho hmost hlow. wrap_add_plain self other r hs ho hmost hlow in
+  let hrange : (r : ℕ) → r < (address_space known.target) → r < 2 ^ 64 =
+    λ r hr. subst (λ z. r < z) known.wide_words.address_space hr in
+  let hvals : (px0 < 65536 × py0 < 65536) →
+      (known.wrapping_add-xcol.result ≡ px0 + 2 * cx)
+      × (known.wrapping_add-yrow.result ≡ py0 + 2 * cy)
+      × (known.wrapping_add.result ≡ px0 + (2 * cx + 1))
+      × (known.wrapping_add-2.result ≡ py0 + (2 * cy + 1))
+      × (known.wrapping_add-3.result ≡ px0 + (2 * cx + 1))
+      × (known.wrapping_add-4.result ≡ py0 + (2 * cy + 1)) =
+    λ hpx.
+      let hxself : px0 < 2 ^ 17 = omega only (hpx.0) in
+      let hyself : py0 < 2 ^ 17 = omega only (hpx.1) in
+      let hxcol : known.wrapping_add-xcol.result ≡ px0 + 2 * cx =
+        wrapv px0 (cx * 2) known.wrapping_add-xcol.result hxself
+          (omega only hcx4) (omega only known.wrapping_add-xcol.ensures.at_most)
+          known.wrapping_add-xcol.ensures.low_bits ∙ omega only in
+      let hyrow : known.wrapping_add-yrow.result ≡ py0 + 2 * cy =
+        wrapv py0 (cy * 2) known.wrapping_add-yrow.result hyself
+          (omega only hcy4) (omega only known.wrapping_add-yrow.ensures.at_most)
+          known.wrapping_add-yrow.ensures.low_bits ∙ omega only in
+      let hxself2 : known.wrapping_add-xcol.result < 2 ^ 17 =
+        omega only (hxcol, hpx.0, hcx4) in
+      let hyself2 : known.wrapping_add-yrow.result < 2 ^ 17 =
+        omega only (hyrow, hpx.1, hcy4) in
+      let hxnext : known.wrapping_add.result ≡ px0 + (2 * cx + 1) =
+        let raw : known.wrapping_add.result
+            ≡ known.wrapping_add-xcol.result + 1 =
+          wrapv known.wrapping_add-xcol.result 1 known.wrapping_add.result
+            hxself2 (omega only) (omega only known.wrapping_add.ensures.at_most)
+            known.wrapping_add.ensures.low_bits in
+        raw ∙ ap (λ z. z + 1) hxcol ∙ omega only in
+      let hynext : known.wrapping_add-2.result ≡ py0 + (2 * cy + 1) =
+        let raw : known.wrapping_add-2.result ≡
+            known.wrapping_add-yrow.result + 1 =
+          wrapv known.wrapping_add-yrow.result 1 known.wrapping_add-2.result
+            hyself2 (omega only) (omega only known.wrapping_add-2.ensures.at_most)
+            known.wrapping_add-2.ensures.low_bits in
+        raw ∙ ap (λ z. z + 1) hyrow ∙ omega only in
+      let hxnext3 : known.wrapping_add-3.result ≡ px0 + (2 * cx + 1) =
+        let raw : known.wrapping_add-3.result ≡
+            known.wrapping_add-xcol.result + 1 =
+          wrapv known.wrapping_add-xcol.result 1 known.wrapping_add-3.result
+            hxself2 (omega only) (omega only known.wrapping_add-3.ensures.at_most)
+            known.wrapping_add-3.ensures.low_bits in
+        raw ∙ ap (λ z. z + 1) hxcol ∙ omega only in
+      let hynext4 : known.wrapping_add-4.result ≡ py0 + (2 * cy + 1) =
+        let raw : known.wrapping_add-4.result ≡
+            known.wrapping_add-yrow.result + 1 =
+          wrapv known.wrapping_add-yrow.result 1 known.wrapping_add-4.result
+            hyself2 (omega only) (omega only known.wrapping_add-4.ensures.at_most)
+            known.wrapping_add-4.ensures.low_bits in
+        raw ∙ ap (λ z. z + 1) hyrow ∙ omega only in
+      (hxcol, hyrow, hxnext, hynext, hxnext3, hynext4) in
+  let hvalY0 : v1 ≡ fillEdgeYLevelAt rgba w h
+      known.wrapping_add-xcol.result known.wrapping_add-yrow.result =
+    let hf : known.from.result
+        ≡ pos known.pixel_ycbcr_at-y00.result.0 = known.from.ensures.value in
+    let hb : known.pixel_ycbcr_at-y00.result.0
+        ≡ fillClampFastByte rgba w h 0
+          known.wrapping_add-xcol.result known.wrapping_add-yrow.result =
+      pixel_edge0 rgba w h known.wrapping_add-xcol.result
+        known.wrapping_add-yrow.result known.pixel_ycbcr_at-y00.result
+        known.pixel_ycbcr_at-y00.ensures.value in
+    ap (λ z. z -ℤ pos 128) hf
+      ∙ edge_y_written rgba w h known.wrapping_add-xcol.result
+          known.wrapping_add-yrow.result known.pixel_ycbcr_at-y00.result.0 hb in
+  let hvalY1 : v2 ≡ fillEdgeYLevelAt rgba w h
+      known.wrapping_add.result known.wrapping_add-yrow.result =
+    let hf : known.from-2.result
+        ≡ pos known.pixel_ycbcr_at-y01.result.0 = known.from-2.ensures.value in
+    let hb : known.pixel_ycbcr_at-y01.result.0
+        ≡ fillClampFastByte rgba w h 0
+          known.wrapping_add.result known.wrapping_add-yrow.result =
+      pixel_edge0 rgba w h known.wrapping_add.result
+        known.wrapping_add-yrow.result known.pixel_ycbcr_at-y01.result
+        known.pixel_ycbcr_at-y01.ensures.value in
+    ap (λ z. z -ℤ pos 128) hf
+      ∙ edge_y_written rgba w h known.wrapping_add.result
+          known.wrapping_add-yrow.result known.pixel_ycbcr_at-y01.result.0 hb in
+  let hvalY2 : v3 ≡ fillEdgeYLevelAt rgba w h
+      known.wrapping_add-xcol.result known.wrapping_add-2.result =
+    let hf : known.from-3.result
+        ≡ pos known.pixel_ycbcr_at-y10.result.0 = known.from-3.ensures.value in
+    let hb : known.pixel_ycbcr_at-y10.result.0
+        ≡ fillClampFastByte rgba w h 0
+          known.wrapping_add-xcol.result known.wrapping_add-2.result =
+      pixel_edge0 rgba w h known.wrapping_add-xcol.result
+        known.wrapping_add-2.result known.pixel_ycbcr_at-y10.result
+        known.pixel_ycbcr_at-y10.ensures.value in
+    ap (λ z. z -ℤ pos 128) hf
+      ∙ edge_y_written rgba w h known.wrapping_add-xcol.result
+          known.wrapping_add-2.result known.pixel_ycbcr_at-y10.result.0 hb in
+  let hvalY3 : v4 ≡ fillEdgeYLevelAt rgba w h
+      known.wrapping_add-3.result known.wrapping_add-4.result =
+    let hf : known.from-4.result
+        ≡ pos known.pixel_ycbcr_at-y11.result.0 = known.from-4.ensures.value in
+    let hb : known.pixel_ycbcr_at-y11.result.0
+        ≡ fillClampFastByte rgba w h 0
+          known.wrapping_add-3.result known.wrapping_add-4.result =
+      pixel_edge0 rgba w h known.wrapping_add-3.result
+        known.wrapping_add-4.result known.pixel_ycbcr_at-y11.result
+        known.pixel_ycbcr_at-y11.ensures.value in
+    ap (λ z. z -ℤ pos 128) hf
+      ∙ edge_y_written rgba w h known.wrapping_add-3.result
+          known.wrapping_add-4.result known.pixel_ycbcr_at-y11.result.0 hb in
+  let hvals6 : (px0 < 65536 × py0 < 65536) →
+      (known.wrapping_add-xcol.result ≡ px0 + 2 * cx)
+      × (known.wrapping_add-yrow.result ≡ py0 + 2 * cy)
+      × (known.wrapping_add.result ≡ px0 + (2 * cx + 1))
+      × (known.wrapping_add-2.result ≡ py0 + (2 * cy + 1))
+      × (known.wrapping_add-3.result ≡ px0 + (2 * cx + 1))
+      × (known.wrapping_add-4.result ≡ py0 + (2 * cy + 1)) =
+    hvals in
+  let hvalCb : (px0 < 65536 × py0 < 65536) →
+      vcb ≡ fillEdgeChromaLevelAt rgba w h 1 (px0 + 2 * cx) (py0 + 2 * cy) =
+    λ hpx.
+      let hs = hvals6 hpx in
+      let hxcol = hs.0 in
+      let hyrow = hs.1 in
+      let hxnext = hs.2 in
+      let hynext = hs.3 in
+      let hx11 = hs.4 in
+      let hy11 = hs.5 in
+      let c00 = fillClampFastByte rgba w h 1 (px0 + 2 * cx) (py0 + 2 * cy) in
+      let c01 = fillClampFastByte rgba w h 1 ((px0 + 2 * cx) + 1) (py0 + 2 * cy) in
+      let c10 = fillClampFastByte rgba w h 1 (px0 + 2 * cx) ((py0 + 2 * cy) + 1) in
+      let c11 = fillClampFastByte rgba w h 1 ((px0 + 2 * cx) + 1) ((py0 + 2 * cy) + 1) in
+      let hb00 : known.pixel_ycbcr_at-y00.result.1 ≡ c00 =
+        pixel_edge1 rgba w h known.wrapping_add-xcol.result
+            known.wrapping_add-yrow.result known.pixel_ycbcr_at-y00.result
+            known.pixel_ycbcr_at-y00.ensures.value
+          ∙ ap₂ (λ a b. fillClampFastByte rgba w h 1 a b) hxcol hyrow in
+      let hb01 : known.pixel_ycbcr_at-y01.result.1 ≡ c01 =
+        pixel_edge1 rgba w h known.wrapping_add.result
+            known.wrapping_add-yrow.result known.pixel_ycbcr_at-y01.result
+            known.pixel_ycbcr_at-y01.ensures.value
+          ∙ ap₂ (λ a b. fillClampFastByte rgba w h 1 a b) hxnext hyrow
+          ∙ ap (λ a. fillClampFastByte rgba w h 1 a (py0 + 2 * cy)) (omega only) in
+      let hb10 : known.pixel_ycbcr_at-y10.result.1 ≡ c10 =
+        pixel_edge1 rgba w h known.wrapping_add-xcol.result
+            known.wrapping_add-2.result known.pixel_ycbcr_at-y10.result
+            known.pixel_ycbcr_at-y10.ensures.value
+          ∙ ap₂ (λ a b. fillClampFastByte rgba w h 1 a b) hxcol hynext
+          ∙ ap (λ b. fillClampFastByte rgba w h 1 (px0 + 2 * cx) b) (omega only) in
+      let hb11 : known.pixel_ycbcr_at-y11.result.1 ≡ c11 =
+        pixel_edge1 rgba w h known.wrapping_add-3.result
+            known.wrapping_add-4.result known.pixel_ycbcr_at-y11.result
+            known.pixel_ycbcr_at-y11.ensures.value
+          ∙ ap₂ (λ a b. fillClampFastByte rgba w h 1 a b) hx11 hy11
+          ∙ ap (λ a. fillClampFastByte rgba w h 1 a (py0 + (2 * cy + 1))) (omega only)
+          ∙ ap (λ b. fillClampFastByte rgba w h 1 ((px0 + 2 * cx) + 1) b) (omega only) in
+      let hscbSum : known.scb.result ≡ c00 + c01 + c10 + c11 + 2 =
+        known.scb.is ∙ grind only (hb00, hb01, hb10, hb11) in
+      let havgCb : known.avgcb.result ≡ (c00 + c01 + c10 + c11 + 2) / 4 =
+        known.avgcb.is ∙ ap (λ z. z / 4) hscbSum in
+      let hfrom : known.from-5.result ≡ pos known.avgcb.result =
+        known.from-5.ensures.value in
+      ap (λ z. z -ℤ pos 128) hfrom
+        ∙ edge_chroma_written rgba w h 1 (px0 + 2 * cx) (py0 + 2 * cy)
+            c00 c01 c10 c11 known.avgcb.result refl refl refl refl havgCb in
+  let hvalCr : (px0 < 65536 × py0 < 65536) →
+      vcr ≡ fillEdgeChromaLevelAt rgba w h 2 (px0 + 2 * cx) (py0 + 2 * cy) =
+    λ hpx.
+      let hs = hvals6 hpx in
+      let hxcol = hs.0 in
+      let hyrow = hs.1 in
+      let hxnext = hs.2 in
+      let hynext = hs.3 in
+      let hx11 = hs.4 in
+      let hy11 = hs.5 in
+      let c00 = fillClampFastByte rgba w h 2 (px0 + 2 * cx) (py0 + 2 * cy) in
+      let c01 = fillClampFastByte rgba w h 2 ((px0 + 2 * cx) + 1) (py0 + 2 * cy) in
+      let c10 = fillClampFastByte rgba w h 2 (px0 + 2 * cx) ((py0 + 2 * cy) + 1) in
+      let c11 = fillClampFastByte rgba w h 2 ((px0 + 2 * cx) + 1) ((py0 + 2 * cy) + 1) in
+      let hb00 : known.pixel_ycbcr_at-y00.result.2 ≡ c00 =
+        pixel_edge2 rgba w h known.wrapping_add-xcol.result
+            known.wrapping_add-yrow.result known.pixel_ycbcr_at-y00.result
+            known.pixel_ycbcr_at-y00.ensures.value
+          ∙ ap₂ (λ a b. fillClampFastByte rgba w h 2 a b) hxcol hyrow in
+      let hb01 : known.pixel_ycbcr_at-y01.result.2 ≡ c01 =
+        pixel_edge2 rgba w h known.wrapping_add.result
+            known.wrapping_add-yrow.result known.pixel_ycbcr_at-y01.result
+            known.pixel_ycbcr_at-y01.ensures.value
+          ∙ ap₂ (λ a b. fillClampFastByte rgba w h 2 a b) hxnext hyrow
+          ∙ ap (λ a. fillClampFastByte rgba w h 2 a (py0 + 2 * cy)) (omega only) in
+      let hb10 : known.pixel_ycbcr_at-y10.result.2 ≡ c10 =
+        pixel_edge2 rgba w h known.wrapping_add-xcol.result
+            known.wrapping_add-2.result known.pixel_ycbcr_at-y10.result
+            known.pixel_ycbcr_at-y10.ensures.value
+          ∙ ap₂ (λ a b. fillClampFastByte rgba w h 2 a b) hxcol hynext
+          ∙ ap (λ b. fillClampFastByte rgba w h 2 (px0 + 2 * cx) b) (omega only) in
+      let hb11 : known.pixel_ycbcr_at-y11.result.2 ≡ c11 =
+        pixel_edge2 rgba w h known.wrapping_add-3.result
+            known.wrapping_add-4.result known.pixel_ycbcr_at-y11.result
+            known.pixel_ycbcr_at-y11.ensures.value
+          ∙ ap₂ (λ a b. fillClampFastByte rgba w h 2 a b) hx11 hy11
+          ∙ ap (λ a. fillClampFastByte rgba w h 2 a (py0 + (2 * cy + 1))) (omega only)
+          ∙ ap (λ b. fillClampFastByte rgba w h 2 ((px0 + 2 * cx) + 1) b) (omega only) in
+      let hscrSum : known.scr.result ≡ c00 + c01 + c10 + c11 + 2 =
+        known.scr.is ∙ grind only (hb00, hb01, hb10, hb11) in
+      let havgCr : known.avgcr.result ≡ (c00 + c01 + c10 + c11 + 2) / 4 =
+        known.avgcr.is ∙ ap (λ z. z / 4) hscrSum in
+      let hfrom : known.from-6.result ≡ pos known.avgcr.result =
+        known.from-6.ensures.value in
+      ap (λ z. z -ℤ pos 128) hfrom
+        ∙ edge_chroma_written rgba w h 2 (px0 + 2 * cx) (py0 + 2 * cy)
+            c00 c01 c10 c11 known.avgcr.result refl refl refl refl havgCr in
+  let hY : (px0 < 65536 × py0 < 65536) → (k : ℕ) → k < 64 →
+      get_elem? ybN k ≡ some (fillEdgeYInnerPrefix baseY rgba w h px0 py0
+        cy cx1 k) =
+    λ hpx k hk.
+      let q = k / 16 in
+      let col = k % 8 in
+      let modelK = fillEdgeYLevelAt rgba w h (px0 + col) (py0 + k / 8) in
+      let basev = get_or baseY k (pos 0) in
+      let hpfxOf : (fillEdgeYCond cy cx1 k ≡ true) →
+          fillEdgeYInnerPrefix baseY rgba w h px0 py0 cy cx1 k ≡ modelK =
+        λ hc.
+          fillEdgeYInnerPrefix_unfold baseY rgba w h px0 py0 cy cx1 k
+            ∙ ap (λ z. cond z modelK basev) hc
+            ∙ cond_bool_true modelK basev refl in
+      elim (same_or_not k yi) [
+      | inl hkYi ↦
+          let hget : get_elem? ybN yi ≡ some v1 =
+            let h1 : get_elem? ybN yi ≡ get_elem? s3 yi =
+              at_set_other s3 (yi + 9) yi v4 (λ e. omega only (hyiF, e)) in
+            let h2 : get_elem? s3 yi ≡ get_elem? s2 yi =
+              at_set_other s2 (yi + 8) yi v3 (λ e. omega only (hyiF, e)) in
+            let h3 : get_elem? s2 yi ≡ get_elem? s1 yi =
+              at_set_other s1 (yi + 1) yi v2 (λ e. omega only (hyiF, e)) in
+            let hbnd : yi < length ybO =
+              subst (λ z. yi < z) (sym hyl)
+                (omega only (hyiF, hcy4, hcx4)) in
+            h1 ∙ h2 ∙ h3 ∙ at_set_same ybO yi v1 hbnd in
+          let hgetK : get_elem? ybN k ≡ some v1 =
+            ap (λ z. get_elem? ybN z) hkYi ∙ hget in
+          let hyiDiv : yi / 8 ≡ 2 * cy =
+            ap (λ z. z / 8) hyiF ∙ div8_2cx cy cx hcx4 in
+          let hyiMod : yi % 8 ≡ 2 * cx =
+            ap (λ z. z % 8) hyiF ∙ mod8_2cx cy cx hcx4 in
+          let hq : yi / 16 ≡ cy =
+            ap (λ z. z / 16) hyiF ∙ div16_mul_add cy (2 * cx) (omega only hcx4) in
+          let hcondYi : fillEdgeYCond cy cx1 yi ≡ true =
+            ap (λ z. fillEdgeYCond cy z yi) hNext
+            ∙ ycond_at_eq cy (cx + 1) yi hq
+            ∙ ap (λ z. ltb z (2 * (cx + 1))) hyiMod
+            ∙ (ltb-eq-true_iff (2 * cx) (2 * (cx + 1))).1 (omega only hcx4) in
+          let hcondK : fillEdgeYCond cy cx1 k ≡ true =
+            ap (λ z. fillEdgeYCond cy cx1 z) hkYi ∙ hcondYi in
+          let hs = hvals6 hpx in
+          let hxcol = hs.0 in
+          let hyrow = hs.1 in
+          let vEqPlain : v1 ≡ fillEdgeYLevelAt rgba w h (px0 + 2 * cx) (py0 + 2 * cy) =
+            hvalY0 ∙ ap₂ (λ a b. fillEdgeYLevelAt rgba w h a b) hxcol hyrow in
+          let modelEq : fillEdgeYLevelAt rgba w h (px0 + 2 * cx) (py0 + 2 * cy)
+              ≡ fillEdgeYLevelAt rgba w h (px0 + col) (py0 + k / 8) =
+            ap₂ (λ a b. fillEdgeYLevelAt rgba w h (px0 + a) (py0 + b))
+              (sym hyiMod) (sym hyiDiv)
+            ∙ ap₂ (λ a b. fillEdgeYLevelAt rgba w h (px0 + a) (py0 + b))
+              (ap (λ z. z % 8) (sym hkYi)) (ap (λ z. z / 8) (sym hkYi)) in
+          let vEqModel : v1 ≡ modelK = vEqPlain ∙ modelEq in
+          let hpfx : fillEdgeYInnerPrefix baseY rgba w h px0 py0 cy cx1 k
+              ≡ modelK = hpfxOf hcondK in
+          hgetK ∙ ap some (vEqModel ∙ sym hpfx)
+      | inr hkNeYi ↦
+          elim (same_or_not k (yi + 1)) [
+          | inl hkYi1 ↦
+              let hget : get_elem? ybN (yi + 1) ≡ some v2 =
+                let h1 : get_elem? ybN (yi + 1) ≡ get_elem? s3 (yi + 1) =
+                  at_set_other s3 (yi + 9) (yi + 1) v4
+                    (λ e. omega only (hyiF, e)) in
+                let h2 : get_elem? s3 (yi + 1) ≡ get_elem? s2 (yi + 1) =
+                  at_set_other s2 (yi + 8) (yi + 1) v3
+                    (λ e. omega only (hyiF, e)) in
+                let hbnd : yi + 1 < length s1 =
+                  subst (λ z. yi + 1 < z)
+                    (sym (length-set ybO yi v1 ∙ hyl))
+                    (omega only (hyiF, hcy4, hcx4)) in
+                h1 ∙ h2 ∙ at_set_same s1 (yi + 1) v2 hbnd in
+              let hgetK : get_elem? ybN k ≡ some v2 =
+                ap (λ z. get_elem? ybN z) hkYi1 ∙ hget in
+              let hkF : yi + 1 ≡ 16 * cy + 2 * cx + 1 =
+                ap (λ z. z + 1) hyiF ∙ grind only in
+              let hdiv : (yi + 1) / 8 ≡ 2 * cy =
+                ap (λ z. z / 8) hkF ∙ div8_2cx1 cy cx hcx4 in
+              let hmod : (yi + 1) % 8 ≡ 2 * cx + 1 =
+                ap (λ z. z % 8) hkF ∙ mod8_2cx1 cy cx hcx4 in
+              let hq : (yi + 1) / 16 ≡ cy =
+                ap (λ z. z / 16) hkF ∙ div16_yi cy cx 1 (omega only hcx4) in
+              let hcondIdx : fillEdgeYCond cy cx1 (yi + 1) ≡ true =
+                ap (λ z. fillEdgeYCond cy z (yi + 1)) hNext
+                ∙ ycond_at_eq cy (cx + 1) (yi + 1) hq
+                ∙ ap (λ z. ltb z (2 * (cx + 1))) hmod
+                ∙ (ltb-eq-true_iff (2 * cx + 1) (2 * (cx + 1))).1
+                    (omega only hcx4) in
+              let hcondK : fillEdgeYCond cy cx1 k ≡ true =
+                ap (λ z. fillEdgeYCond cy cx1 z) hkYi1 ∙ hcondIdx in
+              let hs = hvals6 hpx in
+              let hxnext = hs.2 in
+              let hyrow = hs.1 in
+              let vEqPlain : v2 ≡ fillEdgeYLevelAt rgba w h
+                  (px0 + (2 * cx + 1)) (py0 + 2 * cy) =
+                hvalY1 ∙ ap₂ (λ a b. fillEdgeYLevelAt rgba w h a b) hxnext hyrow in
+              let modelEq : fillEdgeYLevelAt rgba w h
+                  (px0 + (2 * cx + 1)) (py0 + 2 * cy)
+                  ≡ fillEdgeYLevelAt rgba w h (px0 + col) (py0 + k / 8) =
+                ap₂ (λ a b. fillEdgeYLevelAt rgba w h (px0 + a) (py0 + b))
+                  (sym hmod) (sym hdiv)
+                ∙ ap₂ (λ a b. fillEdgeYLevelAt rgba w h (px0 + a) (py0 + b))
+                  (ap (λ z. z % 8) (sym hkYi1)) (ap (λ z. z / 8) (sym hkYi1)) in
+              let vEqModel : v2 ≡ modelK = vEqPlain ∙ modelEq in
+              let hpfx : fillEdgeYInnerPrefix baseY rgba w h px0 py0 cy cx1 k
+                  ≡ modelK = hpfxOf hcondK in
+              hgetK ∙ ap some (vEqModel ∙ sym hpfx)
+          | inr hkNeYi1 ↦
+              elim (same_or_not k (yi + 8)) [
+              | inl hkYi8 ↦
+                  let hget : get_elem? ybN (yi + 8) ≡ some v3 =
+                    let h1 : get_elem? ybN (yi + 8) ≡ get_elem? s3 (yi + 8) =
+                      at_set_other s3 (yi + 9) (yi + 8) v4
+                        (λ e. omega only (hyiF, e)) in
+                    let hbnd : yi + 8 < length s2 =
+                      subst (λ z. yi + 8 < z)
+                        (sym (length-set s1 (yi + 1) v2
+                          ∙ length-set ybO yi v1 ∙ hyl))
+                        (omega only (hyiF, hcy4, hcx4)) in
+                    h1 ∙ at_set_same s2 (yi + 8) v3 hbnd in
+                  let hgetK : get_elem? ybN k ≡ some v3 =
+                    ap (λ z. get_elem? ybN z) hkYi8 ∙ hget in
+                  let hkF : yi + 8 ≡ 16 * cy + 2 * cx + 8 =
+                    ap (λ z. z + 8) hyiF ∙ grind only in
+                  let hdiv : (yi + 8) / 8 ≡ 2 * cy + 1 =
+                    ap (λ z. z / 8) hkF ∙ div8_2cx8 cy cx hcx4 in
+                  let hmod : (yi + 8) % 8 ≡ 2 * cx =
+                    ap (λ z. z % 8) hkF ∙ mod8_2cx8 cy cx hcx4 in
+                  let hq : (yi + 8) / 16 ≡ cy =
+                    ap (λ z. z / 16) hkF ∙ div16_yi cy cx 8 (omega only hcx4) in
+                  let hcondIdx : fillEdgeYCond cy cx1 (yi + 8) ≡ true =
+                    ap (λ z. fillEdgeYCond cy z (yi + 8)) hNext
+                    ∙ ycond_at_eq cy (cx + 1) (yi + 8) hq
+                    ∙ ap (λ z. ltb z (2 * (cx + 1))) hmod
+                    ∙ (ltb-eq-true_iff (2 * cx) (2 * (cx + 1))).1
+                        (omega only hcx4) in
+                  let hcondK : fillEdgeYCond cy cx1 k ≡ true =
+                    ap (λ z. fillEdgeYCond cy cx1 z) hkYi8 ∙ hcondIdx in
+                  let hs = hvals6 hpx in
+                  let hxcol = hs.0 in
+                  let hynext = hs.3 in
+                  let vEqPlain : v3 ≡ fillEdgeYLevelAt rgba w h
+                      (px0 + 2 * cx) (py0 + (2 * cy + 1)) =
+                    hvalY2 ∙ ap₂ (λ a b. fillEdgeYLevelAt rgba w h a b) hxcol hynext in
+                  let modelEq : fillEdgeYLevelAt rgba w h
+                      (px0 + 2 * cx) (py0 + (2 * cy + 1))
+                      ≡ fillEdgeYLevelAt rgba w h (px0 + col) (py0 + k / 8) =
+                    ap₂ (λ a b. fillEdgeYLevelAt rgba w h (px0 + a) (py0 + b))
+                      (sym hmod) (sym hdiv)
+                    ∙ ap₂ (λ a b. fillEdgeYLevelAt rgba w h (px0 + a) (py0 + b))
+                      (ap (λ z. z % 8) (sym hkYi8)) (ap (λ z. z / 8) (sym hkYi8)) in
+                  let vEqModel : v3 ≡ modelK = vEqPlain ∙ modelEq in
+                  let hpfx : fillEdgeYInnerPrefix baseY rgba w h px0 py0 cy cx1 k
+                      ≡ modelK = hpfxOf hcondK in
+                  hgetK ∙ ap some (vEqModel ∙ sym hpfx)
+              | inr hkNeYi8 ↦
+                  elim (same_or_not k (yi + 9)) [
+                  | inl hkYi9 ↦
+                      let hget : get_elem? ybN (yi + 9) ≡ some v4 =
+                        let hbnd : yi + 9 < length s3 =
+                          subst (λ z. yi + 9 < z)
+                            (sym (length-set s2 (yi + 8) v3
+                              ∙ length-set s1 (yi + 1) v2
+                              ∙ length-set ybO yi v1 ∙ hyl))
+                            (omega only (hyiF, hcy4, hcx4)) in
+                        at_set_same s3 (yi + 9) v4 hbnd in
+                      let hgetK : get_elem? ybN k ≡ some v4 =
+                        ap (λ z. get_elem? ybN z) hkYi9 ∙ hget in
+                      let hkF : yi + 9 ≡ 16 * cy + 2 * cx + 9 =
+                        ap (λ z. z + 9) hyiF ∙ grind only in
+                      let hdiv : (yi + 9) / 8 ≡ 2 * cy + 1 =
+                        ap (λ z. z / 8) hkF ∙ div8_2cx9 cy cx hcx4 in
+                      let hmod : (yi + 9) % 8 ≡ 2 * cx + 1 =
+                        ap (λ z. z % 8) hkF ∙ mod8_2cx9 cy cx hcx4 in
+                      let hq : (yi + 9) / 16 ≡ cy =
+                        ap (λ z. z / 16) hkF ∙ div16_yi cy cx 9 (omega only hcx4) in
+                      let hcondIdx : fillEdgeYCond cy cx1 (yi + 9) ≡ true =
+                        ap (λ z. fillEdgeYCond cy z (yi + 9)) hNext
+                        ∙ ycond_at_eq cy (cx + 1) (yi + 9) hq
+                        ∙ ap (λ z. ltb z (2 * (cx + 1))) hmod
+                        ∙ (ltb-eq-true_iff (2 * cx + 1) (2 * (cx + 1))).1
+                            (omega only hcx4) in
+                      let hcondK : fillEdgeYCond cy cx1 k ≡ true =
+                        ap (λ z. fillEdgeYCond cy cx1 z) hkYi9 ∙ hcondIdx in
+                      let hs = hvals6 hpx in
+                      let hx11 = hs.4 in
+                      let hy11 = hs.5 in
+                      let vEqPlain : v4 ≡ fillEdgeYLevelAt rgba w h
+                          (px0 + (2 * cx + 1)) (py0 + (2 * cy + 1)) =
+                        hvalY3 ∙ ap₂ (λ a b. fillEdgeYLevelAt rgba w h a b) hx11 hy11 in
+                      let modelEq : fillEdgeYLevelAt rgba w h
+                          (px0 + (2 * cx + 1)) (py0 + (2 * cy + 1))
+                          ≡ fillEdgeYLevelAt rgba w h (px0 + col) (py0 + k / 8) =
+                        ap₂ (λ a b. fillEdgeYLevelAt rgba w h (px0 + a) (py0 + b))
+                          (sym hmod) (sym hdiv)
+                        ∙ ap₂ (λ a b. fillEdgeYLevelAt rgba w h (px0 + a) (py0 + b))
+                          (ap (λ z. z % 8) (sym hkYi9)) (ap (λ z. z / 8) (sym hkYi9)) in
+                      let vEqModel : v4 ≡ modelK = vEqPlain ∙ modelEq in
+                      let hpfx : fillEdgeYInnerPrefix baseY rgba w h px0 py0 cy cx1 k
+                          ≡ modelK = hpfxOf hcondK in
+                      hgetK ∙ ap some (vEqModel ∙ sym hpfx)
+                  | inr hkNeYi9 ↦
+                      let hne0F : k ≢ 16 * cy + 2 * cx = λ e.
+                        hkNeYi (e ∙ sym hyiF) in
+                      let hne1F : k ≢ 16 * cy + 2 * cx + 1 = λ e.
+                        hkNeYi1 (e ∙ sym (ap (λ z. z + 1) hyiF ∙ grind only)) in
+                      let hne8F : k ≢ 16 * cy + 2 * cx + 8 = λ e.
+                        hkNeYi8 (e ∙ sym (ap (λ z. z + 8) hyiF ∙ grind only)) in
+                      let hne9F : k ≢ 16 * cy + 2 * cx + 9 = λ e.
+                        hkNeYi9 (e ∙ sym (ap (λ z. z + 9) hyiF ∙ grind only)) in
+                      let hne9i : k ≢ yi + 9 = λ e.
+                        hne9F (e ∙ ap (λ z. z + 9) hyiF) in
+                      let hne8i : k ≢ yi + 8 = λ e.
+                        hne8F (e ∙ ap (λ z. z + 8) hyiF) in
+                      let hne1i : k ≢ yi + 1 = λ e.
+                        hne1F (e ∙ ap (λ z. z + 1) hyiF) in
+                      let hne0i : k ≢ yi = λ e. hne0F (e ∙ hyiF) in
+                      let hgetOld : get_elem? ybN k ≡ get_elem? ybO k =
+                        at_set_other s3 (yi + 9) k v4 hne9i
+                        ∙ at_set_other s2 (yi + 8) k v3 hne8i
+                        ∙ at_set_other s1 (yi + 1) k v2 hne1i
+                        ∙ at_set_other ybO yi k v1 hne0i in
+                      let hcondStep : fillEdgeYCond cy (cx + 1) k ≡ fillEdgeYCond cy cx k =
+                        elim (dec_lt (k / 16) cy) [
+                        | yes hltq ↦
+                            let ht : ltb (k / 16) cy ≡ true =
+                              (ltb-eq-true_iff _ _).1 hltq in
+                            ycond_true_lt cy (cx + 1) k ht
+                              ∙ sym (ycond_true_lt cy cx k ht)
+                        | no hnltq ↦
+                            let inner : fillEdgeYCond cy (cx + 1) k ≡ fillEdgeYCond cy cx k =
+                              elim (dec_lt cy (k / 16)) [
+                              | yes hcylt ↦
+                                  let hf : ltb (k / 16) cy ≡ false =
+                                    (ltb-eq-false_iff _ _).1 (omega only hcylt) in
+                                  let he : eqb (k / 16) cy ≡ false =
+                                    (eqb-eq-false_iff _ _).1 (omega only hcylt) in
+                                  ycond_false_gt cy (cx + 1) k hf he
+                                    ∙ sym (ycond_false_gt cy cx k hf he)
+                              | no hncylt ↦
+                                  let hq : k / 16 ≡ cy =
+                                    omega only (hnltq, hncylt) in
+                                  ycond_step_other cy cx k hcx4 hq hk
+                                    hne0F hne1F hne8F hne9F
+                              ] in inner
+                        ] in
+                      let hcondEq : fillEdgeYCond cy cx1 k ≡ fillEdgeYCond cy cx k =
+                        ap (λ z. fillEdgeYCond cy z k) hNext ∙ hcondStep in
+                      let holdHold : get_elem? ybO k
+                          ≡ some (fillEdgeYInnerPrefix baseY rgba w h px0 py0
+                              cy cx k) =
+                        inv.4 hpx k hk in
+                      let hpfx : fillEdgeYInnerPrefix baseY rgba w h px0 py0 cy cx1 k
+                          ≡ fillEdgeYInnerPrefix baseY rgba w h px0 py0 cy cx k =
+                        fillEdgeYInnerPrefix_unfold baseY rgba w h px0 py0 cy cx1 k
+                        ∙ ap (λ z. cond z modelK basev) hcondEq
+                        ∙ sym (fillEdgeYInnerPrefix_unfold baseY rgba w h px0 py0 cy cx k) in
+                      hgetOld ∙ holdHold ∙ ap some (sym hpfx)
+                  ]
+              ]
+          ]
+      ] in
+  let hC : (px0 < 65536 × py0 < 65536) → coff % 4 ≡ 0 → (k : ℕ) → k < 64 →
+      (get_elem? cbN k ≡ some (fillEdgeBInnerPrefix baseCB rgba w h px0 py0
+        coff cy cx1 k))
+      × (get_elem? crN k ≡ some (fillEdgeRInnerPrefix baseCR rgba w h px0 py0
+        coff cy cx1 k)) =
+    λ hpx hcoff k hk.
+      let hc4 : cy < 4 = hcy4 in
+      let hcx4' : cx < 4 = hcx4 in
+      elim (same_or_not k ci) [
+      | inl hkCi ↦
+          let hcc = cellcond_step_ci coff cy cx (omega only known.requires)
+            hcoff hcy4 hcx4 in
+          let hcondK : fillEdgeCellCond coff cy cx1 ci ≡ true =
+            ap (λ z. fillEdgeCellCond coff cy z ci) hNext
+              ∙ (ap (λ z. fillEdgeCellCond coff cy (cx + 1) z) hciF ∙ hcc.0) in
+          let hcib : ci < length cbO =
+            subst (λ z. ci < z) (sym hcl)
+              (omega only (known.requires, hciF, hcy4, hcx4)) in
+          let hcri : ci < length crO =
+            subst (λ z. ci < z) (sym hrl)
+              (omega only (known.requires, hciF, hcy4, hcx4)) in
+          let hgetCb : get_elem? cbN ci ≡ some vcb =
+            at_set_same cbO ci vcb hcib in
+          let hgetCr : get_elem? crN ci ≡ some vcr =
+            at_set_same crO ci vcr hcri in
+          let hgetCbK : get_elem? cbN k ≡ some vcb =
+            ap (λ z. get_elem? cbN z) hkCi ∙ hgetCb in
+          let hgetCrK : get_elem? crN k ≡ some vcr =
+            ap (λ z. get_elem? crN z) hkCi ∙ hgetCr in
+          let hcyE : fillQuadCellCy coff ci ≡ cy =
+            ap (λ z. fillQuadCellCy coff z) hciF
+              ∙ aligned_cell_cy coff cy cx (omega only known.requires)
+                  hcoff hcy4 hcx4 in
+          let hcxE : fillQuadCellCx coff ci ≡ cx =
+            ap (λ z. fillQuadCellCx coff z) hciF
+              ∙ aligned_cell_cx coff cy cx (omega only known.requires) hcoff hcy4 hcx4 in
+          let hmodelCb : fillEdgeQuadChromaBModel rgba w h px0 py0
+              (fillQuadCellCy coff ci) (fillQuadCellCx coff ci)
+              ≡ fillEdgeChromaLevelAt rgba w h 1 (px0 + 2 * cx) (py0 + 2 * cy) =
+            fillEdgeQuadChromaBModel_unfold rgba w h px0 py0
+                (fillQuadCellCy coff ci) (fillQuadCellCx coff ci)
+              ∙ ap₂ (λ a b. fillEdgeChromaLevelAt rgba w h 1
+                  (px0 + 2 * a) (py0 + 2 * b)) hcxE hcyE in
+          let hmodelCr : fillEdgeQuadChromaRModel rgba w h px0 py0
+              (fillQuadCellCy coff ci) (fillQuadCellCx coff ci)
+              ≡ fillEdgeChromaLevelAt rgba w h 2 (px0 + 2 * cx) (py0 + 2 * cy) =
+            fillEdgeQuadChromaRModel_unfold rgba w h px0 py0
+                (fillQuadCellCy coff ci) (fillQuadCellCx coff ci)
+              ∙ ap₂ (λ a b. fillEdgeChromaLevelAt rgba w h 2
+                  (px0 + 2 * a) (py0 + 2 * b)) hcxE hcyE in
+          let hcondKk : fillEdgeCellCond coff cy cx1 k ≡ true =
+            ap (λ z. fillEdgeCellCond coff cy cx1 z) hkCi ∙ hcondK in
+          let hmodelCbK : fillEdgeQuadChromaBModel rgba w h px0 py0
+              (fillQuadCellCy coff k) (fillQuadCellCx coff k)
+              ≡ fillEdgeChromaLevelAt rgba w h 1 (px0 + 2 * cx) (py0 + 2 * cy) =
+            ap (λ z. fillEdgeQuadChromaBModel rgba w h px0 py0
+                (fillQuadCellCy coff z) (fillQuadCellCx coff z)) hkCi
+              ∙ hmodelCb in
+          let hmodelCrK : fillEdgeQuadChromaRModel rgba w h px0 py0
+              (fillQuadCellCy coff k) (fillQuadCellCx coff k)
+              ≡ fillEdgeChromaLevelAt rgba w h 2 (px0 + 2 * cx) (py0 + 2 * cy) =
+            ap (λ z. fillEdgeQuadChromaRModel rgba w h px0 py0
+                (fillQuadCellCy coff z) (fillQuadCellCx coff z)) hkCi
+              ∙ hmodelCr in
+          let hvalCbM : vcb ≡ fillEdgeQuadChromaBModel rgba w h px0 py0
+              (fillQuadCellCy coff k) (fillQuadCellCx coff k) =
+            hvalCb hpx ∙ sym hmodelCbK in
+          let hvalCrM : vcr ≡ fillEdgeQuadChromaRModel rgba w h px0 py0
+              (fillQuadCellCy coff k) (fillQuadCellCx coff k) =
+            hvalCr hpx ∙ sym hmodelCrK in
+          let hpfxCb : fillEdgeBInnerPrefix baseCB rgba w h px0 py0
+              coff cy cx1 k
+              ≡ fillEdgeQuadChromaBModel rgba w h px0 py0
+                (fillQuadCellCy coff k) (fillQuadCellCx coff k) =
+            fillEdgeBInnerPrefix_unfold baseCB rgba w h px0 py0 coff cy cx1 k
+              ∙ cond_bool_true _ (get_or baseCB k (pos 0)) hcondKk in
+          let hpfxCr : fillEdgeRInnerPrefix baseCR rgba w h px0 py0
+              coff cy cx1 k
+              ≡ fillEdgeQuadChromaRModel rgba w h px0 py0
+                (fillQuadCellCy coff k) (fillQuadCellCx coff k) =
+            fillEdgeRInnerPrefix_unfold baseCR rgba w h px0 py0 coff cy cx1 k
+              ∙ cond_bool_true _ (get_or baseCR k (pos 0)) hcondKk in
+          (hgetCbK ∙ ap some (hvalCbM ∙ sym hpfxCb),
+           hgetCrK ∙ ap some (hvalCrM ∙ sym hpfxCr))
+      | inr hneCi ↦
+          let hneCiF : k ≢ coff + cy * 8 + cx = λ e.
+            hneCi (e ∙ sym hciF) in
+          let hcondStep : fillEdgeCellCond coff cy (cx + 1) k
+              ≡ fillEdgeCellCond coff cy cx k =
+            cellcond_step_other coff cy cx k (omega only known.requires)
+              hcoff hcy4 hcx4 hk hneCiF in
+          let hcondEq : fillEdgeCellCond coff cy cx1 k
+              ≡ fillEdgeCellCond coff cy cx k =
+            ap (λ z. fillEdgeCellCond coff cy z k) hNext ∙ hcondStep in
+          let hgetOldCb : get_elem? cbN k ≡ get_elem? cbO k =
+            at_set_other cbO ci k vcb hneCi in
+          let hgetOldCr : get_elem? crN k ≡ get_elem? crO k =
+            at_set_other crO ci k vcr hneCi in
+          let o0 = inv.5 hpx hcoff k hk in
+          let hpfxCb : fillEdgeBInnerPrefix baseCB rgba w h px0 py0
+              coff cy cx1 k ≡ fillEdgeBInnerPrefix baseCB rgba w h px0 py0
+                coff cy cx k =
+            fillEdgeBInnerPrefix_unfold baseCB rgba w h px0 py0 coff cy cx1 k
+              ∙ ap (λ z. cond z (fillEdgeQuadChromaBModel rgba w h px0 py0
+                  (fillQuadCellCy coff k) (fillQuadCellCx coff k))
+                  (get_or baseCB k (pos 0))) hcondEq
+              ∙ sym (fillEdgeBInnerPrefix_unfold baseCB rgba w h px0 py0
+                  coff cy cx k) in
+          let hpfxCr : fillEdgeRInnerPrefix baseCR rgba w h px0 py0
+              coff cy cx1 k ≡ fillEdgeRInnerPrefix baseCR rgba w h px0 py0
+                coff cy cx k =
+            fillEdgeRInnerPrefix_unfold baseCR rgba w h px0 py0 coff cy cx1 k
+              ∙ ap (λ z. cond z (fillEdgeQuadChromaRModel rgba w h px0 py0
+                  (fillQuadCellCy coff k) (fillQuadCellCx coff k))
+                  (get_or baseCR k (pos 0))) hcondEq
+              ∙ sym (fillEdgeRInnerPrefix_unfold baseCR rgba w h px0 py0
+                  coff cy cx k) in
+          (hgetOldCb ∙ o0.0 ∙ ap some (sym hpfxCb),
+           hgetOldCr ∙ o0.1 ∙ ap some (sym hpfxCr))
+      ] in
+  (hle, hylN, hclN, hrlN, hY, hC)
+
+pub ltb_succ_iff : (n m : ℕ) → ltb n (m + 1) ≡ (ltb n m || eqb n m)
+ltb_succ_iff n m =
+  elim (dec_lt n m) [
+  | yes hlt ↦
+      let h1 : ltb n m ≡ true = (ltb-eq-true_iff n m).1 hlt in
+      let h2 : ltb n (m + 1) ≡ true =
+        (ltb-eq-true_iff n (m + 1)).1 (omega only hlt) in
+      let hr : (ltb n m || eqb n m) ≡ true =
+        ap (λ z. z || eqb n m) h1 ∙ or_true_l (eqb n m) in
+      h2 ∙ sym hr
+  | no hnlt ↦
+      let h0 : ltb n m ≡ false = (ltb-eq-false_iff n m).1 (omega only hnlt) in
+      elim (dec_lt m n) [
+      | yes hmn ↦
+          let h2 : ltb n (m + 1) ≡ false =
+            (ltb-eq-false_iff n (m + 1)).1 (omega only hmn) in
+          let he : eqb n m ≡ false =
+            (eqb-eq-false_iff n m).1 (omega only hmn) in
+          let hr : (ltb n m || eqb n m) ≡ false =
+            ap (λ z. z || eqb n m) h0
+            ∙ ap (λ z. false || z) he
+            ∙ or_false_l false in
+          h2 ∙ sym hr
+      | no hnm ↦
+          let heq : n ≡ m = omega only (hnlt, hnm) in
+          let h2 : ltb n (m + 1) ≡ true =
+            (ltb-eq-true_iff n (m + 1)).1 (omega only heq) in
+          let he : eqb n m ≡ true = (eqb-eq-true_iff n m).1 heq in
+          let hr : (ltb n m || eqb n m) ≡ true =
+            ap (λ z. z || eqb n m) h0
+            ∙ ap (λ z. false || z) he
+            ∙ or_false_l true in
+          h2 ∙ sym hr
+      ]
+  ]
+
+pub ltb_false_succ : (n m : ℕ) → ltb n (m + 1) ≡ false → ltb n m ≡ false
+ltb_false_succ n m h =
+  elim (dec_lt n m) [
+  | yes hlt ↦
+      let ht : ltb n (m + 1) ≡ true =
+        (ltb-eq-true_iff n (m + 1)).1 (omega only hlt) in
+      grind only (ht, h)
+  | no hnlt ↦ (ltb-eq-false_iff n m).1 (omega only hnlt)
+  ]
+
+pub fillEdgeYCond_four : (cy k : ℕ) → k < 64
+    → fillEdgeYCond cy 4 k ≡ ltb (k / 16) (cy + 1)
+unfolding fillEdgeYCond
+fillEdgeYCond_four cy k hk =
+  let q = k / 16 in
+  let hm : k % 8 < 8 = mod-lt k (omega only) in
+  let hl : ltb (k % 8) 8 ≡ true = (ltb-eq-true_iff _ _).1 hm in
+  let e1 : ltb q cy || (eqb q cy && ltb (k % 8) 8)
+      ≡ ltb q cy || (eqb q cy && true) =
+    ap (λ z. ltb q cy || (eqb q cy && z)) hl in
+  let e2 : ltb q cy || (eqb q cy && true) ≡ ltb q cy || eqb q cy =
+    ap (λ z. ltb q cy || z) (and_true_r (eqb q cy)) in
+  e1 ∙ e2 ∙ sym (ltb_succ_iff q cy)
+
+pub cellin_cx_lt4 : (coff k : ℕ) → fillQuadCellIn coff k ≡ true
+    → ltb (fillQuadCellCx coff k) 4 ≡ true
+unfolding fillQuadCellIn fillQuadCellCx
+cellin_cx_lt4 coff k hA =
+  let hlt : k % 8 - coff % 8 < 4 =
+    grind only (hA, and-eq-true_iff, leb-eq-true_iff) in
+  (ltb-eq-true_iff _ _).1 hlt
+
+pub fillEdgeCellCond_four : (coff cy k : ℕ)
+    → fillEdgeCellCond coff cy 4 k
+      ≡ (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) (cy + 1))
+unfolding fillEdgeCellCond fillQuadCellCy fillQuadCellCx
+fillEdgeCellCond_four coff cy k =
+  elim (fillQuadCellIn coff k) as (λ z. (fillQuadCellIn coff k ≡ z) →
+      fillEdgeCellCond coff cy 4 k
+        ≡ (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) (cy + 1))) [
+  | true ↦ λ hA.
+      let hcx4 : ltb (fillQuadCellCx coff k) 4 ≡ true =
+        cellin_cx_lt4 coff k hA in
+      let inner = ltb (fillQuadCellCy coff k) cy
+        || (eqb (fillQuadCellCy coff k) cy && ltb (fillQuadCellCx coff k) 4) in
+      let e1 : fillEdgeCellCond coff cy 4 k ≡ true && inner =
+        ap (λ z. z && inner) hA in
+      let e2 : true && inner ≡ inner = and_true_l inner in
+      let e3 : inner ≡ ltb (fillQuadCellCy coff k) cy
+          || eqb (fillQuadCellCy coff k) cy =
+        ap (λ z. ltb (fillQuadCellCy coff k) cy
+            || (eqb (fillQuadCellCy coff k) cy && z)) hcx4
+        ∙ ap (λ z. ltb (fillQuadCellCy coff k) cy || z)
+            (and_true_r (eqb (fillQuadCellCy coff k) cy)) in
+      let e4 : ltb (fillQuadCellCy coff k) cy
+          || eqb (fillQuadCellCy coff k) cy
+          ≡ ltb (fillQuadCellCy coff k) (cy + 1) =
+        sym (ltb_succ_iff (fillQuadCellCy coff k) cy) in
+      let e5 : ltb (fillQuadCellCy coff k) (cy + 1)
+          ≡ (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) (cy + 1)) =
+        sym (ap (λ z. z && ltb (fillQuadCellCy coff k) (cy + 1)) hA
+          ∙ and_true_l (ltb (fillQuadCellCy coff k) (cy + 1))) in
+      e1 ∙ e2 ∙ e3 ∙ e4 ∙ e5
+  | false ↦ λ hA.
+      let hnot : fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) (cy + 1)
+          ≡ false =
+        ap (λ z. z && ltb (fillQuadCellCy coff k) (cy + 1)) hA
+        ∙ and_false_l (ltb (fillQuadCellCy coff k) (cy + 1)) in
+      cellcond_not_in coff cy 4 k hA ∙ sym hnot
+  ] refl
+
+pub cell_oldcond_false : (coff cy k : ℕ)
+    → (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) (cy + 1)) ≡ false
+    → (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) cy) ≡ false
+cell_oldcond_false coff cy k h =
+  elim (fillQuadCellIn coff k) as (λ z. (fillQuadCellIn coff k ≡ z) →
+      (fillQuadCellIn coff k && ltb (fillQuadCellCy coff k) cy) ≡ false) [
+  | true ↦ λ hA.
+      let h' : true && ltb (fillQuadCellCy coff k) (cy + 1) ≡ false =
+        sym (ap (λ z. z && ltb (fillQuadCellCy coff k) (cy + 1)) hA) ∙ h in
+      let h1 : ltb (fillQuadCellCy coff k) (cy + 1) ≡ false =
+        sym (and_true_l (ltb (fillQuadCellCy coff k) (cy + 1))) ∙ h' in
+      let h2 : ltb (fillQuadCellCy coff k) cy ≡ false =
+        ltb_false_succ (fillQuadCellCy coff k) cy h1 in
+      ap (λ z. z && ltb (fillQuadCellCy coff k) cy) hA
+        ∙ and_true_l (ltb (fillQuadCellCy coff k) cy) ∙ h2
+  | false ↦ λ hA.
+      ap (λ z. z && ltb (fillQuadCellCy coff k) cy) hA
+        ∙ and_false_l (ltb (fillQuadCellCy coff k) cy)
+  ] refl
+
+
+pub jpegcolorenc-fill_quadrant_color_420_edge-loop-cy-preserved {𝓁} :
+    jpegcolorenc-fill_quadrant_color_420_edge-loop-cy-preserved-goal {𝓁}
+unfolding fillEdgeYPrefix fillEdgeYInnerPrefix fillEdgeBQuadPrefix
+  fillEdgeRQuadPrefix fillEdgeBInnerPrefix fillEdgeRInnerPrefix
+jpegcolorenc-fill_quadrant_color_420_edge-loop-cy-preserved known =
+  let invO = known.loop-cy.invariant in
+  let invI = known.loop-cx.invariant in
+  let cy = known.loop-cy.cy in
+  let cy1 = known.cy.result in
+  let hNext : cy1 ≡ cy + 1 = known.cy.is in
+  let hcy4 : cy < 4 = known.loop-cy-test.is in
+  let cx = known.loop-cx.cx in
+  let hcxGe : 4 ≤ cx = known.loop-cx-test.is in
+  let hcxLe : cx ≤ 4 = invI.0 in
+  let hcxEq : cx ≡ 4 = omega only (hcxGe, hcxLe) in
+  let hle' : cy + 1 ≤ 4 = omega only (hcy4) in
+  let hle : cy1 ≤ 4 = subst (λ z. z ≤ 4) (sym hNext) hle' in
+  let rgba = known.args.rgba.now in
+  let w = known.args.width in
+  let h = known.args.height in
+  let px0 = known.args.px0 in
+  let py0 = known.args.py0 in
+  let coff = known.args.coff in
+  let yF = known.loop-cx.yb in
+  let cbF = known.loop-cx.cbb in
+  let crF = known.loop-cx.crb in
+  let baseY = known.args.yb.old in
+  let baseCB = known.args.cbb.old in
+  let baseCR = known.args.crb.old in
+  let hylF : length yF ≡ 64 = invI.1 in
+  let hclF : length cbF ≡ 64 = invI.2 in
+  let hrlF : length crF ≡ 64 = invI.3 in
+  let hY : (px0 < 65536 × py0 < 65536) → (k : ℕ) → k < 64 →
+      get_elem? yF k ≡ some (fillEdgeYPrefix baseY rgba w h px0 py0
+        cy1 k) =
+    λ hpx k hk.
+      let q = k / 16 in
+      let col = k % 8 in
+      let modelY = fillEdgeYLevelAt rgba w h (px0 + col) (py0 + k / 8) in
+      let oldVal = get_or baseY k (pos 0) in
+      let midVal = get_or known.loop-cy.yb k (pos 0) in
+      let oH : get_elem? known.loop-cy.yb k
+          ≡ some (fillEdgeYPrefix baseY rgba w h px0 py0 cy k) =
+        invO.4 hpx k hk in
+      let iH : get_elem? yF k
+          ≡ some (fillEdgeYInnerPrefix known.loop-cy.yb rgba w h px0 py0
+            cy cx k) =
+        invI.4 hpx k hk in
+      let hInnerCondEq : fillEdgeYCond cy cx k ≡ ltb q (cy + 1) =
+        ap (λ z. fillEdgeYCond cy z k) hcxEq ∙ fillEdgeYCond_four cy k hk in
+      elim (ltb q cy1) as (λ z. (ltb q cy1 ≡ z) →
+          get_elem? yF k ≡ some (fillEdgeYPrefix baseY rgba w h px0 py0
+            cy1 k)) [
+      | true ↦ λ hT.
+          let hInnerTrue : fillEdgeYCond cy cx k ≡ true =
+            hInnerCondEq
+            ∙ sym (ap (λ z. ltb q z) hNext) ∙ hT in
+          let hInnerPfx : fillEdgeYInnerPrefix known.loop-cy.yb rgba w h
+              px0 py0 cy cx k ≡ modelY =
+            fillEdgeYInnerPrefix_unfold known.loop-cy.yb rgba w h px0 py0
+                cy cx k
+              ∙ ap (λ z. cond z modelY midVal) hInnerTrue
+              ∙ cond_bool_true modelY midVal refl in
+          let hTargetPfx : fillEdgeYPrefix baseY rgba w h px0 py0 cy1 k
+              ≡ modelY =
+            fillEdgeYPrefix_unfold baseY rgba w h px0 py0 cy1 k
+              ∙ cond_bool_true modelY oldVal hT in
+          iH ∙ ap some (hInnerPfx ∙ sym hTargetPfx)
+      | false ↦ λ hF.
+          let hInnerFalse : fillEdgeYCond cy cx k ≡ false =
+            hInnerCondEq
+            ∙ sym (ap (λ z. ltb q z) hNext) ∙ hF in
+          let hSuccFalse : ltb q (cy + 1) ≡ false =
+            sym (ap (λ z. ltb q z) hNext) ∙ hF in
+          let hOuterFalse : ltb q cy ≡ false =
+            ltb_false_succ q cy hSuccFalse in
+          let hInnerPfx : fillEdgeYInnerPrefix known.loop-cy.yb rgba w h
+              px0 py0 cy cx k ≡ midVal =
+            fillEdgeYInnerPrefix_unfold known.loop-cy.yb rgba w h px0 py0
+                cy cx k
+              ∙ cond_bool_false modelY midVal hInnerFalse in
+          let hTargetPfx : fillEdgeYPrefix baseY rgba w h px0 py0 cy1 k
+              ≡ oldVal =
+            fillEdgeYPrefix_unfold baseY rgba w h px0 py0 cy1 k
+              ∙ cond_bool_false modelY oldVal hF in
+          let oH' : get_elem? known.loop-cy.yb k ≡ some oldVal =
+            oH ∙ ap some
+              (fillEdgeYPrefix_unfold baseY rgba w h px0 py0 cy k
+               ∙ cond_bool_false modelY oldVal hOuterFalse) in
+          let hLen : k < length known.loop-cy.yb =
+            subst (λ z. k < z) (sym invO.1) hk in
+          let midEqOld : midVal ≡ oldVal =
+            get_or_of_get_elem known.loop-cy.yb k hLen oH' in
+          iH ∙ ap some (hInnerPfx ∙ midEqOld ∙ sym hTargetPfx)
+      ] refl in
+  let hC : (px0 < 65536 × py0 < 65536) → coff % 4 ≡ 0 → (k : ℕ) → k < 64 →
+      (get_elem? cbF k ≡ some (fillEdgeBQuadPrefix baseCB rgba w h px0 py0
+        coff cy1 k))
+      × (get_elem? crF k ≡ some (fillEdgeRQuadPrefix baseCR rgba w h px0 py0
+        coff cy1 k)) =
+    λ hpx hcoff k hk.
+      let cellcy = fillQuadCellCy coff k in
+      let cellcx = fillQuadCellCx coff k in
+      let mB = fillEdgeQuadChromaBModel rgba w h px0 py0 cellcy cellcx in
+      let mR = fillEdgeQuadChromaRModel rgba w h px0 py0 cellcy cellcx in
+      let oldB = get_or baseCB k (pos 0) in
+      let oldR = get_or baseCR k (pos 0) in
+      let midB = get_or known.loop-cy.cbb k (pos 0) in
+      let midR = get_or known.loop-cy.crb k (pos 0) in
+      let oH = invO.5 hpx hcoff k hk in
+      let iH = invI.5 hpx hcoff k hk in
+      let hInnerCondEq : fillEdgeCellCond coff cy cx k
+          ≡ (fillQuadCellIn coff k && ltb cellcy cy1) =
+        ap (λ z. fillEdgeCellCond coff cy z k) hcxEq
+        ∙ fillEdgeCellCond_four coff cy k
+        ∙ ap (λ z. fillQuadCellIn coff k && z)
+            (sym (ap (λ z. ltb cellcy z) hNext)) in
+      elim (fillQuadCellIn coff k && ltb cellcy cy1)
+        as (λ z. (fillQuadCellIn coff k && ltb cellcy cy1 ≡ z) →
+          (get_elem? cbF k ≡ some (fillEdgeBQuadPrefix baseCB rgba w h
+              px0 py0 coff cy1 k))
+          × (get_elem? crF k ≡ some (fillEdgeRQuadPrefix baseCR rgba w h
+              px0 py0 coff cy1 k))) [
+      | true ↦ λ hT.
+          let hInnerTrue : fillEdgeCellCond coff cy cx k ≡ true =
+            hInnerCondEq ∙ hT in
+          let hInnerB : fillEdgeBInnerPrefix known.loop-cy.cbb rgba w h
+              px0 py0 coff cy cx k ≡ mB =
+            fillEdgeBInnerPrefix_unfold known.loop-cy.cbb rgba w h px0 py0
+                coff cy cx k
+              ∙ ap (λ z. cond z mB midB) hInnerTrue
+              ∙ cond_bool_true mB midB refl in
+          let hInnerR : fillEdgeRInnerPrefix known.loop-cy.crb rgba w h
+              px0 py0 coff cy cx k ≡ mR =
+            fillEdgeRInnerPrefix_unfold known.loop-cy.crb rgba w h px0 py0
+                coff cy cx k
+              ∙ ap (λ z. cond z mR midR) hInnerTrue
+              ∙ cond_bool_true mR midR refl in
+          let hTargetB : fillEdgeBQuadPrefix baseCB rgba w h px0 py0
+              coff cy1 k ≡ mB =
+            fillEdgeBQuadPrefix_unfold baseCB rgba w h px0 py0 coff cy1 k
+              ∙ cond_bool_true mB oldB hT in
+          let hTargetR : fillEdgeRQuadPrefix baseCR rgba w h px0 py0
+              coff cy1 k ≡ mR =
+            fillEdgeRQuadPrefix_unfold baseCR rgba w h px0 py0 coff cy1 k
+              ∙ cond_bool_true mR oldR hT in
+          (iH.0 ∙ ap some (hInnerB ∙ sym hTargetB),
+           iH.1 ∙ ap some (hInnerR ∙ sym hTargetR))
+      | false ↦ λ hF.
+          let hInnerFalse : fillEdgeCellCond coff cy cx k ≡ false =
+            hInnerCondEq ∙ hF in
+          let hSuccF : (fillQuadCellIn coff k && ltb cellcy (cy + 1)) ≡ false =
+            sym (ap (λ z. fillQuadCellIn coff k && z)
+              (ap (λ z. ltb cellcy z) hNext)) ∙ hF in
+          let hOuterFalse : (fillQuadCellIn coff k && ltb cellcy cy) ≡ false =
+            cell_oldcond_false coff cy k hSuccF in
+          let hInnerB : fillEdgeBInnerPrefix known.loop-cy.cbb rgba w h
+              px0 py0 coff cy cx k ≡ midB =
+            fillEdgeBInnerPrefix_unfold known.loop-cy.cbb rgba w h px0 py0
+                coff cy cx k
+              ∙ cond_bool_false mB midB hInnerFalse in
+          let hInnerR : fillEdgeRInnerPrefix known.loop-cy.crb rgba w h
+              px0 py0 coff cy cx k ≡ midR =
+            fillEdgeRInnerPrefix_unfold known.loop-cy.crb rgba w h px0 py0
+                coff cy cx k
+              ∙ cond_bool_false mR midR hInnerFalse in
+          let hTargetB : fillEdgeBQuadPrefix baseCB rgba w h px0 py0
+              coff cy1 k ≡ oldB =
+            fillEdgeBQuadPrefix_unfold baseCB rgba w h px0 py0 coff cy1 k
+              ∙ cond_bool_false mB oldB hF in
+          let hTargetR : fillEdgeRQuadPrefix baseCR rgba w h px0 py0
+              coff cy1 k ≡ oldR =
+            fillEdgeRQuadPrefix_unfold baseCR rgba w h px0 py0 coff cy1 k
+              ∙ cond_bool_false mR oldR hF in
+          let oHB : get_elem? known.loop-cy.cbb k ≡ some oldB =
+            oH.0 ∙ ap some
+              (fillEdgeBQuadPrefix_unfold baseCB rgba w h px0 py0 coff cy k
+               ∙ cond_bool_false mB oldB hOuterFalse) in
+          let oHR : get_elem? known.loop-cy.crb k ≡ some oldR =
+            oH.1 ∙ ap some
+              (fillEdgeRQuadPrefix_unfold baseCR rgba w h px0 py0 coff cy k
+               ∙ cond_bool_false mR oldR hOuterFalse) in
+          let hLenB : k < length known.loop-cy.cbb =
+            subst (λ z. k < z) (sym invO.2) hk in
+          let hLenR : k < length known.loop-cy.crb =
+            subst (λ z. k < z) (sym invO.3) hk in
+          let midEqOldB : midB ≡ oldB =
+            get_or_of_get_elem known.loop-cy.cbb k hLenB oHB in
+          let midEqOldR : midR ≡ oldR =
+            get_or_of_get_elem known.loop-cy.crb k hLenR oHR in
+          (iH.0 ∙ ap some (hInnerB ∙ midEqOldB ∙ sym hTargetB),
+           iH.1 ∙ ap some (hInnerR ∙ midEqOldR ∙ sym hTargetR))
+      ] refl in
+  (hle, hylF, hclF, hrlF, hY, hC)
