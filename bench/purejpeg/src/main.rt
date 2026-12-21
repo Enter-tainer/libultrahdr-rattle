@@ -43,6 +43,32 @@ fn make_fill(n: usize) -> Vec<u8> {
     v
 }
 
+// Same SDR gradient fixture as bench/purepipeline (`sdr`):
+//   r = (x*17 + y*7 + 3) % 256, g = (x*5 + y*19 + 31) % 256,
+//   b = (x*13 + y*29 + 77) % 256, alpha = 255.
+// Used for the `*_grad` colour-encode lines so the standalone kernel and the
+// pipeline colour stage are measured on byte-identical input.
+fn make_rgba(w: usize, h: usize, bright: bool) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let mut r = (x * 17 + y * 7 + 3) % 256;
+            let mut g = (x * 5 + y * 19 + 31) % 256;
+            let mut b = (x * 13 + y * 29 + 77) % 256;
+            if bright {
+                r = (r * 3 + 17) / 2 % 256;
+                g = (g * 3 + 11) / 2 % 256;
+                b = (b * 3 + 7) / 2 % 256;
+            }
+            v.push(r as u8);
+            v.push(g as u8);
+            v.push(b as u8);
+            v.push(255);
+        }
+    }
+    v
+}
+
 fn sample_gray(p: &[u8]) -> u64 {
     let n = p.len();
     (p[0] as u64) + (p[n / 2] as u64) + (p[n - 1] as u64)
@@ -310,6 +336,68 @@ fn main() -> u8 {
     println!(
         "KERNEL enc_color420_pure px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
         PX, ITERS, warmc420, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    // ---- encode color on the bench/purepipeline gradient fixture ----
+    // Byte-identical `sdr` input from bench/purepipeline, so the standalone
+    // pure colour kernels and the pipeline colour stage (COMP
+    // enc_color_pure420 / enc_color_pure) are directly comparable.
+    let grad = make_rgba(W, H, false);
+
+    let warmcgrad = match encode_color_jpeg(&grad, W, H, Q) {
+        Some(v) => v.len(),
+        None => {
+            println!("ERR enc_color_pure_grad warm returned None");
+            return 1;
+        }
+    };
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_color_jpeg(&grad, W, H, Q) {
+            Some(v) => {
+                chk += (v[0] as u64) + (v[v.len() - 1] as u64);
+                len_sum += v.len();
+            }
+            None => {
+                println!("ERR enc_color_pure_grad returned None");
+                return 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL enc_color_pure_grad px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, warmcgrad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+
+    let warmc420grad = match encode_color_jpeg_420(&grad, W, H, Q) {
+        Some(v) => v.len(),
+        None => {
+            println!("ERR enc_color420_pure_grad warm returned None");
+            return 1;
+        }
+    };
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_color_jpeg_420(&grad, W, H, Q) {
+            Some(v) => {
+                chk += (v[0] as u64) + (v[v.len() - 1] as u64);
+                len_sum += v.len();
+            }
+            None => {
+                println!("ERR enc_color420_pure_grad returned None");
+                return 1;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL enc_color420_pure_grad px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
+        PX, ITERS, warmc420grad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
     );
 
     // ---- encode color (RGBA q90 -> libjpeg 4:2:0), shim ----

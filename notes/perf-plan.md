@@ -1632,3 +1632,191 @@ Pinned core 5 interleaved `bake/bench.py` (`--hdr/--sdr` explicit mode):
   interleaved script.  Absolute timings move with host load; the
   interleaved min/median and ratios are the stable comparison and the clean
   rerun (load ~2-3) is reported here.
+
+## 19. Fixture reconciliation, warm-vs-repeated profile and 128-bit AC bit writer (branch `encpipe`, 2026-12-21)
+
+Status date: 2026-12-21, worktree HEAD `8decc5a` + branch `encpipe`.  Sources
+touched: `src/jpegcolorenc.rt` (`ac_run_terms_bits`, new `put_symbol_acc128`
+helper; `put_symbol_acc`/`flush_acc`/all other encode code untouched), plus
+benchmark/docs only (`bench/purepipeline/src/main.rt` + `run.sh`,
+`bench/purejpeg/src/main.rt` + `run.sh`, READMEs, last_run_summary files,
+this section).  No `specs/` or `proofs/` edits; no axioms or weakened
+ensures.  Build (repo convention, `--jobs=1`):
+`systemd-run --user --scope --collect --unit=b-encpipe-final -p MemoryMin=10G
+bash -c 'cd /home/mgt/projects/libultrahdr-encpipe && bazel build //:uhdr
+//bench/purepipeline:purepipeline_perf //bench/purejpeg:purejpeg_perf
+//bench/purejpeg:purejpeg_perf_dev //verify/purerun:purerun_verify
+//verify/jpegcolorenc:jpegcolorenc_verify --jobs=1'` completed green (the
+`//:uhdr` full theorem+typing verdict ran 300.5 s on a loaded host; all
+proofs green).  Final clean measurement session: 15 interleaved pinned-core
+(core 9, host load ~12 decaying, no heavy sibling rattle compile during the
+measured session) rounds of the before (base `8decc5a` source) and after
+binaries built from the same updated bench source; `before` and `after`
+alternate/rotate order, min/median via Python `statistics`.  Raw:
+`/home/mgt/.hermes/cache/scratch/encpipe_final_pipeline_raw.txt`,
+`encpipe_final_jpeg_raw.txt`, summaries `encpipe_final_pipeline_summary.txt`,
+`encpipe_final_jpeg_summary.txt`.  Earlier loaded sessions (sibling proof
+builds) were also run; their ratios/control flatness agree where reported.
+
+### 19.1 Resolving the pipeline-vs-kernel gap: fixture skew, not wrapper overhead
+
+Section 18 compared `enc_color_pure420` in the pipeline (2.768 ms, 10.558
+ns/px) against standalone `enc_color420_pure` in `bench/purejpeg` (3.128
+ns/px -> 0.820 ms for 262144 px), an apparent 3.38x kernel gap despite the
+same function call.  Inspection of both harnesses shows different inputs:
+
+- `bench/purepipeline` `sdr` is the structured gradient
+  `r=(17x+7y+3)%256`, `g=(5x+19y+31)%256`, `b=(13x+29y+77)%256`, alpha 255
+  (shared with the C++ baseline).  Its q90 4:2:0 output is 208931 B and
+  quantized 8x8 blocks have ~43 nonzero AC coefficients on average.
+- `bench/purejpeg` uses `make_fill(PX*4)` = `(i*37+11)%256` for all bytes
+  (the source of its shim/C fixture too).  Its q90 4:2:0 output is 105748 B
+  with ~7 nonzero AC coefficients per block (sparse after quantization).
+
+Both harnesses now time both fixtures on byte-identical input (the new
+`bench/purepipeline` `enc_color_pure420_fill`/`enc_color_pure_fill` COMP
+lines use `make_fill`, and the new `bench/purejpeg` `enc_color420_pure_grad`/
+`enc_color_pure_grad` KERNEL lines use the exact pipeline `make_rgba`
+gradient).  Cross-harness output checks prove identity: gradient lines have
+`warm_len=397042/208931`, `len_sum=1985210/1044655`, `chk=2360` in both
+binaries; fill lines have `warm_len=206127/105748`,
+`len_sum=1030635/528740`, `chk=2360` in both.  Matched before/after medians:
+
+| Measurement (before, base) | Pipeline harness | Standalone harness | Ratio |
+|---|---:|---:|---:|
+| gradient colour420 | 2.115 ms (8.100 ns/px) | 2.084 ms (7.949 ns/px) | 1.015x |
+| gradient colour444 | 3.875 ms (14.847 ns/px) | 3.855 ms (14.705 ns/px) | 1.005x |
+| fill colour420 | 0.640 ms (2.441 ns/px) | 0.633 ms (2.414 ns/px) | 1.011x |
+| fill colour444 | 1.080 ms (4.121 ns/px) | 1.089 ms (4.154 ns/px) | 0.991x |
+
+The old 3.38x pipeline-vs-standalone gap was therefore **fixture
+selectivity** (gradient vs fill: 2.115 vs 0.640 ms in the same harness, ~3.3x)
+and not wrapper/segment/allocation/bench-methodology overhead.  After the
+change the matched pairs remain equal (gradient pipeline 1.479 vs standalone
+1.455 ms, 1.016x; fill 0.648 vs 0.641 ms, 1.011x).
+
+### 19.2 Stage profile and warm vs repeated calls
+
+A temporary skip-AC experiment (uncommitted source edit removing the
+`ac_run_terms_bits` call, timed by the same interleaved harness) isolated the
+gradient encode cost: gradient colour420 fell 17.50 -> 5.47 ns/px loaded
+(~69% of gradient colour encode is `ac_run_terms_bits` bit emission); fill
+colour420 fell 7.02 -> 5.12 (~27%).  Within `ac_run_terms_bits`, a second
+temporary no-flush variant (pack lookups kept, accumulator/Vec flush removed)
+left gradient colour420 at 10.84 ns/px, splitting the pre-change gradient
+colour stage roughly half symbol lookup / half pending-bit byte flush.  This
+motivated the 128-bit pending-bit writer for the flush half.
+
+After-binary `WARM` lines (timed first call) vs repeated medians (512x512
+gradient, s=8, q=90, one call per image):
+
+| Stage | Warm med (ms) | Repeated med (ms) | Warm / repeated |
+|---|---:|---:|---:|
+| `enc_pure` E2E | 2.607 (min 2.547) | 2.241 (min 2.219) | +16.3% |
+| `enc_pure_444` E2E | 3.744 (min 3.711) | 3.461 (min 3.441) | +8.2% |
+| `enc_prepare` | 0.666 (min 0.625) | 0.630 (min 0.618) | +5.6% |
+| `enc_color_pure420` | 1.506 (min 1.499) | 1.479 (min 1.470) | +1.8% |
+| `enc_color_pure` (444) | 2.769 (min 2.730) | 2.706 (min 2.692) | +2.3% |
+| `enc_gray_pure` (64x64) | 0.066 (min 0.063) | 0.046 (min 0.044) | +20 µs |
+| `enc_finalize` | 0.047 (min 0.033) | 0.048 (min 0.045) | ~noise |
+
+`enc_prepare` is ~99% `enc_imggen` (0.621 ms repeated vs 0.630 prepare).
+After components sum (prepare 0.630 + colour420 1.479 + gray 0.046 +
+finalize 0.048) = 2.203 ms vs E2E 2.241 ms leaves 0.038 ms (1.7%) driver
+wrapper/return/alloc overhead.  The warm call's extra ~0.366 ms over repeated
+E2E is first-call allocator/page-fault/cache warmup (large entropy/out Vecs),
+not per-call table rebuilding: standard Huffman combined tables are const
+precomputed (`std_comb_*`), and the two `build_qtable` + `build_nat_qtab`
+calls cost only ~1.4-2.3 µs per encode call (section 5/`colenc-opt5`).
+
+### 19.3 Optimization: 128-bit pending-bit AC writer
+
+`ac_run_terms_bits` (`src/jpegcolorenc.rt`) now keeps the pending bit buffer
+as two u64 words (`acc` low 64 bits, `hi` overflow) with count `nacc` and
+emits the top 8 bytes at once via the existing `flush_acc(bytes, chunk, 64)`
+whenever an append makes `nacc >= 64`, leaving `nacc = nacc+n-64 <= 31`
+between symbols (`put_symbol_acc128` fast path: `new_lo=(acc<<n)|low`,
+`new_hi=(hi<<n)|(acc>>(64-n))`, `chunk = V >> s` where `s=nacc+n-64`, remainder
+`new_lo & ((!0u64) >> (64-s))` for `s>0`, and `flush_acc` handles exact
+MSB-first byte order, 0xFF stuffing and the rare byte-by-byte fallback; slow
+cases flush to the 7-bit writer state and call `put_symbol_bits_slow` exactly
+as `put_symbol_acc` did).  The final block flush still uses `flush_acc` on the
+remaining `acc/nacc` (`hi` is always 0 between symbols because `nacc<64`).
+Output bytes are byte-identical (`verify/jpegcolorenc` hashes and
+`verify/purerun` exactness below); no specs/proofs changed, the new helper
+carries its `nacc ≤ 64`/result bound and the full theorem verdict is green.
+(An initial mask expression `(1u64<<s)-1` created one theorem overflow goal
+requiring a `2^s mod 2^64` pow lemma; replaced by the right-shift all-ones
+form above, after which the theorem is green with no proof edits.)
+
+### 19.4 Before/after clean measurements
+
+End-to-end pipeline (15 interleaved, core 9, after minus before):
+
+| Metric | Before min / med | After min / med | After med ms | Change (med) |
+|---|---:|---:|---:|---:|
+| `enc_pure` (420) | 10.872 / 10.987 ns/px | **8.465 / 8.548** | 2.241 | **-22.2% (1.286x)** |
+| `enc_pure_444` | 17.513 / 17.593 | **13.127 / 13.201** | 3.461 | **-25.0% (1.333x)** |
+| `enc_shim` (control) | 7.758 / 7.863 | 7.785 / 7.843 | 2.056 | flat (-0.3%) |
+| `enc_color_pure420` (gradient) | 2097519.6 / 2114801.8 ns | **1470319.6 / 1479006.0** | 1.479 | **-30.1% (1.430x)** |
+| `enc_color_pure` (444 gradient) | 3848443.8 / 3875160.6 | **2691835.6 / 2706067.4** | 2.706 | **-30.2% (1.432x)** |
+| `enc_color_pure420_fill` | 634387.6 / 639905.0 | 641929.8 / 647542.2 | 0.648 | +1.2% |
+| `enc_color_pure_fill` | 1070813.2 / 1080182.2 | 1093553.6 / 1098638.0 | 1.099 | +1.7% |
+| `enc_prepare` | 622338.2 / 628357.0 | 617675.4 / 630325.0 | 0.630 | flat (+0.3%) |
+| `enc_imggen` | 618206.8 / 622293.8 | 616582.6 / 621149.6 | 0.621 | flat (-0.2%) |
+| `enc_gray_pure` | 43610.6 / 46603.0 | 44277.4 / 46004.6 | 0.046 | flat (-1.3%) |
+| `enc_finalize` | 45563.4 / 49518.4 | 45132.8 / 48000.4 | 0.048 | -3.1% (noise) |
+| `dec_pure` (control) | 14.963 / 15.030 | 14.958 / 15.037 | 3.942 | flat (1.000x) |
+| `dec_pure_444` (control) | 26.362 / 26.418 | 26.334 / 26.409 | 6.923 | flat (1.000x) |
+| `dec_shim` (control) | 10.660 / 10.688 | 10.645 / 10.689 | 2.802 | flat (1.000x) |
+
+`enc_pure` after is **1.090x slower** than shim (min 8.465 vs 7.785 =1.087x)
+vs 1.397x before in this session; gradient colour420 is 1.26x slower than
+shim colour (`enc_color_shim` 1.196 ms repeated) vs 1.77x before.  C++ was
+not re-timed in this clean A/B; its baseline is unchanged (see §18).
+Decode components (`dec_color_pure420` 3.027->3.024 ms, `dec_apply`
+0.894->0.893 ms) and controls are flat within 0.2%.
+
+Standalone `bench/purejpeg` O3 kernels (same session, ns/px):
+
+| Kernel | Before min / med | After min / med | After med ms | Change (med) |
+|---|---:|---:|---:|---:|
+| `enc_color420_pure` (fill) | 2.373 / 2.414 | 2.415 / 2.445 | 0.641 | +1.3% |
+| `enc_color420_pure_grad` (gradient) | 7.918 / 7.949 | **5.514 / 5.549** | 1.455 | **-30.2% (1.432x)** |
+| `enc_color_pure` (444 fill) | 4.101 / 4.154 | 4.179 / 4.222 | 1.107 | +1.6% |
+| `enc_color_pure_grad` (444 gradient) | 14.638 / 14.705 | **10.150 / 10.211** | 2.677 | **-30.6% (1.440x)** |
+| `enc_color_shim` (control) | 2.056 / 2.072 | 2.057 / 2.070 | 0.543 | flat |
+| `enc_gray_pure` (control) | 3.493 / 3.587 | 3.508 / 3.604 | 0.945 | flat |
+| `dec_color_pure` / `dec_gray_pure` | 2.382 / 3.419 | 2.390 / 3.399 | — | flat |
+
+The fill slight +1.3-1.6% is code-layout trade-off from the larger inlined
+128-bit fast path (`encode_block_blk32` grows 0x2120 -> 0x3e6b bytes); the
+dense gradient gain is ~30%, so kept.
+
+### 19.5 Verification, outputs and remaining gaps
+
+- **Exact output / verification:** `verify/jpegcolorenc` exit 0, all
+  fixture hashes identical to pass 5: 4:4:4 8x8 `4cf24b45acff660f`, 17x13
+  `5f766c026b2174c6`, 23x11 q50 `0ce593ee6cd7c6b4`, 32x32
+  `72f9ba2404537910`; 4:2:0 8x8 `e09f3001263256ef`, 17x13
+  `ebb64530eb3ab8f5`, 23x11 `15f0706d2b672fea`, 5x3 `d0034c98a756de8c`,
+  1x1 `e9ec56e0b400eefa`, 32x32 `025ea515928b0e06`, 33x17
+  `ab467590bcf69687`; `guards_ok=true` both; `simd_rgb_exhaustive_2p24_bad=0`.
+  `verify/purerun` exit 0: 420 16x16 len=2942, 17x13 len=2983; 444 3123/3117;
+  all pure-vs-shim exact 1024/884; `guards_ok=true`.  Pipeline FIXTURE
+  `pure_bytes=213046 pure444_bytes=401157 shim_bytes=212694`; all 23 E2E/COMP
+  non-timing fields (`bad`, `len_sum`, `chk`, `warm_len`) identical
+  before/after and match §16/§18 (`chk=2360` enc, dec checks unchanged).  Full
+  `bazel build //:uhdr` theorem+typing verdict green (no new axioms, no
+  weakened ensures, no proof edits).
+- **Remaining gaps:** `enc_pure` after 2.241 ms (8.548 ns/px) is ~1.09x the
+  shim driver (2.056 ms); gradient colour420 1.479 ms is 66% of encode and
+  1.26x shim colour (1.196 ms); `enc_prepare` 0.630 ms is 28% of encode and
+  dominated by `imggen` sampling (genopt3 scope, untouched); gray and finalize
+  ~2% total.  Residual colour cost after the writer rewrite is the per-symbol
+  lookup chain (`zigzag_nat` load -> `qcz` load -> `k_ac_info` load ->
+  `fast_len`/`shifted` loads) plus FDCT+quant+fill fixed work.  The standalone
+  fill fixture (sparse) is ~flat/+1.5% due layout; dense gradient fixture
+  (the realistic pipeline input) gains ~30%.  C++ baseline remains
+  directional as in §10-18 (different HDR intent packing/output format).
+
