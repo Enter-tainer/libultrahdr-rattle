@@ -1,0 +1,895 @@
+-- Source-level content invariant proofs for the 4:2:0 fill helper leaves.
+from RattleGenerated.Prelude use ThisTarget
+mod JpegFillContent ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    ℕ, ℤ, List, [], ◌∷◌, ◌++◌, ◌≡◌, Bool, true, false, ⊤, eqb, leb, ltb, ◌⊎◌, ◌≢◌, inl, inr
+from Prim.Native.Nat use
+    zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use
+    pos, neg_ℤ, floor_div, modulo, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from std.Bool use cond, not, ◌&&◌, ◌||◌
+from native.Bool use ltb-eq-true_iff, ltb-eq-false_iff
+from std.Path use refl, sym, ap, ap₂, subst, ◌∙◌
+from std.Option use some, none, some-injective
+from std.List use map, zip_with
+from native.List use
+    get_or, get_elem?, set, get_elem?-eq-get_or, get_elem?-eq-none, length,
+    length-replicate, length-map, length-zip_with, replicate, get_or-replicate, get_or-map_same, get_or-map_of_lt, get_or-append
+from native.Decide use dec_lt
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_elements, same_or_not, at_set_same, at_set_other
+from Rattle.core.specs.Numbers.Simd use
+    u32 as laneU32, i32 as laneI32, signed as laneSigned
+from Rattle.core.specs.Lemmas.Numbers.Simd use
+    get_or-zip_with, map-replicate, zip_with-replicate
+from RattleTyping.Rules.Vectors.Lanes {0} use
+    on_lanes, lane_meaning, lanes_shuffle, lanes_splat, lane_at
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i32, int, u32 as tyU32
+from RattleLanguage.Value use width
+from Rattle.uhdr.specs.JpegColorEnc use fastRgbChainF
+from Rattle.uhdr.specs.JpegFill use
+    fillAvgU32Cell, fillChromaAvgLevelCell, fillChromaAvgDupLane,
+    fillI32Add, fillRowYByteAt, fillRowBByteAt, fillRowRByteAt
+from Rattle.uhdr.crate.needs use
+    jpegcolorenc-chroma4_avg-returns-goal,
+    jpegcolorenc-chroma4_avg_level-returns-goal,
+    jpegcolorenc-chroma4_avg_dup_level-returns-goal,
+    jpegcolorenc-ycbcr8_row_fallback-returns-goal,
+    jpegcolorenc-ycbcr8_row_fallback-loop-i-init-goal,
+    jpegcolorenc-ycbcr8_row_fallback-loop-i-preserved-goal
+
+pub ruleset default_tactic = (auto, map-replicate)
+
+pub cond_bool_false {𝓁} : {A : Type 𝓁} → (x y : A) {b : Bool}
+    → b ≡ false → cond b x y ≡ y
+cond_bool_false x y e = ap (λ q. cond q x y) e
+
+pub ltb_succ_same : (m n : ℕ) → m ≢ n → ltb m n ≡ ltb m (suc n)
+ltb_succ_same m n neq =
+  let cases : (m < n) ⊎ (n < m) = omega only neq in
+  elim cases [
+  | inl lt ↦
+      let t1 : ltb m n ≡ true = (ltb-eq-true_iff m n).1 lt in
+      let t2 : ltb m (suc n) ≡ true =
+        (ltb-eq-true_iff m (suc n)).1 (omega only lt) in
+      t1 ∙ sym t2
+  | inr gt ↦
+      let f1 : ltb m n ≡ false = (ltb-eq-false_iff m n).1 (omega only gt) in
+      let f2 : ltb m (suc n) ≡ false =
+        (ltb-eq-false_iff m (suc n)).1 (omega only gt) in
+      f1 ∙ sym f2
+  ]
+
+pub ltb_zero : (m : ℕ) → ltb m 0 ≡ false
+ltb_zero m = (ltb-eq-false_iff m 0).1 (omega only)
+
+pub cond_bool_true {𝓁} : {A : Type 𝓁} → (x y : A) {b : Bool}
+    → b ≡ true → cond b x y ≡ x
+cond_bool_true x y e = ap (λ q. cond q x y) e
+
+pub laneU32_add_def : (x y : ℕ) → laneU32.add x y ≡ (x + y) % 2 ^ 32
+unfolding laneU32
+laneU32_add_def x y = refl
+
+pub laneU32_shr_def : (x y : ℕ) → laneU32.shr x y ≡ x / 2 ^ (y % 32)
+unfolding laneU32
+laneU32_shr_def x y = refl
+
+pub laneI32_add_def : (x y : ℤ) → laneI32.add x y ≡ wrap i32 (x +ℤ y)
+unfolding laneI32 laneSigned
+laneI32_add_def x y = refl
+
+pub laneI32_shr_def : (x y : ℤ) → laneI32.shr x y ≡ floor_div x (2 ^ modulo y (width i32))
+unfolding laneI32 laneSigned
+laneI32_shr_def x y = refl
+
+pub u32_zip_at : (f : ℕ → ℕ → ℕ) (a b r : List ℕ) (i : ℕ)
+    → i < 8 → length a ≡ 8 → length b ≡ 8
+    → r ≡ zip_with f a b
+    → get_or r i 0 ≡ f (get_or a i 0) (get_or b i 0)
+u32_zip_at f a b r i hi la lb is =
+  ap (λ l. get_or l i 0) is
+  ∙ get_or-zip_with f a b i 0 0 0 (grind only (la, hi)) (grind only (lb, hi))
+
+pub i32_zip_at : (f : ℤ → ℤ → ℤ) (a b r : List ℤ) (i : ℕ)
+    → i < 8 → length a ≡ 8 → length b ≡ 8
+    → r ≡ zip_with f a b
+    → get_or r i (pos 0) ≡ f (get_or a i (pos 0)) (get_or b i (pos 0))
+i32_zip_at f a b r i hi la lb is =
+  ap (λ l. get_or l i (pos 0)) is
+  ∙ get_or-zip_with f a b i (pos 0) (pos 0) (pos 0) (grind only (la, hi)) (grind only (lb, hi))
+
+pub swizzle8_even_raw : (w : List ℕ) (k : ℕ) → k < 4
+    → get_or [ get_or w 1 0, get_or w 0 0, get_or w 3 0, get_or w 2 0,
+                get_or w 5 0, get_or w 4 0, get_or w 7 0, get_or w 6 0 ]
+        (2 * k) 0
+      ≡ get_or w (2 * k + 1) 0
+swizzle8_even_raw w k hk =
+  elim (dec_lt k 1) [
+  | yes h1 ↦
+      let e : k ≡ 0 = omega only h1 in
+      subst (λ x. get_or [ get_or w 1 0, get_or w 0 0, get_or w 3 0,
+                get_or w 2 0, get_or w 5 0, get_or w 4 0, get_or w 7 0,
+                get_or w 6 0 ] (2 * x) 0
+          ≡ get_or w (2 * x + 1) 0) (sym e) refl
+  | no h1 ↦
+      let hge1 : 1 ≤ k = omega only h1 in
+      elim (dec_lt k 2) [
+      | yes h2 ↦
+          let e : k ≡ 1 = omega only (hge1, h2) in
+          subst (λ x. get_or [ get_or w 1 0, get_or w 0 0, get_or w 3 0,
+                get_or w 2 0, get_or w 5 0, get_or w 4 0, get_or w 7 0,
+                get_or w 6 0 ] (2 * x) 0
+              ≡ get_or w (2 * x + 1) 0) (sym e) refl
+      | no h2 ↦
+          let hge2 : 2 ≤ k = omega only h2 in
+          elim (dec_lt k 3) [
+          | yes h3 ↦
+              let e : k ≡ 2 = omega only (hge2, h3) in
+              subst (λ x. get_or [ get_or w 1 0, get_or w 0 0,
+                    get_or w 3 0, get_or w 2 0, get_or w 5 0,
+                    get_or w 4 0, get_or w 7 0, get_or w 6 0 ]
+                    (2 * x) 0 ≡ get_or w (2 * x + 1) 0) (sym e) refl
+          | no h3 ↦
+              let e : k ≡ 3 = omega only (hge2, h3, hk) in
+              subst (λ x. get_or [ get_or w 1 0, get_or w 0 0,
+                    get_or w 3 0, get_or w 2 0, get_or w 5 0,
+                    get_or w 4 0, get_or w 7 0, get_or w 6 0 ]
+                    (2 * x) 0 ≡ get_or w (2 * x + 1) 0) (sym e) refl
+          ]
+      ]
+  ]
+
+pub swizzle4_i32_eq : (v : List ℤ) →
+    (on_lanes 4 (lanes_shuffle 8 [ 0, 2, 4, 6 ] (int i32))
+      (v, (v, record {}))).result
+    ≡ [ get_or (v ++ v) 0 (pos 0), get_or (v ++ v) 2 (pos 0),
+        get_or (v ++ v) 4 (pos 0), get_or (v ++ v) 6 (pos 0) ]
+unfolding on_lanes lane_meaning lane_at
+swizzle4_i32_eq v = refl
+
+pub swizzle8_i32_eq : (v : List ℤ) →
+    (on_lanes 8 (lanes_shuffle 8 [ 1, 0, 3, 2, 5, 4, 7, 6 ] (int i32))
+      (v, (v, record {}))).result
+    ≡ [ get_or (v ++ v) 1 (pos 0), get_or (v ++ v) 0 (pos 0),
+        get_or (v ++ v) 3 (pos 0), get_or (v ++ v) 2 (pos 0),
+        get_or (v ++ v) 5 (pos 0), get_or (v ++ v) 4 (pos 0),
+        get_or (v ++ v) 7 (pos 0), get_or (v ++ v) 6 (pos 0) ]
+unfolding on_lanes lane_meaning lane_at
+swizzle8_i32_eq v = refl
+
+pub swizzle8_even_raw_i32 : (w : List ℤ) (k : ℕ) → k < 4
+    → get_or [ get_or w 1 (pos 0), get_or w 0 (pos 0),
+                get_or w 3 (pos 0), get_or w 2 (pos 0),
+                get_or w 5 (pos 0), get_or w 4 (pos 0),
+                get_or w 7 (pos 0), get_or w 6 (pos 0) ]
+        (2 * k) (pos 0)
+      ≡ get_or w (2 * k + 1) (pos 0)
+swizzle8_even_raw_i32 w k hk =
+  elim (dec_lt k 1) [
+  | yes h1 ↦
+      let e : k ≡ 0 = omega only h1 in
+      subst (λ x. get_or [ get_or w 1 (pos 0), get_or w 0 (pos 0),
+                get_or w 3 (pos 0), get_or w 2 (pos 0),
+                get_or w 5 (pos 0), get_or w 4 (pos 0),
+                get_or w 7 (pos 0), get_or w 6 (pos 0) ]
+          (2 * x) (pos 0) ≡ get_or w (2 * x + 1) (pos 0))
+        (sym e) refl
+  | no h1 ↦
+      let hge1 : 1 ≤ k = omega only h1 in
+      elim (dec_lt k 2) [
+      | yes h2 ↦
+          let e : k ≡ 1 = omega only (hge1, h2) in
+          subst (λ x. get_or [ get_or w 1 (pos 0), get_or w 0 (pos 0),
+                get_or w 3 (pos 0), get_or w 2 (pos 0),
+                get_or w 5 (pos 0), get_or w 4 (pos 0),
+                get_or w 7 (pos 0), get_or w 6 (pos 0) ]
+              (2 * x) (pos 0) ≡ get_or w (2 * x + 1) (pos 0))
+            (sym e) refl
+      | no h2 ↦
+          let hge2 : 2 ≤ k = omega only h2 in
+          elim (dec_lt k 3) [
+          | yes h3 ↦
+              let e : k ≡ 2 = omega only (hge2, h3) in
+              subst (λ x. get_or [ get_or w 1 (pos 0), get_or w 0 (pos 0),
+                    get_or w 3 (pos 0), get_or w 2 (pos 0),
+                    get_or w 5 (pos 0), get_or w 4 (pos 0),
+                    get_or w 7 (pos 0), get_or w 6 (pos 0) ]
+                    (2 * x) (pos 0) ≡ get_or w (2 * x + 1) (pos 0))
+                (sym e) refl
+          | no h3 ↦
+              let e : k ≡ 3 = omega only (hge2, h3, hk) in
+              subst (λ x. get_or [ get_or w 1 (pos 0), get_or w 0 (pos 0),
+                    get_or w 3 (pos 0), get_or w 2 (pos 0),
+                    get_or w 5 (pos 0), get_or w 4 (pos 0),
+                    get_or w 7 (pos 0), get_or w 6 (pos 0) ]
+                    (2 * x) (pos 0) ≡ get_or w (2 * x + 1) (pos 0))
+                (sym e) refl
+          ]
+      ]
+  ]
+
+pub swizzle8_odd_raw_i32 : (w : List ℤ) (k : ℕ) → k < 4
+    → get_or [ get_or w 1 (pos 0), get_or w 0 (pos 0),
+                get_or w 3 (pos 0), get_or w 2 (pos 0),
+                get_or w 5 (pos 0), get_or w 4 (pos 0),
+                get_or w 7 (pos 0), get_or w 6 (pos 0) ]
+        (2 * k + 1) (pos 0)
+      ≡ get_or w (2 * k) (pos 0)
+swizzle8_odd_raw_i32 w k hk =
+  elim (dec_lt k 1) [
+  | yes h1 ↦
+      let e : k ≡ 0 = omega only h1 in
+      subst (λ x. get_or [ get_or w 1 (pos 0), get_or w 0 (pos 0),
+                get_or w 3 (pos 0), get_or w 2 (pos 0),
+                get_or w 5 (pos 0), get_or w 4 (pos 0),
+                get_or w 7 (pos 0), get_or w 6 (pos 0) ]
+          (2 * x + 1) (pos 0) ≡ get_or w (2 * x) (pos 0))
+        (sym e) refl
+  | no h1 ↦
+      let hge1 : 1 ≤ k = omega only h1 in
+      elim (dec_lt k 2) [
+      | yes h2 ↦
+          let e : k ≡ 1 = omega only (hge1, h2) in
+          subst (λ x. get_or [ get_or w 1 (pos 0), get_or w 0 (pos 0),
+                get_or w 3 (pos 0), get_or w 2 (pos 0),
+                get_or w 5 (pos 0), get_or w 4 (pos 0),
+                get_or w 7 (pos 0), get_or w 6 (pos 0) ]
+              (2 * x + 1) (pos 0) ≡ get_or w (2 * x) (pos 0))
+            (sym e) refl
+      | no h2 ↦
+          let hge2 : 2 ≤ k = omega only h2 in
+          elim (dec_lt k 3) [
+          | yes h3 ↦
+              let e : k ≡ 2 = omega only (hge2, h3) in
+              subst (λ x. get_or [ get_or w 1 (pos 0), get_or w 0 (pos 0),
+                    get_or w 3 (pos 0), get_or w 2 (pos 0),
+                    get_or w 5 (pos 0), get_or w 4 (pos 0),
+                    get_or w 7 (pos 0), get_or w 6 (pos 0) ]
+                    (2 * x + 1) (pos 0) ≡ get_or w (2 * x) (pos 0))
+                (sym e) refl
+          | no h3 ↦
+              let e : k ≡ 3 = omega only (hge2, h3, hk) in
+              subst (λ x. get_or [ get_or w 1 (pos 0), get_or w 0 (pos 0),
+                    get_or w 3 (pos 0), get_or w 2 (pos 0),
+                    get_or w 5 (pos 0), get_or w 4 (pos 0),
+                    get_or w 7 (pos 0), get_or w 6 (pos 0) ]
+                    (2 * x + 1) (pos 0) ≡ get_or w (2 * x) (pos 0))
+                (sym e) refl
+          ]
+      ]
+  ]
+
+pub list4_i32_even : (w : List ℤ) (k : ℕ) → k < 4
+    → get_elem? [ get_or w 0 (pos 0), get_or w 2 (pos 0),
+                  get_or w 4 (pos 0), get_or w 6 (pos 0) ] k
+      ≡ some (get_or w (2 * k) (pos 0))
+list4_i32_even w k hk =
+  elim (dec_lt k 1) [
+  | yes h1 ↦
+      let e : k ≡ 0 = omega only h1 in
+      subst (λ x. get_elem? [ get_or w 0 (pos 0), get_or w 2 (pos 0),
+                  get_or w 4 (pos 0), get_or w 6 (pos 0) ] x
+          ≡ some (get_or w (2 * x) (pos 0))) (sym e) refl
+  | no h1 ↦
+      let hge1 : 1 ≤ k = omega only h1 in
+      elim (dec_lt k 2) [
+      | yes h2 ↦
+          let e : k ≡ 1 = omega only (hge1, h2) in
+          subst (λ x. get_elem? [ get_or w 0 (pos 0), get_or w 2 (pos 0),
+                  get_or w 4 (pos 0), get_or w 6 (pos 0) ] x
+              ≡ some (get_or w (2 * x) (pos 0))) (sym e) refl
+      | no h2 ↦
+          let hge2 : 2 ≤ k = omega only h2 in
+          elim (dec_lt k 3) [
+          | yes h3 ↦
+              let e : k ≡ 2 = omega only (hge2, h3) in
+              subst (λ x. get_elem? [ get_or w 0 (pos 0),
+                    get_or w 2 (pos 0), get_or w 4 (pos 0),
+                    get_or w 6 (pos 0) ] x
+                  ≡ some (get_or w (2 * x) (pos 0))) (sym e) refl
+          | no h3 ↦
+              let e : k ≡ 3 = omega only (hge2, h3, hk) in
+              subst (λ x. get_elem? [ get_or w 0 (pos 0),
+                    get_or w 2 (pos 0), get_or w 4 (pos 0),
+                    get_or w 6 (pos 0) ] x
+                  ≡ some (get_or w (2 * x) (pos 0))) (sym e) refl
+          ]
+      ]
+  ]
+
+pub swizzle4_u32_eq : (v : List ℕ) →
+    (on_lanes 4 (lanes_shuffle 8 [ 0, 2, 4, 6 ] (int tyU32))
+      (v, (v, record {}))).result
+    ≡ [ get_or (v ++ v) 0 0, get_or (v ++ v) 2 0,
+        get_or (v ++ v) 4 0, get_or (v ++ v) 6 0 ]
+unfolding on_lanes lane_meaning lane_at
+swizzle4_u32_eq v = refl
+
+pub swizzle8_u32_eq : (v : List ℕ) →
+    (on_lanes 8 (lanes_shuffle 8 [ 1, 0, 3, 2, 5, 4, 7, 6 ] (int tyU32))
+      (v, (v, record {}))).result
+    ≡ [ get_or (v ++ v) 1 0, get_or (v ++ v) 0 0,
+        get_or (v ++ v) 3 0, get_or (v ++ v) 2 0,
+        get_or (v ++ v) 5 0, get_or (v ++ v) 4 0,
+        get_or (v ++ v) 7 0, get_or (v ++ v) 6 0 ]
+unfolding on_lanes lane_meaning lane_at
+swizzle8_u32_eq v = refl
+
+pub list8_get : (a0 a1 a2 a3 a4 a5 a6 a7 : ℕ) (k : ℕ) → k < 8
+    → get_or [ a0, a1, a2, a3, a4, a5, a6, a7 ] k 0
+      ≡ cond (eqb k 0) a0 (cond (eqb k 1) a1 (cond (eqb k 2) a2
+        (cond (eqb k 3) a3 (cond (eqb k 4) a4 (cond (eqb k 5) a5
+          (cond (eqb k 6) a6 a7))))))
+list8_get a0 a1 a2 a3 a4 a5 a6 a7 k hk = grind only (hk)
+
+pub list4_get : (a b c d : ℕ) (k : ℕ) → k < 4
+    → get_elem? [ a, b, c, d ] k
+      ≡ some (cond (eqb k 0) a (cond (eqb k 1) b (cond (eqb k 2) c d)))
+list4_get a b c d k hk = grind only (hk)
+
+pub jpegcolorenc-chroma4_avg-returns {𝓁} :
+    jpegcolorenc-chroma4_avg-returns-goal {𝓁}
+unfolding fillAvgU32Cell on_lanes lane_meaning lane_at
+jpegcolorenc-chroma4_avg-returns known =
+  let a = known.args.a in
+  let b = known.args.b in
+  let aSw = known.a_sw.result in
+  let bSw = known.b_sw.result in
+  let r1 = known.add.result in
+  let r2 = known.add-2.result in
+  let r3 = known.add-3.result in
+  let r4 = known.add-sum.result in
+  let rs = known.shr-avg.result in
+  let lA : length a ≡ 8 = known.ranges.a-length in
+  let lB : length b ≡ 8 = known.ranges.b-length in
+  let lASw : length aSw ≡ 8 = known.a_sw.range-length in
+  let lBSw : length bSw ≡ 8 = known.b_sw.range-length in
+  let l1 : length r1 ≡ 8 = known.add.range-length in
+  let l2 : length r2 ≡ 8 = known.add-2.range-length in
+  let l3 : length r3 ≡ 8 = known.add-3.range-length in
+  let l4 : length r4 ≡ 8 = known.add-sum.range-length in
+  let ls : length rs ≡ 8 = known.shr-avg.range-length in
+  let hASw : aSw ≡ [ get_or (a ++ a) 1 0, get_or (a ++ a) 0 0,
+                       get_or (a ++ a) 3 0, get_or (a ++ a) 2 0,
+                       get_or (a ++ a) 5 0, get_or (a ++ a) 4 0,
+                       get_or (a ++ a) 7 0, get_or (a ++ a) 6 0 ] =
+    known.a_sw.is ∙ swizzle8_u32_eq a in
+  let hBSw : bSw ≡ [ get_or (b ++ b) 1 0, get_or (b ++ b) 0 0,
+                       get_or (b ++ b) 3 0, get_or (b ++ b) 2 0,
+                       get_or (b ++ b) 5 0, get_or (b ++ b) 4 0,
+                       get_or (b ++ b) 7 0, get_or (b ++ b) 6 0 ] =
+    known.b_sw.is ∙ swizzle8_u32_eq b in
+  let eAdd : r1 ≡ zip_with laneU32.add a aSw = grind only (known.add.ensures.value) in
+  let eAdd2 : r2 ≡ zip_with laneU32.add r1 b = grind only (known.add-2.ensures.value) in
+  let eAdd3 : r3 ≡ zip_with laneU32.add r2 bSw = grind only (known.add-3.ensures.value) in
+  let eSplat : known.splat.result ≡ replicate 8 2 = known.splat.ensures.value in
+  let eAddSum : r4 ≡ zip_with laneU32.add r3 known.splat.result = 
+    grind only (known.add-sum.ensures.value) in
+  let eSplat2 : known.splat-2.result ≡ replicate 8 2 = known.splat-2.ensures.value in
+  let eShr : rs ≡ zip_with laneU32.shr r4 known.splat-2.result = 
+    grind only (known.shr-avg.ensures.value) in
+  let hShuf : (on_lanes 4 (lanes_shuffle 8 [ 0, 2, 4, 6 ] (int tyU32))
+      (rs, (rs, record {}))).result
+      ≡ [ get_or (rs ++ rs) 0 0, get_or (rs ++ rs) 2 0,
+          get_or (rs ++ rs) 4 0, get_or (rs ++ rs) 6 0 ] =
+    swizzle4_u32_eq rs in
+  λ k hk.
+    let hres : get_elem? (get_or (rs ++ rs) 0 0 ∷ get_or (rs ++ rs) 2 0
+          ∷ get_or (rs ++ rs) 4 0 ∷ get_or (rs ++ rs) 6 0 ∷ []) k
+        ≡ some (get_or (rs ++ rs) (2 * k) 0) =
+      list4_get (get_or (rs ++ rs) 0 0) (get_or (rs ++ rs) 2 0)
+        (get_or (rs ++ rs) 4 0) (get_or (rs ++ rs) 6 0) k hk
+      ∙ ap some (grind only (hk)) in
+    let rsAt : get_or (rs ++ rs) (2 * k) 0 ≡ get_or rs (2 * k) 0 =
+      get_or-append rs rs 0 (2 * k) (grind only (ls, hk)) in
+    ap (λ l. get_elem? l k) hShuf ∙ hres ∙ ap some (rsAt ∙ 
+      let s4 : get_or r4 (2 * k) 0
+          ≡ (get_or r3 (2 * k) 0 + 2) % 2 ^ 32 = 
+        u32_zip_at laneU32.add r3 known.splat.result r4 (2 * k)
+          (grind only (l4, hk)) l3 (grind only (known.splat.range-length))
+          (grind only (eAddSum))
+        ∙ ap₂ laneU32.add refl
+            (ap (λ l. get_or l (2 * k) 0) eSplat ∙ get_or-replicate 2 0 8 (grind only hk))
+        ∙ laneU32_add_def (get_or r3 (2 * k) 0) 2 in
+      let s3 : get_or r3 (2 * k) 0
+          ≡ (get_or r2 (2 * k) 0 + get_or bSw (2 * k) 0) % 2 ^ 32 = 
+        u32_zip_at laneU32.add r2 bSw r3 (2 * k) (grind only (l3, hk)) l2 lBSw
+          (grind only (eAdd3)) ∙ laneU32_add_def _ _ in
+      let s2 : get_or r2 (2 * k) 0
+          ≡ (get_or r1 (2 * k) 0 + get_or b (2 * k) 0) % 2 ^ 32 = 
+        u32_zip_at laneU32.add r1 b r2 (2 * k) (grind only (l2, hk)) l1 lB
+          (grind only (eAdd2)) ∙ laneU32_add_def _ _ in
+      let s1 : get_or r1 (2 * k) 0
+          ≡ (get_or a (2 * k) 0 + get_or aSw (2 * k) 0) % 2 ^ 32 = 
+        u32_zip_at laneU32.add a aSw r1 (2 * k) (grind only (l1, hk)) lA lASw
+          (grind only (eAdd)) ∙ laneU32_add_def _ _ in
+      let aSwAt : get_or aSw (2 * k) 0 ≡ get_or a (2 * k + 1) 0 =
+        ap (λ l. get_or l (2 * k) 0) hASw
+        ∙ swizzle8_even_raw (a ++ a) k hk
+        ∙ get_or-append a a 0 (2 * k + 1) (grind only (lA, hk)) in
+      let bSwAt : get_or bSw (2 * k) 0 ≡ get_or b (2 * k + 1) 0 =
+        ap (λ l. get_or l (2 * k) 0) hBSw
+        ∙ swizzle8_even_raw (b ++ b) k hk
+        ∙ get_or-append b b 0 (2 * k + 1) (grind only (lB, hk)) in
+      let shrAt : get_or rs (2 * k) 0
+          ≡ get_or r4 (2 * k) 0 / 4 = 
+        u32_zip_at laneU32.shr r4 known.splat-2.result rs (2 * k)
+          (grind only (ls, hk)) l4 (grind only (known.splat-2.range-length))
+          (grind only (eShr))
+        ∙ ap₂ laneU32.shr refl
+            (ap (λ l. get_or l (2 * k) 0) eSplat2 ∙ get_or-replicate 2 0 8 (grind only hk))
+        ∙ laneU32_shr_def (get_or r4 (2 * k) 0) 2
+        ∙ grind only (refl) in
+      let sumEq : get_or r4 (2 * k) 0
+          ≡ (get_or a (2 * k) 0 + get_or a (2 * k + 1) 0
+            + get_or b (2 * k) 0 + get_or b (2 * k + 1) 0 + 2) % 2 ^ 32 = 
+        grind only (s1, s2, s3, s4, aSwAt, bSwAt) in
+      shrAt ∙ ap (λ x. x / 4) sumEq
+    )
+
+pub jpegcolorenc-chroma4_avg_level-returns {𝓁} :
+    jpegcolorenc-chroma4_avg_level-returns-goal {𝓁}
+unfolding fillChromaAvgLevelCell on_lanes lane_meaning lane_at
+jpegcolorenc-chroma4_avg_level-returns known =
+  let a = known.args.a in
+  let b = known.args.b in
+  let aSw = known.a_sw.result in
+  let bSw = known.b_sw.result in
+  let r1 = known.add.result in
+  let r2 = known.add-2.result in
+  let r3 = known.add-3.result in
+  let r4 = known.add-sum.result in
+  let rs = known.shr-avg.result in
+  let lA : length a ≡ 8 = known.ranges.a-length in
+  let lB : length b ≡ 8 = known.ranges.b-length in
+  let lASw : length aSw ≡ 8 = known.a_sw.range-length in
+  let lBSw : length bSw ≡ 8 = known.b_sw.range-length in
+  let l1 : length r1 ≡ 8 = known.add.range-length in
+  let l2 : length r2 ≡ 8 = known.add-2.range-length in
+  let l3 : length r3 ≡ 8 = known.add-3.range-length in
+  let l4 : length r4 ≡ 8 = known.add-sum.range-length in
+  let ls : length rs ≡ 8 = known.shr-avg.range-length in
+  let hASw : aSw ≡ [ get_or (a ++ a) 1 (pos 0), get_or (a ++ a) 0 (pos 0),
+                       get_or (a ++ a) 3 (pos 0), get_or (a ++ a) 2 (pos 0),
+                       get_or (a ++ a) 5 (pos 0), get_or (a ++ a) 4 (pos 0),
+                       get_or (a ++ a) 7 (pos 0), get_or (a ++ a) 6 (pos 0) ] =
+    known.a_sw.is ∙ swizzle8_i32_eq a in
+  let hBSw : bSw ≡ [ get_or (b ++ b) 1 (pos 0), get_or (b ++ b) 0 (pos 0),
+                       get_or (b ++ b) 3 (pos 0), get_or (b ++ b) 2 (pos 0),
+                       get_or (b ++ b) 5 (pos 0), get_or (b ++ b) 4 (pos 0),
+                       get_or (b ++ b) 7 (pos 0), get_or (b ++ b) 6 (pos 0) ] =
+    known.b_sw.is ∙ swizzle8_i32_eq b in
+  let eAdd : r1 ≡ zip_with laneI32.add a aSw = grind only (known.add.ensures.value) in
+  let eAdd2 : r2 ≡ zip_with laneI32.add r1 b = grind only (known.add-2.ensures.value) in
+  let eAdd3 : r3 ≡ zip_with laneI32.add r2 bSw = grind only (known.add-3.ensures.value) in
+  let eSplat : known.splat.result ≡ replicate 8 (pos 2) = known.splat.ensures.value in
+  let eAddSum : r4 ≡ zip_with laneI32.add r3 known.splat.result =
+    grind only (known.add-sum.ensures.value) in
+  let eSplat2 : known.splat-2.result ≡ replicate 8 (pos 2) = known.splat-2.ensures.value in
+  let eShr : rs ≡ zip_with laneI32.shr r4 known.splat-2.result =
+    grind only (known.shr-avg.ensures.value) in
+  let hShuf : (on_lanes 4 (lanes_shuffle 8 [ 0, 2, 4, 6 ] (int i32))
+      (rs, (rs, record {}))).result
+      ≡ [ get_or (rs ++ rs) 0 (pos 0), get_or (rs ++ rs) 2 (pos 0),
+          get_or (rs ++ rs) 4 (pos 0), get_or (rs ++ rs) 6 (pos 0) ] =
+    swizzle4_i32_eq rs in
+  λ k hk.
+    let hres : get_elem? [ get_or (rs ++ rs) 0 (pos 0),
+          get_or (rs ++ rs) 2 (pos 0), get_or (rs ++ rs) 4 (pos 0),
+          get_or (rs ++ rs) 6 (pos 0) ] k
+        ≡ some (get_or (rs ++ rs) (2 * k) (pos 0)) =
+      list4_i32_even (rs ++ rs) k hk in
+    let rsAt : get_or (rs ++ rs) (2 * k) (pos 0)
+        ≡ get_or rs (2 * k) (pos 0) =
+      get_or-append rs rs (pos 0) (2 * k) (grind only (ls, hk)) in
+    ap (λ l. get_elem? l k) hShuf ∙ hres ∙ ap some (rsAt ∙
+      let s4 : get_or r4 (2 * k) (pos 0)
+          ≡ wrap i32 (get_or r3 (2 * k) (pos 0) +ℤ pos 2) =
+        i32_zip_at laneI32.add r3 known.splat.result r4 (2 * k)
+          (grind only (l4, hk)) l3 (grind only (known.splat.range-length))
+          (grind only (eAddSum))
+        ∙ ap (λ y. laneI32.add (get_or r3 (2 * k) (pos 0)) y)
+            (ap (λ l. get_or l (2 * k) (pos 0)) eSplat ∙ get_or-replicate (pos 2) (pos 0) 8 (grind only hk))
+        ∙ laneI32_add_def (get_or r3 (2 * k) (pos 0)) (pos 2) in
+      let s3 : get_or r3 (2 * k) (pos 0)
+          ≡ wrap i32 (get_or r2 (2 * k) (pos 0) +ℤ get_or bSw (2 * k) (pos 0)) =
+        i32_zip_at laneI32.add r2 bSw r3 (2 * k) (grind only (l3, hk)) l2 lBSw
+          (grind only (eAdd3))
+          ∙ laneI32_add_def (get_or r2 (2 * k) (pos 0)) (get_or bSw (2 * k) (pos 0)) in
+      let s2 : get_or r2 (2 * k) (pos 0)
+          ≡ wrap i32 (get_or r1 (2 * k) (pos 0) +ℤ get_or b (2 * k) (pos 0)) =
+        i32_zip_at laneI32.add r1 b r2 (2 * k) (grind only (l2, hk)) l1 lB
+          (grind only (eAdd2))
+          ∙ laneI32_add_def (get_or r1 (2 * k) (pos 0)) (get_or b (2 * k) (pos 0)) in
+      let s1 : get_or r1 (2 * k) (pos 0)
+          ≡ wrap i32 (get_or a (2 * k) (pos 0) +ℤ get_or aSw (2 * k) (pos 0)) =
+        i32_zip_at laneI32.add a aSw r1 (2 * k) (grind only (l1, hk)) lA lASw
+          (grind only (eAdd))
+          ∙ laneI32_add_def (get_or a (2 * k) (pos 0)) (get_or aSw (2 * k) (pos 0)) in
+      let aSwAt : get_or aSw (2 * k) (pos 0) ≡ get_or a (2 * k + 1) (pos 0) =
+        ap (λ l. get_or l (2 * k) (pos 0)) hASw
+        ∙ swizzle8_even_raw_i32 (a ++ a) k hk
+        ∙ get_or-append a a (pos 0) (2 * k + 1) (grind only (lA, hk)) in
+      let bSwAt : get_or bSw (2 * k) (pos 0) ≡ get_or b (2 * k + 1) (pos 0) =
+        ap (λ l. get_or l (2 * k) (pos 0)) hBSw
+        ∙ swizzle8_even_raw_i32 (b ++ b) k hk
+        ∙ get_or-append b b (pos 0) (2 * k + 1) (grind only (lB, hk)) in
+      let shrAt : get_or rs (2 * k) (pos 0)
+          ≡ floor_div (get_or r4 (2 * k) (pos 0)) 4 =
+        i32_zip_at laneI32.shr r4 known.splat-2.result rs (2 * k)
+          (grind only (ls, hk)) l4 (grind only (known.splat-2.range-length))
+          (grind only (eShr))
+        ∙ ap (λ y. laneI32.shr (get_or r4 (2 * k) (pos 0)) y)
+            (ap (λ l. get_or l (2 * k) (pos 0)) eSplat2 ∙ get_or-replicate (pos 2) (pos 0) 8 (grind only hk))
+        ∙ laneI32_shr_def (get_or r4 (2 * k) (pos 0)) (pos 2)
+        ∙ grind only in
+      let sumEq : get_or r4 (2 * k) (pos 0)
+          ≡ wrap i32 (wrap i32 (wrap i32 (wrap i32
+              (get_or a (2 * k) (pos 0) +ℤ get_or a (2 * k + 1) (pos 0))
+            +ℤ get_or b (2 * k) (pos 0)) +ℤ get_or b (2 * k + 1) (pos 0)) +ℤ pos 2) =
+        grind only (s1, s2, s3, s4, aSwAt, bSwAt) in
+      shrAt ∙ ap (λ x. floor_div x 4) sumEq
+    )
+
+pub wrap_i32_add_comm : (x y : ℤ) → wrap i32 (x +ℤ y) ≡ wrap i32 (y +ℤ x)
+wrap_i32_add_comm x y = grind only
+
+pub jpegcolorenc-chroma4_avg_dup_level-returns {𝓁} :
+    jpegcolorenc-chroma4_avg_dup_level-returns-goal {𝓁}
+unfolding fillChromaAvgDupLane
+jpegcolorenc-chroma4_avg_dup_level-returns known =
+  let a = known.args.a in
+  let b = known.args.b in
+  let ab = known.add-ab.result in
+  let abSw = known.ab_sw.result in
+  let r3 = known.add.result in
+  let r4 = known.add-sum.result in
+  let rs = known.shr.result in
+  let lA : length a ≡ 8 = known.ranges.a-length in
+  let lB : length b ≡ 8 = known.ranges.b-length in
+  let lAb : length ab ≡ 8 = known.add-ab.range-length in
+  let lAbSw : length abSw ≡ 8 = known.ab_sw.range-length in
+  let l3 : length r3 ≡ 8 = known.add.range-length in
+  let l4 : length r4 ≡ 8 = known.add-sum.range-length in
+  let ls : length rs ≡ 8 = known.shr.range-length in
+  let hAbSw : abSw ≡ [ get_or (ab ++ ab) 1 (pos 0), get_or (ab ++ ab) 0 (pos 0),
+                       get_or (ab ++ ab) 3 (pos 0), get_or (ab ++ ab) 2 (pos 0),
+                       get_or (ab ++ ab) 5 (pos 0), get_or (ab ++ ab) 4 (pos 0),
+                       get_or (ab ++ ab) 7 (pos 0), get_or (ab ++ ab) 6 (pos 0) ] =
+    known.ab_sw.is ∙ swizzle8_i32_eq ab in
+  let eAb : ab ≡ zip_with laneI32.add a b = grind only (known.add-ab.ensures.value) in
+  let eAdd : r3 ≡ zip_with laneI32.add ab abSw = grind only (known.add.ensures.value) in
+  let eSplat : known.splat.result ≡ replicate 8 (pos 2) = known.splat.ensures.value in
+  let eAddSum : r4 ≡ zip_with laneI32.add r3 known.splat.result =
+    grind only (known.add-sum.ensures.value) in
+  let eSplat2 : known.splat-2.result ≡ replicate 8 (pos 2) = known.splat-2.ensures.value in
+  let eShr : rs ≡ zip_with laneI32.shr r4 known.splat-2.result =
+    grind only (known.shr.ensures.value) in
+  λ k hk.
+    let kbound : k < length rs = grind only (hk, ls) in
+    let hE : get_elem? rs k ≡ some (get_or rs k (pos 0)) =
+      get_elem?-eq-get_or rs (pos 0) kbound in
+    let hpar : (k % 2 ≡ 0) ⊎ (k % 2 ≡ 1) = omega in
+    elim hpar [
+    | inl hp0 ↦
+        let keq : k ≡ 2 * (k / 2) = omega only (hp0) in
+        let hp4 : k / 2 < 4 = omega only (hk, hp0) in
+        let p = k / 2 in
+        let eK : get_or rs k (pos 0) ≡ get_or rs (2 * p) (pos 0) =
+          ap (λ i. get_or rs i (pos 0)) keq in
+        let ab0 : get_or ab (2 * p) (pos 0)
+            ≡ wrap i32 (get_or a (2 * p) (pos 0) +ℤ get_or b (2 * p) (pos 0)) =
+          i32_zip_at laneI32.add a b ab (2 * p) (grind only (lAb, hp4)) lA lB
+            (grind only (eAb))
+            ∙ laneI32_add_def (get_or a (2 * p) (pos 0)) (get_or b (2 * p) (pos 0)) in
+        let ab1 : get_or ab (2 * p + 1) (pos 0)
+            ≡ wrap i32 (get_or a (2 * p + 1) (pos 0) +ℤ get_or b (2 * p + 1) (pos 0)) =
+          i32_zip_at laneI32.add a b ab (2 * p + 1) (grind only (lAb, hp4)) lA lB
+            (grind only (eAb))
+            ∙ laneI32_add_def (get_or a (2 * p + 1) (pos 0)) (get_or b (2 * p + 1) (pos 0)) in
+        let sw : get_or abSw (2 * p) (pos 0) ≡ get_or ab (2 * p + 1) (pos 0) =
+          ap (λ l. get_or l (2 * p) (pos 0)) hAbSw
+          ∙ swizzle8_even_raw_i32 (ab ++ ab) p hp4
+          ∙ get_or-append ab ab (pos 0) (2 * p + 1) (grind only (lAb, hp4)) in
+        let a3 : get_or r3 (2 * p) (pos 0)
+            ≡ wrap i32 (get_or ab (2 * p) (pos 0) +ℤ get_or abSw (2 * p) (pos 0)) =
+          i32_zip_at laneI32.add ab abSw r3 (2 * p) (grind only (l3, hp4)) lAb lAbSw
+            (grind only (eAdd))
+            ∙ laneI32_add_def (get_or ab (2 * p) (pos 0)) (get_or abSw (2 * p) (pos 0)) in
+        let a4 : get_or r4 (2 * p) (pos 0)
+            ≡ wrap i32 (get_or r3 (2 * p) (pos 0) +ℤ pos 2) =
+          i32_zip_at laneI32.add r3 known.splat.result r4 (2 * p) (grind only (l4, hp4)) l3
+            (grind only (known.splat.range-length)) (grind only (eAddSum))
+          ∙ ap (λ y. laneI32.add (get_or r3 (2 * p) (pos 0)) y)
+              (ap (λ l. get_or l (2 * p) (pos 0)) eSplat
+                ∙ get_or-replicate (pos 2) (pos 0) 8 (grind only hp4))
+          ∙ laneI32_add_def (get_or r3 (2 * p) (pos 0)) (pos 2) in
+        let a5 : get_or rs (2 * p) (pos 0)
+            ≡ floor_div (get_or r4 (2 * p) (pos 0)) 4 =
+          i32_zip_at laneI32.shr r4 known.splat-2.result rs (2 * p) (grind only (ls, hp4)) l4
+            (grind only (known.splat-2.range-length)) (grind only (eShr))
+          ∙ ap (λ y. laneI32.shr (get_or r4 (2 * p) (pos 0)) y)
+              (ap (λ l. get_or l (2 * p) (pos 0)) eSplat2
+                ∙ get_or-replicate (pos 2) (pos 0) 8 (grind only hp4))
+          ∙ laneI32_shr_def (get_or r4 (2 * p) (pos 0)) (pos 2)
+          ∙ grind only in
+        let ch : get_or r4 (2 * p) (pos 0)
+            ≡ wrap i32 (wrap i32 (wrap i32
+                (get_or a (2 * p) (pos 0) +ℤ get_or b (2 * p) (pos 0))
+              +ℤ wrap i32 (get_or a (2 * p + 1) (pos 0) +ℤ get_or b (2 * p + 1) (pos 0)))
+              +ℤ pos 2) =
+          grind only (ab0, ab1, sw, a3, a4) in
+        let hModel : fillChromaAvgDupLane a b k
+            ≡ floor_div (wrap i32 (wrap i32 (wrap i32
+                (get_or a (2 * p) (pos 0) +ℤ get_or b (2 * p) (pos 0))
+              +ℤ wrap i32 (get_or a (2 * p + 1) (pos 0) +ℤ get_or b (2 * p + 1) (pos 0)))
+              +ℤ pos 2)) 4 = refl in
+        hE ∙ ap some (eK ∙ a5 ∙ ap (λ x. floor_div x 4) ch ∙ sym hModel)
+    | inr hp1 ↦
+        let keq : k ≡ 2 * (k / 2) + 1 = omega only (hp1) in
+        let hp4 : k / 2 < 4 = omega only (hk, hp1) in
+        let p = k / 2 in
+        let eK : get_or rs k (pos 0) ≡ get_or rs (2 * p + 1) (pos 0) =
+          ap (λ i. get_or rs i (pos 0)) keq in
+        let ab0 : get_or ab (2 * p) (pos 0)
+            ≡ wrap i32 (get_or a (2 * p) (pos 0) +ℤ get_or b (2 * p) (pos 0)) =
+          i32_zip_at laneI32.add a b ab (2 * p) (grind only (lAb, hp4)) lA lB
+            (grind only (eAb))
+            ∙ laneI32_add_def (get_or a (2 * p) (pos 0)) (get_or b (2 * p) (pos 0)) in
+        let ab1 : get_or ab (2 * p + 1) (pos 0)
+            ≡ wrap i32 (get_or a (2 * p + 1) (pos 0) +ℤ get_or b (2 * p + 1) (pos 0)) =
+          i32_zip_at laneI32.add a b ab (2 * p + 1) (grind only (lAb, hp4)) lA lB
+            (grind only (eAb))
+            ∙ laneI32_add_def (get_or a (2 * p + 1) (pos 0)) (get_or b (2 * p + 1) (pos 0)) in
+        let sw : get_or abSw (2 * p + 1) (pos 0) ≡ get_or ab (2 * p) (pos 0) =
+          ap (λ l. get_or l (2 * p + 1) (pos 0)) hAbSw
+          ∙ swizzle8_odd_raw_i32 (ab ++ ab) p hp4
+          ∙ get_or-append ab ab (pos 0) (2 * p) (grind only (lAb, hp4)) in
+        let a3 : get_or r3 (2 * p + 1) (pos 0)
+            ≡ wrap i32 (get_or ab (2 * p + 1) (pos 0) +ℤ get_or abSw (2 * p + 1) (pos 0)) =
+          i32_zip_at laneI32.add ab abSw r3 (2 * p + 1) (grind only (l3, hp4)) lAb lAbSw
+            (grind only (eAdd))
+            ∙ laneI32_add_def (get_or ab (2 * p + 1) (pos 0)) (get_or abSw (2 * p + 1) (pos 0)) in
+        let a3c : get_or r3 (2 * p + 1) (pos 0)
+            ≡ wrap i32 (get_or ab (2 * p) (pos 0) +ℤ get_or ab (2 * p + 1) (pos 0)) =
+          a3
+          ∙ ap (λ z. wrap i32 (get_or ab (2 * p + 1) (pos 0) +ℤ z)) sw
+          ∙ sym (wrap_i32_add_comm (get_or ab (2 * p) (pos 0)) (get_or ab (2 * p + 1) (pos 0))) in
+        let a4 : get_or r4 (2 * p + 1) (pos 0)
+            ≡ wrap i32 (get_or r3 (2 * p + 1) (pos 0) +ℤ pos 2) =
+          i32_zip_at laneI32.add r3 known.splat.result r4 (2 * p + 1) (grind only (l4, hp4)) l3
+            (grind only (known.splat.range-length)) (grind only (eAddSum))
+          ∙ ap (λ y. laneI32.add (get_or r3 (2 * p + 1) (pos 0)) y)
+              (ap (λ l. get_or l (2 * p + 1) (pos 0)) eSplat
+                ∙ get_or-replicate (pos 2) (pos 0) 8 (grind only hp4))
+          ∙ laneI32_add_def (get_or r3 (2 * p + 1) (pos 0)) (pos 2) in
+        let a5 : get_or rs (2 * p + 1) (pos 0)
+            ≡ floor_div (get_or r4 (2 * p + 1) (pos 0)) 4 =
+          i32_zip_at laneI32.shr r4 known.splat-2.result rs (2 * p + 1) (grind only (ls, hp4)) l4
+            (grind only (known.splat-2.range-length)) (grind only (eShr))
+          ∙ ap (λ y. laneI32.shr (get_or r4 (2 * p + 1) (pos 0)) y)
+              (ap (λ l. get_or l (2 * p + 1) (pos 0)) eSplat2
+                ∙ get_or-replicate (pos 2) (pos 0) 8 (grind only hp4))
+          ∙ laneI32_shr_def (get_or r4 (2 * p + 1) (pos 0)) (pos 2)
+          ∙ grind only in
+        let ch : get_or r4 (2 * p + 1) (pos 0)
+            ≡ wrap i32 (wrap i32 (wrap i32
+                (get_or a (2 * p) (pos 0) +ℤ get_or b (2 * p) (pos 0))
+              +ℤ wrap i32 (get_or a (2 * p + 1) (pos 0) +ℤ get_or b (2 * p + 1) (pos 0)))
+              +ℤ pos 2) =
+          grind only (ab0, ab1, sw, a3c, a4) in
+        let hModel : fillChromaAvgDupLane a b k
+            ≡ floor_div (wrap i32 (wrap i32 (wrap i32
+                (get_or a (2 * p) (pos 0) +ℤ get_or b (2 * p) (pos 0))
+              +ℤ wrap i32 (get_or a (2 * p + 1) (pos 0) +ℤ get_or b (2 * p + 1) (pos 0)))
+              +ℤ pos 2)) 4 =
+          grind only in
+        hE ∙ ap some (eK ∙ a5 ∙ ap (λ x. floor_div x 4) ch ∙ sym hModel)
+    ]
+
+pub jpegcolorenc-ycbcr8_row_fallback-returns {𝓁} :
+    jpegcolorenc-ycbcr8_row_fallback-returns-goal {𝓁}
+jpegcolorenc-ycbcr8_row_fallback-returns known =
+  let ib = (known.loop-i.invariant).0 in
+  let invY = (known.loop-i.invariant).1 in
+  let invB = (known.loop-i.invariant).2 in
+  let invR = (known.loop-i.invariant).3 in
+  let iEq8 : known.loop-i.i ≡ 8 =
+    omega only (ib, known.loop-i-test.is) in
+  λ k hk.
+    let hkLt : k < known.loop-i.i =
+      subst (λ z. k < z) (sym iEq8) hk in
+    let ltb8 : ltb k known.loop-i.i ≡ true =
+      (ltb-eq-true_iff k known.loop-i.i).1 hkLt in
+    let cY : cond (ltb k known.loop-i.i)
+          (fillRowYByteAt known.args.rgba.now known.args.base k) 0
+        ≡ fillRowYByteAt known.args.rgba.now known.args.base k =
+      cond_bool_true _ _ ltb8 in
+    let cB : cond (ltb k known.loop-i.i)
+          (fillRowBByteAt known.args.rgba.now known.args.base k) 0
+        ≡ fillRowBByteAt known.args.rgba.now known.args.base k =
+      cond_bool_true _ _ ltb8 in
+    let cR : cond (ltb k known.loop-i.i)
+          (fillRowRByteAt known.args.rgba.now known.args.base k) 0
+        ≡ fillRowRByteAt known.args.rgba.now known.args.base k =
+      cond_bool_true _ _ ltb8 in
+    let fromY : get_elem? known.from_array.result k ≡ get_elem? known.loop-i.ya k =
+      ap (λ l. get_elem? l k) known.from_array.ensures.value in
+    let fromB : get_elem? known.from_array-2.result k ≡ get_elem? known.loop-i.cba k =
+      ap (λ l. get_elem? l k) known.from_array-2.ensures.value in
+    let fromR : get_elem? known.from_array-3.result k ≡ get_elem? known.loop-i.cra k =
+      ap (λ l. get_elem? l k) known.from_array-3.ensures.value in
+    let hY : get_elem? known.from_array.result k
+        ≡ some (fillRowYByteAt known.args.rgba.now known.args.base k) =
+      fromY ∙ invY k hk ∙ ap some cY in
+    let hB : get_elem? known.from_array-2.result k
+        ≡ some (fillRowBByteAt known.args.rgba.now known.args.base k) =
+      fromB ∙ invB k hk ∙ ap some cB in
+    let hR : get_elem? known.from_array-3.result k
+        ≡ some (fillRowRByteAt known.args.rgba.now known.args.base k) =
+      fromR ∙ invR k hk ∙ ap some cR in
+    (hY, hB, hR)
+
+pub row_set_step : (l : List ℕ) (i k newI v fk : ℕ)
+    → i < length l → k < length l → newI ≡ i + 1
+    → (k ≡ i → v ≡ fk)
+    → get_elem? l k ≡ some (cond (ltb k i) fk 0)
+    → get_elem? (set l i v) k ≡ some (cond (ltb k newI) fk 0)
+row_set_step l i k newI v fk hi hk hnew hv hOld =
+  elim (same_or_not k i) [
+  | inl same ↦
+      let ati : get_elem? (set l i v) i ≡ some v =
+        at_set_same l i v hi in
+      let lhs : get_elem? (set l i v) k ≡ some v =
+        ap (λ z. get_elem? (set l i v) z) same ∙ ati in
+      let ltbT : ltb k newI ≡ true =
+        (ltb-eq-true_iff k newI).1 (omega only (same, hnew)) in
+      let cNew : cond (ltb k newI) fk 0 ≡ fk =
+        cond_bool_true fk 0 ltbT in
+      lhs ∙ ap some (hv same) ∙ sym (ap some cNew)
+  | inr diff ↦
+      let getEq : get_elem? (set l i v) k ≡ get_elem? l k =
+        at_set_other l i k v diff in
+      let sucEq : suc i ≡ newI = omega only (hnew) in
+      let ltbEq : ltb k i ≡ ltb k newI =
+        ltb_succ_same k i diff ∙ ap (λ z. ltb k z) sucEq in
+      let cEq : cond (ltb k i) fk 0 ≡ cond (ltb k newI) fk 0 =
+        ap (λ b. cond b fk 0) ltbEq in
+      getEq ∙ hOld ∙ ap some cEq
+  ]
+
+pub jpegcolorenc-ycbcr8_row_fallback-loop-i-init {𝓁} :
+    jpegcolorenc-ycbcr8_row_fallback-loop-i-init-goal {𝓁}
+unfolding native.List.replicate
+jpegcolorenc-ycbcr8_row_fallback-loop-i-init known =
+  let hLe : 0 ≤ 8 = omega only in
+  let eGet : (k : ℕ) → k < 8 → get_elem? (replicate 8 0) k ≡ some 0 =
+    λ k hk. get_elem?-eq-get_or (replicate 8 0) 0
+      (grind only (hk, length-replicate)) ∙ ap some
+        (get_or-replicate 0 0 8 (grind only hk)) in
+  let y : (k : ℕ) → k < 8 →
+      get_elem? (replicate 8 0) k ≡ some (cond (ltb k 0)
+        (fillRowYByteAt known.args.rgba.now known.args.base k) 0) =
+    λ k hk.
+      let lz : ltb k 0 ≡ false = ltb_zero k in
+      let c : cond (ltb k 0)
+          (fillRowYByteAt known.args.rgba.now known.args.base k) 0 ≡ 0 =
+        cond_bool_false _ _ lz in
+      eGet k hk ∙ sym (ap some c) in
+  let b : (k : ℕ) → k < 8 →
+      get_elem? (replicate 8 0) k ≡ some (cond (ltb k 0)
+        (fillRowBByteAt known.args.rgba.now known.args.base k) 0) =
+    λ k hk.
+      let lz : ltb k 0 ≡ false = ltb_zero k in
+      let c : cond (ltb k 0)
+          (fillRowBByteAt known.args.rgba.now known.args.base k) 0 ≡ 0 =
+        cond_bool_false _ _ lz in
+      eGet k hk ∙ sym (ap some c) in
+  let r : (k : ℕ) → k < 8 →
+      get_elem? (replicate 8 0) k ≡ some (cond (ltb k 0)
+        (fillRowRByteAt known.args.rgba.now known.args.base k) 0) =
+    λ k hk.
+      let lz : ltb k 0 ≡ false = ltb_zero k in
+      let c : cond (ltb k 0)
+          (fillRowRByteAt known.args.rgba.now known.args.base k) 0 ≡ 0 =
+        cond_bool_false _ _ lz in
+      eGet k hk ∙ sym (ap some c) in
+  (hLe, y, b, r)
+
+pub jpegcolorenc-ycbcr8_row_fallback-loop-i-preserved {𝓁} :
+    jpegcolorenc-ycbcr8_row_fallback-loop-i-preserved-goal {𝓁}
+unfolding fillRowYByteAt fillRowBByteAt fillRowRByteAt
+jpegcolorenc-ycbcr8_row_fallback-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let ib : known.loop-i.i ≤ 8 = inv.0 in
+  let invY = inv.1 in
+  let invB = inv.2 in
+  let invR = inv.3 in
+  let i = known.loop-i.i in
+  let iNext = known.i.result in
+  let lY = known.loop-i.ya in
+  let lB = known.loop-i.cba in
+  let lR = known.loop-i.cra in
+  let vY = known.rgb_to_ycbcr_fast-yy.result.0 in
+  let vB = known.rgb_to_ycbcr_fast-yy.result.1 in
+  let vR = known.rgb_to_ycbcr_fast-yy.result.2 in
+  let hNext : iNext ≡ i + 1 = known.i.is in
+  let hLe : iNext ≤ 8 =
+    subst (λ z. z ≤ 8) (sym hNext) (omega only (ib, known.loop-i-test.is)) in
+  let hyLen : length lY ≡ 8 = known.ranges-loop-i.ya-length in
+  let hbLen : length lB ≡ 8 = known.ranges-loop-i.cba-length in
+  let hrLen : length lR ≡ 8 = known.ranges-loop-i.cra-length in
+  let hiY : i < length lY = subst (λ z. i < z) (sym hyLen) known.loop-i-test.is in
+  let hiB : i < length lB = subst (λ z. i < z) (sym hbLen) known.loop-i-test.is in
+  let hiR : i < length lR = subst (λ z. i < z) (sym hrLen) known.loop-i-test.is in
+  let rgba = known.args.rgba.now in
+  let base = known.args.base in
+  let p = known.p.result in
+  let hP : p ≡ base + i * 4 = known.p.is in
+  let hReq : base + 32 ≤ length rgba = known.requires in
+  let pBound : p + 2 < length rgba = omega only (hP, hReq, known.loop-i-test.is) in
+  let pBound0 : p < length rgba = omega only (pBound) in
+  let pBound1 : p + 1 < length rgba = omega only (pBound) in
+  let rVal : known.element-rgba.value ≡ get_or rgba p 0 =
+    some-injective known.element-rgba.value (get_or rgba p 0)
+      (sym known.element-rgba.is ∙ get_elem?-eq-get_or rgba 0 pBound0) in
+  let gVal : known.element-rgba-2.value ≡ get_or rgba (p + 1) 0 =
+    some-injective known.element-rgba-2.value (get_or rgba (p + 1) 0)
+      (sym known.element-rgba-2.is ∙ get_elem?-eq-get_or rgba 0 pBound1) in
+  let bVal : known.element-rgba-3.value ≡ get_or rgba (p + 2) 0 =
+    some-injective known.element-rgba-3.value (get_or rgba (p + 2) 0)
+      (sym known.element-rgba-3.is ∙ get_elem?-eq-get_or rgba 0 pBound) in
+  let vEq0 : vY ≡ (fastRgbChainF
+      (get_or rgba p 0) (get_or rgba (p + 1) 0) (get_or rgba (p + 2) 0)).0 =
+    known.rgb_to_ycbcr_fast-yy.ensures.value.0
+    ∙ grind only (rVal, gVal, bVal) in
+  let vEq1 : vB ≡ (fastRgbChainF
+      (get_or rgba p 0) (get_or rgba (p + 1) 0) (get_or rgba (p + 2) 0)).1 =
+    known.rgb_to_ycbcr_fast-yy.ensures.value.1
+    ∙ grind only (rVal, gVal, bVal) in
+  let vEq2 : vR ≡ (fastRgbChainF
+      (get_or rgba p 0) (get_or rgba (p + 1) 0) (get_or rgba (p + 2) 0)).2 =
+    known.rgb_to_ycbcr_fast-yy.ensures.value.2
+    ∙ grind only (rVal, gVal, bVal) in
+  let y : (k : ℕ) → k < 8 →
+      get_elem? (set lY i vY) k ≡ some (cond (ltb k iNext)
+        (fillRowYByteAt rgba base k) 0) =
+    λ k hk.
+      let hkL : k < length lY = subst (λ z. k < z) (sym hyLen) hk in
+      let hv : k ≡ i → vY ≡ fillRowYByteAt rgba base k =
+        λ same.
+          let pEq : p ≡ base + k * 4 =
+            hP ∙ ap (λ z. base + z * 4) (sym same) in
+          let yEq : vY ≡ (fastRgbChainF (get_or rgba p 0)
+              (get_or rgba (p + 1) 0) (get_or rgba (p + 2) 0)).0 = vEq0 in
+          yEq ∙ grind only (pEq) in
+      row_set_step lY i k iNext vY (fillRowYByteAt rgba base k)
+        hiY hkL hNext hv (invY k hk) in
+  let b : (k : ℕ) → k < 8 →
+      get_elem? (set lB i vB) k ≡ some (cond (ltb k iNext)
+        (fillRowBByteAt rgba base k) 0) =
+    λ k hk.
+      let hkL : k < length lB = subst (λ z. k < z) (sym hbLen) hk in
+      let hv : k ≡ i → vB ≡ fillRowBByteAt rgba base k =
+        λ same.
+          let pEq : p ≡ base + k * 4 =
+            hP ∙ ap (λ z. base + z * 4) (sym same) in
+          vEq1 ∙ grind only (pEq) in
+      row_set_step lB i k iNext vB (fillRowBByteAt rgba base k)
+        hiB hkL hNext hv (invB k hk) in
+  let r : (k : ℕ) → k < 8 →
+      get_elem? (set lR i vR) k ≡ some (cond (ltb k iNext)
+        (fillRowRByteAt rgba base k) 0) =
+    λ k hk.
+      let hkL : k < length lR = subst (λ z. k < z) (sym hrLen) hk in
+      let hv : k ≡ i → vR ≡ fillRowRByteAt rgba base k =
+        λ same.
+          let pEq : p ≡ base + k * 4 =
+            hP ∙ ap (λ z. base + z * 4) (sym same) in
+          vEq2 ∙ grind only (pEq) in
+      row_set_step lR i k iNext vR (fillRowRByteAt rgba base k)
+        hiR hkL hNext hv (invR k hk) in
+  (hLe, y, b, r)
