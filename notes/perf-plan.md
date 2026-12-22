@@ -3610,3 +3610,51 @@ binaries are `proved = False` test helpers; `//bench/matrix:matrix_perf`,
   (README, docs/benchmarks.md, bench/METHODOLOGY.md, bench/README.md,
   bench/matrix/README.md, legacy harness READMEs, docs/technical-notes.md).
 
+## 27. Pure Rattle real-photo JPEG encode optimisation (size × q)
+
+Same-session pinned-core (core 9) interleaved medians on the existing
+`benchmatrix_b3626a0/sizes_fix/*_sdr.rgba` real-photo fixtures, our
+`qperf` vs the libjpeg-turbo C++ control (`jpeg_cpp`), 4:2:0 / real /
+rounds 3,3,3,2,2,1,1 for 448x672 .. 4472x6708 (iters 15,10,7,5,4,3,2).
+All rows `valid=1`, `bad=0`; exact stream lengths/checksums preserved vs the
+pre-change baseline (448x672 q50 len=90791, q75 122195, q90 186085,
+q95 249827, q100 433815; full hashes unchanged).
+
+Changes landed (pure Rattle, no FFI): dropped the all-rows-equal dispatch
+probe from the real/generic i32 block path; added compact AC Huffman lookup
+(gap × quantized-coefficient table packing `code|amp` and length into one
+u32), inlined `flush_acc`; batched trailing ZRL/EOB tail and reduced
+per-symbol branches in `ac_run_terms_bits*`; a wider incremental fill-loop
+index rewrite was reverted after proof-overflow burden and no sustained win
+(the original cyclic fill loop is retained). `//:uhdr` full theorem build
+green and `jpegcolorenc`, `purerun`, `planardiff` verify harnesses green.
+
+Encode ratio ours/libjpeg-turbo (lower is better; target ≤1.00):
+
+| size | q50 | q75 | q90 | q95 | q100 |
+|---|---|---|---|---|---|
+| 448x672 | 1.109 | 1.025 | 0.963 | 0.948 | 0.893 |
+| 816x1224 | 1.111 | 1.049 | 0.963 | 0.938 | 0.882 |
+| 1152x1728 | 1.113 | 1.045 | 0.950 | 0.924 | 0.873 |
+| 1632x2448 | 1.045 | 1.022 | 0.991 | 0.903 | 0.870 |
+| 2304x3456 | 1.100 | 1.042 | 1.035 | 0.984 | 0.864 |
+| 3168x4752 | 1.128 | 1.126 | 1.045 | 1.026 | 0.927 |
+| 4472x6708 | 1.185 | 1.093 | 1.112 | 1.081 | 0.937 |
+
+**Findings:** q90–q100 small/medium sizes now beat libjpeg-turbo (worst
+q100 far under 1.00); q95/q90 at large sizes and q50/q75 everywhere remain
+slower. Static instruction profile shows the dominant remaining gap is the
+fixed FDCT+quantizer+color-fill path (not AC emission): the i32x8 FDCT still
+executes three 8-point kernels with SLP packing/spills (~550 instructions
+before quant) vs libjpeg-turbo's AVX2 16-bit packed DCT (~140), and the fill
+Q20 conversion has a per-row near guard/fallback. Closing q50/q75 to ≤1.00
+needs a packed 16-bit/widening-multiply DCT or equivalent register/scheduling
+rewrite rather than more AC table work.
+
+**Caveats:** shared 12-vCPU host; concurrent full theorem builds were active
+during parts of this session and absolute ns/px moves with load, so only
+same-session interleaved medians are evidence. Large sizes use 1–3 rounds;
+the 4472x6708 single-round ratios are noisier. `notes/benchmatrix-jpeg-size-q.csv`
+was not regenerated (old counts/baselines kept for comparison); §27 is the
+new measured record. No README/charts changes (mainline owns public prose).
+
