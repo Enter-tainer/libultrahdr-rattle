@@ -14,23 +14,18 @@ system number from Sphere B, and never compare the in-process pipeline timings
 2. **libjpeg-turbo 2.1.5** — the standard JPEG library that Google's
    libultrahdr itself delegates baseline JPEG to. In Sphere A a C harness
    calls it directly with the same input/output buffers/colorspaces/
-   `JDCT_ISLOW`, and a second comparison uses the optional C helper kept in
-   the repository for this baseline. In Sphere B1 the same Rattle pipeline
-   runs with libjpeg-turbo 2.1.5 as its JPEG codec step. The optional helper
-   is not part of the proved Rattle implementation; its generated assumption
-   file lists 24 lines (22 external-library contracts + 2 classical logic
-   assumptions).
-   Historical raw-log tags `shim` / `*_shim` / `*_shimc` denote this
-   libjpeg-turbo 2.1.5 comparison path, not a second UltraHDR implementation
-   or Google libultrahdr.
+   `JDCT_ISLOW`. In Sphere B1 the same Rattle pipeline runs with libjpeg-turbo
+   2.1.5 as its JPEG codec step. An optional C helper kept for this baseline is
+   separate from the proved Rattle implementation; its output is also checked
+   byte-for-byte as a sanity control.
 3. **References, not part of this repo**:
    - **Google's C++ libultrahdr** (upstream source locked at `e9d95e2`, built
      as static `libuhdr.a` v2.0.2): directional system baseline.
    - **Reference `libultrahdr-rs` `ultrahdr-bake` CLI** (vendoring libultrahdr
      v2.0.2): bake CLI baseline.
 
-All benchmark/verification binaries are unproved (`proved = False`) observation
-tools. None of them is proof evidence.
+Benchmark and verification binaries are test helpers; none of them is proof
+evidence.
 
 ## Common timing protocol
 
@@ -117,7 +112,8 @@ metadata + container + codec) and the end-to-end `bake` CLI?
 **Harness:** `bench/purepipeline/` (`run.sh`, `src/main.rt`, `bench.cpp`).
 O3 whole-program Rattle driver (`enc_pure`, `dec_pure`, `enc_pure_444`,
 `dec_pure_444`) vs the same Rattle pipeline with libjpeg-turbo 2.1.5
-as the codec step (`enc_shim`, `dec_shim`) and a `g++ -O3` Google C++
+as the codec step (`enc_libjpeg`, `dec_libjpeg` in the log; older log
+labels retain their original names) and a `g++ -O3` Google C++
 libultrahdr v2.0.2 baseline (`enc_cpp`, `dec_cpp`).
 
 **Input/settings:** 512×512 synthetic SDR/HDR RGBA8888 gradient, gain-map
@@ -164,7 +160,7 @@ so use the same fixture for both sides of any ratio.
 
 ### B2 — bake CLI end-to-end (full process, file I/O included)
 
-**Harness:** `bake/bench.py` running `//bake:bake_cli` (unproved helper,
+**Harness:** `bake/bench.py` running `//bake:bake_cli` (benchmark helper,
 `proved=False`) vs the `libultrahdr-rs` reference `ultrahdr-bake` binary
 (vendoring libultrahdr v2.0.2). Both run the whole process; startup, input
 reads, work and output write are included on both sides.
