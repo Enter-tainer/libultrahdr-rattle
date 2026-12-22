@@ -3658,6 +3658,82 @@ the 4472x6708 single-round ratios are noisier. `notes/benchmatrix-jpeg-size-q.cs
 was not regenerated (old counts/baselines kept for comparison); §27 is the
 new measured record. No README/charts changes (mainline owns public prose).
 
+### 27.4 Continuation (branch `realenc2`, base `7c7f88b`, 2026-12-22)
+
+Honest partial: no source/proof change landed in this continuation; the
+existing master encoder remains as measured in §27.  Work focused on the
+remaining fixed-cost gap (q50/q75 and large-size q90) and produced measured
+negative/neutral results plus a concrete compiler limitation:
+
+- Packed 16-bit / widening DCT prototypes were built as unproved Rattle
+  benches (`pat`, `pat3`, scratch only, removed before commit):
+  * `pat` transposes i16x8 rows/columns and uses 16-bit LL&M butterflies with
+    widening `i16x16` multiply-add (`vpmaddwd`), verified
+    coefficient-for-coefficient against `fdct_islow` (`bad=0`).
+  * `pat3` mirrors the libjpeg-turbo AVX2 16-lane `jfdctint` layout; fixed an
+    early odd-part rounding order bug (`d75`/`d31` must add unshifted `z3'/z4'`
+    before the single `DESCALE`), after which it also matched `fdct_islow`
+    (`bad=0`).
+  * Microbench (`200k` blocks, pinned core): existing fused i32x8
+    FDCT+quant ≈39 ns/block; packed 16-bit DCT *without* quant ≈32-35 ns/block,
+    so adding quantization does not beat the current fused path.
+  * Disassembly explains why: Rattle's x86 baseline lowering keeps 256-bit
+    `vpmaddwd`/16-bit arithmetic only for direct loads and some two-madd
+    patterns, but legalizes chained 16-bit 256-bit shuffles/transposes
+    (DOTRANSPOSE, `u16l`/`u16h` single-use, cross-128 swaps) to xmm pairs;
+    the packed prototypes end up with ~418-500 instructions (32 xmm
+    `vpmaddwd`) vs ~335 for the current DCT+quant.  A two-independent-block
+    i16x16 ymm design (each 128 half one block) avoids cross-half swaps and
+    was prototyped at the instruction level but not landed because the
+    compiler split the transposes and the encoder call/proof restructuring
+    was too large for this pass.
+- Tried and reverted (all exact output bytes/validity preserved, measured
+  interleaved pinned-core):
+  * `encode_block_generic32` `inline(always)` (code bloat, no win at large
+    sizes); `ac_run_terms_bits_compact` `inline(always)` (~3-4% slower at
+    q90); out-of-line `flush_acc` block wrapper (call/Vec tuple overhead,
+    much slower); outlining the `put_symbol_acc_fast_only` 64-bit flush
+    branch (smaller function but neutral timing); removing block-end
+    `flush_acc` (output identical, ~4% slower q50); 256-entry per-chunk
+    zmask table (16 KiB table, smaller function but L1 pressure, no win);
+    const-array constants for DCT/color (compiler generated same or larger
+    code); quality-based output `Vec` capacity (neutral/slower); making
+    `fill_blocks_color_420_interior` out-of-line (neutral/noisy).
+- `sudo perf record -e cpu-clock` on `qperf` (encode+decode combined, so
+  shares are normalized within the encode symbols): at 448x672 q50 encode
+  components are roughly FDCT+quant+DC 39%, AC emission 33%, colour fill
+  24%, near-row fallback 2.5%, slow stuffing 1%; at 1632x2448 q90 AC
+  emission ~50%, FDCT+quant ~30%, colour fill ~20%.  This confirms the
+  remaining gap needs either a real 16-lane packed DCT (blocked by compiler
+  lowering) or a fused quant+AC/mask path, not more table/constant tweaks.
+- Verification/build with the tree restored to master source:
+  `bazel build //:uhdr --jobs=1` green (cached 6 actions);
+  `verify/jpegcolorenc:jpegcolorenc_verify` guards_ok, 420 32x32 len=1516
+  hash `025ea515928b0e06`, 444 32x32 len=2363 hash `72f9ba2404537910`;
+  `verify/jpegifdct:jpegifdct_verify` uniform_diff=0 and gray/444
+  byte-identical; `verify/purerun:purerun_verify` exact=1024/884,
+  pure_vs_shim=0, guards_ok=true; `verify/planardiff:planardiff` all
+  summaries ok (960/960 unified, 576/576 planar, etc.).
+- Same-session pinned-core (core 11) interleaved medians vs `jpeg_cpp`
+  (`jpeg_baseline.cpp`, same RGBA fixture / q / 4:2:0; rounds 5/5/5/3/3/2/2
+  for 448..4472, iters as §27 matrix).  All 35 rows had `valid=1`, `bad=0`,
+  and unchanged stream lengths/checksums; host was shared with sibling
+  `rattle` proof builds (load ~7-12), so use paired ratios rather than
+  absolute ns/px.  Current ratios (ours / libjpeg-turbo):
+
+  | size | q50 | q75 | q90 | q95 | q100 |
+  |---|---:|---:|---:|---:|---:|
+  | 448x672 | 1.128 | 1.025 | 0.947 | 0.928 | 0.876 |
+  | 816x1224 | 1.119 | 1.046 | 0.962 | 0.931 | 0.889 |
+  | 1152x1728 | 1.105 | 1.018 | 0.936 | 0.940 | 0.883 |
+  | 1632x2448 | 1.126 | 1.045 | 1.015 | 0.930 | 0.897 |
+  | 2304x3456 | 1.134 | 1.103 | 1.034 | 0.954 | 0.863 |
+  | 3168x4752 | 1.152 | 1.170 | 1.083 | 1.017 | 0.945 |
+  | 4472x6708 | 1.158 | 1.089 | 1.041 | 1.059 | 0.935 |
+
+  (Some cells were re-measured after a sibling build spike; direction matches
+  §27: q90-q100 small/medium below 1.00, q50/q75 and large q90 still above.)
+
 ## 27. Real-photo 4:2:0 JPEG decode vs libjpeg-turbo: same-bytes grid, AC LUT, sparse IDCT and reusable output (2026-12-22, branch realdec, base 686d8fe)
 
 ### 27.1 What changed in pure Rattle source
