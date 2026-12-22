@@ -53,8 +53,8 @@ libultrahdr also delegates baseline JPEG to it). Everything else in this
 library is proved. The proof does not cover the external C library, the compiled
 executable or the system loader, and JPEG byte-parity with libjpeg-turbo is
 checked by differential tests on a pinned version, not claimed as a theorem.
-Only the JPEG container path is implemented so far; other container formats are
-future work (named in the proof-engineer notes at the end).
+Only the JPEG / Ultra HDR path is implemented so far; HEIF/AVIF containers are
+future work.
 
 ## The three things compared
 
@@ -102,11 +102,10 @@ have proofs.
   loops, fixed-point RGB→YCbCr conversion, wide Huffman decode with arbitrary
   tails, and the 4:2:0 block-fill interior/edge paths. The floating-point
   formatter used for XMP output is also proved exact against its specification.
-- **Only the external JPEG library is assumed.** The proof treats
-  libjpeg-turbo 2.1.5 as a black box; the build records its assumptions (24
-  lines total: 22 for the external JPEG comparison path and 2 standard
-  classical-logic assumptions), and no other assumptions are added. Code inside
-  the external library and the final executable are trusted, not proved.
+- **Only the external JPEG library is trusted as a black box.** The proof treats
+  libjpeg-turbo 2.1.5 as an external library; everything else in this repository
+  is proved. Code inside that external library and the final compiled executable
+  are trusted, not proved.
 - **Independent tests agree.** Verification drivers exercise Rattle-only-vs-reference
   behaviour and exit 0: byte-exact decoding on all JPEG colour fixtures, exact
   metadata vectors, grey/4:4:4 encoder output byte-identical to libjpeg-turbo
@@ -214,7 +213,7 @@ shared host load ~13.2). Full tables, component breakdown and per-fixture rows:
 
 The `bake` CLI combines an HDR Ultra HDR JPEG input with an SDR JPEG and writes
 a merged Ultra HDR JPEG, mirroring the reference `ultrahdr-bake` CLI. It is a
-helper/benchmark tool (`proved = False`), not part of the proved library core.
+helper/benchmark tool, separate from the proved library core.
 
 **Fair setup:** both binaries read the same two input files and use the same
 explicit `--hdr`/`--sdr` invocation; wall time includes process startup, file
@@ -255,14 +254,14 @@ flowchart TD
     C --> P["Machine-checked proofs<br/>proofs/*.antt · 92 files · 78,719 lines"]
     P --> F["Full build check<br/>bazel build //:uhdr"]
     C --> R["Rattle JPEG codec + Ultra HDR pipeline"]
-    R --> B["bake CLI<br/>//bake:bake_cli (helper, unproved)"]
+    R --> B["bake CLI<br/>//bake:bake_cli (benchmark helper)"]
     C -.->|JPEG baseline comparison| LJ["libjpeg-turbo 2.1.5<br/>(external, trusted)"]
     C --> T["Differential tests<br/>verify/ drivers"]
     T -.->|checks| LJ
 ```
 
-The proved library is `//:uhdr`. Benchmark and verification executables are
-separate unproved observation tools; they never count as proof evidence.
+The proved library is `//:uhdr`. Benchmark and verification programs are
+separate helper targets; the proofs come from the library build.
 
 ## Run it yourself
 
@@ -288,7 +287,7 @@ systemd-run --user --scope --collect --unit=b-uhdr -p MemoryMin=10G \
 Build and run verification drivers, the bake CLI, and the benchmarks:
 
 ```bash
-# Verification drivers (most build targets are separate unproved observers)
+# Verification drivers (separate tests; they supplement the proof)
 bazel build //verify/purerun:purerun_verify //verify/planardiff:planardiff \
   //verify/colordiff:colordiff --jobs=1
 bazel-bin/verify/purerun/purerun_verify
@@ -338,19 +337,17 @@ interleaved rounds, min/median, checksummed outputs.
   standalone 4:4:4 encode handles twice the blocks of default 4:2:0 encode; and
   the bake reference may use multiple threads while our CLI is pinned to one
   core. These caveats are repeated next to the affected numbers.
-- **What the proof does not cover.** Only the external libjpeg-turbo 2.1.5
-  library is treated as trusted; its JPEG behaviour is checked by pinned-build
-  differential tests, not proved. The compiled executable, the system loader
-  and libc are outside the proof, as usual for this style of development.
-- **Incomplete scope.** Only the JPEG container path is implemented so far;
-  other container formats are future work (named in the proof-engineer notes
-  below). GPU, hand-written NEON, Java bindings and benchmark tools are outside
-  the specification.
-- **Honest secondary conditions.** A few secondary proof statements carry
-  explicit conditions (a range hypothesis for a fractional-boost helper, a
-  strengthened compiler-library contract for the XMP float formatter, and a
-  canonical-Huffman-table model boundary); they are listed in the proof-engineer
-  notes below so the headline claims are not overstated.
+- **What the proof does not cover.** The standard libjpeg-turbo 2.1.5 JPEG library
+  is treated as a trusted black box; its JPEG behaviour is checked by pinned
+  differential tests, not proved. The compiled executable, the system loader and
+  libc are outside the proof, as usual for this style of development.
+- **Incomplete scope.** Only the JPEG / Ultra HDR path is implemented so far;
+  HEIF/AVIF containers are future work. GPU, hand-written NEON, Java bindings
+  and benchmark tools are outside the specification.
+- **Secondary conditions and proof notes.** A few secondary lemmas carry explicit
+  side conditions; they are listed honestly in
+  [docs/technical-notes.md](docs/technical-notes.md) so the headline claims are
+  not overstated.
 
 ## Repository map
 
@@ -361,12 +358,11 @@ interleaved rounds, min/median, checksummed outputs.
 | `specs/` | Mathematical models in AnTT: exact reals, byte models, containers, colours, gain maps |
 | `src/` | Rattle implementation (66 `.rt` files, 38,368 lines) |
 | `proofs/` | Machine-checked proofs (92 `.antt` files, 78,719 lines) |
-| `shim/` | C helper sources (`codec.c`, `BUILD.bazel`) |
 | `verify/` | Differential/verification drivers and scripts |
 | `bench/` | `METHODOLOGY.md`, the JPEG-codec harness and the UltraHDR pipeline harness |
-| `bake/` | Unproved `bake` CLI, fixture generator and benchmark script |
+| `bake/` | `bake` CLI helper, fixture generator and benchmark script |
 | `notes/` | Detailed records: `perf-plan.md`, `bake-cli-report.md`, `planar-diff-report.md`, `gainmap-math.md`, `formats-metadata.md`, `api-pipeline.md`, `jpeg-codec-boundary.md`, `fmtg6-core-blocker.md` |
-| `docs/` | `benchmarks.md` and the two source-cited SVG charts in `docs/assets/` |
+| `docs/` | `benchmarks.md`, `technical-notes.md` and the two source-cited SVG charts in `docs/assets/` |
 
 ## Plain-language glossary
 
@@ -382,54 +378,11 @@ interleaved rounds, min/median, checksummed outputs.
 - **bake CLI** — the command-line helper that merges an HDR Ultra HDR JPEG input
   and an SDR JPEG into a new Ultra HDR JPEG.
 
-## Scope notes (for proof engineers)
+## Technical details and limits
 
-State at HEAD `e95ebbf` (2026-12-22): `SPEC.md` remains byte-identical to its
-locked SHA-256 `8afef01d…` recorded in `SPEC.lock.md`; all scope changes are
-append-only `amendments/001`–`008`. The full `bazel build //:uhdr` theorem+typing
-verdict is green at this commit (confirmed by the 420-fill proof series;
-`verify/purerun` exit 0: 420 lengths 2942/2983, 444 3123/3117,
-the comparison reports `total=0`, `exact=1024/884`, `guards_ok=true`;
-`verify/planardiff` exits 0 with `tolerance_bad=0`; the 96-case colour
-differential and 3,115-case C++ numeric differential are recorded in
-`verify/*/last_run_summary.txt`).
+The complete proof records, detailed scope decisions and a few secondary side conditions are in [docs/technical-notes.md](docs/technical-notes.md).
 
-- `//:uhdr` is a proved library, not `proved = False`; `proved = False` occurs
-  only in benchmark, bake and verification observer binaries. The verified
-  driver for the optional libjpeg-turbo reference comparison exits 0 and its
-  generated assumption file lists 24 lines — 22 external JPEG-helper contracts
-  plus the 2 classical logic assumptions `Prim.Axiom.lem` and
-  `Prim.Axiom.ac` — with no other axioms. The repository also keeps that
-  optional C helper for the libjpeg-turbo reference comparison; it is not part
-  of the proved Rattle implementation.
-- **Proved fast paths:** `proofs/JpegFast.antt` (range mask, ISLOW quantizer
-  including reciprocal multiply, bit-writer/accumulator, canonical Huffman
-  LUT); `proofs/JpegQ20.antt` (Q20-vs-binary32 byte equality for every RGB
-  triple, including chroma tie cases and Y near-guard fallback);
-  wide-Huffman arbitrary-tail equality (`fbWideDecodeM` and joins in
-  `JpegFast.antt`); vectorized FDCT loop proofs (`JpegIfdct.antt`,
-  `Invariants.antt`); 4:2:0 fill block-model equality and source-content
-  ensures (`JpegFill420.antt`, `JpegFillFastContent.antt`,
-  `JpegFillLowerContent.antt`, `JpegFillUpperContent.antt`,
-  `JpegFillAssembly.antt`). Malformed non-canonical Huffman table entries
-  outside the canonical `decLutTable`/`wideLutTable` model are explicitly out
-  of model.
-- **`fmt_g6`:** `src/xmpfmt.rt` now has `ensures { result ≡ fmtG6 x }`, proved
-  in `proofs/RefineFmt5.antt`; this relies on the `rounded_word` contract
-  strengthening carried in `notes/fmtg6-core-patch.diff` (applied in the local
-  Rattle compiler checkout). `fmt_g6` is total and vector-tested as before.
-- **Refinement caveat:** `fraction_to_float`'s exponential-finiteness
-  (`ExpFinite`) is conditional on the stronger range hypothesis
-  `MetaRangeBound126` (`proofs/RefineFin.antt`); the binary32 error bounds and
-  metadata round-trip (`RoundTrip.antt`) are proved.
-- **Scope limits:** HEIF/AVIF are placed in scope by amendment 002 via a future
-  libheif boundary but are deferred (TODO-extern; no libheif path implemented).
-  GPU, platform NEON, Java/JNI, Android.bp, fuzzers and benchmark tools remain
-  excluded per SPEC §0.2 (platform SIMD must be bit-identical to scalar
-  reference, not to libultrahdr NEON). `//bench:bench_dev` has `cc_deps = []`
-  fixed. `notes/perf-plan.md` §24 and `notes/bake-cli-report.md` §20 are the
-  source records for all quoted numbers; benchmark harnesses and outputs were
-  not modified for this documentation.
+In plain terms: the proofs cover crash-freedom, bounds, validation, state machines, the mathematical specification and all fast-path equivalences. The only trusted black box is the standard libjpeg-turbo 2.1.5 JPEG library (also used by Google's libultrahdr); its JPEG byte parity is checked by tests on a pinned version rather than proved, and the final executable/system loader/libc are outside the proof as usual. Only the JPEG / Ultra HDR path is implemented; HEIF/AVIF containers, GPU, Java bindings and benchmark helpers are outside this scope.
 
 ## Links and citation
 

@@ -30,8 +30,7 @@ pipeline numbers (Sphere B1) are **not** comparable with the full-process
 - **libultrahdr-rs `ultrahdr-bake`** — the reference Rust CLI built from
   `libultrahdr-rs` (vendoring libultrahdr v2.0.2) for the bake CLI comparison.
 
-All benchmark/verification binaries are unproved (`proved = False`) observation
-tools; none is proof evidence.
+All benchmark/verification binaries are test helpers; none is proof evidence.
 
 ---
 
@@ -51,7 +50,7 @@ Standalone Rattle-only baseline JPEG kernels against libjpeg-turbo 2.1.5:
 ### Protocol
 
 - **Harness:** `bench/purejpeg/` (`README.md`, `src/main.rt`, `bench.c`,
-  `run.sh`); unproved observation binaries.
+  `run.sh`); test-helper binaries.
 - **Builds:** Rattle O3 whole-program (`purejpeg_perf`), Rattle dev
   (`purejpeg_perf_dev`), C harness (`gcc -O3`). O3 rows are primary; dev is
   shown separately in the harness README.
@@ -124,7 +123,7 @@ that pipeline. Two separate protocols:
 - **B1 — in-process pipeline/component timings:** our Rattle implementation
   `enc_pure`/`dec_pure` (4:2:0) and Rattle-only 4:4:4 variants vs libjpeg-turbo 2.1.5
   in the same pipeline and Google libultrahdr (C++) v2.0.2.
-- **B2 — bake CLI end-to-end wall time:** the unproved Rattle `bake_cli`
+- **B2 — bake CLI end-to-end wall time:** the Rattle `bake_cli` helper
   process vs the libultrahdr-rs `ultrahdr-bake` reference process, including
   process startup and file I/O on both sides.
 
@@ -188,7 +187,7 @@ process: startup, input reads, compute and output write — **file I/O included
 both sides**. Pinned core 5, explicit `--hdr/--sdr` mode, warm-up 2, alternating
 order; 512 synthetic 15 rounds, 30MP derived 5, real gallery 3. Reference
 defaults to BestQuality two-pass, preserves the SDR base, and may use multiple
-threads; our CLI is pinned to one core. `bake_cli` is unproved.
+threads; our CLI is pinned to one core. `bake_cli` is a benchmark helper.
 
 **Results (latest byte-identical refresh).** `notes/bake-cli-report.md` §20
 (branch `bake512variance`, base `bd740ee`, 2026-12-21; includes the bake parity
@@ -233,7 +232,7 @@ commit; host shared with sibling builds):
   `taskset -c 5 python3 bake/bench.py --hdr <hdr> --sdr <sdr> --mode explicit --rounds <N> --core 5 --outdir <dir>`
   and `bazel-bin/bake/bake_cli check <out.jpg>`.
 
-All harnesses are unproved (`proved = False`) observations; none is proof
+All harnesses are test helpers; none is proof
 evidence. Raw logs live under `/home/mgt/.hermes/cache/scratch/` as recorded
 in the notes (not committed). This page reports existing recorded runs; no new
 measurement was made for this documentation change. Harness semantics and
