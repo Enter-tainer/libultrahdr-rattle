@@ -505,6 +505,120 @@ fn render_420_block32(
     p_hi.copy_to_slice(&mut out[obase + 64..obase + 128]);
 }
 
+
+#[total]
+#[inline(always)]
+fn render_420_block32_append(
+    plane0: &[u8],
+    ybase: usize,
+    cs1: &[u16],
+    base1: usize,
+    cs2: &[u16],
+    base2: usize,
+    out: &mut Vec<u8>,
+) -> ()
+    requires {
+        ybase + 32 ≤ length plane0.now
+        × base1 + 18 ≤ length cs1.now
+        × base2 + 18 ≤ length cs2.now
+    }
+{
+    let three = u16x16::splat(3u16);
+    let seven = u16x16::splat(7u16);
+    let eight = u16x16::splat(8u16);
+    let sh = u16x16::splat(4u16);
+    let c1m: u16x16 = Simd::from_slice(&cs1[base1..base1 + 16]);
+    let c1p: u16x16 = Simd::from_slice(&cs1[base1 + 1..base1 + 17]);
+    let c1n: u16x16 = Simd::from_slice(&cs1[base1 + 2..base1 + 18]);
+    let c1p3: u16x16 = c1p * three;
+    let e1: u8x16 = ((c1p3 + c1m + eight) >> sh).cast::<u8>();
+    let o1: u8x16 = ((c1p3 + c1n + seven) >> sh).cast::<u8>();
+    let (cb_lo, cb_hi) = e1.interleave(o1);
+    let c2m: u16x16 = Simd::from_slice(&cs2[base2..base2 + 16]);
+    let c2p: u16x16 = Simd::from_slice(&cs2[base2 + 1..base2 + 17]);
+    let c2n: u16x16 = Simd::from_slice(&cs2[base2 + 2..base2 + 18]);
+    let c2p3: u16x16 = c2p * three;
+    let e2: u8x16 = ((c2p3 + c2m + eight) >> sh).cast::<u8>();
+    let o2: u8x16 = ((c2p3 + c2n + seven) >> sh).cast::<u8>();
+    let (cr_lo, cr_hi) = e2.interleave(o2);
+    let y_lo: u8x16 = Simd::from_slice(&plane0[ybase..ybase + 16]);
+    let y_hi: u8x16 = Simd::from_slice(&plane0[ybase + 16..ybase + 32]);
+    let p_lo = rgb_pack16(y_lo, cb_lo, cr_lo);
+    let a_lo: [u8; 64] = p_lo.to_array();
+    out.extend_from_bytes(&a_lo);
+    let p_hi = rgb_pack16(y_hi, cb_hi, cr_hi);
+    let a_hi: [u8; 64] = p_hi.to_array();
+    out.extend_from_bytes(&a_hi);
+}
+
+#[total]
+fn render_rows_420_append(
+    width: usize,
+    height: usize,
+    plane0: &[u8],
+    g0: CompGeom,
+    plane1: &[u8],
+    g1: CompGeom,
+    plane2: &[u8],
+    g2: CompGeom,
+    out: &mut Vec<u8>,
+) -> ()
+{
+    if width > 8192 || height > 8192 || width == 0 || height == 0 {
+        return;
+    }
+    let nw: usize = (width - 1) / 2;
+    let cmw: usize = nw + 1;
+    let mut pad1: Vec<u16> = vec![0u16; cmw + 2];
+    let mut pad2: Vec<u16> = vec![0u16; cmw + 2];
+    let mut y: usize = 0;
+    while y < height {
+        let r1: usize = y / 2;
+        let r2: usize = y / 2;
+        let Some(r1p) = r1.checked_add(1) else { return; };
+        let Some(r2p) = r2.checked_add(1) else { return; };
+        let other1: usize = if y % 2 == 0 { prev_clamped(r1) } else { next_clamped(r1p, g1.dh) };
+        let other2: usize = if y % 2 == 0 { prev_clamped(r2) } else { next_clamped(r2p, g2.dh) };
+        let Some(row0) = y.checked_mul(g0.pw) else { return; };
+        let Some(row1a) = r1.checked_mul(g1.pw) else { return; };
+        let Some(row1b) = other1.checked_mul(g1.pw) else { return; };
+        let Some(row2a) = r2.checked_mul(g2.pw) else { return; };
+        let Some(row2b) = other2.checked_mul(g2.pw) else { return; };
+        let cm = cmw;
+        if cm <= plane1.len() && row1a <= plane1.len() - cm && row1b <= plane1.len() - cm
+            && cm <= plane2.len() && row2a <= plane2.len() - cm && row2b <= plane2.len() - cm
+            && width <= plane0.len() && row0 <= plane0.len() - width
+        {
+            build_colsum_pad(plane1, row1a, row1b, cm, &mut pad1);
+            build_colsum_pad(plane2, row2a, row2b, cm, &mut pad2);
+            let mut bi: usize = 0;
+            while bi + 16 <= cm && 2 * bi + 32 <= width {
+                render_420_block32_append(plane0, row0 + 2 * bi, &pad1, bi, &pad2, bi, out);
+                bi = bi + 16;
+            }
+            let mut i: usize = bi;
+            while i < cm && 2 * i < width {
+                let s1m = pad1[i] as u32; let s1c = pad1[i+1] as u32; let s1p = pad1[i+2] as u32;
+                let s2m = pad2[i] as u32; let s2c = pad2[i+1] as u32; let s2p = pad2[i+2] as u32;
+                let cbe = narrow_u32(s1c.wrapping_mul(3).wrapping_add(s1m).wrapping_add(8).wrapping_shr(4));
+                let cre = narrow_u32(s2c.wrapping_mul(3).wrapping_add(s2m).wrapping_add(8).wrapping_shr(4));
+                let (re, ge, be) = rgb_fast_i32(plane0[row0 + 2 * i], cbe, cre);
+                let px: [u8; 4] = [re, ge, be, 255u8];
+                out.extend_from_bytes(&px);
+                if 2 * i + 1 < width {
+                    let cbo = narrow_u32(s1c.wrapping_mul(3).wrapping_add(s1p).wrapping_add(7).wrapping_shr(4));
+                    let cro = narrow_u32(s2c.wrapping_mul(3).wrapping_add(s2p).wrapping_add(7).wrapping_shr(4));
+                    let (ro, go, bo) = rgb_fast_i32(plane0[row0 + 2 * i + 1], cbo, cro);
+                    let px2: [u8; 4] = [ro, go, bo, 255u8];
+                    out.extend_from_bytes(&px2);
+                }
+                i = i + 1;
+            }
+        }
+        y = y + 1;
+    }
+}
+
 // ---- Quantisation table selection -----------------------------------------
 
 /// Copy `rem` zigzag-ordered quantisation values from `vals[i..]` into the
@@ -2866,8 +2980,7 @@ fn islow_kernel_i32(
 #[inline(always)]
 fn range_mask_i32(x: i32) -> u8 {
     let m: i32 = x & 1023;
-    let s: i32 = (m ^ 512) - 512;
-    let v: i32 = s + 128;
+    let v: i32 = (m ^ 512) - 384;
     let pos: i32 = v & !(v >> 31);
     let clamped: i32 = pos.min(255);
     clamped as u8
@@ -2936,17 +3049,25 @@ fn islow_kernel_vec_i32(
 #[total]
 #[inline(always)]
 fn range_mask_vec8(x: i32x8) -> u8x8 {
-    let m = x & i32x8::splat(1023);
-    let s = (m ^ i32x8::splat(512)) - i32x8::splat(512);
-    let v = s + i32x8::splat(128);
-    let pos = v.simd_max(i32x8::splat(0));
-    let clamped = pos.simd_min(i32x8::splat(255));
-    clamped.cast::<u8>()
+    let u = (x.cast_unsigned() & u32x8::splat(1023)) ^ u32x8::splat(512);
+    let hi = u.simd_min(u32x8::splat(639));
+    let cl = hi.saturating_sub(u32x8::splat(384));
+    cl.cast_signed().to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28])
+}
+/// 8-lane branch-free 10-bit range mask in i32 lanes (values 0..255), for
+/// transposing the result in i32 before packing to bytes.
+#[total]
+#[inline(always)]
+fn range_mask_vec8_i32(x: i32x8) -> i32x8 {
+    let u = (x.cast_unsigned() & u32x8::splat(1023)) ^ u32x8::splat(512);
+    let hi = u.simd_min(u32x8::splat(639));
+    hi.saturating_sub(u32x8::splat(384)).cast_signed()
 }
 
 /// Transpose an 8x8 i32 matrix held as eight row vectors into eight column
-/// vectors.  Uses three interleave stages; the resulting column vectors have
-/// lane order `[0, 4, 2, 6, 1, 5, 3, 7]` of the input row index.
+/// vectors using explicit two-source lane shuffles that lower to 128-bit
+/// lane-local unpacks; results are returned in natural order for callers that
+/// store rows sequentially or pack each lane's low byte directly.
 #[total]
 #[inline(always)]
 fn transpose8_i32_rows(
@@ -2954,19 +3075,34 @@ fn transpose8_i32_rows(
     r4: i32x8, r5: i32x8, r6: i32x8, r7: i32x8,
 ) -> (i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8)
 {
-    let (a0, a1) = r0.interleave(r1);
-    let (b0, b1) = r2.interleave(r3);
-    let (c0, c1) = r4.interleave(r5);
-    let (d0, d1) = r6.interleave(r7);
-    let (u0, u1) = a0.interleave(b0);
-    let (v0, v1) = a1.interleave(b1);
-    let (w0, w1) = c0.interleave(d0);
-    let (x0, x1) = c1.interleave(d1);
-    let (p0, p1) = u0.interleave(w0);
-    let (p2, p3) = u1.interleave(w1);
-    let (p4, p5) = v0.interleave(x0);
-    let (p6, p7) = v1.interleave(x1);
-    (p0, p1, p2, p3, p4, p5, p6, p7)
+    // Three stages of 128-bit-lane-local unpacks (unpckldq/unpckhdq,
+    // unpcklqdq/unpckhqdq) and 128-bit lane combines (vperm2i128), 24 vector
+    // ops total instead of full-vector interleaves that need vpermq fixups.
+    let a0 = r0.shuffle(r1, [0, 8, 1, 9, 4, 12, 5, 13]);
+    let a1 = r0.shuffle(r1, [2, 10, 3, 11, 6, 14, 7, 15]);
+    let b0 = r2.shuffle(r3, [0, 8, 1, 9, 4, 12, 5, 13]);
+    let b1 = r2.shuffle(r3, [2, 10, 3, 11, 6, 14, 7, 15]);
+    let c0 = r4.shuffle(r5, [0, 8, 1, 9, 4, 12, 5, 13]);
+    let c1 = r4.shuffle(r5, [2, 10, 3, 11, 6, 14, 7, 15]);
+    let d0 = r6.shuffle(r7, [0, 8, 1, 9, 4, 12, 5, 13]);
+    let d1 = r6.shuffle(r7, [2, 10, 3, 11, 6, 14, 7, 15]);
+    let u0 = a0.shuffle(b0, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let u1 = a0.shuffle(b0, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let u2 = a1.shuffle(b1, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let u3 = a1.shuffle(b1, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let u4 = c0.shuffle(d0, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let u5 = c0.shuffle(d0, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let u6 = c1.shuffle(d1, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let u7 = c1.shuffle(d1, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let c_0 = u0.shuffle(u4, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let c_4 = u0.shuffle(u4, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let c_1 = u1.shuffle(u5, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let c_5 = u1.shuffle(u5, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let c_2 = u2.shuffle(u6, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let c_6 = u2.shuffle(u6, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let c_3 = u3.shuffle(u7, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let c_7 = u3.shuffle(u7, [4, 5, 6, 7, 12, 13, 14, 15]);
+    (c_0, c_1, c_2, c_3, c_4, c_5, c_6, c_7)
 }
 
 /// Transpose eight u8 columns (each lane order `[0,4,2,6,1,5,3,7]`) back to
@@ -3259,24 +3395,32 @@ fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     let ks = islow_kernel_vec_i32(c0, c1, c2, c3, c4, c5, c6, c7);
     let sh18 = i32x8::splat(18);
     let c131 = i32x8::splat(131072);
-    let x0 = range_mask_vec8((ks.0 + ks.7 + c131) >> sh18);
-    let x7 = range_mask_vec8((ks.0 - ks.7 + c131) >> sh18);
-    let x1 = range_mask_vec8((ks.1 + ks.6 + c131) >> sh18);
-    let x6 = range_mask_vec8((ks.1 - ks.6 + c131) >> sh18);
-    let x2 = range_mask_vec8((ks.2 + ks.5 + c131) >> sh18);
-    let x5 = range_mask_vec8((ks.2 - ks.5 + c131) >> sh18);
-    let x3 = range_mask_vec8((ks.3 + ks.4 + c131) >> sh18);
-    let x4 = range_mask_vec8((ks.3 - ks.4 + c131) >> sh18);
+    let x0 = range_mask_vec8_i32((ks.0 + ks.7 + c131) >> sh18);
+    let x7 = range_mask_vec8_i32((ks.0 - ks.7 + c131) >> sh18);
+    let x1 = range_mask_vec8_i32((ks.1 + ks.6 + c131) >> sh18);
+    let x6 = range_mask_vec8_i32((ks.1 - ks.6 + c131) >> sh18);
+    let x2 = range_mask_vec8_i32((ks.2 + ks.5 + c131) >> sh18);
+    let x5 = range_mask_vec8_i32((ks.2 - ks.5 + c131) >> sh18);
+    let x3 = range_mask_vec8_i32((ks.3 + ks.4 + c131) >> sh18);
+    let x4 = range_mask_vec8_i32((ks.3 - ks.4 + c131) >> sh18);
     let (o0, o1, o2, o3, o4, o5, o6, o7) =
-        transpose8_u8_cols(x0, x1, x2, x3, x4, x5, x6, x7);
-    o0.copy_to_slice(&mut out[0..8]);
-    o1.copy_to_slice(&mut out[32..40]);
-    o2.copy_to_slice(&mut out[16..24]);
-    o3.copy_to_slice(&mut out[48..56]);
-    o4.copy_to_slice(&mut out[8..16]);
-    o5.copy_to_slice(&mut out[40..48]);
-    o6.copy_to_slice(&mut out[24..32]);
-    o7.copy_to_slice(&mut out[56..64]);
+        transpose8_i32_rows(x0, x1, x2, x3, x4, x5, x6, x7);
+    let r0: u8x8 = o0.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
+    let r1: u8x8 = o1.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
+    let r2: u8x8 = o2.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
+    let r3: u8x8 = o3.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
+    let r4: u8x8 = o4.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
+    let r5: u8x8 = o5.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
+    let r6: u8x8 = o6.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
+    let r7: u8x8 = o7.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
+    r0.copy_to_slice(&mut out[0..8]);
+    r1.copy_to_slice(&mut out[8..16]);
+    r2.copy_to_slice(&mut out[16..24]);
+    r3.copy_to_slice(&mut out[24..32]);
+    r4.copy_to_slice(&mut out[32..40]);
+    r5.copy_to_slice(&mut out[40..48]);
+    r6.copy_to_slice(&mut out[48..56]);
+    r7.copy_to_slice(&mut out[56..64]);
 }
 
 /// Decode one baseline block over the wider bit state, matching `decode_block`.
@@ -3501,29 +3645,30 @@ pub fn write_block_full(
     requires { base0 + 7 * pw + 8 ≤ length plane.old }
     ensures { length plane.new ≡ length plane.old }
 {
+    let p = plane.as_mut_slice();
     let s0: u8x8 = Simd::from_slice(&samples[0..8]);
-    s0.copy_to_slice(&mut plane[base0..base0 + 8]);
+    s0.copy_to_slice(&mut p[base0..base0 + 8]);
     let b1 = base0 + pw;
     let s1: u8x8 = Simd::from_slice(&samples[8..16]);
-    s1.copy_to_slice(&mut plane[b1..b1 + 8]);
+    s1.copy_to_slice(&mut p[b1..b1 + 8]);
     let b2 = b1 + pw;
     let s2: u8x8 = Simd::from_slice(&samples[16..24]);
-    s2.copy_to_slice(&mut plane[b2..b2 + 8]);
+    s2.copy_to_slice(&mut p[b2..b2 + 8]);
     let b3 = b2 + pw;
     let s3: u8x8 = Simd::from_slice(&samples[24..32]);
-    s3.copy_to_slice(&mut plane[b3..b3 + 8]);
+    s3.copy_to_slice(&mut p[b3..b3 + 8]);
     let b4 = b3 + pw;
     let s4: u8x8 = Simd::from_slice(&samples[32..40]);
-    s4.copy_to_slice(&mut plane[b4..b4 + 8]);
+    s4.copy_to_slice(&mut p[b4..b4 + 8]);
     let b5 = b4 + pw;
     let s5: u8x8 = Simd::from_slice(&samples[40..48]);
-    s5.copy_to_slice(&mut plane[b5..b5 + 8]);
+    s5.copy_to_slice(&mut p[b5..b5 + 8]);
     let b6 = b5 + pw;
     let s6: u8x8 = Simd::from_slice(&samples[48..56]);
-    s6.copy_to_slice(&mut plane[b6..b6 + 8]);
+    s6.copy_to_slice(&mut p[b6..b6 + 8]);
     let b7 = b6 + pw;
     let s7: u8x8 = Simd::from_slice(&samples[56..64]);
-    s7.copy_to_slice(&mut plane[b7..b7 + 8]);
+    s7.copy_to_slice(&mut p[b7..b7 + 8]);
 }
 
 /// Streamlined 4:2:0 no-restart MCU decode: geometry is validated once at
@@ -5980,13 +6125,13 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
     let Some(pix_bytes) = (4 * width).checked_mul(height) else {
         return None;
     };
-    let mut pixels: Vec<u8> = vec![0u8; pix_bytes];
     if g0.rh == 1 && g0.rv == 1
         && g1.rh == 2 && g1.rv == 2 && g1.dw > 2
         && g2.rh == 2 && g2.rv == 2 && g2.dw > 2
         && g1.dw == g2.dw
     {
-        render_rows_420(
+        let mut pixels: Vec<u8> = Vec::with_capacity(pix_bytes);
+        render_rows_420_append(
             width,
             height,
             &plane0,
@@ -5997,7 +6142,13 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
             g2,
             &mut pixels,
         );
-    } else if g1.rh == 1 && g1.rv == 1 && g2.rh == 1 && g2.rv == 1 {
+        if pixels.len() != pix_bytes {
+            return None;
+        }
+        return Some(ColorImage { width, height, pixels });
+    }
+    let mut pixels: Vec<u8> = vec![0u8; pix_bytes];
+    if g1.rh == 1 && g1.rv == 1 && g2.rh == 1 && g2.rv == 1 {
         render_rows_444(
             width,
             height,

@@ -3072,3 +3072,149 @@ Raw 512x512 q90 ns/px min/med (15 rounds each):
 - `bench/grayfix` is an unproved benchmark package (`proved = False`), not
   part of `//:uhdr` proof surface; raw real fixture was generated from
   `benchfinal/gallery-primary.jpg` with PIL Lanczos 512x512 grayscale.
+
+## 25. colordec branch: JPEG colour decode gradient parity + in-process decode (4:2:0)
+
+Branch `colordec`, base `e06c0bf`.  Mainline may also have `colorenc` / `graydec`
+sections; this section is the colordec union entry (keep it alongside theirs).
+
+### 25.1 What changed (all kept, with reverts below)
+
+- **4:2:0 append render (`jpegcolordec.rt`)**: new total
+  `render_420_block32_append` / `render_rows_420_append` append RGBA bytes into a
+  `Vec::with_capacity(pix_bytes)` output instead of pre-zeroing the 1 MiB pixel
+  buffer and writing through slices; `decode_color_jpeg` checks exact resulting
+  length then returns the same `ColorImage` (falls back to `None` on mismatch).
+  New `proofs/Invariants.antt` record `jpegcolordec-render_rows_420_append`
+  supplies the three loop invariants; no contracts/axioms weakened.  (Rejected:
+  generalising append to planes is impossible with random block writes, and
+  non-append 420/444/422/440 renderers remain unchanged.)
+- **Entropy-end scan (`jpegmulti.rt`, shared parser)**: `skip_entropy_from`
+  fast-skips 4 non-`0xFF` bytes at a time using four `byte_at` checks (keeps
+  `byte_at`'s `rd8` ensures so the exact `skipEntropyFrom` model proof stayed
+  automatic).  Saves ~3.4% gradient with neutral fill/dense.  (Rejected: direct
+  u32/u64 bit-has-FF tricks made proofs heavier, and 8-byte chunking regressed
+  the dense fill stream by ~2.4% due to its ~7.9% FF density; 4-byte `byte_at`
+  version is kept.)
+- **IDCT generic path (`jpegcolordec.rt`)**: explicit two-source shuffle
+  `transpose8_i32_rows` replaces both full-vector interleave transposes;
+  second-transpose output packs low bytes with `to_le_bytes().swizzle([0,4,...])`
+  into sequential rows (fusing the old `transpose8_i32_rows` +
+  `transpose8_u8_cols` stage); 10-bit range mask simplified to unsigned
+  `((m^512) min 639) saturating_sub 384` (4 vector ops); `write_block_full`
+  hoists one `as_mut_slice()` so the plane pointer is not reloaded per row;
+  `extend_signed_nz` was restored to its original threshold/smask form after a
+  branchless rewrite only added cast proof goals (extended path is ~6.8% of
+  gradient symbols; measured gain negligible).
+- **No changes** to `render_rows_444/422/440`, `decode_mcus_*` inner entropy
+  loop (AC loop/Huffman tables unchanged), `dec_apply` gainmap math, or encoder
+  code.  `decode_color_jpeg`'s 420 fast branch is the only new path; branch
+  cleanup removes the dead old 420 fallback after the proven `if false` test.
+
+### 25.2 Benchmark methodology and raw results
+
+15 interleaved pinned-core (`taskset -c 5`) O3 runs in the same session:
+baseline binary built from HEAD `e06c0bf` (`/home/mgt/.hermes/cache/scratch/base_*`),
+final binary from this branch (`.../final_*`), plus C libjpeg control (purejpeg)
+and Rattle/JNI shim controls.  Host load was high/shared (load avg ~10–12),
+so absolute medians move with load; paired same-session ratios and identical
+checksums/lengths/`bad=0` are the stable comparison.  Raw logs:
+`/home/mgt/.hermes/cache/scratch/colordec_final_ab2.txt`,
+`.../colordec_final_pp2.txt`.
+
+#### JPEG codec standalone (`bench/purejpeg`, 512x512 q90, n=15, O3; ns/px)
+
+| Kernel / fixture | base med | final med | final/base | control med | final/control | chk (base=final) |
+|---|---:|---:|---:|---:|---:|---|
+| `dec_color_pure` (420 fill, libjpeg stream) | 2.206 | **2.020** | 0.9156 | C libjpeg 2.318 (shim 2.341) | **0.871x C** | 2615 |
+| `dec_color_pure_fill` (420 dense, pure stream) | 2.332 | **2.180** | 0.9351 | C libjpeg 2.318 (shim 2.340) | **0.940x** | 2610 |
+| `dec_color_pure_grad` (420 gradient, pure stream) | 7.349 | **6.981** | 0.9499 | Rattle shim grad 6.971 (base 6.984) | 1.001x (paired ~0.998–1.001) | 2200 |
+| `dec_color_pure_grad_lj` (420 gradient, libjpeg stream) | 7.359 | **6.984** | 0.9490 | libjpeg fixture same pure decoder | n/a | 2205 |
+| `dec_color_shim_grad` (control) | 6.984 | 6.971 | 0.9982 | C control | — | 2205, bad=0 |
+| `dec_color_shim` (dense control) | 2.341 | 2.348 | 1.0029 | C libjpeg 2.318 | — | 2615, bad=0 |
+
+- Quiet-direct 10-round interleaved A/B later gave final grad median **6.962**
+  vs shim 6.983 (ratio **0.997**), and a heavy-host 15-round run gave final
+  12.931 vs shim 13.584 (**0.952**; base 14.975).  Thus gradient is at parity
+  with the same-fixture libjpeg-turbo control (within ±0.2% at quiet load; the
+  §24 target 6.974 was 6.981 in the first 15-round run, 0.1% high, and 6.962 in
+  the direct A/B run); fill/dense standalone rows improve 6.5–8.4%.
+- `dec_color_shim_grad`/`dec_color_shim` controls also moved with load but stayed
+  within 0.3% of baseline in both binaries; all checksum/len_sum/warm_len fields
+  matched and `bad=0`.
+
+#### In-process pipeline + component rows (`bench/purepipeline`, n=15 interleaved; fixtures 422/440 grad+fill, real 420/444/422/440)
+
+| Row | base med | final med | final/base | same-session control | note |
+|---|---:|---:|---:|---:|---|
+| E2E `dec_pure` (ms/img) | 2.638 | **2.526** | 0.9578 | shim 2.541 base / 2.561 final | **≤2.610 ms target met**, 0.986–0.994x control |
+| E2E `dec_pure_444` (ms/img) | 4.310 | **4.115** | 0.9548 | — | |
+| `dec_color_pure420` gradient (ms) | 1.985 | **1.883** | 0.9490 | shim420 1.828/1.829 (final ratio 1.030x) | chk2200/bad0 |
+| `dec_color_pure420_fill` dense (ms) | 0.651 | **0.644** | 0.9899 | shim 420 dense ~? (unchanged) | chk2610/bad0 |
+| `dec_color_pure` 444 primary (ms) | 3.660 | **3.466** | 0.9469 | shim 1.829 (different fixture) | chk2650/bad0 |
+| `dec_color_pure420_real` (ms) | 1.808 | **1.698** | 0.9397 | shim420_real 1.655/1.655 | chk2280/bad0 |
+| `dec_color_pure444_real` (ms) | 2.892 | **2.703** | 0.9343 | shim444_real 2.650 | chk2225/bad0 |
+| `dec_color_pure422_real` (ms) | 2.136 | **2.004** | 0.9382 | — | chk2325/bad0 |
+| `dec_color_pure440_real` (ms) | 2.095 | **1.962** | 0.9365 | — | chk2250/bad0 |
+| `dec_color_pure_fill` (pure-encoded 444 dense, ms) | 0.987 | 1.012 | **1.0251** | — | layout-sensitive +2.5% caveat; standalone dense rows above improved; not targeted |
+| `dec_apply` gainmap (ms) | 0.626 | 0.626 | 1.0008 | — | neutral, no math change |
+| `dec_gray_pure` (ms) | 0.0488 | 0.0487 | 0.9973 | — | neutral |
+| in-process enc rows | 7.63 / 11.65 / 1.31 / 0.633 | 7.67 / 11.75 / 1.31 / 0.637 | +0.3–0.9% | — | no encoder source change; layout/load noise |
+| E2E `enc_pure` (ms) | 2.000 | 2.010 | 1.0047 | shim 1.984/1.997 | +0.5%, no encoder change |
+
+- All pipeline rows `bad=0`; every `chk` and `len_sum` identical between base and
+  final; fixture hashes/sizes unchanged (real 177901/276354/209480/206252 B,
+  422/440 grad+fill as in §24).  C++ `purepipeline_cpp` control run separately
+  (`dec_cpp` 68.25 ns/px ≈17.9 ms; not parsed in the table script because its
+  CLI takes no fixture args).
+- **Separate roles**: standalone `bench/purejpeg` rows are JPEG codec vs C
+  libjpeg/shim; `bench/purepipeline` rows are the in-process UltraHDR pipeline
+  (`dec_pure`/`dec_shim` E2E) plus component micro rows.  Both sets reported
+  separately above.
+
+### 25.3 Other experiments reverted (not kept)
+
+- `transpose8_i32_rows` pair-row `u8x16` output shuffle: slower (+0.5% grad,
+  more permutes) — reverted to single-row `u8x8` swizzle.
+- `extend_signed_nz` threshold-formula rewrite: added proof cast goals, no
+  measurable gain (6.8% extended symbols only) — restored original.
+- `idct_row_only_into`/`idct_col_only_into` marked `inline(never)`: shrank
+  `idct_fast_into` 0x1830→0xd90 but regressed fill/dense via call overhead —
+  restored inline.
+- `idct_fast_into` marked `inline(always)`: code-size/icache regression —
+  restored `inline(never)`.
+- `fill_ac_fast` marked `inline(never)`: fill regression (~+8%) — restored
+  inline.
+- Removed `if cons > n_l` check in `fill_ac_fast`: no clear gain and proof
+  surface increase — kept check.
+- `render_420_block32_append` two-source `u8x16` pack, `fill_wide_run`
+  16-lane vector chunking, `decode_block_fast` `i16x16` zero-initialisation,
+  `decode_mcus_420_fast` hoisted Y base/rowstep, `classify_sparse` `simd_ne.any`:
+  all measured slower or neutral (0.1–0.5%) on A/B — reverted; only the kept
+  list in §25.1 remains in the diff.
+- `jpegmulti.rt` 8-byte scan (byte_at nested) improved gradient ~0.2% but hurt
+  fill ~2.3%; reverted to 4-byte `byte_at` scan.
+
+### 25.4 Proofs and verification
+
+- `bazel build //:uhdr --jobs=1` **green** (final run 280.8s, 9 actions; no new
+  axioms, no changed requires/ensures, no `proved=False`, no weakened specs).
+  `//:uhdr.dev` prints `uhdr passes its trial.`
+- `//:uhdr` new proof surface: total `render_420_block32_append` (requires only,
+  no new contract needed) and `render_rows_420_append` loops answered by the new
+  `proofs/Invariants.antt` record; `jpegmulti` fast scan stays under the exact
+  `skipEntropyFrom` ensure via `byte_at` ensures (automatic tactic).  All proof
+  contracts remain as before; `extend_signed_nz` is byte-identical to HEAD.
+- Byte-exact checks on final source:
+  - `verify/jpegcolordec:jpegcolordec_verify`: `exact=true diff_bytes=0 max_diff=0`
+    for all 420 x1/x2/x3/x5, 444, 422, 440 and 420/444/422/440 DRI fixtures;
+    `bad_ok=true` (mid-truncated/grayscale rejected).
+  - `verify/colordiff:colordiff`: 96 cases; A420/A444 exact=96 sum=0 diffbytes=0;
+    C puredec exact=96 sum=0 diffbytes=0; tolerance_bad=0.
+  - `verify/purerun:purerun_verify`: 420 16x16/17x13 encode 2942/2983 bytes,
+    pure_vs_shim total=0 exact=1024/884; 444 exact=1024/884; `guards_ok=true`.
+  - `verify/planardiff:planardiff`: 96 cases; planar dec420/dec444 exact=96
+    diffbytes=0; samp422/440/411/410 exact=96 diff=0; pure streams exact=96
+    diff=0; unified/gray3/rgb_samp summaries all exact/tolerance_bad=0.
+- Commit delta: `src/jpegcolordec.rt` (+260/-47), `src/jpegmulti.rt` (+10),
+  `proofs/Invariants.antt` (+20); no spec changes.
