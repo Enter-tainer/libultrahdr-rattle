@@ -15,63 +15,53 @@ Google's [libultrahdr](https://github.com/google/libultrahdr) adds an HDR gain m
 - **Safety proved, not just tested.** No crashes, panics, out-of-bounds access or integer overflow on untrusted input; buffer sizes, parser bounds, state machines and error paths follow the frozen specification.
 - **Math matches the spec.** Colour transfer, gamut conversion, gain-map generation/application, tone mapping and fading are proved against exact-real formulas with declared floating-point error bounds. Metadata and container bytes are proved exact.
 - **Optimizations keep answers identical.** Every fast path — Huffman tables, vectorized DCT, fixed-point colour conversion, wide Huffman decode, 4:2:0 block-fill interiors/edges, XMP formatting — is proved bit-for-bit equivalent to its simple scalar version.
-- **Fast, and byte-identical where it matters.** `bake` is **2.1–3.1× faster** than the reference CLI with **byte-identical outputs**; the full Ultra HDR pipeline is **4.5×/6.6× faster** than Google's C++ library. Swapping only its JPEG step for libjpeg-turbo 2.1.5 changes time by ~0.4% encode / ~5% decode (libjpeg-turbo itself has no HDR features).
+- **Fast encode/decode.** Full Ultra HDR encode/decode is **4.48× / 6.61× faster** than Google's C++ libultrahdr on the same fixture, and our baseline JPEG decoder is already **faster than libjpeg-turbo 2.1.5** on fill/dense colour images. The remaining JPEG kernel gaps are being closed now.
 
-<p align="center"><img src="docs/assets/bake-speedup.svg" width="620" alt="bake CLI speedup"></p>
 
-## Benchmarks — two separate questions
+## Benchmarks — encode/decode only
 
-The **JPEG codec by itself** and the **full Ultra HDR system** are different benchmarks; never mix them. Full tables, caveats and sources: [`docs/benchmarks.md`](docs/benchmarks.md) · [`bench/METHODOLOGY.md`](bench/METHODOLOGY.md).
+**Only encode and decode are timed.** No CLI, no wrapper. The benchmark variables are image size, JPEG sampling profile (gray, 4:2:0, 4:2:2, 4:4:0, 4:4:4) and image content (gradient, dense fill, real photo); representative 512×512 q90 rows are below, with the full profile/fixture breakdown in [`docs/benchmarks.md`](docs/benchmarks.md) and the protocol in [`bench/METHODOLOGY.md`](bench/METHODOLOGY.md).
 
-*Fairness:* same image fixture and settings on both sides; one pinned CPU core; warm-up discarded; repeated interleaved rounds (15 for 512×512, 5 for 30MP, 3 for the real photo); medians; outputs checksummed or byte-compared. Absolute ms vary with host load, so same-session ratios are the evidence. Where rows are not identical work (different HDR pixel formats, 4:4:4 vs 4:2:0, or the reference CLI using multiple threads), that is noted next to the number.
+*Fairness:* same image and settings on both sides; one pinned CPU core; warm-up discarded; repeated interleaved rounds (15); outputs checksummed or byte-compared. Absolute ms vary with host load, so same-session ratios are the evidence. Non-identical work is noted next to the number.
 
-### 1) JPEG codec only — no Ultra HDR
+### 1) Baseline JPEG encode/decode — vs libjpeg-turbo 2.1.5
 
-Our Rattle JPEG encoder/decoder vs the standard **libjpeg-turbo 2.1.5**, in memory, 512×512 q90.
+In memory, 512×512 q90. Decoders read the exact same JPEG bytes; gray and 4:4:4 q90 encoder output is byte-identical to libjpeg-turbo on the small verification fixture.
 
-| Kernel | Fixture | Our time / libjpeg-turbo |
-|---|---|---:|
-| Colour decode 4:2:0 | fill | **0.92× — faster** (2.142 vs 2.318 ns/px) |
-| Colour decode 4:2:0 | dense fill | **0.98× — slightly faster** |
-| Colour decode 4:2:0 | gradient | 1.07× slower |
-| Colour encode 4:2:0 | fill | 1.10× slower |
-| Gray decode / encode | fill | 2.63× / 1.84× slower |
+| Profile | Operation | Content | Our time / libjpeg-turbo |
+|---|---|---|---:|
+| colour 4:2:0 | decode | fill | **0.92× — faster** (2.142 vs 2.318 ns/px) |
+| colour 4:2:0 | decode | dense fill | **0.98× — slightly faster** |
+| colour 4:2:0 | decode | gradient | 1.07× slower |
+| colour 4:2:2 / 4:4:0 | decode | dense (same bytes) | **0.97× / 0.73× — faster** |
+| colour 4:2:0 | encode | fill | 1.10× slower |
+| colour 4:4:4 | encode | fill | 1.87× slower |
+| gray | decode | fill | 2.63× slower |
+| gray | encode | fill | 1.84× slower |
 
-Decoders read the same JPEG bytes; grey and 4:4:4 q90 encoder output is byte-identical to libjpeg-turbo on the small verification fixture. Full table: [`docs/benchmarks.md`](docs/benchmarks.md).
+### 2) Ultra HDR encode/decode — vs Google libultrahdr (C++)
 
-### 2) Full Ultra HDR system
+In-process 512×512, q90, gain-map scale 8; 4:2:0 and 4:4:4 profiles.
 
-**2a. In-process pipeline** — 512×512, 4:2:0, q90, gain-map scale 8, 15 rounds.
+| Operation | Profile | Our Rattle | Google libultrahdr (C++) | Speedup |
+|---|---|---:|---:|---:|
+| Encode | 4:2:0 | **2.021 ms** | 9.055 ms | **4.48×** |
+| Decode + render | 4:2:0 | **2.748 ms** | 18.152 ms | **6.61×** |
+| Encode | 4:4:4 | 3.065 ms | 9.055 ms | **2.95×** |
+| Decode + render | 4:4:4 | 4.500 ms | 18.152 ms | **4.03×** |
 
-**libjpeg-turbo has no HDR features.** It is only a controlled drag on the JPEG step: in the middle column our *same Rattle Ultra HDR pipeline* runs all the gain-map, colour, tone, metadata and container work in Rattle, with libjpeg-turbo called only for baseline JPEG encode/decode. So that column measures our JPEG codec's effect inside the pipeline, not an Ultra HDR implementation. The only full Ultra HDR baseline is Google's C++ libultrahdr (right column).
-
-| Pipeline | Our Rattle | Same Rattle HDR pipeline, libjpeg-turbo as the JPEG step (control) | Google libultrahdr (C++), full HDR baseline |
-|---|---:|---:|---:|
-| Encode | **2.021 ms** | 2.013 ms → **1.004× our time** | 9.055 ms → **we are 4.48× faster** |
-| Decode + render | **2.748 ms** | 2.610 ms → **1.053× our time** | 18.152 ms → **we are 6.61× faster** |
-
-The C++ column is directional: different HDR pixel formats and stream sizes. Our 4:2:0 stream is 213,046 B vs the control's 212,694 B — both valid, not byte-identical.
+The C++ column is directional: different HDR pixel formats/stream sizes; 4:4:4 rows are our 4:4:4 variant vs C++'s default 4:2:0 stream (not equal sampling). The optional control "same Rattle Ultra HDR pipeline with libjpeg-turbo only as its baseline JPEG step" — libjpeg-turbo has no HDR features — runs 2.013 ms encode / 2.610 ms decode for 4:2:0, i.e. within 0.4% / 5.3% of our own codec.
 
 <p align="center"><img src="docs/assets/e2e-latency.svg" width="620" alt="in-process pipeline latency"></p>
-
-**2b. `bake` CLI end-to-end** — full process, file I/O included, vs reference **libultrahdr-rs `ultrahdr-bake`**.
-
-| Input | Our `bake` | Reference | Speedup | Output |
-|---|---:|---:|---:|---|
-| 512 synthetic | 26.68 ms | 56.60 ms | **2.12×** | byte-identical, 822,840 B |
-| 30MP derived | 1,991.83 ms | 5,455.04 ms | **2.74×** | byte-identical, 45,931,682 B |
-| Real photo | 1,768.81 ms | 5,433.45 ms | **3.07×** | byte-identical, 59,442,582 B |
 
 ## Run it
 
 ```bash
-bazel build //:uhdr --jobs=1          # full machine-checked build
+bazel build //:uhdr --jobs=1
 
-bazel build //bake:bake_cli //bake/fixture:mkfixture --jobs=1
-bazel-bin/bake/fixture/mkfixture /tmp/bake_fixtures
-bazel-bin/bake/bake_cli --hdr /tmp/bake_fixtures/hdr_src.jpg \
-  --sdr /tmp/bake_fixtures/sdr.jpg -o /tmp/out.jpg
-bazel-bin/bake/bake_cli check /tmp/out.jpg
+bazel build //verify/purerun:purerun_verify //verify/jpegcolordec:jpegcolordec_verify \
+  //verify/jpeggraydec:jpeggraydec_verify //verify/jpegcolorenc:jpegcolorenc_verify --jobs=1
+bazel-bin/verify/purerun/purerun_verify
 ```
 
 Needs Bazel 9.3.1 and a sibling Rattle compiler checkout at `../rattle/rattle`.
@@ -80,10 +70,10 @@ Needs Bazel 9.3.1 and a sibling Rattle compiler checkout at `../rattle/rattle`.
 
 - **Proof boundary:** the standard **libjpeg-turbo 2.1.5** JPEG library is treated as a trusted black box (Google's libultrahdr delegates baseline JPEG to it too); its byte parity is checked by differential tests on a pinned version, not proved. Everything else here is proved. The compiled executable, system loader and libc are outside the proof.
 - **Scope:** JPEG / Ultra HDR path implemented; HEIF/AVIF containers and GPU/Java bindings are future work. Detailed proof records and secondary conditions: [`docs/technical-notes.md`](docs/technical-notes.md).
-- **Numbers:** recorded in `notes/perf-plan.md` §24 (2026-12-21, commit `01831f4`; later commits not in a fresh full refresh) and `notes/bake-cli-report.md` §20 (byte-parity refresh). On a shared host absolute ms move; ratios/min/median are the evidence.
+- **Numbers:** recorded in `notes/perf-plan.md` §24 (2026-12-21, commit `01831f4`; later optimization commits are tracked there as they land). On a shared host absolute ms move; ratios/min/median are the evidence.
 
 ## Links
 
-[Repository](https://github.com/Enter-tainer/libultrahdr-rattle) · [Rattle](https://github.com/anthropics/rattle) · [Google libultrahdr](https://github.com/google/libultrahdr) · [libultrahdr-rs reference](https://github.com/Enter-tainer/libultrahdr-rs) · [Progress](PROGRESS.md) · [Benchmark details](docs/benchmarks.md) · [Technical notes](docs/technical-notes.md)
+[Repository](https://github.com/Enter-tainer/libultrahdr-rattle) · [Rattle](https://github.com/anthropics/rattle) · [Google libultrahdr](https://github.com/google/libultrahdr) · [Progress](PROGRESS.md) · [Benchmark details](docs/benchmarks.md) · [Technical notes](docs/technical-notes.md)
 
 > mgt. *libultrahdr in Rattle: a machine-checked Ultra HDR implementation.* 2026.
