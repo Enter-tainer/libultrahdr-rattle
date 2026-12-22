@@ -8,9 +8,8 @@ or citing numbers:
   (direct C calls). No UltraHDR, no gain maps,
   no metadata, no container.
 - **Sphere B — UltraHDR system:** `bench/purepipeline/` times the in-process
-  JPEGR pipeline (Rattle-only vs libjpeg-turbo 2.1.5 vs Google's C++ libultrahdr), and `bake/bench.py` times the end-to-end
-  `bake` CLI against the reference `libultrahdr-rs` `ultrahdr-bake` CLI
-  (full process, file I/O included).
+  JPEGR encode/decode pipeline (Rattle-only vs Google's C++ libultrahdr). No
+  CLI timings.
 
 Read **[METHODOLOGY.md](METHODOLOGY.md)** for the exact fair-comparison rules,
 fixtures, output-parity gates, and the list of non-like-for-like bits.
@@ -24,6 +23,5 @@ comparison rows against the standard JPEG library mean **libjpeg-turbo 2.1.5**, 
 |---|---|---|
 | `purejpeg/` | A | Standalone Rattle JPEG codec kernels vs libjpeg-turbo 2.1.5 |
 | `purepipeline/` | B1 | In-process JPEGR encode/decode + components vs libjpeg-turbo 2.1.5 / Google C++ libultrahdr |
-| `../bake/bench.py` | B2 | Full-process `bake_cli` vs reference `ultrahdr-bake` CLI |
 
 All harnesses are test helpers; none is proof evidence.

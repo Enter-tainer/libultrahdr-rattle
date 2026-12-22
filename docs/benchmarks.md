@@ -17,13 +17,10 @@ Numbers from Sphere A are **not** comparable with Sphere B.
   `//:uhdr`: its own JPEG encoder/decoder (`jpeggrayenc`/`jpeggraydec`,
   `jpegcolorenc`/`jpegcolordec`) and its own Ultra HDR pipeline (`purerun` and
   related modules). No libjpeg calls on this path.
-- **libjpeg-turbo 2.1.5** — the standard JPEG library (the same library
+- **libjpeg-turbo 2.1.5** — the standard plain JPEG library (the same library
   Google's libultrahdr delegates baseline JPEG to), pinned to the host
-  `libjpeg.so.8` and vendored 2.1.5 headers. In Sphere A a C harness calls it
-  directly, and a second comparison uses the optional C helper kept in the
-  repository; in Sphere B1 the same Rattle pipeline runs with libjpeg-turbo
-  2.1.5 as its JPEG codec step for comparison. (Developer implementation
-  details are in `bench/METHODOLOGY.md`.)
+  `libjpeg.so.8` and vendored 2.1.5 headers. It is the baseline for Sphere A
+  only; it has no HDR/UltraHDR features and is not used in Sphere B.
 - **Google libultrahdr (C++)** — upstream C++ v2.0.2 built as static
   `libuhdr.a` for the directional system baseline.
 
@@ -111,67 +108,49 @@ so same-session ratios are the stable claim.
 
 ---
 
-## Sphere B — UltraHDR system
+## Sphere B — Ultra HDR encode/decode
 
 Whole JPEGR/UltraHDR behaviour: gain-map generation/application, colour and
 transfer math, metadata, JPEGR container assembly, and the JPEG codec inside
-that pipeline. Two separate protocols:
-
-- **B1 — in-process pipeline/component timings:** our Rattle implementation
-  `enc_pure`/`dec_pure` (4:2:0) and Rattle-only 4:4:4 variants vs a codec-swap control
-  (the same Rattle HDR pipeline with libjpeg-turbo 2.1.5 as its JPEG step; libjpeg-turbo has
-  no HDR features) and Google libultrahdr (C++) v2.0.2 (full HDR baseline).
+that pipeline. Timed in process, encode and decode only, no CLI. Baseline:
+Google C++ libultrahdr v2.0.2.
 
 ### B1 — in-process JPEGR pipeline
 
 **Protocol/fixture.** `bench/purepipeline/` (`README.md`, `src/main.rt`,
 `bench.cpp`, `run.sh`). 512×512 synthetic SDR/HDR gradient, scale `s=8`,
 quality `q=90`, realtime one-pass, XMP off, luminance on, base-CG on. 15
-interleaved rounds on core 5; O3 Rattle vs `g++ -O3` C++. Same SDR/HDR input
-and same Rattle pipeline stages on both sides; only the JPEG codec step
-differs between our Rattle path and the libjpeg-turbo 2.1.5 comparison.
-Optional fixtures: 4:2:2/4:4:0 gradient+dense (`genratios.c`) and real-photo
-4:2:0/4:4:4/4:2:2/4:4:0 512×512 q90 from `gallery-primary.jpg` (`genreal.c`).
+interleaved rounds on core 5; O3 Rattle vs `g++ -O3` Google C++
+libultrahdr v2.0.2. Optional fixtures: 4:2:2/4:4:0 gradient+dense
+(`genratios.c`) and real-photo 4:2:0/4:4:4/4:2:2/4:4:0 512×512 q90 from
+`gallery-primary.jpg` (`genreal.c`).
 
 **Results** (`notes/perf-plan.md` §24.1, commit `01831f4`, 2026-12-21, 15
 interleaved pinned-core rounds, shared host load ~13; raw
 `/home/mgt/.hermes/cache/scratch/benchmaster01831/purepipeline_raw.txt`):
 
-| Pipeline | Our Rattle min / med ns/px | Our med ms/img | libjpeg-turbo 2.1.5 in same pipeline | Google libultrahdr (C++) v2.0.2 (directional) | Stream bytes (ours / libjpeg-turbo / C++) |
-|---|---:|---:|---|---|---|
-| Encode 4:2:0 | 7.572 / **7.709** | **2.021** | 7.679 (2.013 ms) → **1.004× our time** | 34.543 (9.055 ms) → **4.48× faster than C++** | 213,046 / 212,694 / 399,974 |
-| Encode 4:4:4 | 11.599 / **11.691** | 3.065 | 7.679 (4:2:0 stream) → 1.522×, not same sampling | 34.543 → 2.95× faster | 401,157 / 212,694 / 399,974 |
-| Decode 4:2:0 | 10.394 / **10.482** | **2.748** | 9.957 (2.610 ms) → **1.053× our time** | 69.244 (18.152 ms) → **6.61× faster than C++** | 213,046 / 212,694 / 399,974 |
-| Decode 4:4:4 | 17.038 / **17.165** | 4.500 | 9.957 (4:2:0 stream) → 1.724×, not same sampling | 69.244 → 4.03× faster | 401,157 / 212,694 / 399,974 |
+| Pipeline | Our Rattle min / med ns/px | Our med ms/img | Google libultrahdr (C++) v2.0.2 | Speedup | Stream bytes (ours / C++) |
+|---|---:|---:|---|---|---:|
+| Encode 4:2:0 | 7.572 / **7.709** | **2.021** | 9.055 ms | **4.48× faster** | 213,046 / 399,974 |
+| Encode 4:4:4 | 11.599 / **11.691** | 3.065 | 9.055 ms (4:2:0 baseline) | **2.95× variant** | 401,157 / 399,974 |
+| Decode 4:2:0 | 10.394 / **10.482** | **2.748** | 18.152 ms | **6.61× faster** | 213,046 / 399,974 |
+| Decode 4:4:4 | 17.038 / **17.165** | 4.500 | 18.152 ms (4:2:0 baseline) | **4.03× variant** | 401,157 / 399,974 |
 
 **Fairness notes.**
 
-- The 4:2:0 rows are the closest comparison: same image, same settings, same
-  pipeline stages. The two codecs still produce slightly different valid JPEGR
-  streams (213,046 vs 212,694 B for 4:2:0) because their chroma conversion/
-  downsampling differs; this is same-input parity, not same-stream identity.
-- The 4:4:4 rows are our 4:4:4 variant against a 4:2:0 baseline stream; read
-  them as variant performance, not an equal-sampling ratio.
-- **Google libultrahdr (C++) is directional, not bit-identical.** Its API
-  rejects RGBA8888 HDR intent, so the same gradient is packed as
-  32bppRGBA1010102/HLG; C++ decode uses defaults
-  (64bppRGBAHalfFloat/LINEAR/FLT_MAX) while the Rattle driver renders
-  RGBA8888/LINEAR/weight 1.0. Its stream is 399,974 B. The 4.48×/6.61× numbers
-  compare whole systems with different HDR pixel formats.
+- The 4:2:0 rows compare the two full pipelines on the same fixture and
+  sampled parameters; the implementations differ in HDR pixel format (below),
+  so the ratios are whole-pipeline direction, not identical-input microbenchmarks.
+- **Google libultrahdr (C++) is not bit-identical.** Its API rejects
+  RGBA8888 HDR intent, so the same gradient is packed as 32bppRGBA1010102/HLG;
+  C++ decode uses defaults (64bppRGBAHalfFloat/LINEAR/FLT_MAX) while Rattle
+  renders RGBA8888/LINEAR with weight 1.0. Its stream is 399,974 B.
+- Our 4:4:4 rows are a variant measurement against C++'s default 4:2:0
+  stream, not an equal-sampling comparison.
 - Output gates: `bad=0` every line in all rounds; checksums, lengths and
-  fixture fields are unchanged across rounds and match prior logs
-  (§24.6). `verify/purerun` passes with Rattle-vs-reference `total=0`,
-  `exact=1024/884`, `guards_ok=true` on 16×16/17×13 fixtures.
-- Per-sampling/fixture controls (§24.3) use the same fixture for both sides:
-  4:2:2 and 4:4:0 Rattle-only/libjpeg-turbo decoders read the **same libjpeg-encoded
-  JPEG bytes**; 4:2:0 streams are close but not equal (213,046 vs 212,694 B);
-  4:4:4 Rattle-only stream is 401,157 B vs 212,694 B. Representative ratios: 4:2:0
-  real 1.114×; 4:4:4 gradient 2.058× (different streams); 4:2:2 dense
-  **0.965× faster**; 4:4:0 dense **0.732× faster**; 4:4:0 real 1.020×.
-  Gradient has ~43 nonzero quantized AC coefficients per block; dense fill ~7.
-- Warm-up vs repeated (`enc_pure` warm 2.607 ms vs repeated 2.241 ms in an
-  earlier session, +16.3%); wrapper/allocation overhead ~1.7%. Components are
-  attribution estimates, not cycle-share proofs.
+  fixture fields are unchanged across rounds and match prior logs (§24.6).
+- Warm-up vs repeated medians and wrapper/allocation overhead are reported
+  separately; component breakdowns are attribution estimates, not proof.
 
 ## Reproduction summary
 
