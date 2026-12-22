@@ -97,7 +97,7 @@ use crate::jpegseg::{
 use crate::jpegbits::HuffTable;
 use crate::jpegifdct::{
   fdct_islow_fast_into, fdct_islow_fast_i32_into,
-  fdct_islow_fast_i32_quant_into, quantize_islow_safe,
+  fdct_islow_fast_i32_quant_into, fdct_quant_uniform_rows_into, quantize_islow_safe,
   JIBlock, JIBlock32,
 };
 use crate::jpeggrayenc::{
@@ -637,15 +637,31 @@ fn fill_blocks_color_interior(
 {
     let mut near_bits: u64 = 0u64;
     let rstep: usize = width * 4;
-    let mut rb: usize = (y0 * width + x0) * 4;
-    let mut y: usize = 0;
+    let rb0: usize = (y0 * width + x0) * 4;
+    let raw0: u8x32 = Simd::from_slice(&rgba[rb0..rb0 + 32]);
+    let (yv0, cbv0, crv0, nm0) = ycbcr8_row_fast_only(rgba, rb0);
+    near_bits = nm0 & 0xFFu64;
+    store_levels8_i32(&mut yb[0..8], yv0);
+    store_levels8_i32(&mut cbb[0..8], cbv0);
+    store_levels8_i32(&mut crb[0..8], crv0);
+    let mut rb: usize = rb0.wrapping_add(rstep);
+    let mut y: usize = 1;
     while y < 8 {
-        let (yv, cbv, crv, nm) = ycbcr8_row_fast_only(rgba, rb);
-        near_bits = near_bits | ((nm & 0xFFu64) << (y as u32 * 8u32));
+        let raw: u8x32 = Simd::from_slice(&rgba[rb..rb + 32]);
         let yi: usize = y * 8;
-        store_levels8_i32(&mut yb[yi..yi + 8], yv);
-        store_levels8_i32(&mut cbb[yi..yi + 8], cbv);
-        store_levels8_i32(&mut crb[yi..yi + 8], crv);
+        let ysh: u32 = y as u32 * 8u32;
+        if raw.simd_eq(raw0).all() {
+            near_bits = near_bits | ((nm0 & 0xFFu64) << ysh);
+            store_levels8_i32(&mut yb[yi..yi + 8], yv0);
+            store_levels8_i32(&mut cbb[yi..yi + 8], cbv0);
+            store_levels8_i32(&mut crb[yi..yi + 8], crv0);
+        } else {
+            let (yv, cbv, crv, nm) = ycbcr8_row_fast_only(rgba, rb);
+            near_bits = near_bits | ((nm & 0xFFu64) << ysh);
+            store_levels8_i32(&mut yb[yi..yi + 8], yv);
+            store_levels8_i32(&mut cbb[yi..yi + 8], cbv);
+            store_levels8_i32(&mut crb[yi..yi + 8], crv);
+        }
         rb = rb.wrapping_add(rstep);
         y = y + 1;
     }
@@ -2759,6 +2775,63 @@ fn put_symbol_acc_fast(
     }
 }
 
+/// Fast-only variant of `put_symbol_acc_fast` for the standard Annex K tables:
+/// every symbol the encoder emits there is present with `len + cat <= 32`
+/// (AC run 0..15 with category 1..10, EOB/ZRL, DC category 0..11).  The cold
+/// `n > 32` fallback is kept out of line so the uniform block hot path stays
+/// small and inlineable.
+#[total]
+#[inline(never)]
+fn put_symbol_acc_fast_only_slow(
+    bytes: Vec<u8>, acc: u64, nacc: u32,
+    table: &CombHuff, sym: u8, amp: u32,
+) -> (Vec<u8>, u64, u32)
+    requires { nacc ≤ 64 }
+    ensures { result.2 ≤ 64 }
+{
+    let cat: u32 = (sym as u32) & 15u32;
+    let s1 = flush_acc(bytes, acc, nacc);
+    let s2 = put_symbol_bits_slow((s1.0, s1.1, s1.2), table, sym, amp, cat);
+    (s2.0, s2.1 as u64, s2.2)
+}
+
+#[total]
+#[inline(always)]
+fn put_symbol_acc_fast_only(
+    bytes: Vec<u8>, acc: u64, nacc: u32,
+    table: &CombHuff, sym: u8, amp: u32,
+) -> (Vec<u8>, u64, u32)
+    requires { nacc ≤ 64 }
+    ensures { result.2 ≤ 64 }
+{
+    let idx: usize = sym as usize;
+    let n: u32 = table.fast[idx * 2];
+    if n <= 32u32 {
+        let low: u64 = (table.fast[idx * 2 + 1] as u64) | (amp as u64);
+        let new_lo: u64 = (acc << n) | low;
+        let nb2: u32 = nacc + n;
+        if nb2 >= 64u32 {
+            let s: u32 = nb2 - 64u32;
+            let chunk: u64 = if s == 0u32 {
+                new_lo
+            } else {
+                (new_lo >> s) | ((acc >> (64u32 - n)) << (64u32 - s))
+            };
+            let rem_lo: u64 = if s == 0u32 {
+                0u64
+            } else {
+                new_lo & ((!0u64) >> (64u32 - s))
+            };
+            let f = emit_acc64(bytes, chunk);
+            (f.0, rem_lo, s)
+        } else {
+            (bytes, new_lo, nb2)
+        }
+    } else {
+        put_symbol_acc_fast_only_slow(bytes, acc, nacc, table, sym, amp)
+    }
+}
+
 /// Cold byte-by-byte emission for complete bytes in `acc` (when the fast
 /// eight-byte path sees a 0xFF byte that needs 0x00 stuffing): emits the top
 /// `rem / 8` bytes with stuffing and returns the remaining `rem % 8` bits.
@@ -2982,6 +3055,146 @@ fn ac_run_terms_fast(
     flush_acc(bytes, acc, nacc)
 }
 
+/// Append raw `n` bits (already left-aligned in `low`, `n < 64`) to the
+/// 64-bit pending accumulator state, emitting the top eight bytes when the
+/// pending count reaches 64.  Same bit stream as `put_symbol_acc_fast`'s fast
+/// path with one arbitrary-length field; `emit_acc64` handles exact stuffing.
+#[total]
+#[inline(always)]
+fn put_raw_acc_fast(
+    bytes: Vec<u8>, acc: u64, nacc: u32, low: u64, n: u32,
+) -> (Vec<u8>, u64, u32)
+    requires { nacc ≤ 64 }
+    requires { n < 64 }
+    ensures { result.2 ≤ 64 }
+{
+    let new_lo: u64 = (acc << n) | low;
+    let nb2: u32 = nacc + n;
+    if nb2 >= 64u32 {
+        let s: u32 = nb2 - 64u32;
+        let chunk: u64 = if s == 0u32 {
+            new_lo
+        } else {
+            (new_lo >> s) | ((acc >> (64u32 - n)) << (64u32 - s))
+        };
+        let rem_lo: u64 = if s == 0u32 {
+            0u64
+        } else {
+            new_lo & ((!0u64) >> (64u32 - s))
+        };
+        let f = emit_acc64(bytes, chunk);
+        (f.0, rem_lo, s)
+    } else {
+        (bytes, new_lo, nb2)
+    }
+}
+
+/// Zigzag positions of natural-order row-0 AC coefficients 1..7, packed as
+/// bytes 1..7 of a u64 (`index n` is byte n).
+const K_ROW0_POS_PACK: u64 = 0x1c1b0f0e06050100u64;
+
+/// AC emission for a uniform-row block whose quantized coefficient rows 1..7
+/// are all zero: scans only natural row 0 (indices 1..7), emits the nonzero
+/// symbols in zigzag order with the same gap/ZRL rules as
+/// `ac_run_terms_bits`, and appends the trailing ZRL/EOB sequence in one
+/// combined accumulator write.  Byte-for-byte identical to `ac_run_terms_bits`
+/// on such blocks.
+#[total]
+#[inline(always)]
+fn ac_run_terms_row0_bits(
+    qcz: &[i32; 64],
+    table: &CombHuff,
+    state: (Vec<u8>, u64, u32),
+) -> (Vec<u8>, u64, u32)
+    requires { state.2 ≤ 64 }
+    ensures { result.2 ≤ 64 }
+{
+    let (b0, ab0, nb0) = state;
+    let mut bytes = b0;
+    let mut acc: u64 = ab0;
+    let mut nacc: u32 = nb0;
+    let mut prevp: u32 = 1u32;
+    let mut nat: usize = 1;
+    let info: &[u32; 2048] = &k_ac_info;
+    let pos_pack: u64 = K_ROW0_POS_PACK;
+    let qrow: &[i32; 64] = qcz;
+    while nat < 8 {
+        let qc: i32 = qrow[nat];
+        if qc != 0i32 {
+            let pos: u32 = ((pos_pack >> (nat as u32 * 8u32)) & 0xFFu64) as u32;
+            let mut gap: u32 = pos.wrapping_sub(prevp);
+            if gap >= 16u32 {
+                let r = put_symbol_acc_fast_only(bytes, acc, nacc, table, 0xF0u8, 0u32);
+                bytes = r.0;
+                acc = r.1;
+                nacc = r.2;
+                gap = gap - 16u32;
+            }
+            let idx: i32 = qc & 2047i32;
+            let pk2: u32 = info[idx as usize];
+            let cat: u32 = pk2 & 15u32;
+            let amp: u32 = pk2 >> 4u32;
+            let sy: u32 = ((gap << 4) | cat) & 0xFFu32;
+            let sym: u8 = sy as u8;
+            let r = put_symbol_acc_fast_only(bytes, acc, nacc, table, sym, amp);
+            bytes = r.0;
+            acc = r.1;
+            nacc = r.2;
+            prevp = pos.wrapping_add(1u32);
+        }
+        nat = nat + 1;
+    }
+    let tail: u32 = 64u32 - prevp;
+    if tail > 0u32 {
+        let z_n: u32 = table.fast[0xF0 * 2];
+        let z_code: u64 = table.fast[0xF0 * 2 + 1] as u64;
+        let e_n: u32 = table.fast[0];
+        let e_code: u64 = table.fast[1] as u64;
+        let nzrl: u32 = tail / 16u32;
+        let rem: u32 = tail % 16u32;
+        let mut blob: u64 = 0u64;
+        let mut blen: u32 = 0u32;
+        if nzrl >= 1u32 {
+            blob = z_code;
+            blen = z_n;
+        }
+        if nzrl >= 2u32 {
+            blob = (blob.wrapping_shl(z_n)) | z_code;
+            blen = blen.wrapping_add(z_n);
+        }
+        if nzrl >= 3u32 {
+            blob = (blob.wrapping_shl(z_n)) | z_code;
+            blen = blen.wrapping_add(z_n);
+        }
+        if rem > 0u32 {
+            blob = (blob.wrapping_shl(e_n)) | e_code;
+            blen = blen.wrapping_add(e_n);
+        }
+        if blen < 64u32 {
+            let r = put_raw_acc_fast(bytes, acc, nacc, blob, blen);
+            bytes = r.0;
+            acc = r.1;
+            nacc = r.2;
+        } else {
+            let mut t2: u32 = tail;
+            while t2 >= 16u32 {
+                let r = put_symbol_acc_fast_only(bytes, acc, nacc, table, 0xF0u8, 0u32);
+                bytes = r.0;
+                acc = r.1;
+                nacc = r.2;
+                t2 = t2 - 16u32;
+            }
+            if t2 > 0u32 {
+                let r = put_symbol_acc_fast_only(bytes, acc, nacc, table, 0u8, 0u32);
+                bytes = r.0;
+                acc = r.1;
+                nacc = r.2;
+            }
+        }
+    }
+    (bytes, acc, nacc)
+}
+
 /// Iterative AC run-length entropy emission for one 8x8 block, matching
 /// `jpeggrayenc::ac_run_terms` (AC ZRL at 16 zeros, run/category symbol plus
 /// amplitude bits for nonzeros, trailing EOB; no EOB after a nonzero at 63).
@@ -3184,11 +3397,42 @@ fn encode_block_blk(
     ((f.0, f.1 as u64, f.2), dc32)
 }
 
-/// Same block encode as `encode_block_blk`, on an i32-lane sample block: the
-/// fast FDCT reads the centered samples directly with no i64x8 widening/cast.
+/// Uniform-row block fast path: all eight input sample rows are equal, so
+/// the fused FDCT reduces to one horizontal row and the AC scan handles only
+/// natural row 0; emits the same bytes as the generic path.
 #[total]
 #[inline(never)]
-fn encode_block_blk32(
+fn encode_block_uniform32(
+    blk: &JIBlock32,
+    qt: &[u32],
+    dc_table: &CombHuff,
+    ac_table: &CombHuff,
+    scratch: &mut [i32; 64],
+    state: (Vec<u8>, u64, u32),
+    prev_dc: i32,
+) -> ((Vec<u8>, u64, u32), i32)
+    requires { length qt.now ≡ 320 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
+{
+    fdct_quant_uniform_rows_into(blk, qt, scratch);
+    let dc32: i32 = scratch[0];
+    let diff: i32 = dc32.wrapping_sub(prev_dc);
+    let cat = dc_category(diff);
+    let sy: u32 = cat & 0xFF;
+    let sym: u8 = sy as u8;
+    let amp: u32 = value_bits_fast(diff, cat);
+    let (b0, a0, n0) = state;
+    let st2 = put_symbol_acc_fast_only(b0, a0, n0, dc_table, sym, amp);
+    let st3 = ac_run_terms_row0_bits(scratch, ac_table, st2);
+    let f = flush_acc(st3.0, st3.1, st3.2);
+    ((f.0, f.1 as u64, f.2), dc32)
+}
+
+/// Generic i32-lane block encode: full FDCT+quant and bitmask AC scan.
+#[total]
+#[inline(never)]
+fn encode_block_generic32(
     blk: &JIBlock32,
     qt: &[u32],
     dc_table: &CombHuff,
@@ -3213,6 +3457,39 @@ fn encode_block_blk32(
     let st3 = ac_run_terms_bits(scratch, ac_table, st2);
     let f = flush_acc(st3.0, st3.1, st3.2);
     ((f.0, f.1 as u64, f.2), dc32)
+}
+
+/// Encode one i32-lane sample block: dispatch to the uniform-row fast path
+/// when all eight sample rows are identical, otherwise the generic path.
+#[total]
+#[inline(always)]
+fn encode_block_blk32(
+    blk: &JIBlock32,
+    qt: &[u32],
+    dc_table: &CombHuff,
+    ac_table: &CombHuff,
+    scratch: &mut [i32; 64],
+    state: (Vec<u8>, u64, u32),
+    prev_dc: i32,
+) -> ((Vec<u8>, u64, u32), i32)
+    requires { length qt.now ≡ 320 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
+{
+    let rv0: i32x8 = Simd::from_slice(&blk[0..8]);
+    let rv1: i32x8 = Simd::from_slice(&blk[8..16]);
+    let rv2: i32x8 = Simd::from_slice(&blk[16..24]);
+    let rv3: i32x8 = Simd::from_slice(&blk[24..32]);
+    let rv4: i32x8 = Simd::from_slice(&blk[32..40]);
+    let rv5: i32x8 = Simd::from_slice(&blk[40..48]);
+    let rv6: i32x8 = Simd::from_slice(&blk[48..56]);
+    let rv7: i32x8 = Simd::from_slice(&blk[56..64]);
+    let diffr: i32x8 = (rv1 ^ rv0) | (rv2 ^ rv0) | (rv3 ^ rv0)
+        | (rv4 ^ rv0) | (rv5 ^ rv0) | (rv6 ^ rv0) | (rv7 ^ rv0);
+    if diffr.simd_eq(i32x8::splat(0i32)).all() {
+        return encode_block_uniform32(blk, qt, dc_table, ac_table, scratch, state, prev_dc);
+    }
+    encode_block_generic32(blk, qt, dc_table, ac_table, scratch, state, prev_dc)
 }
 
 /// Same i32-lane block encode as `encode_block_blk32`, emitting libjpeg's

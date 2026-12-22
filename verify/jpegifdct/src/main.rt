@@ -17,7 +17,7 @@ use uhdr::codecshim::{
 use uhdr::jpegcolor::rgb_to_ycbcr;
 use uhdr::jpegcolorenc::{encode_color_jpeg, encode_color_jpeg_420};
 use uhdr::jpegdct::{fdct, JBlock};
-use uhdr::jpegifdct::{fdct_islow, fdct_islow_fast, JIBlock};
+use uhdr::jpegifdct::{fdct_islow, fdct_islow_fast, fdct_islow_fast_i32_quant_into, fdct_quant_uniform_rows_into, JIBlock, JIBlock32};
 use uhdr::jpeggrayenc::encode_jpeg_gray_pure;
 
 const CAP: usize = 8192;
@@ -235,8 +235,44 @@ fn main() -> u8 {
     println!("IFDCT color420 shim_decode status={} dims={}x{} written={}",
         dstat420, dims420.width, dims420.height, written420);
 
+    // Uniform-row FDCT+quant fast path must equal the generic fused path
+    // coefficient-for-coefficient (rows 1..7 are zero, row 0 matches).
+    let mut qtab: [u32; 320] = [0u32; 320];
+    for i in 0..64usize {
+        let qt_i: u32 = 1u32 + ((i % 13) as u32);
+        qtab[i] = qt_i * 4u32;
+        qtab[192 + i] = 65536u32 / (8u32 * qt_i);
+        qtab[256 + i] = 16u32;
+    }
+    let mut uniform_diff: u32 = 0;
+    let mut seed2: u64 = 0x9E3779B97F4A7C15u64;
+    for trial in 0..2048usize {
+        let mut ub: JIBlock32 = [0i32; 64];
+        if trial < 256usize {
+            let c: i32 = (trial as i32) - 128i32;
+            for j in 0..64usize { ub[j] = c; }
+        } else {
+            let mut row: [i32; 8] = [0i32; 8];
+            for x in 0..8usize {
+                seed2 = seed2.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+                row[x] = (((seed2 >> 33) % 256) as i32) - 128i32;
+            }
+            for r in 0..8usize {
+                for x in 0..8usize { ub[r * 8 + x] = row[x]; }
+            }
+        }
+        let mut gout: [i32; 64] = [0i32; 64];
+        let mut uni: [i32; 64] = [0i32; 64];
+        fdct_islow_fast_i32_quant_into(&ub, &qtab, &mut gout);
+        fdct_quant_uniform_rows_into(&ub, &qtab, &mut uni);
+        for j in 0..64usize {
+            if gout[j] != uni[j] { uniform_diff += 1; }
+        }
+    }
+    println!("IFDCT uniform_diff={}", uniform_diff);
+
     let _ = z64([0i64; 64]);
-    if cdiff == 0 && fast_diff == 0 && oor_diff == 0 && gsame == pure_g.len() && csame == pure_c.len()
+    if cdiff == 0 && fast_diff == 0 && oor_diff == 0 && uniform_diff == 0 && gsame == pure_g.len() && csame == pure_c.len()
         && gpdiff == 0 && cpdiff == 0
         && dstat == 0 && written as usize == npix
         && dstatr == 0 && writtenr as usize == npix * 4
