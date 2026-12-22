@@ -7,7 +7,7 @@
 #![dialect(Rust)]
 
 use std::time::Instant;
-use uhdr::jpegcolordec::decode_color_jpeg;
+use uhdr::jpegcolordec::{decode_color_jpeg, decode_color_jpeg_ycc, render_ycc_420_into};
 use uhdr::jpegcolorenc::encode_color_jpeg_420;
 
 fn parse_usize(s: &str) -> usize {
@@ -110,20 +110,45 @@ fn main() -> u8 {
         }
     }
 
-    // Fixture stream for decode timing is encoded once before timing.
-    let stream = match encode_color_jpeg_420(&rgba, w, h, q as u32) {
-        Some(v) => v,
-        None => {
-            println!("ERR fixture encode returned None");
-            return 1;
+    // Optional eighth argument: pre-encoded JPEG stream bytes to decode
+    // (same-bytes comparison mode: no encode timing, shared input stream).
+    let shared: bool = words.len() >= 8;
+    let stream: Vec<u8>;
+    if shared {
+        match std::fs::read(words[7].as_str()) {
+            Ok(v) => {
+                stream = v;
+            }
+            Err(_) => {
+                println!("ERR read stream {}", words[7].as_str());
+                return 1;
+            }
         }
-    };
+    } else {
+        // Fixture stream for decode timing is encoded once before timing.
+        match encode_color_jpeg_420(&rgba, w, h, q as u32) {
+            Some(v) => {
+                stream = v;
+            }
+            None => {
+                println!("ERR fixture encode returned None");
+                return 1;
+            }
+        }
+    }
     let stream_len = stream.len();
     if stream_len < 4 || !jpeg_magic(&stream) {
         println!("ERR fixture stream invalid len={}", stream_len);
         return 1;
     }
 
+    if shared {
+        let dec_ns: u128 = bench_decode(&stream, w, h, px, iters, content, q);
+        if dec_ns == 0 {
+            return 1;
+        }
+        return 0;
+    }
     let enc_ns: u128;
     let dec_ns: u128;
     if round % 2 == 0 {
@@ -196,11 +221,20 @@ fn bench_encode(rgba: &[u8], w: usize, h: usize, px: usize, iters: usize, conten
 }
 
 fn bench_decode(stream: &[u8], w: usize, h: usize, px: usize, iters: usize, content: &str, q: usize) -> u128 {
-    match decode_color_jpeg(stream) {
-        Some(im) => {
-            if im.width != w || im.height != h || im.pixels.len() != px * 4 {
-                println!("ERR dec warm dims");
-                return 0;
+    let mut outbuf: Vec<u8> = Vec::with_capacity(px * 4);
+    match decode_color_jpeg_ycc(stream) {
+        Some(img) => {
+            match render_ycc_420_into(&img, &mut outbuf) {
+                Some(dims) => {
+                    if dims.0 != w || dims.1 != h || outbuf.len() != px * 4 {
+                        println!("ERR dec warm dims");
+                        return 0;
+                    }
+                }
+                None => {
+                    println!("ERR dec warm render");
+                    return 0;
+                }
             }
         }
         None => {
@@ -213,14 +247,18 @@ fn bench_decode(stream: &[u8], w: usize, h: usize, px: usize, iters: usize, cont
     let mut chk: u64 = 0;
     let t0 = Instant::now();
     for _ in 0..iters {
-        match decode_color_jpeg(stream) {
-            Some(im) => {
-                let p = im.pixels;
-                if p.len() != px * 4 {
-                    bad += 1;
-                } else {
-                    len_sum += p.len();
-                    chk += sample_pair(&p);
+        match decode_color_jpeg_ycc(stream) {
+            Some(img) => {
+                match render_ycc_420_into(&img, &mut outbuf) {
+                    Some(dims) => {
+                        if dims.0 != w || dims.1 != h || outbuf.len() != px * 4 {
+                            bad += 1;
+                        } else {
+                            len_sum += outbuf.len();
+                            chk += sample_pair(&outbuf);
+                        }
+                    }
+                    None => bad += 1,
                 }
             }
             None => bad += 1,
@@ -230,12 +268,17 @@ fn bench_decode(stream: &[u8], w: usize, h: usize, px: usize, iters: usize, cont
     let mut full: u64 = 0;
     let mut valid: u32 = 0;
     let mut out_len: usize = 0;
-    match decode_color_jpeg(stream) {
-        Some(im) => {
-            out_len = im.pixels.len();
-            full = fnv(&im.pixels);
-            if im.width == w && im.height == h && out_len == px * 4 {
-                valid = 1;
+    match decode_color_jpeg_ycc(stream) {
+        Some(img) => {
+            match render_ycc_420_into(&img, &mut outbuf) {
+                Some(dims) => {
+                    out_len = outbuf.len();
+                    full = fnv(&outbuf);
+                    if dims.0 == w && dims.1 == h && out_len == px * 4 {
+                        valid = 1;
+                    }
+                }
+                None => {}
             }
         }
         None => {}
