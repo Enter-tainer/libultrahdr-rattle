@@ -3773,3 +3773,51 @@ paired ratios are used.)
   large q50/q75 are 1.20-1.22. Remaining work is the 32-bit ISLOW kernel
   (16-bit packed path or fewer instructions) and fused strip rendering or
   cache-resident plane reading for large sizes.
+
+### 27.4 Fused 4:2:0 strip decode + proof/build close-out
+
+- Changes kept from the partial worktree, cleaned for proof:
+  * `decode_color_jpeg_420_into` decodes 16-row MCU strips and renders each
+    finished strip directly into the pre-sized caller `Vec` via
+    `render_420_strip_into` / `render_420_block32_into` (no full-plane
+    roundtrip); `qperf` decode now calls this path.
+  * Conditional wide 16-bit AC LUT reuse kept (`wac1_buf`/`wac2_buf` only
+    built when the scan's AC tables differ), `out` growth uses
+    `clear` + `extend_from_bytes` of a zero buffer only on a length change
+    (callers reuse the buffer across calls), and strip row arithmetic uses
+    checked operations.
+  * ISLOW pass-1/pass-2 use separate `K_ISLOW_A`/`K_ISLOW_B` constant copies
+    (avoids cross-transpose constant spills); `idct_fast_into` and
+    `decode_block_call` inline into the block hot path.
+- Proofs: `proofs/Invariants.antt` adds loop invariants for
+  `render_420_strip_into` (`loop-yl/bi/i`) and
+  `decode_color_jpeg_420_into` (`loop-k/rr`); no new requires, no weakened
+  contracts, no axioms, no `proved = False` in the library.
+  `bazel build //:uhdr --jobs=1` green.
+- Exactness: `verify/jpegcolordec` `bad_ok=true` and
+  `420=[true×7] 444=[true×2] 422=true 440=true dri=[true×5]`;
+  `verify/colordiff` all 96 cases exact; `verify/purerun` exact
+  1024/884 with `guards_ok=true`; `verify/planardiff` all checks ok;
+  `verify:codecshim_verify` rc=0. A temporary `debug420` check compared
+  `decode_color_jpeg_ycc + render_ycc_420_into` against
+  `decode_color_jpeg_420_into` on all 35 same-bytes streams (`bad=0` for
+  every point) before the temporary target was removed.
+- Same-bytes paired measurement (real fixture, 35 JPEGs, pinned core 5,
+  interleaved rounds 5 for sizes ≤ 2304x3456 and 3 for 3168/4472, iters
+  15/15/15/7/7/5/3; every timed row `bad=0`, `valid=1`, identical full FNV
+  between rattle and libjpeg-turbo control):
+
+| size | q50 | q75 | q90 | q95 | q100 |
+|---|---:|---:|---:|---:|---:|
+| 448x672 | 1.094 | 1.044 | 1.006 | 1.005 | 1.027 |
+| 816x1224 | 1.094 | 1.054 | 1.019 | 1.004 | 1.013 |
+| 1152x1728 | 1.090 | 1.048 | 1.016 | 0.996 | 0.996 |
+| 1632x2448 | 1.104 | 1.063 | 1.030 | 1.009 | 0.982 |
+| 2304x3456 | 1.128 | 1.087 | 1.049 | 1.020 | 0.973 |
+| 3168x4752 | 1.144 | 1.114 | 1.069 | 1.024 | 0.964 |
+| 4472x6708 | 1.189 | 1.144 | 1.089 | 1.073 | 0.994 |
+
+  Max ratio 1.189 (4472x6708 q50), down from 1.223 in §27.2; q100 is at
+  or below parity for sizes ≥ 1152x1728. Status vs target remains partial:
+  not yet ≤1.00 for q50/q75 across all sizes; remaining gap is dominated
+  by the 32-bit ISLOW IDCT/transpose path and fancy upsample/RGB pack.

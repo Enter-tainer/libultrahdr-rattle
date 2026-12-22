@@ -674,6 +674,138 @@ fn render_rows_420_append(
 }
 
 // ---- Quantisation table selection -----------------------------------------
+/// Fused 32-pixel 4:2:0 block written directly into a pre-sized output
+/// buffer (no stack staging or extend copy): 16-lane horizontal chroma blend
+/// then four 16-byte interleaved RGBA stores.  Byte-identical to
+/// `render_420_block32_append`.
+#[total]
+#[inline(always)]
+fn render_420_block32_into(
+    plane0: &[u8],
+    ybase: usize,
+    cs1: &[u16],
+    base1: usize,
+    cs2: &[u16],
+    base2: usize,
+    out: &mut Vec<u8>,
+    obase: usize,
+) -> ()
+    requires {
+        ybase + 32 ≤ length plane0.now
+        × base1 + 18 ≤ length cs1.now
+        × base2 + 18 ≤ length cs2.now
+        × obase + 128 ≤ length out.old
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let three = u16x16::splat(3u16);
+    let seven = u16x16::splat(7u16);
+    let eight = u16x16::splat(8u16);
+    let sh = u16x16::splat(4u16);
+    let c1m: u16x16 = Simd::from_slice(&cs1[base1..base1 + 16]);
+    let c1p: u16x16 = Simd::from_slice(&cs1[base1 + 1..base1 + 17]);
+    let c1n: u16x16 = Simd::from_slice(&cs1[base1 + 2..base1 + 18]);
+    let c1p3: u16x16 = c1p * three;
+    let e1: u8x16 = ((c1p3 + c1m + eight) >> sh).cast::<u8>();
+    let o1: u8x16 = ((c1p3 + c1n + seven) >> sh).cast::<u8>();
+    let (cb_lo, cb_hi) = e1.interleave(o1);
+    let c2m: u16x16 = Simd::from_slice(&cs2[base2..base2 + 16]);
+    let c2p: u16x16 = Simd::from_slice(&cs2[base2 + 1..base2 + 17]);
+    let c2n: u16x16 = Simd::from_slice(&cs2[base2 + 2..base2 + 18]);
+    let c2p3: u16x16 = c2p * three;
+    let e2: u8x16 = ((c2p3 + c2m + eight) >> sh).cast::<u8>();
+    let o2: u8x16 = ((c2p3 + c2n + seven) >> sh).cast::<u8>();
+    let (cr_lo, cr_hi) = e2.interleave(o2);
+    let y_lo: u8x16 = Simd::from_slice(&plane0[ybase..ybase + 16]);
+    let y_hi: u8x16 = Simd::from_slice(&plane0[ybase + 16..ybase + 32]);
+    let (l0, l1, l2, l3) = rgb_pack16_parts(y_lo, cb_lo, cr_lo);
+    l0.copy_to_slice(&mut out[obase..obase + 16]);
+    l1.copy_to_slice(&mut out[obase + 16..obase + 32]);
+    l2.copy_to_slice(&mut out[obase + 32..obase + 48]);
+    l3.copy_to_slice(&mut out[obase + 48..obase + 64]);
+    let (h0, h1, h2, h3) = rgb_pack16_parts(y_hi, cb_hi, cr_hi);
+    h0.copy_to_slice(&mut out[obase + 64..obase + 80]);
+    h1.copy_to_slice(&mut out[obase + 80..obase + 96]);
+    h2.copy_to_slice(&mut out[obase + 96..obase + 112]);
+    h3.copy_to_slice(&mut out[obase + 112..obase + 128]);
+}
+
+/// Render `rows` (≤16) output rows of a 4:2:0 strip directly into pre-sized
+/// output `out` starting at byte offset `obase`.  Same pixel mapping and
+/// math as `render_rows_420_append`.
+#[total]
+fn render_420_strip_into(
+    width: usize,
+    rows: usize,
+    plane0: &[u8],
+    pw0: usize,
+    plane1: &[u8],
+    pw1: usize,
+    plane2: &[u8],
+    out: &mut Vec<u8>,
+    obase: usize,
+) -> ()
+    ensures { length out.new ≡ length out.old }
+{
+    if width > 8192 || width == 0 || rows == 0 || rows > 16 || pw0 == 0 || pw1 == 0 {
+        return;
+    }
+    let Some(wm1) = width.checked_sub(1) else { return; };
+    let nw: usize = wm1 / 2;
+    let Some(cmw) = nw.checked_add(1) else { return; };
+    let Some(plen) = cmw.checked_add(2) else { return; };
+    let mut pad1: Vec<u16> = vec![0u16; plen];
+    let mut pad2: Vec<u16> = vec![0u16; plen];
+    let Some(w4) = width.checked_mul(4) else { return; };
+    let mut yl: usize = 0;
+    while yl < rows {
+        let Some(ylw4) = yl.checked_mul(w4) else { return; };
+        let Some(rowo) = obase.checked_add(ylw4) else { return; };
+        let r: usize = yl / 2;
+        let other: usize = if yl % 2 == 0 {
+            r
+        } else {
+            let Some(o2) = r.checked_add(2) else { return; };
+            o2
+        };
+        let Some(row0) = yl.checked_mul(pw0) else { return; };
+        let Some(r1) = r.checked_add(1) else { return; };
+        let Some(row1a) = r1.checked_mul(pw1) else { return; };
+        let Some(row1b) = other.checked_mul(pw1) else { return; };
+        let cm = cmw;
+        if width <= plane0.len() && row0 <= plane0.len() - width
+            && w4 <= out.len() && rowo <= out.len() - w4
+            && cm <= plane1.len() && row1a <= plane1.len() - cm && row1b <= plane1.len() - cm
+            && cm <= plane2.len() && row1a <= plane2.len() - cm && row1b <= plane2.len() - cm
+        {
+            build_colsum_pad(plane1, row1a, row1b, cm, &mut pad1);
+            build_colsum_pad(plane2, row1a, row1b, cm, &mut pad2);
+            let mut bi: usize = 0;
+            while bi + 16 <= cm && 2 * bi + 32 <= width && rowo + 8 * bi + 128 <= out.len() {
+                render_420_block32_into(plane0, row0 + 2 * bi, &pad1, bi, &pad2, bi, out, rowo + 8 * bi);
+                bi = bi + 16;
+            }
+            let mut i: usize = bi;
+            while i < cm && 2 * i < width {
+                let s1m = pad1[i] as u32; let s1c = pad1[i+1] as u32; let s1p = pad1[i+2] as u32;
+                let s2m = pad2[i] as u32; let s2c = pad2[i+1] as u32; let s2p = pad2[i+2] as u32;
+                let cbe = narrow_u32(s1c.wrapping_mul(3).wrapping_add(s1m).wrapping_add(8).wrapping_shr(4));
+                let cre = narrow_u32(s2c.wrapping_mul(3).wrapping_add(s2m).wrapping_add(8).wrapping_shr(4));
+                let (re, ge, be) = rgb_fast_i32(plane0[row0 + 2 * i], cbe, cre);
+                let o = rowo + 8 * i;
+                store_rgba(out, o, re, ge, be);
+                if 2 * i + 1 < width {
+                    let cbo = narrow_u32(s1c.wrapping_mul(3).wrapping_add(s1p).wrapping_add(7).wrapping_shr(4));
+                    let cro = narrow_u32(s2c.wrapping_mul(3).wrapping_add(s2p).wrapping_add(7).wrapping_shr(4));
+                    let (ro, go, bo) = rgb_fast_i32(plane0[row0 + 2 * i + 1], cbo, cro);
+                    store_rgba(out, o.wrapping_add(4), ro, go, bo);
+                }
+                i = i + 1;
+            }
+        }
+        yl = yl + 1;
+    }
+}
 
 /// Copy `rem` zigzag-ordered quantisation values from `vals[i..]` into the
 /// natural-order table `out[nat]`; false on short symbol list, a value above
@@ -2972,6 +3104,57 @@ fn fill_ac_fast(
 
 // ---- Fast 32-bit ISLOW IDCT (wrapping-exact for decoded blocks) -----------
 
+/// ISLOW 1-D kernel constants as 8-lane vectors: 4433, -15137, 6270, 9633,
+/// 2446, 16819, 25172, 12299, -7373, -20995, -16069, -3196.  Separate copies
+/// for pass 1 and pass 2 keep each kernel's constants local so the register
+/// allocator does not spill them across the transpose between passes.
+const K_ISLOW_A: [i32; 96] = [
+    4433, 4433, 4433, 4433, 4433, 4433, 4433, 4433,
+    -15137, -15137, -15137, -15137, -15137, -15137, -15137, -15137,
+    6270, 6270, 6270, 6270, 6270, 6270, 6270, 6270,
+    9633, 9633, 9633, 9633, 9633, 9633, 9633, 9633,
+    2446, 2446, 2446, 2446, 2446, 2446, 2446, 2446,
+    16819, 16819, 16819, 16819, 16819, 16819, 16819, 16819,
+    25172, 25172, 25172, 25172, 25172, 25172, 25172, 25172,
+    12299, 12299, 12299, 12299, 12299, 12299, 12299, 12299,
+    -7373, -7373, -7373, -7373, -7373, -7373, -7373, -7373,
+    -20995, -20995, -20995, -20995, -20995, -20995, -20995, -20995,
+    -16069, -16069, -16069, -16069, -16069, -16069, -16069, -16069,
+    -3196, -3196, -3196, -3196, -3196, -3196, -3196, -3196,
+];
+
+const K_ISLOW_B: [i32; 104] = [
+    4433, 4433, 4433, 4433, 4433, 4433, 4433, 4433,
+    -15137, -15137, -15137, -15137, -15137, -15137, -15137, -15137,
+    6270, 6270, 6270, 6270, 6270, 6270, 6270, 6270,
+    9633, 9633, 9633, 9633, 9633, 9633, 9633, 9633,
+    2446, 2446, 2446, 2446, 2446, 2446, 2446, 2446,
+    16819, 16819, 16819, 16819, 16819, 16819, 16819, 16819,
+    25172, 25172, 25172, 25172, 25172, 25172, 25172, 25172,
+    12299, 12299, 12299, 12299, 12299, 12299, 12299, 12299,
+    -7373, -7373, -7373, -7373, -7373, -7373, -7373, -7373,
+    -20995, -20995, -20995, -20995, -20995, -20995, -20995, -20995,
+    -16069, -16069, -16069, -16069, -16069, -16069, -16069, -16069,
+    -3196, -3196, -3196, -3196, -3196, -3196, -3196, -3196,
+    0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[total]
+#[inline(always)]
+fn k_islow_a(idx: usize) -> i32x8
+    requires { idx < 12 }
+{
+    Simd::from_slice(&K_ISLOW_A[idx * 8..idx * 8 + 8])
+}
+
+#[total]
+#[inline(always)]
+fn k_islow_b(idx: usize) -> i32x8
+    requires { idx < 12 }
+{
+    Simd::from_slice(&K_ISLOW_B[idx * 8..idx * 8 + 8])
+}
+
 /// Dequantise one 8-coefficient row `row` into 8 i32 lanes (`coeff * quant`).
 #[total]
 #[inline(always)]
@@ -3054,16 +3237,16 @@ fn idct_slow64(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
 /// arithmetic exactly.
 #[total]
 #[inline(always)]
-fn islow_kernel_vec_i32(
+fn islow_kernel_vec_i32_a(
     d0: i32x8, d1: i32x8, d2: i32x8, d3: i32x8,
     d4: i32x8, d5: i32x8, d6: i32x8, d7: i32x8,
 ) -> (i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8)
 {
     let z2a = d2;
     let z3a = d6;
-    let z1a = (z2a + z3a) * i32x8::splat(4433);
-    let tmp2 = z1a + z3a * i32x8::splat(-15137);
-    let tmp3 = z1a + z2a * i32x8::splat(6270);
+    let z1a = (z2a + z3a) * k_islow_a(0);
+    let tmp2 = z1a + z3a * k_islow_a(1);
+    let tmp3 = z1a + z2a * k_islow_a(2);
     let z2b = d0;
     let z3b = d4;
     let c13 = i32x8::splat(13);
@@ -3081,15 +3264,60 @@ fn islow_kernel_vec_i32(
     let z2o = o1 + o2;
     let z3o = o0 + o2;
     let z4o = o1 + o3;
-    let z5 = (z3o + z4o) * i32x8::splat(9633);
-    let t0a = o0 * i32x8::splat(2446);
-    let t1a = o1 * i32x8::splat(16819);
-    let t2a = o2 * i32x8::splat(25172);
-    let t3a = o3 * i32x8::splat(12299);
-    let z1m = z1o * i32x8::splat(-7373);
-    let z2m = z2o * i32x8::splat(-20995);
-    let z3m = z3o * i32x8::splat(-16069) + z5;
-    let z4m = z4o * i32x8::splat(-3196) + z5;
+    let z5 = (z3o + z4o) * k_islow_a(3);
+    let t0a = o0 * k_islow_a(4);
+    let t1a = o1 * k_islow_a(5);
+    let t2a = o2 * k_islow_a(6);
+    let t3a = o3 * k_islow_a(7);
+    let z1m = z1o * k_islow_a(8);
+    let z2m = z2o * k_islow_a(9);
+    let z3m = z3o * k_islow_a(10) + z5;
+    let z4m = z4o * k_islow_a(11) + z5;
+    let t0f = t0a + (z1m + z3m);
+    let t1f = t1a + (z2m + z4m);
+    let t2f = t2a + (z2m + z3m);
+    let t3f = t3a + (z1m + z4m);
+    (tmp10, tmp11, tmp12, tmp13, t0f, t1f, t2f, t3f)
+}
+
+#[total]
+#[inline(always)]
+fn islow_kernel_vec_i32_b(
+    d0: i32x8, d1: i32x8, d2: i32x8, d3: i32x8,
+    d4: i32x8, d5: i32x8, d6: i32x8, d7: i32x8,
+) -> (i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8)
+{
+    let z2a = d2;
+    let z3a = d6;
+    let z1a = (z2a + z3a) * k_islow_b(0);
+    let tmp2 = z1a + z3a * k_islow_b(1);
+    let tmp3 = z1a + z2a * k_islow_b(2);
+    let z2b = d0;
+    let z3b = d4;
+    let c13 = i32x8::splat(13);
+    let tmp0e = (z2b + z3b) << c13;
+    let tmp1e = (z2b - z3b) << c13;
+    let tmp10 = tmp0e + tmp3;
+    let tmp13 = tmp0e - tmp3;
+    let tmp11 = tmp1e + tmp2;
+    let tmp12 = tmp1e - tmp2;
+    let o0 = d7;
+    let o1 = d5;
+    let o2 = d3;
+    let o3 = d1;
+    let z1o = o0 + o3;
+    let z2o = o1 + o2;
+    let z3o = o0 + o2;
+    let z4o = o1 + o3;
+    let z5 = (z3o + z4o) * k_islow_b(3);
+    let t0a = o0 * k_islow_b(4);
+    let t1a = o1 * k_islow_b(5);
+    let t2a = o2 * k_islow_b(6);
+    let t3a = o3 * k_islow_b(7);
+    let z1m = z1o * k_islow_b(8);
+    let z2m = z2o * k_islow_b(9);
+    let z3m = z3o * k_islow_b(10) + z5;
+    let z4m = z4o * k_islow_b(11) + z5;
     let t0f = t0a + (z1m + z3m);
     let t1f = t1a + (z2m + z4m);
     let t2f = t2a + (z2m + z3m);
@@ -3368,7 +3596,7 @@ fn idct_row_only_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
 /// byte-identical for every input.  Blocks whose only nonzero coefficients
 /// lie in natural row 0 take the exact row-only 1-D fast path.
 #[total]
-#[inline(never)]
+#[inline(always)]
 fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     requires { length quant.now ≡ 64 }
 {
@@ -3403,9 +3631,9 @@ fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     let c13 = i32x8::splat(13);
     let z2a = d2;
     let z3a = d6;
-    let z1a = (z2a + z3a) * i32x8::splat(4433);
-    let tmp2 = z1a + z3a * i32x8::splat(-15137);
-    let tmp3 = z1a + z2a * i32x8::splat(6270);
+    let z1a = (z2a + z3a) * k_islow_a(0);
+    let tmp2 = z1a + z3a * k_islow_a(1);
+    let tmp3 = z1a + z2a * k_islow_a(2);
     let z2b = d0;
     let z3b = d4;
     let tmp0e = (z2b + z3b) << c13;
@@ -3422,15 +3650,15 @@ fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     let z2o = o1 + o2;
     let z3o = o0 + o2;
     let z4o = o1 + o3;
-    let z5 = (z3o + z4o) * i32x8::splat(9633);
-    let t0a = o0 * i32x8::splat(2446);
-    let t1a = o1 * i32x8::splat(16819);
-    let t2a = o2 * i32x8::splat(25172);
-    let t3a = o3 * i32x8::splat(12299);
-    let z1m = z1o * i32x8::splat(-7373);
-    let z2m = z2o * i32x8::splat(-20995);
-    let z3m = z3o * i32x8::splat(-16069) + z5;
-    let z4m = z4o * i32x8::splat(-3196) + z5;
+    let z5 = (z3o + z4o) * k_islow_a(3);
+    let t0a = o0 * k_islow_a(4);
+    let t1a = o1 * k_islow_a(5);
+    let t2a = o2 * k_islow_a(6);
+    let t3a = o3 * k_islow_a(7);
+    let z1m = z1o * k_islow_a(8);
+    let z2m = z2o * k_islow_a(9);
+    let z3m = z3o * k_islow_a(10) + z5;
+    let z4m = z4o * k_islow_a(11) + z5;
     let t0f = t0a + (z1m + z3m);
     let t1f = t1a + (z2m + z4m);
     let t2f = t2a + (z2m + z3m);
@@ -3447,7 +3675,7 @@ fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     let y4 = (tmp13 - t0f + c1024) >> sh11;
     let (c0, c1, c2, c3, c4, c5, c6, c7) =
         transpose8_i32_rows(y0, y1, y2, y3, y4, y5, y6, y7);
-    let ks = islow_kernel_vec_i32(c0, c1, c2, c3, c4, c5, c6, c7);
+    let ks = islow_kernel_vec_i32_b(c0, c1, c2, c3, c4, c5, c6, c7);
     let sh18 = i32x8::splat(18);
     let c131 = i32x8::splat(131072);
     let x0 = (ks.0 + ks.7 + c131) >> sh18;
@@ -3557,7 +3785,7 @@ pub fn decode_block_fast(
 /// shared `decode_block_fast` body stays out of their hot instruction
 /// footprint while 4:2:0 / 4:4:4 keep direct inlining).
 #[total]
-#[inline(never)]
+#[inline(always)]
 fn decode_block_call(
     bytes: &[u8],
     wb: Bits64,
@@ -3761,7 +3989,7 @@ fn decode_mcus_420_fast(
     plane0: &mut Vec<u8>,
     plane1: &mut Vec<u8>,
     plane2: &mut Vec<u8>,
-) -> Option<Bits64>
+) -> Option<(Bits64, i16, i16, i16)>
     requires {
         wb.pos ≤ length bytes.now
         × wb.nbits ≤ 64
@@ -3776,11 +4004,14 @@ fn decode_mcus_420_fast(
     ensures {
         elim result [
             | Some r ↦
-                (r.pos ≤ length bytes.now)
-              × (r.nbits ≤ 64)
-              × (r.buf < 2 ^ r.nbits)
+                (r.0.pos ≤ length bytes.now)
+              × (r.0.nbits ≤ 64)
+              × (r.0.buf < 2 ^ r.0.nbits)
             | None ↦ ⊤
         ]
+        × (length plane0.new ≡ length plane0.old)
+        × (length plane1.new ≡ length plane1.old)
+        × (length plane2.new ≡ length plane2.old)
     }
 {
     if nx == 0 || nmy == 0 {
@@ -3884,7 +4115,7 @@ fn decode_mcus_420_fast(
             }
         }
     }
-    Some(fb_l)
+    Some((fb_l, dc0_l, dc1_l, dc2_l))
 }
 
 /// Streamlined 4:4:4 no-restart MCU decode: every MCU is a single Y, Cb and Cr
@@ -4420,12 +4651,15 @@ fn decode_mcus_fast(
         && g1.h == 1 && g1.v == 1
         && g2.h == 1 && g2.v == 1
     {
-        return decode_mcus_420_fast(
+        return match decode_mcus_420_fast(
             rem, mcu_idx, bytes, wb, dc0p, dc1p, dc2p,
             q0, q1, q2, dc0, ac0, dc1, ac1, dc2, ac2,
             wide0, wide1, wide2, g0, g1, g2, nx, nmy,
             plane0, plane1, plane2,
-        );
+        ) {
+            Some(r) => Some(r.0),
+            None => None,
+        };
     }
     if restart_interval == 0
         && g0.h == 1 && g0.v == 1
@@ -6330,6 +6564,368 @@ pub fn decode_color_jpeg(bytes: &[u8]) -> Option<ColorImage>
         return None;
     }
     Some(ColorImage { width, height, pixels })
+}
+
+pub fn decode_color_jpeg_420_into(bytes: &[u8], out: &mut Vec<u8>) -> Option<(usize, usize)>
+    ensures {
+        elim result [
+            | Some dims ↦ length out.new ≡ 4 * dims.0 * dims.1
+            | None ↦ ⊤
+        ]
+    }
+{
+    let Some(basic) = parse_basic_jpeg(bytes) else {
+        return None;
+    };
+    if !basic.has_eoi {
+        return None;
+    }
+    let Some(fr) = basic.frame.as_ref() else {
+        return None;
+    };
+    let Some(sc) = basic.scan.as_ref() else {
+        return None;
+    };
+    if fr.precision != 8 {
+        return None;
+    }
+    let width: usize = fr.width as usize;
+    let height: usize = fr.height as usize;
+    if width < 1 || width > 8192 || height < 1 || height > 8192 {
+        return None;
+    }
+    if fr.num_comps != 3 || fr.comps.len() != 3 {
+        return None;
+    }
+    if sc.num_comps != 3 || sc.comps.len() != 3 {
+        return None;
+    }
+    let c0 = fr.comps[0];
+    let c1 = fr.comps[1];
+    let c2 = fr.comps[2];
+    let s0 = sc.comps[0];
+    let s1 = sc.comps[1];
+    let s2 = sc.comps[2];
+    if c0.h < 1 || c0.h > 4 || c0.v < 1 || c0.v > 4 {
+        return None;
+    }
+    if c1.h < 1 || c1.h > 4 || c1.v < 1 || c1.v > 4 {
+        return None;
+    }
+    if c2.h < 1 || c2.h > 4 || c2.v < 1 || c2.v > 4 {
+        return None;
+    }
+    if c0.id == c1.id || c0.id == c2.id || c1.id == c2.id {
+        return None;
+    }
+    if s0.cs != c0.id || s1.cs != c1.id || s2.cs != c2.id {
+        return None;
+    }
+    let h0: usize = c0.h as usize;
+    let v0: usize = c0.v as usize;
+    let h1: usize = c1.h as usize;
+    let v1: usize = c1.v as usize;
+    let h2: usize = c2.h as usize;
+    let v2: usize = c2.v as usize;
+    let max_h: usize = if h0 >= h1 {
+        if h0 >= h2 { h0 } else { h2 }
+    } else {
+        if h1 >= h2 { h1 } else { h2 }
+    };
+    let max_v: usize = if v0 >= v1 {
+        if v0 >= v2 { v0 } else { v2 }
+    } else {
+        if v1 >= v2 { v1 } else { v2 }
+    };
+    if max_h == 0 || max_v == 0 || max_h > 4 || max_v > 4 {
+        return None;
+    }
+    if h0 != max_h || v0 != max_v {
+        return None;
+    }
+    if basic.entropy_start > bytes.len() {
+        return None;
+    }
+    let ndqt = basic.dqt.len();
+    let Some(q0) = select_dqt(&basic.dqt, c0.tq, 0, ndqt) else {
+        return None;
+    };
+    let Some(q1) = select_dqt(&basic.dqt, c1.tq, 0, ndqt) else {
+        return None;
+    };
+    let Some(q2) = select_dqt(&basic.dqt, c2.tq, 0, ndqt) else {
+        return None;
+    };
+    let ndht = basic.dht.len();
+    let Some(dc0) = select_dec_dht(&basic.dht, 0, s0.td, 0, ndht) else {
+        return None;
+    };
+    let Some(ac0) = select_dec_dht(&basic.dht, 1, s0.ta, 0, ndht) else {
+        return None;
+    };
+    let dc1_buf: Option<DecHuff> = if s1.td == s0.td {
+        None
+    } else {
+        let Some(dc1_t) = select_dec_dht(&basic.dht, 0, s1.td, 0, ndht) else {
+            return None;
+        };
+        Some(dc1_t)
+    };
+    let dc1_ref: &DecHuff = if s1.td == s0.td {
+        &dc0
+    } else {
+        let Some(t) = dc1_buf.as_ref() else {
+            return None;
+        };
+        t
+    };
+    let ac1_buf: Option<DecHuff> = if s1.ta == s0.ta {
+        None
+    } else {
+        let Some(ac1_t) = select_dec_dht(&basic.dht, 1, s1.ta, 0, ndht) else {
+            return None;
+        };
+        Some(ac1_t)
+    };
+    let ac1_ref: &DecHuff = if s1.ta == s0.ta {
+        &ac0
+    } else {
+        let Some(t) = ac1_buf.as_ref() else {
+            return None;
+        };
+        t
+    };
+    let dc2_buf: Option<DecHuff> = if s2.td == s0.td || s2.td == s1.td {
+        None
+    } else {
+        let Some(dc2_t) = select_dec_dht(&basic.dht, 0, s2.td, 0, ndht) else {
+            return None;
+        };
+        Some(dc2_t)
+    };
+    let dc2_ref: &DecHuff = if s2.td == s0.td {
+        &dc0
+    } else if s2.td == s1.td {
+        if s1.td == s0.td {
+            &dc0
+        } else {
+            let Some(t) = dc1_buf.as_ref() else {
+                return None;
+            };
+            t
+        }
+    } else {
+        let Some(t) = dc2_buf.as_ref() else {
+            return None;
+        };
+        t
+    };
+    let ac2_buf: Option<DecHuff> = if s2.ta == s0.ta || s2.ta == s1.ta {
+        None
+    } else {
+        let Some(ac2_t) = select_dec_dht(&basic.dht, 1, s2.ta, 0, ndht) else {
+            return None;
+        };
+        Some(ac2_t)
+    };
+    let ac2_ref: &DecHuff = if s2.ta == s0.ta {
+        &ac0
+    } else if s2.ta == s1.ta {
+        if s1.ta == s0.ta {
+            &ac0
+        } else {
+            let Some(t) = ac1_buf.as_ref() else {
+                return None;
+            };
+            t
+        }
+    } else {
+        let Some(t) = ac2_buf.as_ref() else {
+            return None;
+        };
+        t
+    };
+    let wac0: Vec<u16> = build_wide_lut(&ac0);
+    let wac1_buf: Vec<u16> = if s1.ta == s0.ta {
+        Vec::new()
+    } else {
+        build_wide_lut(ac1_ref)
+    };
+    let wac2_buf: Vec<u16> = if s2.ta == s0.ta || s2.ta == s1.ta {
+        Vec::new()
+    } else {
+        build_wide_lut(ac2_ref)
+    };
+    let wide1_slice: &[u16] = if s1.ta == s0.ta { &wac0 } else { &wac1_buf };
+    let wide2_slice: &[u16] = if s2.ta == s0.ta {
+        &wac0
+    } else if s2.ta == s1.ta {
+        if s1.ta == s0.ta { &wac0 } else { &wac1_buf }
+    } else {
+        &wac2_buf
+    };
+    let Some(mcu_w) = max_h.checked_mul(8) else {
+        return None;
+    };
+    let Some(mcu_h) = max_v.checked_mul(8) else {
+        return None;
+    };
+    if mcu_w == 0 || mcu_h == 0 {
+        return None;
+    }
+    let nmx = ceil_div(width, mcu_w);
+    let nmy = ceil_div(height, mcu_h);
+    if nmx == 0 || nmy == 0 {
+        return None;
+    }
+    let Some(total_mcus) = nmx.checked_mul(nmy) else {
+        return None;
+    };
+    let Some(g0) = make_geom(width, height, max_h, max_v, nmx, nmy, c0) else {
+        return None;
+    };
+    let Some(g1) = make_geom(width, height, max_h, max_v, nmx, nmy, c1) else {
+        return None;
+    };
+    let Some(g2) = make_geom(width, height, max_h, max_v, nmx, nmy, c2) else {
+        return None;
+    };
+    if g1.rh != g2.rh || g1.rv != g2.rv || g1.dw != g2.dw || g1.dh != g2.dh {
+        return None;
+    }
+    if g0.rh != 1 || g0.rv != 1 {
+        return None;
+    }
+    if g1.rh != 2 || g1.rv != 2 || g1.dw <= 2 || basic.dri as usize != 0 {
+        return None;
+    }
+    let pw0 = g0.pw;
+    let pw1 = g1.pw;
+    if pw0 == 0 || pw1 == 0 {
+        return None;
+    }
+    let Some(ylen) = pw0.checked_mul(16) else { return None; };
+    let Some(clen8) = pw1.checked_mul(8) else { return None; };
+    let Some(clen10) = pw1.checked_mul(10) else { return None; };
+    let mut ybuf0: Vec<u8> = vec![0u8; ylen];
+    let mut ybuf1: Vec<u8> = vec![0u8; ylen];
+    let mut cbt: Vec<u8> = vec![0u8; clen8];
+    let mut crt: Vec<u8> = vec![0u8; clen8];
+    let mut cb0: Vec<u8> = vec![0u8; clen10];
+    let mut cb1: Vec<u8> = vec![0u8; clen10];
+    let mut cr0: Vec<u8> = vec![0u8; clen10];
+    let mut cr1: Vec<u8> = vec![0u8; clen10];
+    let g0s = CompGeom { h: 2, v: 2, pw: pw0, ph: 16, rh: 2, rv: 2, dw: g0.dw, dh: g0.dh };
+    let g1s = CompGeom { h: 1, v: 1, pw: pw1, ph: 8, rh: 2, rv: 2, dw: g1.dw, dh: g1.dh };
+    let g2s = CompGeom { h: 1, v: 1, pw: pw1, ph: 8, rh: 2, rv: 2, dw: g2.dw, dh: g2.dh };
+    let Some(pix_bytes) = (4 * width).checked_mul(height) else { return None; };
+    if out.len() != pix_bytes {
+        out.clear();
+        let zeros: Vec<u8> = vec![0u8; pix_bytes];
+        out.extend_from_bytes(&zeros);
+    }
+    let mut wb = Bits64 { pos: basic.entropy_start, buf: 0, nbits: 0 };
+    let mut dc0p: i16 = 0;
+    let mut dc1p: i16 = 0;
+    let mut dc2p: i16 = 0;
+    let mut k: usize = 0;
+    while k < nmy {
+        let cur = k % 2;
+        let (wb2, d0n, d1n, d2n) = if cur == 0 {
+            match decode_mcus_420_fast(
+                nmx, 0, bytes, wb, dc0p, dc1p, dc2p,
+                &q0, &q1, &q2, &dc0, &ac0, dc1_ref, ac1_ref, dc2_ref, ac2_ref,
+                &wac0, wide1_slice, wide2_slice, g0s, g1s, g2s, nmx, 1,
+                &mut ybuf0, &mut cbt, &mut crt,
+            ) {
+                Some(r) => r,
+                None => return None,
+            }
+        } else {
+            match decode_mcus_420_fast(
+                nmx, 0, bytes, wb, dc0p, dc1p, dc2p,
+                &q0, &q1, &q2, &dc0, &ac0, dc1_ref, ac1_ref, dc2_ref, ac2_ref,
+                &wac0, wide1_slice, wide2_slice, g0s, g1s, g2s, nmx, 1,
+                &mut ybuf1, &mut cbt, &mut crt,
+            ) {
+                Some(r) => r,
+                None => return None,
+            }
+        };
+        wb = wb2;
+        dc0p = d0n;
+        dc1p = d1n;
+        dc2p = d2n;
+        if cur == 0 {
+            cb0[pw1..9 * pw1].copy_from_slice(&cbt[..clen8]);
+            cr0[pw1..9 * pw1].copy_from_slice(&crt[..clen8]);
+            if k == 0 {
+                cb0.as_mut_slice().copy_within(pw1..2 * pw1, 0);
+                cr0.as_mut_slice().copy_within(pw1..2 * pw1, 0);
+            } else {
+                cb0[0..pw1].copy_from_slice(&cb1[8 * pw1..9 * pw1]);
+                cr0[0..pw1].copy_from_slice(&cr1[8 * pw1..9 * pw1]);
+                cb1[9 * pw1..10 * pw1].copy_from_slice(&cb0[pw1..2 * pw1]);
+                cr1[9 * pw1..10 * pw1].copy_from_slice(&cr0[pw1..2 * pw1]);
+            }
+        } else {
+            cb1[pw1..9 * pw1].copy_from_slice(&cbt[..clen8]);
+            cr1[pw1..9 * pw1].copy_from_slice(&crt[..clen8]);
+            cb1[0..pw1].copy_from_slice(&cb0[8 * pw1..9 * pw1]);
+            cr1[0..pw1].copy_from_slice(&cr0[8 * pw1..9 * pw1]);
+            cb0[9 * pw1..10 * pw1].copy_from_slice(&cb1[pw1..2 * pw1]);
+            cr0[9 * pw1..10 * pw1].copy_from_slice(&cr1[pw1..2 * pw1]);
+        }
+        if k > 0 {
+            let prev = (k - 1) % 2;
+            let Some(yrow0) = (k - 1).checked_mul(16) else { return None; };
+            let Some(left_h) = height.checked_sub(yrow0) else { return None; };
+            let rows = if left_h < 16 { left_h } else { 16 };
+            let Some(ostride) = width.checked_mul(4) else { return None; };
+            let Some(ob) = yrow0.checked_mul(ostride) else { return None; };
+            if prev == 0 {
+                render_420_strip_into(width, rows, &ybuf0, pw0, &cb0, pw1, &cr0, out, ob);
+            } else {
+                render_420_strip_into(width, rows, &ybuf1, pw0, &cb1, pw1, &cr1, out, ob);
+            }
+        }
+        k = k + 1;
+    }
+    if nmy == 0 {
+        return None;
+    }
+    let last = (nmy - 1) % 2;
+    let Some(yrow0) = (nmy - 1).checked_mul(16) else { return None; };
+    let Some(left_h) = height.checked_sub(yrow0) else { return None; };
+    let rows = if left_h < 16 { left_h } else { 16 };
+    let Some(last_c) = (nmy - 1).checked_mul(8) else { return None; };
+    let Some(me) = g1.dh.checked_sub(last_c) else { return None; };
+    if me < 1 || me > 8 {
+        return None;
+    }
+    let mut rr: usize = me + 1;
+    while rr <= 9 {
+        if last == 0 {
+            cb0.as_mut_slice().copy_within(me * pw1..(me + 1) * pw1, rr * pw1);
+            cr0.as_mut_slice().copy_within(me * pw1..(me + 1) * pw1, rr * pw1);
+        } else {
+            cb1.as_mut_slice().copy_within(me * pw1..(me + 1) * pw1, rr * pw1);
+            cr1.as_mut_slice().copy_within(me * pw1..(me + 1) * pw1, rr * pw1);
+        }
+        rr = rr + 1;
+    }
+    // padded index me maps global row last_c + me - 1 = dh - 1
+    let Some(ostride) = width.checked_mul(4) else { return None; };
+    let Some(ob) = yrow0.checked_mul(ostride) else { return None; };
+    if last == 0 {
+        render_420_strip_into(width, rows, &ybuf0, pw0, &cb0, pw1, &cr0, out, ob);
+    } else {
+        render_420_strip_into(width, rows, &ybuf1, pw0, &cb1, pw1, &cr1, out, ob);
+    }
+    if out.len() != pix_bytes {
+        return None;
+    }
+    Some((width, height))
 }
 
 /// Decode a baseline sequential 3-component YCbCr JPEG into its padded component
