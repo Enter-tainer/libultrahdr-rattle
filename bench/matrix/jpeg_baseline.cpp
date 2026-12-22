@@ -150,26 +150,47 @@ int main(int argc, char** argv) {
   }
 
   size_t stream_bytes = 0;
-  unsigned char* warm = encode_rgba(rgba.data(), W, H, Q, &stream_bytes);
-  if (!warm || stream_bytes < 4) {
-    std::printf("ERR enc_cpp warm\n");
-    free(warm);
-    return 1;
+  unsigned char* warm = nullptr;
+  bool shared_stream = argc >= 9;
+  std::vector<unsigned char> shared_buf;
+  if (shared_stream) {
+    FILE* sf = std::fopen(argv[8], "rb");
+    if (!sf) { std::printf("ERR open stream %s\n", argv[8]); return 1; }
+    std::fseek(sf, 0, SEEK_END);
+    long sl = std::ftell(sf);
+    std::fseek(sf, 0, SEEK_SET);
+    if (sl < 4) { std::fclose(sf); std::printf("ERR stream short\n"); return 1; }
+    shared_buf.resize((size_t)sl);
+    if (std::fread(shared_buf.data(), 1, shared_buf.size(), sf) != shared_buf.size()) {
+      std::fclose(sf); std::printf("ERR read stream\n"); return 1;
+    }
+    std::fclose(sf);
+    stream_bytes = shared_buf.size();
+    warm = shared_buf.data();
+  } else {
+    warm = encode_rgba(rgba.data(), W, H, Q, &stream_bytes);
+    if (!warm || stream_bytes < 4) {
+      std::printf("ERR enc_cpp warm\n");
+      free(warm);
+      return 1;
+    }
   }
   const uint64_t stream_full = fnv(warm, stream_bytes);
   int enc_valid = (warm[0] == 0xFF && warm[1] == 0xD8) ? 1 : 0;
-
   uint64_t chk = 0, len_sum = 0;
   int bad = 0;
-  uint64_t t0 = now_ns();
-  for (int it = 0; it < ITERS; ++it) {
-    size_t n = 0;
-    unsigned char* buf = encode_rgba(rgba.data(), W, H, Q, &n);
-    if (!buf || n < 4) bad++;
-    else { chk += sample_pair(buf, n); len_sum += n; }
-    free(buf);
+  uint64_t ens = 0;
+  if (!shared_stream) {
+    uint64_t t0 = now_ns();
+    for (int it = 0; it < ITERS; ++it) {
+      size_t n = 0;
+      unsigned char* buf = encode_rgba(rgba.data(), W, H, Q, &n);
+      if (!buf || n < 4) bad++;
+      else { chk += sample_pair(buf, n); len_sum += n; }
+      free(buf);
+    }
+    ens = now_ns() - t0;
   }
-  uint64_t ens = now_ns() - t0;
 
   std::vector<uint8_t> warm_out(PX * 4);
   size_t written = 0;
@@ -180,16 +201,18 @@ int main(int argc, char** argv) {
     return 1;
   }
   const uint64_t out_full = fnv(warm_out.data(), warm_out.size());
-  if (bad != 0 || len_sum != stream_bytes * (size_t)ITERS) enc_valid = 0;
-  std::printf(
-      "QROW impl=cpp op=encode profile=420 size=%dx%d content=%s q=%d px=%zu iters=%d bad=%d len=%zu len_sum=%llu chk=%llu full=%llu valid=%d ns=%llu ns_per_px=%.6f\n",
-      W, H, content, Q, PX, ITERS, bad, stream_bytes, (unsigned long long)len_sum,
-      (unsigned long long)chk, (unsigned long long)stream_full, enc_valid,
-      (unsigned long long)ens, (double)ens / ((double)ITERS * (double)PX));
+  if (!shared_stream) {
+    if (bad != 0 || len_sum != stream_bytes * (size_t)ITERS) enc_valid = 0;
+    std::printf(
+        "QROW impl=cpp op=encode profile=420 size=%dx%d content=%s q=%d px=%zu iters=%d bad=%d len=%zu len_sum=%llu chk=%llu full=%llu valid=%d ns=%llu ns_per_px=%.6f\n",
+        W, H, content, Q, PX, ITERS, bad, stream_bytes, (unsigned long long)len_sum,
+        (unsigned long long)chk, (unsigned long long)stream_full, enc_valid,
+        (unsigned long long)ens, (double)ens / ((double)ITERS * (double)PX));
+  }
 
   std::vector<uint8_t> outbuf(PX * 4);
   chk = 0; len_sum = 0; bad = 0;
-  t0 = now_ns();
+  uint64_t t0 = now_ns();
   for (int it = 0; it < ITERS; ++it) {
     size_t w2 = 0;
     if (!decode_rgba(warm, stream_bytes, W, H, outbuf.data(), &w2) || w2 != PX * 4) {
@@ -206,7 +229,8 @@ int main(int argc, char** argv) {
       W, H, content, Q, PX, ITERS, bad, stream_bytes, (unsigned long long)len_sum,
       (unsigned long long)chk, (unsigned long long)out_full, dec_valid,
       (unsigned long long)dns, (double)dns / ((double)ITERS * (double)PX));
-  free(warm);
-  if (!enc_valid || !dec_valid) return 1;
+  if (!shared_stream) free(warm);
+  if (!shared_stream && !enc_valid) return 1;
+  if (!dec_valid) return 1;
   return 0;
 }

@@ -336,6 +336,52 @@ fn rgb_pack16(yv: u8x16, cbv: u8x16, crv: u8x16) -> u8x64 {
     packed.to_le_bytes()
 }
 
+/// Byte-path variant of `rgb_pack16`: clamp directly to u8 lanes and
+/// interleave R/G/B/A bytes, returning four 16-byte chunks in order.
+#[total]
+#[inline(always)]
+fn rgb_pack16_parts(yv: u8x16, cbv: u8x16, crv: u8x16) -> (u8x16, u8x16, u8x16, u8x16) {
+    let y16: i16x16 = yv.cast::<i16>();
+    let cbx: i16x16 = cbv.cast::<i16>() - i16x16::splat(128);
+    let crx: i16x16 = crv.cast::<i16>() - i16x16::splat(128);
+    let bias = u16x16::splat(32768);
+    let sh8u = u16x16::splat(8);
+    let sh8i = i16x16::splat(8);
+    let zero = i16x16::splat(0);
+    let hi = i16x16::splat(255);
+    let r_p1 = crx * i16x16::splat(-23);
+    let r_p2 = crx * i16x16::splat(103);
+    let r_s = r_p1.cast_unsigned() + bias;
+    let r_a = r_s >> sh8u;
+    let r_t = (r_p2 + r_a.cast_signed()) >> sh8i;
+    let rv = y16 + crx + r_t;
+    let r8: u8x16 = rv.simd_max(zero).simd_min(hi).cast::<u8>();
+    let g_p1 = cbx * i16x16::splat(-26) + crx * i16x16::splat(46);
+    let g_p2 = cbx * i16x16::splat(-88) + crx * i16x16::splat(73);
+    let g_s = g_p1.cast_unsigned() + bias;
+    let g_a = g_s >> sh8u;
+    let g_t = (g_p2 + g_a.cast_signed()) >> sh8i;
+    let gv = y16 - crx + g_t;
+    let g8: u8x16 = gv.simd_max(zero).simd_min(hi).cast::<u8>();
+    let b_p1 = cbx * i16x16::splat(-94);
+    let b_p2 = cbx * i16x16::splat(198);
+    let b_s = b_p1.cast_unsigned() + bias;
+    let b_a = b_s >> sh8u;
+    let b_t = (b_p2 + b_a.cast_signed()) >> sh8i;
+    let bv = y16 + cbx + b_t;
+    let b8: u8x16 = bv.simd_max(zero).simd_min(hi).cast::<u8>();
+    let a8 = u8x16::splat(255);
+    let (rg_lo, rg_hi) = r8.interleave(g8);
+    let (ba_lo, ba_hi) = b8.interleave(a8);
+    let rg0: u16x8 = u16x8::from_le_bytes(rg_lo);
+    let rg1: u16x8 = u16x8::from_le_bytes(rg_hi);
+    let ba0: u16x8 = u16x8::from_le_bytes(ba_lo);
+    let ba1: u16x8 = u16x8::from_le_bytes(ba_hi);
+    let (q0, q1) = rg0.interleave(ba0);
+    let (q2, q3) = rg1.interleave(ba1);
+    (q0.to_le_bytes(), q1.to_le_bytes(), q2.to_le_bytes(), q3.to_le_bytes())
+}
+
 /// Build the padded per-row vertical 3:1 colsum array (`3*row_a + row_b`
 /// for each of `cm` chroma columns) with both horizontal boundary columns
 /// clamped (pad[0] = first, pad[cm+1] = last), so the fancy h2v2 horizontal
@@ -543,11 +589,19 @@ fn render_420_block32_append(
     let (cr_lo, cr_hi) = e2.interleave(o2);
     let y_lo: u8x16 = Simd::from_slice(&plane0[ybase..ybase + 16]);
     let y_hi: u8x16 = Simd::from_slice(&plane0[ybase + 16..ybase + 32]);
-    let p_lo = rgb_pack16(y_lo, cb_lo, cr_lo);
-    let a_lo: [u8; 64] = p_lo.to_array();
+    let (l0, l1, l2, l3) = rgb_pack16_parts(y_lo, cb_lo, cr_lo);
+    let mut a_lo: [u8; 64] = [0u8; 64];
+    l0.copy_to_slice(&mut a_lo[0..16]);
+    l1.copy_to_slice(&mut a_lo[16..32]);
+    l2.copy_to_slice(&mut a_lo[32..48]);
+    l3.copy_to_slice(&mut a_lo[48..64]);
     out.extend_from_bytes(&a_lo);
-    let p_hi = rgb_pack16(y_hi, cb_hi, cr_hi);
-    let a_hi: [u8; 64] = p_hi.to_array();
+    let (h0, h1, h2, h3) = rgb_pack16_parts(y_hi, cb_hi, cr_hi);
+    let mut a_hi: [u8; 64] = [0u8; 64];
+    h0.copy_to_slice(&mut a_hi[0..16]);
+    h1.copy_to_slice(&mut a_hi[16..32]);
+    h2.copy_to_slice(&mut a_hi[32..48]);
+    h3.copy_to_slice(&mut a_hi[48..64]);
     out.extend_from_bytes(&a_hi);
 }
 
@@ -795,7 +849,7 @@ pub struct DecHuff {
     pub lut_dec: [u16; 256],
     pub lut_len: [u8; 256],
     pub lut_sym: [u8; 256],
-    pub ac10: [u32; 1024],
+    pub ac10: [u32; 4096],
     pub dec_first9: u32,
     pub dec_valptr8: u32,
 }
@@ -864,7 +918,7 @@ fn fill_dec_lut_k_local(
 
 #[total]
 #[inline(always)]
-fn fill_ac10_uniform(entry: u32, base: usize, count: usize, out: &mut [u32; 1024]) -> ()
+fn fill_ac10_uniform(entry: u32, base: usize, count: usize, out: &mut [u32; 4096]) -> ()
     requires { base + count ≤ length out.old }
     ensures { length out.new ≡ length out.old }
 {
@@ -883,22 +937,22 @@ fn fill_ac10_comb(
     size: u32,
     base: usize,
     count: usize,
-    out: &mut [u32; 1024],
+    out: &mut [u32; 4096],
 ) -> ()
     requires {
         1 ≤ l
-        × l ≤ 10
+        × l ≤ 12
         × 1 ≤ size
         × size ≤ 15
-        × l + size ≤ 10
-        × count ≡ 2 ^ (10 - l)
-        × count ≤ 1024
+        × l + size ≤ 12
+        × count ≡ 2 ^ (12 - l)
+        × count ≤ 4096
         × base + count ≤ length out.old
     }
     ensures { length out.new ≡ length out.old }
 {
     let run: u32 = (sym >> 4) as u32;
-    let shift: u32 = 10u32 - l - size;
+    let shift: u32 = 12u32 - l - size;
     let cons: u32 = l + size;
     let mut j: usize = 0;
     while j < count {
@@ -917,30 +971,30 @@ fn fill_ac10_comb(
 
 #[total]
 #[inline(always)]
-fn build_ac10_entries(codes: &[u32], lens: &[u8], symbols: &[u8]) -> [u32; 1024]
+fn build_ac10_entries(codes: &[u32], lens: &[u8], symbols: &[u8]) -> [u32; 4096]
 {
-    let mut out: [u32; 1024] = [0u32; 1024];
+    let mut out: [u32; 4096] = [0u32; 4096];
     let mut k: usize = 0;
     while k < symbols.len() {
         if k >= codes.len() || k >= lens.len() {
             return out;
         }
         let l: u32 = lens[k] as u32;
-        if l >= 1 && l <= 10 {
+        if l >= 1 && l <= 12 {
             let c: u32 = codes[k];
             let lim: u32 = 1u32 << l;
             if c < lim {
-                let base32: u32 = c << (10u32 - l);
-                let count: usize = 1usize << (10u32 - l);
+                let base32: u32 = c << (12u32 - l);
+                let count: usize = 1usize << (12u32 - l);
                 let base: usize = base32 as usize;
-                if base32 < 1024 && count <= 1024 && base + count <= 1024 {
+                if base32 < 4096 && count <= 4096 && base + count <= 4096 {
                     let sym: u8 = symbols[k];
                     let size: u32 = (sym & 15) as u32;
                     let run: u32 = (sym >> 4) as u32;
                     if size == 0 {
                         let ent: u32 = (32768u32 & 0xFFFFu32) | (run << 16) | (l << 28);
                         fill_ac10_uniform(ent, base, count, &mut out);
-                    } else if l + size <= 10 {
+                    } else if size >= 1 && size <= 15 && l + size <= 12 {
                         fill_ac10_comb(sym, l, size, base, count, &mut out);
                     } else {
                         let ent: u32 = (32768u32 & 0xFFFFu32) | (run << 16) | (size << 20) | (l << 28);
@@ -1000,7 +1054,7 @@ pub fn make_dec_huff(counts_v: &[u8], syms: &[u8]) -> Option<DecHuff>
         lut_sym[li_bb] = (e & 0x00FFu16) as u8;
         li_bb = li_bb + 1;
     }
-    let ac10: [u32; 1024] = build_ac10_entries(&codes, &lens, &sym);
+    let ac10: [u32; 4096] = build_ac10_entries(&codes, &lens, &sym);
     let mut dec_first9: u32 = 0;
     let mut dec_valptr8: u32 = 0;
     let c0: u32 = arr[0] as u32;
@@ -2802,8 +2856,8 @@ fn fill_ac_fast(
             }
         }
         let mut used = false;
-        if n_l >= 10u32 {
-            let idx: usize = (b_l >> 54) as u32 as usize;
+        if n_l >= 12u32 {
+            let idx: usize = (b_l >> 52) as u32 as usize;
             let ent: u32 = ac.ac10[idx];
             let cons: u32 = ent >> 28;
             if cons != 0u32 {
@@ -3049,19 +3103,19 @@ fn islow_kernel_vec_i32(
 #[total]
 #[inline(always)]
 fn range_mask_vec8(x: i32x8) -> u8x8 {
-    let u = (x.cast_unsigned() & u32x8::splat(1023)) ^ u32x8::splat(512);
-    let hi = u.simd_min(u32x8::splat(639));
-    let cl = hi.saturating_sub(u32x8::splat(384));
-    cl.cast_signed().to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28])
+    let m = x & i32x8::splat(1023);
+    let v = (m ^ i32x8::splat(512)) - i32x8::splat(384);
+    let cl = v.simd_max(i32x8::splat(0)).simd_min(i32x8::splat(255));
+    cl.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28])
 }
 /// 8-lane branch-free 10-bit range mask in i32 lanes (values 0..255), for
 /// transposing the result in i32 before packing to bytes.
 #[total]
 #[inline(always)]
 fn range_mask_vec8_i32(x: i32x8) -> i32x8 {
-    let u = (x.cast_unsigned() & u32x8::splat(1023)) ^ u32x8::splat(512);
-    let hi = u.simd_min(u32x8::splat(639));
-    hi.saturating_sub(u32x8::splat(384)).cast_signed()
+    let m = x & i32x8::splat(1023);
+    let v = (m ^ i32x8::splat(512)) - i32x8::splat(384);
+    v.simd_max(i32x8::splat(0)).simd_min(i32x8::splat(255))
 }
 
 /// Transpose an 8x8 i32 matrix held as eight row vectors into eight column
@@ -3155,15 +3209,16 @@ fn classify_sparse(coeff: &[i16; 64]) -> u32 {
     let r5: i16x8 = Simd::from_slice(&coeff[40..48]);
     let r6: i16x8 = Simd::from_slice(&coeff[48..56]);
     let r7: i16x8 = Simd::from_slice(&coeff[56..64]);
+    let zero16 = i16x8::splat(0i16);
     let o = (r1 | r2) | (r3 | r4) | (r5 | r6) | r7;
-    if o.reduce_or() == 0i16 {
+    if o.simd_eq(zero16).all() {
         return 1u32;
     }
     let mask: i16x8 = Simd::from_array([0i16, -1i16, -1i16, -1i16, -1i16, -1i16, -1i16, -1i16]);
     let r0: i16x8 = Simd::from_slice(&coeff[0..8]);
     let om = o & mask;
     let rm = r0 & mask;
-    if (om | rm).reduce_or() == 0i16 {
+    if (om | rm).simd_eq(zero16).all() {
         return 2u32;
     }
     0u32
@@ -3395,24 +3450,24 @@ fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     let ks = islow_kernel_vec_i32(c0, c1, c2, c3, c4, c5, c6, c7);
     let sh18 = i32x8::splat(18);
     let c131 = i32x8::splat(131072);
-    let x0 = range_mask_vec8_i32((ks.0 + ks.7 + c131) >> sh18);
-    let x7 = range_mask_vec8_i32((ks.0 - ks.7 + c131) >> sh18);
-    let x1 = range_mask_vec8_i32((ks.1 + ks.6 + c131) >> sh18);
-    let x6 = range_mask_vec8_i32((ks.1 - ks.6 + c131) >> sh18);
-    let x2 = range_mask_vec8_i32((ks.2 + ks.5 + c131) >> sh18);
-    let x5 = range_mask_vec8_i32((ks.2 - ks.5 + c131) >> sh18);
-    let x3 = range_mask_vec8_i32((ks.3 + ks.4 + c131) >> sh18);
-    let x4 = range_mask_vec8_i32((ks.3 - ks.4 + c131) >> sh18);
+    let x0 = (ks.0 + ks.7 + c131) >> sh18;
+    let x7 = (ks.0 - ks.7 + c131) >> sh18;
+    let x1 = (ks.1 + ks.6 + c131) >> sh18;
+    let x6 = (ks.1 - ks.6 + c131) >> sh18;
+    let x2 = (ks.2 + ks.5 + c131) >> sh18;
+    let x5 = (ks.2 - ks.5 + c131) >> sh18;
+    let x3 = (ks.3 + ks.4 + c131) >> sh18;
+    let x4 = (ks.3 - ks.4 + c131) >> sh18;
     let (o0, o1, o2, o3, o4, o5, o6, o7) =
         transpose8_i32_rows(x0, x1, x2, x3, x4, x5, x6, x7);
-    let r0: u8x8 = o0.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
-    let r1: u8x8 = o1.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
-    let r2: u8x8 = o2.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
-    let r3: u8x8 = o3.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
-    let r4: u8x8 = o4.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
-    let r5: u8x8 = o5.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
-    let r6: u8x8 = o6.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
-    let r7: u8x8 = o7.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28]);
+    let r0: u8x8 = range_mask_vec8(o0);
+    let r1: u8x8 = range_mask_vec8(o1);
+    let r2: u8x8 = range_mask_vec8(o2);
+    let r3: u8x8 = range_mask_vec8(o3);
+    let r4: u8x8 = range_mask_vec8(o4);
+    let r5: u8x8 = range_mask_vec8(o5);
+    let r6: u8x8 = range_mask_vec8(o6);
+    let r7: u8x8 = range_mask_vec8(o7);
     r0.copy_to_slice(&mut out[0..8]);
     r1.copy_to_slice(&mut out[8..16]);
     r2.copy_to_slice(&mut out[16..24]);
@@ -3770,7 +3825,7 @@ fn decode_mcus_420_fast(
         // Four Y blocks (row-major within the 2x2 block patch).
         let mut bi: usize = 0;
         while bi < 4 {
-            let Some((d, fb1)) = decode_block_fast(
+            let Some((d, fb1)) = decode_block_call(
                 bytes, fb_l, dc0_l, q0, dc0, ac0, wide0, &mut blk,
             ) else {
                 return None;
@@ -3788,7 +3843,7 @@ fn decode_mcus_420_fast(
             bi = bi + 1;
         }
         // One Cb block.
-        let Some((d1, fb2)) = decode_block_fast(
+        let Some((d1, fb2)) = decode_block_call(
             bytes, fb_l, dc1_l, q1, dc1, ac1, wide1, &mut blk,
         ) else {
             return None;
@@ -3800,7 +3855,7 @@ fn decode_mcus_420_fast(
         dc1_l = d1;
         fb_l = fb2;
         // One Cr block.
-        let Some((d2, fb3)) = decode_block_fast(
+        let Some((d2, fb3)) = decode_block_call(
             bytes, fb_l, dc2_l, q2, dc2, ac2, wide2, &mut blk,
         ) else {
             return None;
@@ -5837,6 +5892,75 @@ fn make_geom(
 }
 
 // ---- Whole-file baseline colour JPEG decoder ------------------------------
+
+/// Render a decoded 4:2:0 YCbCr image into a caller-provided RGBA buffer,
+/// reusing its capacity (`out` is cleared before writing).  Same bytes as
+/// `decode_color_jpeg` for 4:2:0 inputs; returns the dimensions on success.
+#[total]
+pub fn render_ycc_420_into(img: &YccImage, out: &mut Vec<u8>) -> Option<(usize, usize)>
+    ensures {
+        elim result [
+            | Some dims ↦
+                dims.0 ≡ img.now.width × dims.1 ≡ img.now.height
+              × length out.new ≡ 4 * img.now.width * img.now.height
+            | None ↦ ⊤
+        ]
+    }
+{
+    let width: usize = img.width;
+    let height: usize = img.height;
+    if width < 1 || width > 8192 || height < 1 || height > 8192 {
+        return None;
+    }
+    if img.rh != 2 || img.rv != 2 {
+        return None;
+    }
+    let nmx = ceil_div(width, 16);
+    let nmy = ceil_div(height, 16);
+    if nmx == 0 || nmy == 0 {
+        return None;
+    }
+    let Some(pw0) = nmx.checked_mul(16) else { return None; };
+    let Some(ph0) = nmy.checked_mul(16) else { return None; };
+    let Some(pw1) = nmx.checked_mul(8) else { return None; };
+    let Some(ph1) = nmy.checked_mul(8) else { return None; };
+    let nw = ceil_div(width, 2);
+    let nh = ceil_div(height, 2);
+    if nw == 0 || nh == 0 {
+        return None;
+    }
+    if img.stride_y != pw0 || img.stride_c != pw1 {
+        return None;
+    }
+    let Some(len0) = pw0.checked_mul(ph0) else { return None; };
+    let Some(len1) = pw1.checked_mul(ph1) else { return None; };
+    if img.y.len() != len0 || img.cb.len() != len1 || img.cr.len() != len1 {
+        return None;
+    }
+    let Some(pix_bytes) = (4 * width).checked_mul(height) else { return None; };
+    if nw <= 2 {
+        return None;
+    }
+    let g0 = CompGeom { h: 1, v: 1, pw: pw0, ph: ph0, rh: 1, rv: 1, dw: width, dh: height };
+    let g1 = CompGeom { h: 2, v: 2, pw: pw1, ph: ph1, rh: 2, rv: 2, dw: nw, dh: nh };
+    let g2 = CompGeom { h: 2, v: 2, pw: pw1, ph: ph1, rh: 2, rv: 2, dw: nw, dh: nh };
+    out.clear();
+    render_rows_420_append(
+        width,
+        height,
+        &img.y,
+        g0,
+        &img.cb,
+        g1,
+        &img.cr,
+        g2,
+        out,
+    );
+    if out.len() != pix_bytes {
+        return None;
+    }
+    Some((width, height))
+}
 
 /// Decode a baseline sequential 3-component YCbCr JPEG (whole file) with pure
 /// Rattle into packed RGBA8888.  Returns None on malformed, truncated or
