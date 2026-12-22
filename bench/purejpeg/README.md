@@ -1,4 +1,7 @@
-# purejpeg: pure-Rattle JPEG codec kernels vs libjpeg shim
+# purejpeg: Rattle-only JPEG codec kernels vs libjpeg-turbo 2.1.5
+
+> **Benchmark sphere A — JPEG codec only (no UltraHDR).** This harness times standalone baseline JPEG encode/decode kernels only. For the fairness protocol, output-parity rules and the list of non-like-for-like caveats see `bench/METHODOLOGY.md` and `docs/benchmarks.md`. Historical raw-log/target labels such as `*_shim` denote the **libjpeg-turbo 2.1.5** comparison path; they are not Google libultrahdr. All harness binaries are unproved observations.
+
 
 Unproved benchmark harness (separate Bazel package, `proved = False`; no
 `src/`, `specs/` or `proofs/` changes) that times the pure-Rattle JPEG codec

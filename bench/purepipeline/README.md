@@ -1,4 +1,7 @@
-# purepipeline: end-to-end pure JPEGR pipeline vs shim and C++
+# purepipeline: in-process JPEGR pipeline vs libjpeg-turbo 2.1.5 and Google libultrahdr (C++)
+
+> **Benchmark sphere B1 — in-process UltraHDR system (not a JPEG-codec benchmark).** This harness times the complete JPEGR pipeline (gain maps, colour/transfer math, metadata, container, JPEG codec) in memory, including matched gradient/dense/real fixtures. For the fairness protocol and non-like-for-like list see `bench/METHODOLOGY.md` and `docs/benchmarks.md`. Historical raw-log/target labels such as `*_shim` denote the **libjpeg-turbo 2.1.5** comparison path; they are not Google libultrahdr. This is not the full-process `bake` CLI protocol.
+
 
 Unproved benchmark harness (separate Bazel package, `proved = False`; no
 `src/`, `specs/` or `proofs/` changes) that times the full pure-Rattle JPEGR
