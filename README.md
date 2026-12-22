@@ -2,7 +2,7 @@
 
 **An Ultra HDR JPEG codec library, rewritten in Rattle — with compiler-checked proofs and faster encode/decode.**
 
-Google's [libultrahdr](https://github.com/google/libultrahdr) puts an HDR gain map inside an ordinary JPEG, so one photo looks right on both SDR and HDR screens. We rewrote its encode/decode code in [Rattle](https://github.com/anthropics/rattle) — a programming language whose compiler checks mathematical proofs about the code it compiles — and wrote the JPEG encoder/decoder ourselves. The library is proved safe and faithful to the original math, and its encode/decode is faster.
+Google's [libultrahdr](https://github.com/google/libultrahdr) puts an HDR gain map inside an ordinary JPEG, so one photo looks right on both SDR and HDR screens. We rewrote its encode/decode code in [Rattle](https://github.com/anthropics/rattle) — a programming language whose compiler checks mathematical proofs about the code it compiles — and wrote the JPEG encoder/decoder ourselves. The library is proved safe and faithful to the original math, and its Ultra HDR encode/decode is faster than Google's C++ implementation.
 
 ## What is proved
 
@@ -24,6 +24,8 @@ Only encode and decode are timed; no quality metrics and no CLI/wrapper timings.
 
 *Decode throughput (MP/s, higher is better) vs size and q, same setup; C++ baseline is libjpeg-turbo 2.1.5's plain-JPEG path on identical bytes (directional).*
 
+*Plain JPEG is directional and mixed: our encoder is faster at q95–q100 for small/medium sizes and at q100 for all sizes, slower at q50/q75 everywhere and slightly slower at q90–q95 on the largest sizes; decode is slower than libjpeg-turbo except near parity or slightly faster at q100 on larger sizes.*
+
 ### UltraHDR pipeline vs Google libultrahdr (C++)
 
 ![UltraHDR encode throughput vs image size and q](docs/assets/uhdr-encode-vs-cpp.svg)
@@ -38,20 +40,20 @@ Only encode and decode are timed; no quality metrics and no CLI/wrapper timings.
 
 | Operation | Profile | 512×512 | 2048×2048 | 6000×5000 |
 |---|---|---:|---:|---:|
-| Encode | gray | 0.906 | 12.074 | 69.226 |
-| Encode | 4:2:0 | 1.264 | 17.581 | 105.430 |
-| Encode | 4:4:4 | 2.000 | 26.393 | 155.918 |
-| Decode | gray | 1.151 | 15.076 | 82.737 |
-| Decode | 4:2:0 | 1.730 | 23.669 | 176.326 |
-| Decode | 4:4:4 | 2.791 | 37.404 | 251.915 |
-| Decode | 4:2:2 (decode-only) | 2.029 | 26.819 | 178.470 |
-| Decode | 4:4:0 (decode-only) | 1.962 | 26.582 | 177.524 |
+| Encode | gray | 0.915 | 12.057 | 68.628 |
+| Encode | 4:2:0 | 1.149 | 16.200 | 99.109 |
+| Encode | 4:4:4 | 1.861 | 24.636 | 148.083 |
+| Decode | gray | 1.089 | 14.134 | 76.383 |
+| Decode | 4:2:0 | 1.635 | 22.282 | 166.290 |
+| Decode | 4:4:4 | 2.642 | 35.013 | 237.834 |
+| Decode | 4:2:2 (decode-only) | 1.972 | 25.931 | 172.474 |
+| Decode | 4:4:0 (decode-only) | 1.916 | 25.804 | 171.952 |
 
 ## Scope and proof boundary
 
 Our library is all Rattle; everything in it is proved. External benchmark helpers and tooling are not part of the proved library. The compiled executable, system loader and libc are outside the proof, as usual. Only the JPEG / Ultra HDR path is implemented; HEIF/AVIF containers and GPU/Java bindings are future work. Detailed proof records: [`docs/technical-notes.md`](docs/technical-notes.md).
 
-Benchmark numbers are from `notes/perf-plan.md` §26 (2026-12-22, base commit `b3626a0`). Build: `bazel build //:uhdr` (Bazel 9.3.1, Rattle compiler at `../rattle/rattle`).
+Benchmark numbers are from `notes/perf-plan.md` §28 (2026-12-22, base commit `7e087bd`). Build: `bazel build //:uhdr` (Bazel 9.3.1, Rattle compiler at `../rattle/rattle`).
 
 ## Links
 
