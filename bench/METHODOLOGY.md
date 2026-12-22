@@ -1,9 +1,9 @@
 # Benchmark methodology — two separate spheres
 
 Performance claims in this repository are reported in two **disjoint**
-protocols. Never compare a JPEG-codec number from Sphere A with an UltraHDR
-system number from Sphere B, and never compare the in-process pipeline timings
-(B1) with the full-process `bake` CLI timings (B2).
+protocols: the standalone JPEG codec (Sphere A) and the in-process UltraHDR
+encode/decode pipeline (Sphere B). Never compare a JPEG-codec number with an
+UltraHDR system number.
 
 ## Who/what is in the comparison
 
@@ -21,8 +21,6 @@ system number from Sphere B, and never compare the in-process pipeline timings
 3. **References, not part of this repo**:
    - **Google's C++ libultrahdr** (upstream source locked at `e9d95e2`, built
      as static `libuhdr.a` v2.0.2): directional system baseline.
-   - **Reference `libultrahdr-rs` `ultrahdr-bake` CLI** (vendoring libultrahdr
-     v2.0.2): bake CLI baseline.
 
 Benchmark and verification binaries are test helpers; none of them is proof
 evidence.
@@ -43,8 +41,8 @@ evidence.
   interleaved same-session ratios and medians are the stable comparison, and
   no absolute value is presented as a hardware floor. Raw logs are kept under
   `/home/mgt/.hermes/cache/scratch/` as cited in the notes, not committed.
-- Source record for each result: `notes/perf-plan.md` §22–§24 and
-  `notes/bake-cli-report.md` §15–§20, plus the harness READMEs. Exact commit,
+- Source record for each result: `notes/perf-plan.md` §22–§24, plus the
+  harness READMEs. Exact commit,
   date and host-load caveat are cited with the tables in `docs/benchmarks.md`.
 
 ---
@@ -105,7 +103,7 @@ and checksums are printed and verified.
 ## Sphere B — UltraHDR system
 
 **Question:** how fast is the whole JPEGR system (gain maps + colour +
-metadata + container + codec) and the end-to-end `bake` CLI?
+metadata + container + codec) for encode and decode?
 
 **Careful:** libjpeg-turbo 2.1.5 has no HDR/UltraHDR features. In B1 it is
 only the baseline JPEG codec step inside the same Rattle UltraHDR pipeline — a
@@ -163,48 +161,13 @@ so use the same fixture for both sides of any ratio.
 **Results tables:** `docs/benchmarks.md` §B1, `bench/purepipeline/README.md`
 (latest §24 refresh), `notes/perf-plan.md` §22–§24.
 
-### B2 — bake CLI end-to-end (full process, file I/O included)
-
-**Harness:** `bake/bench.py` running `//bake:bake_cli` (benchmark helper,
-`proved=False`) vs the `libultrahdr-rs` reference `ultrahdr-bake` binary
-(vendoring libultrahdr v2.0.2). Both run the whole process; startup, input
-reads, work and output write are included on both sides.
-
-**Fixtures/settings:** 512×512 synthetic (`bake_fixtures/hdr_src.jpg` +
-`sdr.jpg`, 15 rounds), 30MP derived from real `img1.jpg` pixels
-(`bake_big/img1_hdr.uhdr.jpg` + `img1_sdr.jpg`, 5 rounds), real gallery
-(`gallery-20261121-MGT07181-merge.jpg` + `gallery-primary.jpg`, 3 rounds).
-Explicit `--hdr/--sdr` mode; warm-up 2; alternating order per round; pinned
-core 5. Fixtures are not committed; paths/rounds/settings are recorded in
-`notes/bake-cli-report.md` §3–§5 and §15–§20.
-
-**Why it is fair / what differs:**
-
-- Same two input files and same explicit CLI invocation per pair; wall time
-  includes file I/O on both sides; output bytes are compared (and at §20 are
-  byte-identical to the reference with full SHA-256 recorded).
-- Reference `ultrahdr-bake` defaults to BestQuality two-pass, preserves the SDR
-  compressed base, and **may use multiple threads** while our CLI is pinned to
-  **one core**; despite that asymmetry the reported speedup is 2.1–3.1× at
-  byte-identical outputs. This is a full-CLI comparison, not an in-process
-  kernel comparison.
-- Do not mix B2 wall times with B1 in-process times. The reference in B2 is the
-  Rust CLI; the reference in B1 is Google C++ libultrahdr.
-
-**Results table:** `docs/benchmarks.md` §B2, `notes/bake-cli-report.md` §20
-(latest byte-identical refresh), `bake/bench.py`.
-
----
-
 ## Report conventions (what to cite)
 
-- Always name the baseline explicitly: **libjpeg-turbo 2.1.5**, **Google C++
-  libultrahdr 2.0.2**, or **reference libultrahdr-rs `ultrahdr-bake` CLI**.
-- Include sphere (A vs B1 vs B2), fixture, quality/sampling, number of rounds
-  and commit/date/section (`notes/perf-plan.md` §24, `notes/bake-cli-report.md`
-  §20).
+- Always name the baseline explicitly: **libjpeg-turbo 2.1.5** or **Google C++
+  libultrahdr 2.0.2**.
+- Include sphere (A vs B1), fixture, quality/sampling, number of rounds
+  and commit/date/section (`notes/perf-plan.md`).
 - State the shared-host caveat whenever absolute ms are shown; prefer
   same-session interleaved ratios.
 - Do not claim `libjpeg-turbo`-matching speed for fields where streams/sampling
-  differ (Rattle-only 4:4:4 vs libjpeg-turbo 4:2:0, C++ directional baseline) or quote old
-  pre-parity bake sizes as if byte-identical.
+  differ (Rattle-only 4:4:4 vs libjpeg-turbo 4:2:0, C++ directional baseline).

@@ -5,14 +5,13 @@ boundaries. There are **two disjoint benchmark spheres**:
 
 1. **Sphere A — the JPEG codec by itself.** Standalone baseline JPEG
    encode/decode, with no Ultra HDR, no gain map, no metadata, and no container.
-2. **Sphere B — the Ultra HDR system.** The complete JPEGR pipeline (gain-map
-   math, metadata, container, JPEG codec) and the end-to-end `bake` CLI.
+2. **Sphere B — the Ultra HDR system.** The complete JPEGR encode/decode
+   pipeline (gain-map math, metadata, container, JPEG codec), timed in
+   process; encode and decode only, no CLI.
 
-Numbers from Sphere A are **not** comparable with Sphere B. The in-process
-pipeline numbers (Sphere B1) are **not** comparable with the full-process
-`bake` CLI numbers (Sphere B2).
+Numbers from Sphere A are **not** comparable with Sphere B.
 
-## The three comparison names
+## The comparison names
 
 - **Our Rattle implementation** — the rewrite in `src/` that is proved as
   `//:uhdr`: its own JPEG encoder/decoder (`jpeggrayenc`/`jpeggraydec`,
@@ -27,8 +26,6 @@ pipeline numbers (Sphere B1) are **not** comparable with the full-process
   details are in `bench/METHODOLOGY.md`.)
 - **Google libultrahdr (C++)** — upstream C++ v2.0.2 built as static
   `libuhdr.a` for the directional system baseline.
-- **libultrahdr-rs `ultrahdr-bake`** — the reference Rust CLI built from
-  `libultrahdr-rs` (vendoring libultrahdr v2.0.2) for the bake CLI comparison.
 
 All benchmark/verification binaries are test helpers; none is proof evidence.
 
@@ -124,9 +121,6 @@ that pipeline. Two separate protocols:
   `enc_pure`/`dec_pure` (4:2:0) and Rattle-only 4:4:4 variants vs a codec-swap control
   (the same Rattle HDR pipeline with libjpeg-turbo 2.1.5 as its JPEG step; libjpeg-turbo has
   no HDR features) and Google libultrahdr (C++) v2.0.2 (full HDR baseline).
-- **B2 — bake CLI end-to-end wall time:** the Rattle `bake_cli` helper
-  process vs the libultrahdr-rs `ultrahdr-bake` reference process, including
-  process startup and file I/O on both sides.
 
 ### B1 — in-process JPEGR pipeline
 
@@ -179,47 +173,6 @@ interleaved pinned-core rounds, shared host load ~13; raw
   earlier session, +16.3%); wrapper/allocation overhead ~1.7%. Components are
   attribution estimates, not cycle-share proofs.
 
-### B2 — bake CLI end-to-end (separate table; file I/O included)
-
-**Protocol/fixture.** `bake/bench.py` + `//bake:bake_cli` vs
-`libultrahdr-rs-bake-ref/target/release/ultrahdr-bake` (reference built from
-`libultrahdr-rs`, vendored libultrahdr v2.0.2). Wall time is the whole
-process: startup, input reads, compute and output write — **file I/O included
-both sides**. Pinned core 5, explicit `--hdr/--sdr` mode, warm-up 2, alternating
-order; 512 synthetic 15 rounds, 30MP derived 5, real gallery 3. Reference
-defaults to BestQuality two-pass, preserves the SDR base, and may use multiple
-threads; our CLI is pinned to one core. `bake_cli` is a benchmark helper.
-
-**Results (latest byte-identical refresh).** `notes/bake-cli-report.md` §20
-(branch `bake512variance`, base `bd740ee`, 2026-12-21; includes the bake parity
-commit; host shared with sibling builds):
-
-| Case | Our Rattle `bake` CLI min / med ms | Reference `libultrahdr-rs` `ultrahdr-bake` min / med ms | Ref/ours median (min) | Output bytes (ours = reference) |
-|---|---:|---:|---:|---:|
-| 512 synthetic, 15 rounds | **26.16 / 26.68** | 56.34 / 56.60 | **2.121×** (2.154×) | 822,840 B |
-| 30MP derived, 5 rounds | **1,983.27 / 1,991.83** | 5,438.51 / 5,455.04 | **2.739×** (2.742×) | 45,931,682 B |
-| Real gallery, 3 rounds | **1,760.26 / 1,768.81** | 5,421.41 / 5,433.45 | **3.072×** (3.080×) | 59,442,582 B |
-
-- **Outputs are byte-identical to the reference** (`cmp` verified; full
-  SHA-256 in §20.3):
-  512 `5db6d1f134446b0b508323dde960ff416597903ab19fcf9cb7fb7a1fa16d1a93`;
-  30MP `5d128c42cd5bf80f830c0dcf685c389a647738f7fec83c51672f95ce1aded162`;
-  gallery `7e62274a6bde835f4ec0553c105c2b5130351ee8e4c52834c45a3f7082a7a5ce`.
-- `bake_cli check` all three: `probe_stage=0`, `decode_ok=true`, decoded
-  checksums 114,913,538 / 10,910,326,950 / 8,662,596,780; metadata max boost
-  7704.689 / 2369.471 / 25.089, cap max 4.926 / 4.926 / 4.925.
-- Flag-set outputs (`--scale 4 --base-q 90 --gm-q 90 --target-peak 1600`) also
-  byte-identical to reference (293,093 / 12,948,055 / 10,412,266 B). Scalar
-  outputs unchanged (417,277 / 203,802 B). (§20.3.)
-- **Earlier session context:** §18 refresh on `01831f4` measured 25.23 vs
-  56.35 ms = 2.23× (512), 1,852.83 vs 5,438.38 ms = 2.94× (30MP), 1,763.50 vs
-  5,429.33 ms = 3.08× (gallery) — cleaner absolute ms under lower host load —
-  but those outputs still differed by +14/−135/−777 B. Parity fixes in
-  §17/§19/§20 closed the byte gap; the stable result is **~2.1–3.1× faster
-  with byte-identical outputs**. **Do not mix B2 with B1.**
-
----
-
 ## Reproduction summary
 
 - **Sphere A:** build `//bench/purejpeg:purejpeg_perf` and
@@ -229,9 +182,6 @@ commit; host shared with sibling builds):
 - **Sphere B1:** build `//bench/purepipeline:purepipeline_perf`; run
   `SKIP_BUILD=1 UHDR_LIBDIR=<dir-with-libuhdr.a> REALSRC=<source.jpg> ./bench/purepipeline/run.sh <raw-out>`
   (15 interleaved rounds; optional fixtures via `genratios.c`/`genreal.c`).
-- **Sphere B2:** build `//bake:bake_cli`; run
-  `taskset -c 5 python3 bake/bench.py --hdr <hdr> --sdr <sdr> --mode explicit --rounds <N> --core 5 --outdir <dir>`
-  and `bazel-bin/bake/bake_cli check <out.jpg>`.
 
 All harnesses are test helpers; none is proof
 evidence. Raw logs live under `/home/mgt/.hermes/cache/scratch/` as recorded
@@ -243,17 +193,12 @@ outputs were not modified.
 
 - Sphere A and B1 tables are the last full refresh at commit `01831f4`
   (2026-12-21). Later commits include the `planar5` contract extension,
-  `jpegcolordec` pass 11, an `imapply` byte fast path and bake parity fixes;
+  `jpegcolordec` pass 11 and an `imapply` byte fast path;
   they were not re-benchmarked in a full in-process refresh. Ratios are from
   that recorded source, not a fresh HEAD measurement.
-- Sphere B2 is the §20 parity refresh (base `bd740ee`, 2026-12-21), which
-  includes the later codec/imapply changes and final byte parity. Subsequent
-  commits at HEAD are proofs/docs.
 - **Host:** shared 12-vCPU x86-64, kernel 6.8.0-155-generic, sibling Bazel
   proof builds active in some sessions. Load averages §24: ~13.2 pipeline,
-  ~11.2 purejpeg, ~9.6 during 512 bake, ~4.6 during 30MP/gallery; §20 also
-  ran on the shared host. Absolute ms vary; interleaved ratios/min/median are
+  ~11.2 purejpeg. Absolute ms vary; interleaved ratios/min/median are
   the evidence; no absolute value is a hardware floor.
 - **C++ baseline** is directional (different HDR pack/decode defaults; stream
-  399,974 B vs 213,046/212,694 B). **Bake reference** may multithread while our
-  CLI is pinned to one core; outputs are byte-identical.
+  399,974 B vs 213,046/212,694 B).
