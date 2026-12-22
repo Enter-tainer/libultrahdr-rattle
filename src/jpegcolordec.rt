@@ -382,6 +382,52 @@ fn rgb_pack16_parts(yv: u8x16, cbv: u8x16, crv: u8x16) -> (u8x16, u8x16, u8x16, 
     (q0.to_le_bytes(), q1.to_le_bytes(), q2.to_le_bytes(), q3.to_le_bytes())
 }
 
+/// Wide-input variant of `rgb_pack16_parts`: chroma lanes are already u16
+/// values in 0..255, so no narrow/pack/re-widen round trip is needed.
+#[total]
+#[inline(always)]
+fn rgb_pack16_parts_w(yv: u8x16, cbv: u16x16, crv: u16x16) -> (u8x16, u8x16, u8x16, u8x16) {
+    let y16: i16x16 = yv.cast::<i16>();
+    let cbx: i16x16 = cbv.cast::<i16>() - i16x16::splat(128);
+    let crx: i16x16 = crv.cast::<i16>() - i16x16::splat(128);
+    let bias = u16x16::splat(32768);
+    let sh8u = u16x16::splat(8);
+    let sh8i = i16x16::splat(8);
+    let zero = i16x16::splat(0);
+    let hi = i16x16::splat(255);
+    let r_p1 = crx * i16x16::splat(-23);
+    let r_p2 = crx * i16x16::splat(103);
+    let r_s = r_p1.cast_unsigned() + bias;
+    let r_a = r_s >> sh8u;
+    let r_t = (r_p2 + r_a.cast_signed()) >> sh8i;
+    let rv = y16 + crx + r_t;
+    let r8: u8x16 = rv.simd_max(zero).simd_min(hi).cast::<u8>();
+    let g_p1 = cbx * i16x16::splat(-26) + crx * i16x16::splat(46);
+    let g_p2 = cbx * i16x16::splat(-88) + crx * i16x16::splat(73);
+    let g_s = g_p1.cast_unsigned() + bias;
+    let g_a = g_s >> sh8u;
+    let g_t = (g_p2 + g_a.cast_signed()) >> sh8i;
+    let gv = y16 - crx + g_t;
+    let g8: u8x16 = gv.simd_max(zero).simd_min(hi).cast::<u8>();
+    let b_p1 = cbx * i16x16::splat(-94);
+    let b_p2 = cbx * i16x16::splat(198);
+    let b_s = b_p1.cast_unsigned() + bias;
+    let b_a = b_s >> sh8u;
+    let b_t = (b_p2 + b_a.cast_signed()) >> sh8i;
+    let bv = y16 + cbx + b_t;
+    let b8: u8x16 = bv.simd_max(zero).simd_min(hi).cast::<u8>();
+    let a8 = u8x16::splat(255);
+    let (rg_lo, rg_hi) = r8.interleave(g8);
+    let (ba_lo, ba_hi) = b8.interleave(a8);
+    let rg0: u16x8 = u16x8::from_le_bytes(rg_lo);
+    let rg1: u16x8 = u16x8::from_le_bytes(rg_hi);
+    let ba0: u16x8 = u16x8::from_le_bytes(ba_lo);
+    let ba1: u16x8 = u16x8::from_le_bytes(ba_hi);
+    let (q0, q1) = rg0.interleave(ba0);
+    let (q2, q3) = rg1.interleave(ba1);
+    (q0.to_le_bytes(), q1.to_le_bytes(), q2.to_le_bytes(), q3.to_le_bytes())
+}
+
 /// Build the padded per-row vertical 3:1 colsum array (`3*row_a + row_b`
 /// for each of `cm` chroma columns) with both horizontal boundary columns
 /// clamped (pad[0] = first, pad[cm+1] = last), so the fancy h2v2 horizontal
@@ -687,7 +733,7 @@ fn render_420_block32_into(
     base1: usize,
     cs2: &[u16],
     base2: usize,
-    out: &mut Vec<u8>,
+    out: &mut [u8],
     obase: usize,
 ) -> ()
     requires {
@@ -696,7 +742,6 @@ fn render_420_block32_into(
         × base2 + 18 ≤ length cs2.now
         × obase + 128 ≤ length out.old
     }
-    ensures { length out.new ≡ length out.old }
 {
     let three = u16x16::splat(3u16);
     let seven = u16x16::splat(7u16);
@@ -706,24 +751,24 @@ fn render_420_block32_into(
     let c1p: u16x16 = Simd::from_slice(&cs1[base1 + 1..base1 + 17]);
     let c1n: u16x16 = Simd::from_slice(&cs1[base1 + 2..base1 + 18]);
     let c1p3: u16x16 = c1p * three;
-    let e1: u8x16 = ((c1p3 + c1m + eight) >> sh).cast::<u8>();
-    let o1: u8x16 = ((c1p3 + c1n + seven) >> sh).cast::<u8>();
+    let e1: u16x16 = (c1p3 + c1m + eight) >> sh;
+    let o1: u16x16 = (c1p3 + c1n + seven) >> sh;
     let (cb_lo, cb_hi) = e1.interleave(o1);
     let c2m: u16x16 = Simd::from_slice(&cs2[base2..base2 + 16]);
     let c2p: u16x16 = Simd::from_slice(&cs2[base2 + 1..base2 + 17]);
     let c2n: u16x16 = Simd::from_slice(&cs2[base2 + 2..base2 + 18]);
     let c2p3: u16x16 = c2p * three;
-    let e2: u8x16 = ((c2p3 + c2m + eight) >> sh).cast::<u8>();
-    let o2: u8x16 = ((c2p3 + c2n + seven) >> sh).cast::<u8>();
+    let e2: u16x16 = (c2p3 + c2m + eight) >> sh;
+    let o2: u16x16 = (c2p3 + c2n + seven) >> sh;
     let (cr_lo, cr_hi) = e2.interleave(o2);
     let y_lo: u8x16 = Simd::from_slice(&plane0[ybase..ybase + 16]);
     let y_hi: u8x16 = Simd::from_slice(&plane0[ybase + 16..ybase + 32]);
-    let (l0, l1, l2, l3) = rgb_pack16_parts(y_lo, cb_lo, cr_lo);
+    let (l0, l1, l2, l3) = rgb_pack16_parts_w(y_lo, cb_lo, cr_lo);
     l0.copy_to_slice(&mut out[obase..obase + 16]);
     l1.copy_to_slice(&mut out[obase + 16..obase + 32]);
     l2.copy_to_slice(&mut out[obase + 32..obase + 48]);
     l3.copy_to_slice(&mut out[obase + 48..obase + 64]);
-    let (h0, h1, h2, h3) = rgb_pack16_parts(y_hi, cb_hi, cr_hi);
+    let (h0, h1, h2, h3) = rgb_pack16_parts_w(y_hi, cb_hi, cr_hi);
     h0.copy_to_slice(&mut out[obase + 64..obase + 80]);
     h1.copy_to_slice(&mut out[obase + 80..obase + 96]);
     h2.copy_to_slice(&mut out[obase + 96..obase + 112]);
@@ -753,7 +798,7 @@ fn render_420_strip_into(
     let Some(wm1) = width.checked_sub(1) else { return; };
     let nw: usize = wm1 / 2;
     let Some(cmw) = nw.checked_add(1) else { return; };
-    let Some(plen) = cmw.checked_add(2) else { return; };
+    let Some(plen) = cmw.checked_add(34) else { return; };
     let mut pad1: Vec<u16> = vec![0u16; plen];
     let mut pad2: Vec<u16> = vec![0u16; plen];
     let Some(w4) = width.checked_mul(4) else { return; };
@@ -782,10 +827,26 @@ fn render_420_strip_into(
             build_colsum_pad(plane2, row1a, row1b, cm, &mut pad2);
             let mut bi: usize = 0;
             while bi + 16 <= cm && 2 * bi + 32 <= width && rowo + 8 * bi + 128 <= out.len() {
-                render_420_block32_into(plane0, row0 + 2 * bi, &pad1, bi, &pad2, bi, out, rowo + 8 * bi);
+                render_420_block32_into(plane0, row0 + 2 * bi, &pad1, bi, &pad2, bi, out.as_mut_slice(), rowo + 8 * bi);
                 bi = bi + 16;
             }
             let mut i: usize = bi;
+            if i < cm && 2 * i < width {
+                let rem_px: usize = width - 2 * i;
+                if rem_px > 16 && rowo + 8 * i + 128 <= out.len()
+                    && row0 + 2 * i + 32 <= plane0.len()
+                    && i + 18 <= pad1.len() && i + 18 <= pad2.len()
+                {
+                    render_420_block32_into(plane0, row0 + 2 * i, &pad1, i, &pad2, i, out.as_mut_slice(), rowo + 8 * i);
+                    i = cm;
+                } else if rem_px >= 16 && rowo + 8 * i + 64 <= out.len()
+                    && row0 + 2 * i + 16 <= plane0.len()
+                    && i + 10 <= pad1.len() && i + 10 <= pad2.len()
+                {
+                    render_420_block16(plane0, row0 + 2 * i, &pad1, i, &pad2, i, out, rowo + 8 * i);
+                    i = i + 8;
+                }
+            }
             while i < cm && 2 * i < width {
                 let s1m = pad1[i] as u32; let s1c = pad1[i+1] as u32; let s1p = pad1[i+2] as u32;
                 let s2m = pad2[i] as u32; let s2c = pad2[i+1] as u32; let s2p = pad2[i+2] as u32;
@@ -1054,10 +1115,16 @@ fn fill_ac10_uniform(entry: u32, base: usize, count: usize, out: &mut [u32; 4096
     requires { base + count ≤ length out.old }
     ensures { length out.new ≡ length out.old }
 {
+    let v: u32x8 = u32x8::splat(entry);
     let mut j: usize = 0;
     while j < count {
-        out[base + j] = entry;
-        j = j + 1;
+        if j + 8 <= count {
+            v.copy_to_slice(&mut out[base + j..base + j + 8]);
+            j = j + 8;
+        } else {
+            out[base + j] = entry;
+            j = j + 1;
+        }
     }
 }
 
@@ -2126,8 +2193,9 @@ fn fill_wide_run(
         return;
     }
     let entry: u16 = ((l as u16).wrapping_shl(8)).wrapping_add(sym as u16);
-    out[p] = entry;
-    fill_wide_run(sym, l, p + 1, rem - 1, out)
+    let avail: usize = out.len() - p;
+    let count: usize = if rem < avail { rem } else { avail };
+    fill_wide_vec(entry, p, count, out);
 }
 
 /// Populate the 16-bit decode LUT from canonical codes `k..k+rem-1`: codes
@@ -3336,6 +3404,15 @@ fn range_mask_vec8(x: i32x8) -> u8x8 {
     let cl = v.simd_max(i32x8::splat(0)).simd_min(i32x8::splat(255));
     cl.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28])
 }
+#[total]
+#[inline(always)]
+fn range_mask_vec8_b(x: i32x8) -> u8x8 {
+    let m = x & i32x8::splat(1023);
+    let v = m - i32x8::splat(384);
+    let cl = v.simd_max(i32x8::splat(0)).simd_min(i32x8::splat(255));
+    cl.to_le_bytes().swizzle([0, 4, 8, 12, 16, 20, 24, 28])
+}
+
 /// 8-lane branch-free 10-bit range mask in i32 lanes (values 0..255), for
 /// transposing the result in i32 before packing to bytes.
 #[total]
@@ -3677,7 +3754,7 @@ fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
         transpose8_i32_rows(y0, y1, y2, y3, y4, y5, y6, y7);
     let ks = islow_kernel_vec_i32_b(c0, c1, c2, c3, c4, c5, c6, c7);
     let sh18 = i32x8::splat(18);
-    let c131 = i32x8::splat(131072);
+    let c131 = i32x8::splat(134348800);
     let x0 = (ks.0 + ks.7 + c131) >> sh18;
     let x7 = (ks.0 - ks.7 + c131) >> sh18;
     let x1 = (ks.1 + ks.6 + c131) >> sh18;
@@ -3688,14 +3765,14 @@ fn idct_fast_into(coeff: &[i16; 64], quant: &[u8], out: &mut [u8; 64]) -> ()
     let x4 = (ks.3 - ks.4 + c131) >> sh18;
     let (o0, o1, o2, o3, o4, o5, o6, o7) =
         transpose8_i32_rows(x0, x1, x2, x3, x4, x5, x6, x7);
-    let r0: u8x8 = range_mask_vec8(o0);
-    let r1: u8x8 = range_mask_vec8(o1);
-    let r2: u8x8 = range_mask_vec8(o2);
-    let r3: u8x8 = range_mask_vec8(o3);
-    let r4: u8x8 = range_mask_vec8(o4);
-    let r5: u8x8 = range_mask_vec8(o5);
-    let r6: u8x8 = range_mask_vec8(o6);
-    let r7: u8x8 = range_mask_vec8(o7);
+    let r0: u8x8 = range_mask_vec8_b(o0);
+    let r1: u8x8 = range_mask_vec8_b(o1);
+    let r2: u8x8 = range_mask_vec8_b(o2);
+    let r3: u8x8 = range_mask_vec8_b(o3);
+    let r4: u8x8 = range_mask_vec8_b(o4);
+    let r5: u8x8 = range_mask_vec8_b(o5);
+    let r6: u8x8 = range_mask_vec8_b(o6);
+    let r7: u8x8 = range_mask_vec8_b(o7);
     r0.copy_to_slice(&mut out[0..8]);
     r1.copy_to_slice(&mut out[8..16]);
     r2.copy_to_slice(&mut out[16..24]);
