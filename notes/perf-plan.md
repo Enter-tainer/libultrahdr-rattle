@@ -4389,3 +4389,56 @@ is the reliable relative measure:
   entropy refills remain blocked; sparse IDCT, `cast::<u8>` range masks,
   pair-table AC lookup and 8-byte parser scans all measured slower or failed
   proof obligations and were not kept.
+### 31. Real-photo encode wave: paired AC symbols, low-q compact tables, quantizer sign restore
+
+Base `983d9e2`; worktree `/home/mgt/projects/libultrahdr-realenc4`, branch
+`realenc4`; measurements on the same 7 fixtures and `bench/matrix/qperf`
+(same libjpeg-turbo 2.1.5 C++ `jpeg_cpp_same`, pinned core 5, interleaved
+rounds, encode-only ratios; all 35 cells `bad=0 valid=1`, `full` hashes
+identical to libjpeg same-bytes streams).
+
+Changes (all output-byte identical):
+- `ac_run_terms_bits_compact`: combine two consecutive AC symbols (both runs
+  <16) into one bit append when the next nonzero is close; single-symbol
+  path unchanged. The pair length is masked to 6 bits for totality (standard
+  compact tables have max symbol length 26, so pair length ≤52).
+- New `ac_run_terms_bits_compact_small` + `k_ac_compact_{lum,chrom}_small`
+  (9-bit signed index, 16×512 entries) selected for `quality ≤ 75` via
+  `CombHuff.kind = 3/4`; for q≤75 the minimum standard quant entry is 5 and
+  the AC FDCT bound is 8192, so quantized AC magnitudes are ≤205 (<256).
+  The 32 KiB tables replace the 128 KiB tables at q50/q75.
+- `quant_row_bounded`: replace compare/select sign restore with arithmetic
+  shift/xor/sub sign restore.
+- Added `jpegcolorenc-ac_run_terms_bits_compact_small` loop invariants in
+  `proofs/Invariants.antt` and registered its given declaration.
+
+Measured A/B vs previous HEAD qperf (same-session interleaved, medians):
+small sizes q50/q75/q90 about 0.7–5.3% faster (448x672 q90 0.947×, q95
+0.973×; 1152x1728 q90 0.956×), large sizes 2304x3456 q90 0.975×, q95 0.967×;
+4472x6708 q90 0.984×, q95 0.974×, but q50 at 4472x6708 only ~0.03% faster
+(0.9997×) and q75 ~0.35% (0.9965×).
+
+Same-session ratio vs libjpeg-turbo (ours/libjpeg median ns/px, 3 interleaved
+rounds; note host load drifted over this run, so absolute ratios are not
+comparable across sessions — same-session q100 ratios came out 0.78–0.89):
+
+| size | q50 | q75 | q90 | q95 | q100 |
+|---|---:|---:|---:|---:|---:|
+| 448x672 | 0.956 | 0.992 | 0.903 | 0.893 | 0.818 |
+| 816x1224 | 1.063 | 0.983 | 0.904 | 0.887 | 0.805 |
+| 1152x1728 | 1.051 | 0.997 | 0.912 | 0.869 | 0.783 |
+| 1632x2448 | 1.015 | 0.956 | 0.931 | 0.887 | 0.808 |
+| 2304x3456 | 1.097 | 1.060 | 0.985 | 0.862 | 0.813 |
+| 3168x4752 | 1.101 | 1.096 | 1.007 | 0.974 | 0.877 |
+| 4472x6708 | 1.127 | 1.067 | 1.010 | 1.014 | 0.893 |
+
+Honest partial: still slower than libjpeg at q50 (most sizes), q75
+(2304–4472), q90 (3168/4472 ~1.01) and q95 (4472 ~1.01); q100 faster all
+sizes. The remaining q50 large-image gap is dominated by fixed per-block
+cost (zmask build ~0.18 ns/px + tail/flush ~0.20 ns/px) and color fill/FDCT
+cost, not the symbol loop. Rejected this wave: vectorized near fallback and
+fill changes (would require rewriting the instruction-level JpegFill*
+proofs), inline ZRL loop expansion (proof needs an unbounded `z_n` fact;
+restored helper call), idx-major compact-table layout (measured neutral),
+zcomb sparse combined-ZRL append (neutral), and earlier exp-1..exp-9
+candidates recorded in session notes (all slower/neutral).
