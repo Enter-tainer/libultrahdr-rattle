@@ -30,13 +30,25 @@ CBIN=${CBIN:-/home/mgt/.hermes/cache/scratch/purejpeg_bench_c}
 gcc -O3 -Wall -Wextra -I "$ROOT/third_party/jpeg/include" \
     "$DIR/bench.c" "$ROOT/shim/codec.c" \
     -L/usr/lib/x86_64-linux-gnu -l:libjpeg.so.8 -lm -o "$CBIN"
+FIXDIR=$(dirname "$RAW")
+GENGRAY=${GENGRAY:-/home/mgt/.hermes/cache/scratch/purejpeg_gen_gray}
+gcc -O2 -I "$ROOT/third_party/jpeg/include" "$DIR/gen_gray.c" \
+    -L/usr/lib/x86_64-linux-gnu -l:libjpeg.so.8 -lm -o "$GENGRAY"
+GFIX_ARGS=()
+REALSRC=${REALSRC:-/home/mgt/.hermes/cache/scratch/benchfinal/gallery-primary.jpg}
+if [[ -f "$REALSRC" ]]; then
+    "$GENGRAY" "$FIXDIR/gray_grad.jpg" "$FIXDIR/gray_dense.jpg" "$FIXDIR/gray_real.jpg" "$REALSRC"
+else
+    "$GENGRAY" "$FIXDIR/gray_grad.jpg" "$FIXDIR/gray_dense.jpg" "$FIXDIR/gray_real.jpg"
+fi
+GFIX_ARGS=("$FIXDIR/gray_grad.jpg" "$FIXDIR/gray_dense.jpg" "$FIXDIR/gray_real.jpg")
 
 O3="$ROOT/bazel-bin/bench/purejpeg/purejpeg_perf"
 DEV="$ROOT/bazel-bin/bench/purejpeg/purejpeg_perf_dev"
 
 emit() {
     local tag=$1 exe=$2 round=$3
-    taskset -c "$CORE" "$exe" | sed "s/^/RUN $round TAG $tag /" >> "$RAW"
+    taskset -c "$CORE" "$exe" "${GFIX_ARGS[@]}" | sed "s/^/RUN $round TAG $tag /" >> "$RAW"
 }
 
 for r in $(seq 1 "$ROUNDS"); do
@@ -75,6 +87,9 @@ for line in open(path):
 
 order = [
     ("dec_gray_pure", "dec_gray_shim", "dec_gray_shimc", "dec_gray_libjpeg"),
+    ("dec_gray_pure_grad", "dec_gray_shim_grad", "dec_gray_shimc_grad", "dec_gray_libjpeg_grad"),
+    ("dec_gray_pure_dense", "dec_gray_shim_dense", "dec_gray_shimc_dense", "dec_gray_libjpeg_dense"),
+    ("dec_gray_pure_real", "dec_gray_shim_real", "dec_gray_shimc_real", "dec_gray_libjpeg_real"),
     ("dec_color_pure", "dec_color_shim", "dec_color_shimc", "dec_color_libjpeg"),
     ("enc_gray_pure", "enc_gray_shim", "enc_gray_shimc", "enc_gray_libjpeg"),
     ("enc_color_pure", "enc_color_shim", "enc_color_shimc", "enc_color_libjpeg"),

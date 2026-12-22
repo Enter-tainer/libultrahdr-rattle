@@ -51,6 +51,32 @@ static uint64_t sample_gray(const uint8_t *p, size_t n) {
     return (uint64_t)p[0] + (uint64_t)p[n / 2] + (uint64_t)p[n - 1];
 }
 
+/* FNV-1a 64-bit over the whole decoded buffer (matches the Rattle harness). */
+static uint64_t fnv_gray(const uint8_t *p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static uint8_t *read_file_all(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return NULL; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) { free(buf); return NULL; }
+    *len = got;
+    return buf;
+}
+
 static uint64_t sample_rgba(const uint8_t *p, size_t n) {
     return (uint64_t)p[0] + (uint64_t)p[1] + (uint64_t)p[n - 4] + (uint64_t)p[n - 1];
 }
@@ -152,7 +178,7 @@ static int lj_decode(const uint8_t *data, size_t len, uint8_t *out,
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     uint8_t *gray = (uint8_t *)malloc(PX);
     uint8_t *rgba = (uint8_t *)malloc(PX * 4);
     uint8_t *outg = (uint8_t *)malloc(PX);
@@ -194,9 +220,10 @@ int main(void) {
         chk += sample_gray(outg, PX); len_sum += written;
     }
     ns = now_ns() - t0;
-    printf("KERNEL dec_gray_shimc px=%zu iters=%d bad=%d len_sum=%zu chk=%llu ns=%llu ns_per_px=%.6f\n",
-           PX, ITERS, bad, len_sum, (unsigned long long)chk, (unsigned long long)ns,
-           (double)ns / ((double)ITERS * PX));
+    uint64_t full_gray = fnv_gray(outg, PX);
+    printf("KERNEL dec_gray_shimc px=%zu iters=%d bad=%d len_sum=%zu chk=%llu full=%llu ns=%llu ns_per_px=%.6f\n",
+           PX, ITERS, bad, len_sum, (unsigned long long)chk, (unsigned long long)full_gray,
+           (unsigned long long)ns, (double)ns / ((double)ITERS * PX));
 
     /* ---- dec gray libjpeg ---- */
     if (lj_decode(gray_fix, glen, outg, dims, &written, 0) != 0) { printf("ERR dec_gray_libjpeg warm\n"); return 1; }
@@ -207,9 +234,61 @@ int main(void) {
         chk += sample_gray(outg, PX); len_sum += written;
     }
     ns = now_ns() - t0;
-    printf("KERNEL dec_gray_libjpeg px=%zu iters=%d bad=%d len_sum=%zu chk=%llu ns=%llu ns_per_px=%.6f\n",
-           PX, ITERS, bad, len_sum, (unsigned long long)chk, (unsigned long long)ns,
-           (double)ns / ((double)ITERS * PX));
+    full_gray = fnv_gray(outg, PX);
+    printf("KERNEL dec_gray_libjpeg px=%zu iters=%d bad=%d len_sum=%zu chk=%llu full=%llu ns=%llu ns_per_px=%.6f\n",
+           PX, ITERS, bad, len_sum, (unsigned long long)chk, (unsigned long long)full_gray,
+           (unsigned long long)ns, (double)ns / ((double)ITERS * PX));
+
+    /* ---- extra grayscale fixtures from files (same bytes as Rattle) ---- */
+    if (argc >= 4) {
+        const char *labels[3] = {"grad", "dense", "real"};
+        for (int k = 0; k < 3; ++k) {
+            size_t flen = 0;
+            uint8_t *jf = read_file_all(argv[k + 1], &flen);
+            if (!jf) { printf("ERR read gray fixture %s\n", argv[k + 1]); return 1; }
+            uint8_t *outx = (uint8_t *)malloc(PX);
+            char name[64];
+
+            /* shimc (Rattle shim decode path) */
+            bad = shim_jpeg_decode_gray8(jf, flen, dims, outx, PX, &written);
+            if (bad != 0 || written != PX) { printf("ERR dec_gray_shimc_%s warm\n", labels[k]); return 1; }
+            chk = 0; len_sum = 0; bad = 0; t0 = now_ns();
+            for (int it = 0; it < ITERS; ++it) {
+                written = 0;
+                int code = shim_jpeg_decode_gray8(jf, flen, dims, outx, PX, &written);
+                if (code != 0 || written != PX) bad++;
+                chk += sample_gray(outx, PX); len_sum += written;
+            }
+            ns = now_ns() - t0;
+            uint64_t xfull = fnv_gray(outx, PX);
+            snprintf(name, sizeof(name), "dec_gray_shimc_%s", labels[k]);
+            printf("KERNEL %s px=%zu iters=%d bad=%d stream_len=%zu len_sum=%zu chk=%llu full=%llu ns=%llu ns_per_px=%.6f\n",
+                   name, PX, ITERS, bad, flen, len_sum, (unsigned long long)chk,
+                   (unsigned long long)xfull, (unsigned long long)ns,
+                   (double)ns / ((double)ITERS * PX));
+
+            /* direct libjpeg-turbo */
+            if (lj_decode(jf, flen, outx, dims, &written, 0) != 0) {
+                printf("ERR dec_gray_libjpeg_%s warm\n", labels[k]); return 1;
+            }
+            chk = 0; len_sum = 0; bad = 0; t0 = now_ns();
+            for (int it = 0; it < ITERS; ++it) {
+                int code = lj_decode(jf, flen, outx, dims, &written, 0);
+                if (code != 0 || written != PX) bad++;
+                chk += sample_gray(outx, PX); len_sum += written;
+            }
+            ns = now_ns() - t0;
+            xfull = fnv_gray(outx, PX);
+            snprintf(name, sizeof(name), "dec_gray_libjpeg_%s", labels[k]);
+            printf("KERNEL %s px=%zu iters=%d bad=%d stream_len=%zu len_sum=%zu chk=%llu full=%llu ns=%llu ns_per_px=%.6f\n",
+                   name, PX, ITERS, bad, flen, len_sum, (unsigned long long)chk,
+                   (unsigned long long)xfull, (unsigned long long)ns,
+                   (double)ns / ((double)ITERS * PX));
+
+            free(outx);
+            free(jf);
+        }
+    }
 
     /* ---- dec color shimc ---- */
     bad = shim_jpeg_decode_rgba8888(color_fix, clen, dims, outr, PX * 4, &written);
