@@ -18,7 +18,7 @@ full numbers and data citations are in
 Data sources: `../notes/benchmatrix-perf.csv` (q90 codec matrix),
 `../notes/benchmatrix-jpeg-size-q.csv`, `../notes/benchmatrix-uhdr-size-q.csv`,
 `../notes/benchmatrix-sizes.csv`. Raw logs and caveats: `../notes/perf-plan.md`
-§26.
+§28.
 
 ## Directories
 
