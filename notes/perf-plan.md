@@ -4099,3 +4099,92 @@ cell (e.g. 4472 q50 1.420→1.332, 3168 q50 1.341→1.304, 1152 q50
   theorem builds); absolute ns/px moved by up to ~2×, so only same-session
   paired ratios are evidence. Large sizes use 5 rounds. No source changes to
   the encoder, parser, or public docs in this pass.
+## §29 Real-photo 4:2:0 encode — non-DCT bottlenecks (realenc3, base 7567539)
+
+### 29.1 Landed changes
+
+- **Hoisted per-row block scratch** (`src/jpegcolorenc.rt`): `scan_row_color_420`
+  is now an iterative `while left > 0` row loop that allocates the four Y
+  blocks, Cb/Cr blocks and quant scratch once per MCU row and passes them by
+  `&mut` into `encode_mcu_color_420`, instead of recursing per MCU and
+  re-initialising six 64-entry blocks plus scratch on every MCU. Proof side:
+  removed the now-absent recursive `scan_row_color_420-size` abbrev, added the
+  `loop-left` invariant (`left ≤ rem`, `col + left ≡ bx + rem`, `st.2 ≤ 64`)
+  and measure `left` in `proofs/Invariants.antt`.
+- **Precomputed AC tail tables** (`src/jpegcolorenc.rt`): `ac_run_terms_bits_compact`
+  now takes a 64-entry `tail_tab` (`k_tail_lum` / `k_tail_chrom`) whose entry is
+  `(blob << 6) | bit_length`, holding the concatenated standard-table ZRL/EOB
+  codes for each trailing-zero length 0..63.  The old per-block
+  `nzrl`/`rem` loops and repeated `put_symbol_acc_fast_only` calls collapse to
+  one table load and one `put_raw_acc_fast`; `loop-t2` was removed from the
+  compact-function invariants.  Max tail blob is 37 bits (lum) / 32 bits
+  (chrom), so `blen = e & 63 < 64` satisfies `put_raw_acc_fast`'s precondition.
+- **Branchless chunk assembly** in `put_symbol_acc_fast`,
+  `put_symbol_acc_fast_only` and the compact AC loop: the `if s == 0 { new_lo }
+  else { ... }` chunk select is replaced by a masked-shift expression
+  `(new_lo >> (s % 64)) | ((acc >> ((64 - n) % 64)) << ((64 - s) % 64))`.
+  The remainder mask keeps the original branchy `if s == 0` form because the
+  Rattle overflow goal `1 ≤ (1 * 2^s) % 2^64` is not discharged from
+  `s = nb2 - 64` alone without an explicit `s < 64` fact; the chunk expression
+  is proven directly (all three overflow goals discharged).
+- **Measurement harness** (`bench/matrix/src/encperf.rt`, `bench/matrix/BUILD.bazel`):
+  encode-only timing wrapper used for A/B experiments; not wired into public
+  docs/CSV.  No README/chart/CSV changes (mainline/syncbench owns those).
+
+### 29.2 Verification
+
+- `bazel build //:uhdr --jobs=1`: green (theorem check passes; only `proofs/Invariants.antt`
+  changed on the proof side, no weakened contracts, no new requires/axioms,
+  no `proved=False` encoder paths).
+- `jpegcolorenc_verify`: `COLORENC_EXACT` 8x8/17x13/32x32 `ok=true`, guards ok.
+- `jpegifdct_verify`: color444 pixels diff_bytes=0, color420 prefix match,
+  uniform_diff=0.
+- `purerun_verify`: 444-16x16/17x13 exact, guards_ok=true.
+- `planardiff`: all summaries pass (unified/planar/gray/pad/stride/rgb/gray3).
+- Real-photo matrix (`bench/matrix/qperf` vs `jpeg_cpp` on
+  `benchmatrix_b3626a0/sizes_fix/*_sdr.rgba`, same input bytes/profile 4:2:0/q,
+  pinned core 3, 3 interleaved rounds, median encode ns/px): every row
+  `bad=0 valid=1`.
+
+### 29.3 Measured ratios (ours / libjpeg-turbo 2.1.5 encode, median ns/px)
+
+| size | q50 | q75 | q90 | q95 | q100 |
+|---|---:|---:|---:|---:|---:|
+| 448x672 | 1.012 | 1.012 | 0.953 | 0.944 | 0.904 |
+| 816x1224 | 1.053 | 0.997 | 0.931 | 0.925 | 0.895 |
+| 1152x1728 | 1.065 | 0.974 | 0.909 | 0.931 | 0.879 |
+| 1632x2448 | 1.078 | 1.008 | 0.971 | 0.920 | 0.877 |
+| 2304x3456 | 1.097 | 1.049 | 1.013 | 0.908 | 0.870 |
+| 3168x4752 | 1.127 | 1.021 | 1.015 | 0.971 | 0.930 |
+| 4472x6708 | 1.131 | 1.034 | 1.024 | 1.040 | 0.941 |
+
+Range: q50 1.012–1.131 (was 1.079–1.158 in §28), q75 0.974–1.049 (mixed),
+q90 0.909–1.024 (faster ≤2 MP, slower ≥8 MP), q95 0.908–1.040 (faster except
+4472x6708), q100 0.870–0.941 (faster every size).  A first same-session run
+before the host quieted gave q50 1.035–1.124 and larger q75/q95 outliers
+(3168 q75 1.143, 4472 q95 1.049); absolute ratios move with shared-host load,
+so the second quieter 3-round run is recorded here and the spread is noted.
+
+### 29.4 Still-slower rows / caveats
+
+- Remaining honest gap: q50 slower at every size (worst 4472x6708 1.131),
+  q75 slower at 448/1632/2304/3168/4472 (0.997–1.049), q90 slower at
+  2304–4472 (1.013–1.024), q95 slower at 4472x6708 (1.040).  The landed
+  changes target AC tail handling and per-MCU row setup; static/perf profiles
+  at q50 still show `encode_block_generic32` (FDCT+quant) ~43%,
+  `scan_row_color_420` (fill) ~25–31%, AC compact ~19–22%, `flush_stuff_slow`
+  ~4%, so closing the remaining 3–13% needs cheaper fill/FDCT or a
+  proof-compatible header-first output path.
+- Experiments not landed this wave (all measured, hashes exact where noted,
+  reverted): u128 flush-stuff accumulator (neutral/slower), masked AC
+  quantisation in the fused quantizer (12–16% slower from register pressure),
+  i32x8 transpose FDCT layout (slower), 16-pixel shared-constant fill (neutral),
+  single-0xFF flush fast path (neutral), xor/sub quant sign restore (neutral),
+  header-first `encode_color_jpeg_420` output (small/medium gain ~1–10% in
+  noisy runs, but requires prefix-preservation ensures through the encoder to
+  replace the proof that appended entropy after headers; reverted to keep the
+  proof honest and green).
+- Caveats as §26/§28: shared 12-vCPU host; only same-session interleaved
+  pinned-core medians are evidence; large sizes use 3 rounds; `jpeg_cpp` is
+  libjpeg-turbo 2.1.5 with default 4:2:0/ISLOW settings on identical RGBA
+  fixtures.

@@ -6859,11 +6859,10 @@ pub fn put_symbol_acc_fast(
         let nb2: u32 = nacc + n;
         if nb2 >= 64u32 {
             let s: u32 = nb2 - 64u32;
-            let chunk: u64 = if s == 0u32 {
-                new_lo
-            } else {
-                (new_lo >> s) | ((acc >> (64u32 - n)) << (64u32 - s))
-            };
+            let sm: u32 = s % 64u32;
+            let nm: u32 = (64u32 - n) % 64u32;
+            let chunk: u64 = (new_lo >> sm)
+                | ((acc >> nm) << ((64u32 - sm) % 64u32));
             let rem_lo: u64 = if s == 0u32 {
                 0u64
             } else {
@@ -6918,11 +6917,10 @@ fn put_symbol_acc_fast_only(
         let nb2: u32 = nacc + n;
         if nb2 >= 64u32 {
             let s: u32 = nb2 - 64u32;
-            let chunk: u64 = if s == 0u32 {
-                new_lo
-            } else {
-                (new_lo >> s) | ((acc >> (64u32 - n)) << (64u32 - s))
-            };
+            let sm: u32 = s % 64u32;
+            let nm: u32 = (64u32 - n) % 64u32;
+            let chunk: u64 = (new_lo >> sm)
+                | ((acc >> nm) << ((64u32 - sm) % 64u32));
             let rem_lo: u64 = if s == 0u32 {
                 0u64
             } else {
@@ -7411,6 +7409,48 @@ pub fn ac_run_terms_bits(
     (bytes, acc, nacc)
 }
 
+/// Precomputed trailing ZRL/EOB bit blob for each tail length 0..63:
+/// entry = (blob << 6) | bit_length, with blob the concatenated standard
+/// luminance AC codes for `tail / 16` ZRL symbols followed by an EOB when
+/// `tail % 16 > 0`.  Max blob length 37 bits.
+const k_tail_lum: [u64; 64] = [
+    0x0000000000000000u64, 0x0000000000000284u64, 0x0000000000000284u64, 0x0000000000000284u64,
+    0x0000000000000284u64, 0x0000000000000284u64, 0x0000000000000284u64, 0x0000000000000284u64,
+    0x0000000000000284u64, 0x0000000000000284u64, 0x0000000000000284u64, 0x0000000000000284u64,
+    0x0000000000000284u64, 0x0000000000000284u64, 0x0000000000000284u64, 0x0000000000000284u64,
+    0x000000000001FE4Bu64, 0x00000000001FE68Fu64, 0x00000000001FE68Fu64, 0x00000000001FE68Fu64,
+    0x00000000001FE68Fu64, 0x00000000001FE68Fu64, 0x00000000001FE68Fu64, 0x00000000001FE68Fu64,
+    0x00000000001FE68Fu64, 0x00000000001FE68Fu64, 0x00000000001FE68Fu64, 0x00000000001FE68Fu64,
+    0x00000000001FE68Fu64, 0x00000000001FE68Fu64, 0x00000000001FE68Fu64, 0x00000000001FE68Fu64,
+    0x000000000FF3FE56u64, 0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64,
+    0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64,
+    0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64,
+    0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64, 0x00000000FF3FE69Au64,
+    0x0000007F9FF3FE61u64, 0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64,
+    0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64,
+    0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64,
+    0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64, 0x000007F9FF3FE6A5u64,
+];
+/// Same packed tail blobs for the standard chrominance AC table (max 32 bits).
+const k_tail_chrom: [u64; 64] = [
+    0x0000000000000000u64, 0x0000000000000002u64, 0x0000000000000002u64, 0x0000000000000002u64,
+    0x0000000000000002u64, 0x0000000000000002u64, 0x0000000000000002u64, 0x0000000000000002u64,
+    0x0000000000000002u64, 0x0000000000000002u64, 0x0000000000000002u64, 0x0000000000000002u64,
+    0x0000000000000002u64, 0x0000000000000002u64, 0x0000000000000002u64, 0x0000000000000002u64,
+    0x000000000000FE8Au64, 0x000000000003FA0Cu64, 0x000000000003FA0Cu64, 0x000000000003FA0Cu64,
+    0x000000000003FA0Cu64, 0x000000000003FA0Cu64, 0x000000000003FA0Cu64, 0x000000000003FA0Cu64,
+    0x000000000003FA0Cu64, 0x000000000003FA0Cu64, 0x000000000003FA0Cu64, 0x000000000003FA0Cu64,
+    0x000000000003FA0Cu64, 0x000000000003FA0Cu64, 0x000000000003FA0Cu64, 0x000000000003FA0Cu64,
+    0x0000000003FAFE94u64, 0x000000000FEBFA16u64, 0x000000000FEBFA16u64, 0x000000000FEBFA16u64,
+    0x000000000FEBFA16u64, 0x000000000FEBFA16u64, 0x000000000FEBFA16u64, 0x000000000FEBFA16u64,
+    0x000000000FEBFA16u64, 0x000000000FEBFA16u64, 0x000000000FEBFA16u64, 0x000000000FEBFA16u64,
+    0x000000000FEBFA16u64, 0x000000000FEBFA16u64, 0x000000000FEBFA16u64, 0x000000000FEBFA16u64,
+    0x0000000FEBFAFE9Eu64, 0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64,
+    0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64,
+    0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64,
+    0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64, 0x0000003FAFEBFA20u64,
+];
+
 #[total]
 #[inline(never)]
 pub fn ac_run_terms_bits_compact(
@@ -7418,6 +7458,7 @@ pub fn ac_run_terms_bits_compact(
     table: &CombHuff,
     state: (Vec<u8>, u64, u32),
     compact: &[u32; 32768],
+    tail_tab: &[u64; 64],
 ) -> (Vec<u8>, u64, u32)
     requires { length qcz.now ≡ 64 }
     requires { state.2 ≤ 64 }
@@ -7462,11 +7503,10 @@ pub fn ac_run_terms_bits_compact(
         let nb2: u32 = nacc + n;
         if nb2 >= 64u32 {
             let s: u32 = nb2 - 64u32;
-            let chunk: u64 = if s == 0u32 {
-                new_lo
-            } else {
-                (new_lo >> s) | ((acc >> (64u32 - n)) << (64u32 - s))
-            };
+            let sm: u32 = s % 64u32;
+            let nm: u32 = (64u32 - n) % 64u32;
+            let chunk: u64 = (new_lo >> sm)
+                | ((acc >> nm) << ((64u32 - sm) % 64u32));
             let rem_lo: u64 = if s == 0u32 {
                 0u64
             } else {
@@ -7484,51 +7524,13 @@ pub fn ac_run_terms_bits_compact(
     }
     let tail: u32 = 64u32 - prevp;
     if tail > 0u32 {
-        let z_n: u32 = table.fast[0xF0 * 2];
-        let z_code: u64 = table.fast[0xF0 * 2 + 1] as u64;
-        let e_n: u32 = table.fast[0];
-        let e_code: u64 = table.fast[1] as u64;
-        let nzrl: u32 = tail / 16u32;
-        let rem: u32 = tail % 16u32;
-        let mut blob: u64 = 0u64;
-        let mut blen: u32 = 0u32;
-        if nzrl >= 1u32 {
-            blob = z_code;
-            blen = z_n;
-        }
-        if nzrl >= 2u32 {
-            blob = (blob.wrapping_shl(z_n)) | z_code;
-            blen = blen.wrapping_add(z_n);
-        }
-        if nzrl >= 3u32 {
-            blob = (blob.wrapping_shl(z_n)) | z_code;
-            blen = blen.wrapping_add(z_n);
-        }
-        if rem > 0u32 {
-            blob = (blob.wrapping_shl(e_n)) | e_code;
-            blen = blen.wrapping_add(e_n);
-        }
-        if blen > 0u32 && blen < 64u32 {
-            let r = put_raw_acc_fast(bytes, acc, nacc, blob, blen);
-            bytes = r.0;
-            acc = r.1;
-            nacc = r.2;
-        } else {
-            let mut t2: u32 = tail;
-            while t2 >= 16u32 {
-                let r = put_symbol_acc_fast_only(bytes, acc, nacc, table, 0xF0u8, 0u32);
-                bytes = r.0;
-                acc = r.1;
-                nacc = r.2;
-                t2 = t2 - 16u32;
-            }
-            if t2 > 0u32 {
-                let r = put_symbol_acc_fast_only(bytes, acc, nacc, table, 0u8, 0u32);
-                bytes = r.0;
-                acc = r.1;
-                nacc = r.2;
-            }
-        }
+        let e: u64 = tail_tab[tail as usize];
+        let blen: u32 = (e & 63u64) as u32;
+        let blob: u64 = e >> 6u32;
+        let r = put_raw_acc_fast(bytes, acc, nacc, blob, blen);
+        bytes = r.0;
+        acc = r.1;
+        nacc = r.2;
     }
     (bytes, acc, nacc)
 }
@@ -7655,9 +7657,9 @@ fn encode_block_blk(
     let (b0, a0, n0) = state;
     let st2 = put_symbol_acc_fast(b0, a0, n0, dc_table, sym, amp, cat);
     let st3 = if ac_table.kind == 1u8 {
-        ac_run_terms_bits_compact(scratch, ac_table, st2, &k_ac_compact_lum)
+        ac_run_terms_bits_compact(scratch, ac_table, st2, &k_ac_compact_lum, &k_tail_lum)
     } else if ac_table.kind == 2u8 {
-        ac_run_terms_bits_compact(scratch, ac_table, st2, &k_ac_compact_chrom)
+        ac_run_terms_bits_compact(scratch, ac_table, st2, &k_ac_compact_chrom, &k_tail_chrom)
     } else {
         ac_run_terms_bits(scratch, ac_table, st2)
     };
@@ -7723,9 +7725,9 @@ fn encode_block_generic32(
     let (b0, a0, n0) = state;
     let st2 = put_symbol_acc_fast_only(b0, a0, n0, dc_table, sym, amp);
     let st3 = if ac_table.kind == 1u8 {
-        ac_run_terms_bits_compact(scratch, ac_table, st2, &k_ac_compact_lum)
+        ac_run_terms_bits_compact(scratch, ac_table, st2, &k_ac_compact_lum, &k_tail_lum)
     } else if ac_table.kind == 2u8 {
-        ac_run_terms_bits_compact(scratch, ac_table, st2, &k_ac_compact_chrom)
+        ac_run_terms_bits_compact(scratch, ac_table, st2, &k_ac_compact_chrom, &k_tail_chrom)
     } else {
         ac_run_terms_bits(scratch, ac_table, st2)
     };
@@ -8009,6 +8011,13 @@ fn encode_mcu_color_420(
     prev_y: i32,
     prev_cb: i32,
     prev_cr: i32,
+    yb0: &mut JIBlock32,
+    yb1: &mut JIBlock32,
+    yb2: &mut JIBlock32,
+    yb3: &mut JIBlock32,
+    cbb: &mut JIBlock32,
+    crb: &mut JIBlock32,
+    scratch: &mut [i32; 64],
 ) -> ((Vec<u8>, u64, u32), i32, i32, i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length rgba.now ≡ width * height * 4 }
@@ -8017,23 +8026,16 @@ fn encode_mcu_color_420(
     requires { state.2 ≤ 64 }
     ensures { result.0.2 ≤ 64 }
 {
-    let mut yb0: JIBlock32 = [0i32; 64];
-    let mut yb1: JIBlock32 = [0i32; 64];
-    let mut yb2: JIBlock32 = [0i32; 64];
-    let mut yb3: JIBlock32 = [0i32; 64];
-    let mut cbb: JIBlock32 = [0i32; 64];
-    let mut crb: JIBlock32 = [0i32; 64];
-    let mut scratch: [i32; 64] = [0i32; 64];
     fill_blocks_color_420(
         rgba, width, height, x0, y0,
-        &mut yb0, &mut yb1, &mut yb2, &mut yb3, &mut cbb, &mut crb,
+        yb0, yb1, yb2, yb3, cbb, crb,
     );
-    let (st1, p1) = encode_block_blk32(&yb0, qlum, dc_lum, ac_lum, &mut scratch, state, prev_y);
-    let (st2, p2) = encode_block_blk32(&yb1, qlum, dc_lum, ac_lum, &mut scratch, st1, p1);
-    let (st3, p3) = encode_block_blk32(&yb2, qlum, dc_lum, ac_lum, &mut scratch, st2, p2);
-    let (st4, p4) = encode_block_blk32(&yb3, qlum, dc_lum, ac_lum, &mut scratch, st3, p3);
-    let (st5, p5) = encode_block_blk32(&cbb, qchrom, dc_chrom, ac_chrom, &mut scratch, st4, prev_cb);
-    let (st6, p6) = encode_block_blk32(&crb, qchrom, dc_chrom, ac_chrom, &mut scratch, st5, prev_cr);
+    let (st1, p1) = encode_block_blk32(yb0, qlum, dc_lum, ac_lum, scratch, state, prev_y);
+    let (st2, p2) = encode_block_blk32(yb1, qlum, dc_lum, ac_lum, scratch, st1, p1);
+    let (st3, p3) = encode_block_blk32(yb2, qlum, dc_lum, ac_lum, scratch, st2, p2);
+    let (st4, p4) = encode_block_blk32(yb3, qlum, dc_lum, ac_lum, scratch, st3, p3);
+    let (st5, p5) = encode_block_blk32(cbb, qchrom, dc_chrom, ac_chrom, scratch, st4, prev_cb);
+    let (st6, p6) = encode_block_blk32(crb, qchrom, dc_chrom, ac_chrom, scratch, st5, prev_cr);
     (st6, p4, p5, p6)
 }
 
@@ -8150,19 +8152,35 @@ fn scan_row_color_420(
     requires { state.2 ≤ 64 }
     ensures { result.0.2 ≤ 64 }
 {
-    if rem == 0 {
-        return (state, prev_y, prev_cb, prev_cr);
-    }
-    let x0: usize = bx.wrapping_mul(16);
+    let mut left: usize = rem;
+    let mut col: usize = bx;
+    let mut st: (Vec<u8>, u64, u32) = state;
+    let mut py: i32 = prev_y;
+    let mut pcb: i32 = prev_cb;
+    let mut pcr: i32 = prev_cr;
     let y0: usize = by.wrapping_mul(16);
-    let (st1, py, pcb, pcr) = encode_mcu_color_420(
-        x0, y0, rgba, width, height, qlum, qchrom,
-        dc_lum, ac_lum, dc_chrom, ac_chrom, state, prev_y, prev_cb, prev_cr,
-    );
-    scan_row_color_420(
-        rem - 1, bx + 1, by, rgba, width, height, qlum, qchrom,
-        dc_lum, ac_lum, dc_chrom, ac_chrom, st1, py, pcb, pcr,
-    )
+    let mut yb0: JIBlock32 = [0i32; 64];
+    let mut yb1: JIBlock32 = [0i32; 64];
+    let mut yb2: JIBlock32 = [0i32; 64];
+    let mut yb3: JIBlock32 = [0i32; 64];
+    let mut cbb: JIBlock32 = [0i32; 64];
+    let mut crb: JIBlock32 = [0i32; 64];
+    let mut scratch: [i32; 64] = [0i32; 64];
+    while left > 0 {
+        let x0: usize = col.wrapping_mul(16);
+        let (st1, p1, p2, p3) = encode_mcu_color_420(
+            x0, y0, rgba, width, height, qlum, qchrom,
+            dc_lum, ac_lum, dc_chrom, ac_chrom, st, py, pcb, pcr,
+            &mut yb0, &mut yb1, &mut yb2, &mut yb3, &mut cbb, &mut crb, &mut scratch,
+        );
+        st = st1;
+        py = p1;
+        pcb = p2;
+        pcr = p3;
+        col = col + 1;
+        left = left - 1;
+    }
+    (st, py, pcb, pcr)
 }
 
 /// Encode `rem_y` 4:2:0 MCU rows starting at MCU row `by`.
