@@ -15,7 +15,7 @@ Google's [libultrahdr](https://github.com/google/libultrahdr) adds an HDR gain m
 - **Safety proved, not just tested.** No crashes, panics, out-of-bounds access or integer overflow on untrusted input; buffer sizes, parser bounds, state machines and error paths follow the frozen specification.
 - **Math matches the spec.** Colour transfer, gamut conversion, gain-map generation/application, tone mapping and fading are proved against exact-real formulas with declared floating-point error bounds. Metadata and container bytes are proved exact.
 - **Optimizations keep answers identical.** Every fast path — Huffman tables, vectorized DCT, fixed-point colour conversion, wide Huffman decode, 4:2:0 block-fill interiors/edges, XMP formatting — is proved bit-for-bit equivalent to its simple scalar version.
-- **Fast, and byte-identical where it matters.** `bake` is **2.1–3.1× faster** than the reference CLI with **byte-identical outputs**; the full Ultra HDR pipeline is **4.5×/6.6× faster** than Google's C++ library and within **~1%** of libjpeg-turbo 2.1.5 in our benchmark.
+- **Fast, and byte-identical where it matters.** `bake` is **2.1–3.1× faster** than the reference CLI with **byte-identical outputs**; the full Ultra HDR pipeline is **4.5×/6.6× faster** than Google's C++ library. Swapping only its JPEG step for libjpeg-turbo 2.1.5 changes time by ~0.4% encode / ~5% decode (libjpeg-turbo itself has no HDR features).
 
 <p align="center"><img src="docs/assets/bake-speedup.svg" width="620" alt="bake CLI speedup"></p>
 
@@ -43,12 +43,14 @@ Decoders read the same JPEG bytes; grey and 4:4:4 q90 encoder output is byte-ide
 
 **2a. In-process pipeline** — 512×512, 4:2:0, q90, gain-map scale 8, 15 rounds.
 
-| Pipeline | Our Rattle | libjpeg-turbo 2.1.5 (same pipeline) | Google libultrahdr (C++) |
+**libjpeg-turbo has no HDR features.** It is only a controlled drag on the JPEG step: in the middle column our *same Rattle Ultra HDR pipeline* runs all the gain-map, colour, tone, metadata and container work in Rattle, with libjpeg-turbo called only for baseline JPEG encode/decode. So that column measures our JPEG codec's effect inside the pipeline, not an Ultra HDR implementation. The only full Ultra HDR baseline is Google's C++ libultrahdr (right column).
+
+| Pipeline | Our Rattle | Same Rattle HDR pipeline, libjpeg-turbo as the JPEG step (control) | Google libultrahdr (C++), full HDR baseline |
 |---|---:|---:|---:|
 | Encode | **2.021 ms** | 2.013 ms → **1.004× our time** | 9.055 ms → **we are 4.48× faster** |
 | Decode + render | **2.748 ms** | 2.610 ms → **1.053× our time** | 18.152 ms → **we are 6.61× faster** |
 
-The C++ column is directional: different HDR pixel formats and stream sizes. Our 4:2:0 stream is 213,046 B vs libjpeg-turbo's 212,694 B — both valid, not byte-identical.
+The C++ column is directional: different HDR pixel formats and stream sizes. Our 4:2:0 stream is 213,046 B vs the control's 212,694 B — both valid, not byte-identical.
 
 <p align="center"><img src="docs/assets/e2e-latency.svg" width="620" alt="in-process pipeline latency"></p>
 

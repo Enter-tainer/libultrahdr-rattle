@@ -107,6 +107,11 @@ and checksums are printed and verified.
 **Question:** how fast is the whole JPEGR system (gain maps + colour +
 metadata + container + codec) and the end-to-end `bake` CLI?
 
+**Careful:** libjpeg-turbo 2.1.5 has no HDR/UltraHDR features. In B1 it is
+only the baseline JPEG codec step inside the same Rattle UltraHDR pipeline — a
+codec-swap control, not an UltraHDR implementation baseline. Google C++
+libultrahdr is the full HDR baseline.
+
 ### B1 — in-process pipeline (encode/decode one image in memory)
 
 **Harness:** `bench/purepipeline/` (`run.sh`, `src/main.rt`, `bench.cpp`).
