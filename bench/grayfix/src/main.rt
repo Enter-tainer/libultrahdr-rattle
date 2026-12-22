@@ -1,0 +1,171 @@
+//! Gray JPEG encoder fixture benchmark: pure-Rattle `encode_jpeg_gray_pure`
+//! and the libjpeg-turbo shim control on 512x512 q90 gray fixtures.
+//!
+//! Fixtures (262,144 gray bytes each):
+//!   fill : `(i * 37 + 11) mod 256`
+//!   grad : luminance mix of the bench/purepipeline RGBA gradient:
+//!          `r=(x*17+y*7+3)%256`, `g=(x*5+y*19+31)%256`, `b=(x*13+y*29+77)%256`,
+//!          gray = `(77*r + 150*g + 29*b) >> 8`
+//!   dense: `(x*x/37 + y*y/53 + x*y/97) & 255`
+//!   real : optional raw 512x512 grayscale file passed as argv[1]
+//!
+//! Each fixture prints 1 warmup + ITERS timed calls: `KERNEL enc_gray_pure_<f>`
+//! and `KERNEL enc_gray_shim_<f>` lines with ns_per_px and the full FNV-1a hash
+//! of the warmed stream bytes (checksums/bytes verified out of band).
+//! Unproved Rust-dialect binary (`proved = False`), observations only.
+
+#![dialect(Rust)]
+
+use std::time::Instant;
+use uhdr::codecshim::jpeg_encode_gray;
+use uhdr::jpeggrayenc::encode_jpeg_gray_pure;
+
+const W: usize = 512;
+const H: usize = 512;
+const PX: usize = W * H;
+const Q: u32 = 90;
+const ITERS: usize = 5;
+const CAP: usize = 2 * 1024 * 1024;
+
+fn make_fill() -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(PX);
+    for i in 0..PX {
+        v.push(((i * 37 + 11) % 256) as u8);
+    }
+    v
+}
+
+fn make_grad() -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(PX);
+    for y in 0..H {
+        for x in 0..W {
+            let r = (x * 17 + y * 7 + 3) % 256;
+            let g = (x * 5 + y * 19 + 31) % 256;
+            let b = (x * 13 + y * 29 + 77) % 256;
+            v.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+        }
+    }
+    v
+}
+
+fn make_dense() -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(PX);
+    for y in 0..H {
+        for x in 0..W {
+            v.push(((x * x / 37 + y * y / 53 + x * y / 97) & 255) as u8);
+        }
+    }
+    v
+}
+
+fn fnv1a(xs: &[u8]) -> u64 {
+    let mut h: u64 = 1469598103934665603u64;
+    for i in 0..xs.len() {
+        h = h ^ (xs[i] as u64);
+        h = h.wrapping_mul(1099511628211u64);
+    }
+    h
+}
+
+fn chk_bytes(xs: &[u8]) -> u64 {
+    (xs[0] as u64) + (xs[xs.len() - 1] as u64)
+}
+
+fn bench_pure(name: &str, data: &[u8]) -> bool {
+    let warm = match encode_jpeg_gray_pure(data, W, H, Q) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc_gray_pure_{} warm returned None", name);
+            return false;
+        }
+    };
+    let warm_len = warm.len();
+    let warm_hash = fnv1a(&warm);
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        match encode_jpeg_gray_pure(data, W, H, Q) {
+            Some(v) => {
+                chk += chk_bytes(&v);
+                len_sum += v.len();
+            }
+            None => {
+                println!("ERR enc_gray_pure_{} returned None", name);
+                return false;
+            }
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL enc_gray_pure_{} px={} iters={} warm_len={} len_sum={} chk={} full={} ns={} ns_per_px={}",
+        name, PX, ITERS, warm_len, len_sum, chk, warm_hash, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+    true
+}
+
+fn bench_shim(name: &str, data: &[u8]) -> bool {
+    let mut enc = vec![0u8; CAP];
+    let mut elen: usize = 0;
+    let code = jpeg_encode_gray(data, W as u32, H as u32, Q, enc.as_mut_slice(), &mut elen);
+    if code != 0 || elen < 4 {
+        println!("ERR enc_gray_shim_{} warm code={} len={}", name, code, elen);
+        return false;
+    }
+    let warm_len = elen;
+    let warm_hash = fnv1a(&enc[..elen]);
+    let mut chk: u64 = 0;
+    let mut len_sum: usize = 0;
+    let mut bad: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        elen = 0;
+        let c = jpeg_encode_gray(data, W as u32, H as u32, Q, enc.as_mut_slice(), &mut elen);
+        if c != 0 || elen < 4 {
+            bad += 1;
+        } else {
+            chk += chk_bytes(&enc[..elen]);
+            len_sum += elen;
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    println!(
+        "KERNEL enc_gray_shim_{} px={} iters={} bad={} warm_len={} len_sum={} chk={} full={} ns={} ns_per_px={}",
+        name, PX, ITERS, bad, warm_len, len_sum, chk, warm_hash, ns, (ns as f64) / ((ITERS * PX) as f64)
+    );
+    bad == 0
+}
+
+fn main() -> u8 {
+    let fill = make_fill();
+    let grad = make_grad();
+    let dense = make_dense();
+    let mut ok = true;
+    ok = bench_pure("fill", &fill) && ok;
+    ok = bench_shim("fill", &fill) && ok;
+    ok = bench_pure("grad", &grad) && ok;
+    ok = bench_shim("grad", &grad) && ok;
+    ok = bench_pure("dense", &dense) && ok;
+    ok = bench_shim("dense", &dense) && ok;
+
+    let mut argv = std::env::args();
+    let _prog = argv.next();
+    while let Some(path) = argv.next() {
+        match std::fs::read(&path) {
+            Ok(real) => {
+                if real.len() != PX {
+                    println!("ERR real fixture {} bytes={} expected={}", path, real.len(), PX);
+                    return 1;
+                }
+                println!("FIXTURE real_path={} bytes={} full={}", path, real.len(), fnv1a(&real));
+                ok = bench_pure("real", &real) && ok;
+                ok = bench_shim("real", &real) && ok;
+            }
+            Err(_) => {
+                println!("ERR read real fixture {}", path);
+                return 1;
+            }
+        }
+    }
+    if ok { 0 } else { 2 }
+}

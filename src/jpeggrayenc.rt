@@ -48,7 +48,11 @@ use crate::jpegseg::{
 use crate::jpegbits::{
     flush_bits, build_huff_table, huff_encode_symbol, HuffTable,
 };
-use crate::jpegifdct::{fdct_islow, JIBlock};
+use crate::jpegifdct::{fdct_islow, fdct_islow_fast_i32_quant_into, JIBlock, JIBlock32};
+use crate::jpegcolorenc::{
+    CombHuff, build_comb_huff, build_nat_qtab, put_symbol_acc_fast, flush_acc,
+    ac_run_terms_bits, value_bits_fast,
+};
 use crate::jpegcolor::quantize_coeff;
 
 /// Empty bit-writer state (bytes, bit buffer, pending bits).
@@ -414,6 +418,169 @@ fn sample_block(
     }
 }
 
+// ---- Fast i32-lane gray sampling and fused FDCT/quantize path --------------
+
+/// Edge-replicated gray sample as an i32 centered sample (`gray - 128`).
+#[total]
+#[inline(always)]
+fn sample_at32(gray: &[u8], width: usize, height: usize, x: usize, y: usize) -> i32
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+    ensures { result ≡ levelShiftZ (sampleAtF gray.now width height x y) }
+{
+    let sx: usize = if x < width { x } else { width - 1 };
+    let sy: usize = if y < height { y } else { height - 1 };
+    let idx: usize = sy * width + sx;
+    let v: u8 = gray_get_or(gray, idx);
+    i32::from(v) - 128
+}
+
+/// Direct interior row read when `b + 8 <= gray.len()` is already guaranteed.
+#[total]
+#[inline(always)]
+fn sample_row_direct32(gray: &[u8], b: usize) -> (i32, i32, i32, i32, i32, i32, i32, i32)
+    requires { b + 8 ≤ length gray.now }
+    ensures {
+        (result.0 ≡ levelShiftZ (get_or gray.now b 0))
+      × (result.1 ≡ levelShiftZ (get_or gray.now (b + 1) 0))
+      × (result.2 ≡ levelShiftZ (get_or gray.now (b + 2) 0))
+      × (result.3 ≡ levelShiftZ (get_or gray.now (b + 3) 0))
+      × (result.4 ≡ levelShiftZ (get_or gray.now (b + 4) 0))
+      × (result.5 ≡ levelShiftZ (get_or gray.now (b + 5) 0))
+      × (result.6 ≡ levelShiftZ (get_or gray.now (b + 6) 0))
+      × (result.7 ≡ levelShiftZ (get_or gray.now (b + 7) 0))
+    }
+{
+    (
+        i32::from(gray[b]) - 128,
+        i32::from(gray[b + 1]) - 128,
+        i32::from(gray[b + 2]) - 128,
+        i32::from(gray[b + 3]) - 128,
+        i32::from(gray[b + 4]) - 128,
+        i32::from(gray[b + 5]) - 128,
+        i32::from(gray[b + 6]) - 128,
+        i32::from(gray[b + 7]) - 128
+    )
+}
+
+/// Cold edge-clamped 8x8 centered i32 block (partial/edge blocks).
+#[total]
+#[inline(never)]
+fn sample_block32_edge(
+    gray: &[u8], width: usize, height: usize, x0: usize, y0: usize,
+) -> JIBlock32
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+{
+    [
+        sample_at32(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(0)),
+        sample_at32(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(0)),
+        sample_at32(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(0)),
+        sample_at32(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(0)),
+        sample_at32(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(0)),
+        sample_at32(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(0)),
+        sample_at32(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(0)),
+        sample_at32(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(0)),
+        sample_at32(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(1)),
+        sample_at32(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(1)),
+        sample_at32(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(1)),
+        sample_at32(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(1)),
+        sample_at32(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(1)),
+        sample_at32(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(1)),
+        sample_at32(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(1)),
+        sample_at32(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(1)),
+        sample_at32(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(2)),
+        sample_at32(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(2)),
+        sample_at32(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(2)),
+        sample_at32(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(2)),
+        sample_at32(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(2)),
+        sample_at32(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(2)),
+        sample_at32(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(2)),
+        sample_at32(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(2)),
+        sample_at32(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(3)),
+        sample_at32(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(3)),
+        sample_at32(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(3)),
+        sample_at32(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(3)),
+        sample_at32(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(3)),
+        sample_at32(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(3)),
+        sample_at32(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(3)),
+        sample_at32(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(3)),
+        sample_at32(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(4)),
+        sample_at32(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(4)),
+        sample_at32(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(4)),
+        sample_at32(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(4)),
+        sample_at32(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(4)),
+        sample_at32(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(4)),
+        sample_at32(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(4)),
+        sample_at32(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(4)),
+        sample_at32(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(5)),
+        sample_at32(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(5)),
+        sample_at32(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(5)),
+        sample_at32(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(5)),
+        sample_at32(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(5)),
+        sample_at32(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(5)),
+        sample_at32(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(5)),
+        sample_at32(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(5)),
+        sample_at32(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(6)),
+        sample_at32(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(6)),
+        sample_at32(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(6)),
+        sample_at32(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(6)),
+        sample_at32(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(6)),
+        sample_at32(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(6)),
+        sample_at32(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(6)),
+        sample_at32(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(6)),
+        sample_at32(gray, width, height, x0.wrapping_add(0), y0.wrapping_add(7)),
+        sample_at32(gray, width, height, x0.wrapping_add(1), y0.wrapping_add(7)),
+        sample_at32(gray, width, height, x0.wrapping_add(2), y0.wrapping_add(7)),
+        sample_at32(gray, width, height, x0.wrapping_add(3), y0.wrapping_add(7)),
+        sample_at32(gray, width, height, x0.wrapping_add(4), y0.wrapping_add(7)),
+        sample_at32(gray, width, height, x0.wrapping_add(5), y0.wrapping_add(7)),
+        sample_at32(gray, width, height, x0.wrapping_add(6), y0.wrapping_add(7)),
+        sample_at32(gray, width, height, x0.wrapping_add(7), y0.wrapping_add(7))
+    ]
+}
+
+/// 8x8 centered i32 sample block: interior fast rows, cold edge helper.
+#[total]
+#[inline(always)]
+fn sample_block32(
+    gray: &[u8], width: usize, height: usize, x0: usize, y0: usize,
+) -> JIBlock32
+    requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
+{
+    if x0.wrapping_add(7) < width && y0.wrapping_add(7) < height {
+        if x0 < 65536usize && y0 < 65536usize {
+            let b0: usize = y0 * width + x0;
+            let b1: usize = b0 + width;
+            let b2: usize = b1 + width;
+            let b3: usize = b2 + width;
+            let b4: usize = b3 + width;
+            let b5: usize = b4 + width;
+            let b6: usize = b5 + width;
+            let b7: usize = b6 + width;
+            if gray.len() >= 8 && b7 <= gray.len() - 8 {
+                let r0 = sample_row_direct32(gray, b0);
+                let r1 = sample_row_direct32(gray, b1);
+                let r2 = sample_row_direct32(gray, b2);
+                let r3 = sample_row_direct32(gray, b3);
+                let r4 = sample_row_direct32(gray, b4);
+                let r5 = sample_row_direct32(gray, b5);
+                let r6 = sample_row_direct32(gray, b6);
+                let r7 = sample_row_direct32(gray, b7);
+                return [
+                    r0.0, r0.1, r0.2, r0.3, r0.4, r0.5, r0.6, r0.7,
+                    r1.0, r1.1, r1.2, r1.3, r1.4, r1.5, r1.6, r1.7,
+                    r2.0, r2.1, r2.2, r2.3, r2.4, r2.5, r2.6, r2.7,
+                    r3.0, r3.1, r3.2, r3.3, r3.4, r3.5, r3.6, r3.7,
+                    r4.0, r4.1, r4.2, r4.3, r4.4, r4.5, r4.6, r4.7,
+                    r5.0, r5.1, r5.2, r5.3, r5.4, r5.5, r5.6, r5.7,
+                    r6.0, r6.1, r6.2, r6.3, r6.4, r6.5, r6.6, r6.7,
+                    r7.0, r7.1, r7.2, r7.3, r7.4, r7.5, r7.6, r7.7
+                ];
+            }
+        }
+    }
+    sample_block32_edge(gray, width, height, x0, y0)
+}
+
 // ---- Entropy coding helpers ------------------------------------------------
 
 /// Quantise a FDCT coefficient with qtable entry `q`, guarding q = 0.
@@ -758,38 +925,37 @@ pub fn ac_run_terms(
 /// `prev_dc` (predicted DC), AC run terms.  Returns the updated bit writer
 /// state and this block's quantized DC coefficient.
 #[total]
+#[inline(always)]
 fn encode_block(
     x0: usize,
     y0: usize,
     gray: &[u8],
     width: usize,
     height: usize,
-    qtab: &[u8],
-    dc_table: &GrayComb,
-    ac_table: &GrayComb,
-    state: (Vec<u8>, u32, u32),
+    qt: &[u32],
+    dc_table: &CombHuff,
+    ac_table: &CombHuff,
+    state: (Vec<u8>, u64, u32),
     prev_dc: i32,
-) -> ((Vec<u8>, u32, u32), i32)
+) -> ((Vec<u8>, u64, u32), i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length gray.now ≡ width * height }
-    requires { length qtab.now ≡ 64 }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_table.now.base.codes ≡ length dc_table.now.base.symbols }
-    requires { length dc_table.now.base.lens ≡ length dc_table.now.base.symbols }
-    requires { length ac_table.now.base.codes ≡ length ac_table.now.base.symbols }
-    requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { length qt.now ≡ 320 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
-    let blk = sample_block(gray, width, height, x0, y0);
-    let coeffs = fdct_islow(&blk);
-    let dc_q: i16 = quantize_islow_fast(block_at(&coeffs, 0), qtab_at(qtab, 0));
-    let dc32: i32 = dc_q as i32;
+    let blk = sample_block32(gray, width, height, x0, y0);
+    let mut scratch: [i32; 64] = [0i32; 64];
+    fdct_islow_fast_i32_quant_into(&blk, qt, &mut scratch);
+    let dc32: i32 = scratch[0];
     let diff: i32 = dc32.wrapping_sub(prev_dc);
     let cat = dc_category(diff);
     let sy: u32 = cat & 0xFF;
     let sym: u8 = sy as u8;
-    let st2 = put_symbol_gray_fast(state, dc_table, sym, diff, cat);
-    let st3 = ac_run_terms(1, 0, &coeffs, qtab, ac_table, st2);
+    let amp: u32 = value_bits_fast(diff, cat);
+    let (b0, acc0, nb0) = state;
+    let st2 = put_symbol_acc_fast(b0, acc0, nb0, dc_table, sym, amp, cat);
+    let st3 = ac_run_terms_bits(&scratch, ac_table, st2);
     (st3, dc32)
 }
 
@@ -802,22 +968,18 @@ fn scan_row(
     gray: &[u8],
     width: usize,
     height: usize,
-    qtab: &[u8],
-    dc_table: &GrayComb,
-    ac_table: &GrayComb,
-    state: (Vec<u8>, u32, u32),
+    qt: &[u32],
+    dc_table: &CombHuff,
+    ac_table: &CombHuff,
+    state: (Vec<u8>, u64, u32),
     prev_dc: i32,
-) -> ((Vec<u8>, u32, u32), i32)
+) -> ((Vec<u8>, u64, u32), i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length gray.now ≡ width * height }
-    requires { length qtab.now ≡ 64 }
+    requires { length qt.now ≡ 320 }
     requires { bx + rem ≡ mcuCountF width }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_table.now.base.codes ≡ length dc_table.now.base.symbols }
-    requires { length dc_table.now.base.lens ≡ length dc_table.now.base.symbols }
-    requires { length ac_table.now.base.codes ≡ length ac_table.now.base.symbols }
-    requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     if rem == 0 {
         return (state, prev_dc);
@@ -825,9 +987,9 @@ fn scan_row(
     let x0: usize = bx.wrapping_mul(8);
     let y0: usize = by.wrapping_mul(8);
     let (st1, p1) = encode_block(
-        x0, y0, gray, width, height, qtab, dc_table, ac_table, state, prev_dc,
+        x0, y0, gray, width, height, qt, dc_table, ac_table, state, prev_dc,
     );
-    scan_row(rem - 1, bx + 1, by, gray, width, height, qtab, dc_table, ac_table, st1, p1)
+    scan_row(rem - 1, bx + 1, by, gray, width, height, qt, dc_table, ac_table, st1, p1)
 }
 
 /// Encode `rem_y` MCU rows starting at block row `by`.
@@ -838,31 +1000,27 @@ fn scan_rows(
     gray: &[u8],
     width: usize,
     height: usize,
-    qtab: &[u8],
-    dc_table: &GrayComb,
-    ac_table: &GrayComb,
-    state: (Vec<u8>, u32, u32),
+    qt: &[u32],
+    dc_table: &CombHuff,
+    ac_table: &CombHuff,
+    state: (Vec<u8>, u64, u32),
     prev_dc: i32,
-) -> ((Vec<u8>, u32, u32), i32)
+) -> ((Vec<u8>, u64, u32), i32)
     requires { 0 < width × 0 < height × width ≤ 65535 × height ≤ 65535 }
     requires { length gray.now ≡ width * height }
-    requires { length qtab.now ≡ 64 }
+    requires { length qt.now ≡ 320 }
     requires { by + rem_y ≡ mcuCountF height }
-    requires { state.2 ≤ 7 × state.1 < 2 ^ state.2 × state.1 ≤ 127 }
-    requires { length dc_table.now.base.codes ≡ length dc_table.now.base.symbols }
-    requires { length dc_table.now.base.lens ≡ length dc_table.now.base.symbols }
-    requires { length ac_table.now.base.codes ≡ length ac_table.now.base.symbols }
-    requires { length ac_table.now.base.lens ≡ length ac_table.now.base.symbols }
-    ensures { result.0.2 ≤ 7 × result.0.1 < 2 ^ result.0.2 × result.0.1 ≤ 127 }
+    requires { state.2 ≤ 64 }
+    ensures { result.0.2 ≤ 64 }
 {
     if rem_y == 0 {
         return (state, prev_dc);
     }
     let mcu_x: usize = mcu_count(width);
     let (st1, p1) = scan_row(
-        mcu_x, 0, by, gray, width, height, qtab, dc_table, ac_table, state, prev_dc,
+        mcu_x, 0, by, gray, width, height, qt, dc_table, ac_table, state, prev_dc,
     );
-    scan_rows(rem_y - 1, by + 1, gray, width, height, qtab, dc_table, ac_table, st1, p1)
+    scan_rows(rem_y - 1, by + 1, gray, width, height, qt, dc_table, ac_table, st1, p1)
 }
 
 // ---- Header assembly -------------------------------------------------------
@@ -925,20 +1083,23 @@ pub fn encode_jpeg_gray_pure(
     let base = std_lum_quant();
     let mut qtab: Vec<u8> = Vec::new();
     build_qtable(&base, quality, 0, 64, &mut qtab);
+    let mut qt: [u32; 320] = [0u32; 320];
+    build_nat_qtab(&qtab, &mut qt);
     let dc_bits = std_lum_dc_bits();
     let dc_vals = std_lum_dc_vals();
-    let dc_table = build_gray_comb(build_huff_table(dc_bits, &dc_vals));
+    let dc_table = build_comb_huff(build_huff_table(dc_bits, &dc_vals));
     let ac_bits = std_lum_ac_bits();
     let ac_vals = std_lum_ac_vals();
-    let ac_table = build_gray_comb(build_huff_table(ac_bits, &ac_vals));
-    let mut state: (Vec<u8>, u32, u32) =
-        (Vec::with_capacity(width * height / 2 + 1024), 0, 0);
+    let ac_table = build_comb_huff(build_huff_table(ac_bits, &ac_vals));
+    let mut state: (Vec<u8>, u64, u32) =
+        (Vec::with_capacity(width * height / 2 + 1024), 0u64, 0u32);
     let mut prev_dc: i32 = 0;
     let mcu_y: usize = mcu_count(height);
     let (st1, _) = scan_rows(
-        mcu_y, 0, gray, width, height, &qtab, &dc_table, &ac_table, state, prev_dc,
+        mcu_y, 0, gray, width, height, &qt, &dc_table, &ac_table, state, prev_dc,
     );
-    let (ent, _bn, _rem) = flush_bits(st1);
+    let (st2, buf2, nb2) = flush_acc(st1.0, st1.1, st1.2);
+    let (ent, _bn, _rem) = flush_bits((st2, buf2, nb2));
     let mut out: Vec<u8> = Vec::with_capacity(640 + ent.len());
     write_headers(&mut out, width, height, &qtab);
     out.extend_from_bytes(&ent);
