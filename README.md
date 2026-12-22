@@ -151,8 +151,7 @@ Source: `notes/perf-plan.md` §24.4 (recorded 2026-12-21 at commit `01831f4`,
 (`01831f4`'s predecessor session §23) measured colour 4:2:0 fill decode at
 2.330 ns/px = 0.933× libjpeg-turbo; both sessions show slightly faster than
 libjpeg-turbo for that kernel. Full tables and parity rules:
-[`docs/benchmarks.md`](docs/benchmarks.md) and
-[`bench/purejpeg/README.md`](bench/purejpeg/README.md).
+[`docs/benchmarks.md`](docs/benchmarks.md) and [`bench/METHODOLOGY.md`](bench/METHODOLOGY.md).
 
 ## Benchmark 2 — the full Ultra HDR system
 
@@ -206,8 +205,7 @@ byte-exact Rattle-only-vs-libjpeg-turbo outputs on the small 16×16/17×13 fixtu
 
 Source: `notes/perf-plan.md` §24 (recorded 2026-12-21 at commit `01831f4`,
 shared host load ~13.2). Full tables, component breakdown and per-fixture rows:
-[`docs/benchmarks.md`](docs/benchmarks.md) and
-[`bench/purepipeline/README.md`](bench/purepipeline/README.md).
+[`docs/benchmarks.md`](docs/benchmarks.md) and [`bench/METHODOLOGY.md`](bench/METHODOLOGY.md).
 
 ### 2b. End-to-end `bake` CLI: full process, file I/O included
 
