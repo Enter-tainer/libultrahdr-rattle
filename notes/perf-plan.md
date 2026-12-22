@@ -2812,3 +2812,94 @@ Paired same-round ratios are primary; absolute min/median shown for reference
   differential-verified (as before); the formal top-level contract is still
   `grayImageOk` shape, while the shared fast kernels carry their existing
   total/bounds contracts and the exact 64-bit fallback above `maxd <= 35000`.
+## 25. Colour encoder uniform-row fast paths (branch `colorenc`, 2026-12-22)
+
+- Base `e06c0bf` on `colorenc`; measured 512x512 q=90 colour JPEG encode with
+  the committed `//bench/purejpeg:purejpeg_perf` O3 whole-program binary
+  (`bench.c` libjpeg-turbo control), pinned one free core (`taskset -c 5`),
+  15 interleaved same-session rounds of baseline, candidate and C control,
+  alternating process order; values are ns/px medians (min in parentheses).
+- Available encoder fixtures are `fill` (dense) and `gradient`; no real-photo
+  colour *encode* fixture is wired into the committed purejpeg harness (real
+  fixtures in §24 are decode/verification fixtures).  Pipeline spot check also
+  run for fill/checksum confirmation.
+
+| kernel | base med (min) | candidate med (min) | base→cand | libjpeg control med (min) | cand / libjpeg |
+|---|---:|---:|---:|---:|---:|
+| colour 4:4:4 fill | 4.029 (3.994) | **2.064** (2.024) | 0.512x | 2.211 (2.127) | **0.933x** |
+| colour 4:2:0 fill | 2.396 (2.355) | **1.588** (1.529) | 0.663x | 2.211 (2.127) | **0.718x** |
+| colour 4:4:4 gradient | 9.066 (9.032) | 9.153 (9.106) | 1.010x | — | — |
+| colour 4:2:0 gradient | 4.997 (4.949) | 4.984 (4.951) | 0.997x | — | — |
+| shim 4:2:0 control | 2.063 (2.045) | 2.099 (2.052) | 1.018x | C shim 2.137 (2.087) | — |
+| decode colour control | 2.209 (2.195) | 2.204 (2.183) | 0.998x | — | — |
+| decode gray control | 3.385 (3.323) | 3.375 (3.335) | 0.997x | — | — |
+
+- **Target: both fill paths ≤ 2.152 ns/px met:** 4:4:4 2.064 ns/px
+  (-4.1% vs absolute target; 3.994 min), 4:2:0 1.588 ns/px (-26.2%).
+  Caveat retained: 4:4:4 does 2× blocks per pixel area versus libjpeg's
+  default 4:2:0 control, so cand/libjpeg ratios are not equal-work ratios;
+  the absolute 2.152 target and same-session base→cand reductions are the
+  stated comparison.
+- Fill gains come from uniform-row specialization: 4:4:4 -48.8%, 4:2:0
+  -33.7% vs base; gradient is +1.0% (4:4:4) / -0.3% (4:2:0).  Standalone gray
+  encode control moved +17.9% (3.024→3.564) but its generated instruction
+  stream is byte-for-byte identical apart from relocated addresses (pure
+  code-layout/alignment effect from a larger colour section; gray/decoder
+  code and contracts untouched).  Decode colour/gray controls are flat.
+- Host load caveat: shared host load average ~6.4-11.8 during the final
+  session (sibling proof worktrees); base/candidate/control were interleaved
+  and the C control shifted 2.15→2.21 med versus §24, so absolute medians are
+  directional while paired base→cand and control ratios are stable.  All 15
+  rounds had `bad=0`; every non-timing log field matched baseline exactly
+  (programmatic key comparison: 0 mismatched keys), fixture lengths/checksums
+  unchanged.
+- Retained changes:
+  - `src/jpegifdct.rt`: `fdct_quant_uniform_rows_into` + scalar row-0
+    quantization helper.  When all eight i32 sample rows equal row 0, runs
+    the horizontal LL&M butterfly pass on that single row, uses the exact
+    analytic vertical frequencies (row 0 gets a 2× vertical gain then
+    descale15, rows 1..7 are exactly zero), and quantizes row 0 with the
+    bounded signed magnitude formula; rows 1..7 of `out` are left untouched
+    because the uniform AC scan reads only natural row 0.
+  - `src/jpegcolorenc.rt`: `fill_blocks_color_interior` detects uniform raw
+    RGBA rows (32-byte compare to row 0) and replicates the row-0 conversion
+    result instead of re-converting identical rows, propagating row-0 near
+    bits so the existing exact fallback still repairs edge cases; split
+    `encode_block_blk32` into an inline(always) dispatch wrapper and
+    `encode_block_uniform32`/`encode_block_generic32`; uniform path runs the
+    FDCT fast path and `ac_run_terms_row0_bits` (counted natural 1..7 loop,
+    packed zigzag positions, fast-only Huffman append with out-of-line guarded
+    fallback, batched ZRL/EOB tail via `put_raw_acc_fast`).
+  - `proofs/Invariants.antt`: loop invariants for `ac_run_terms_row0_bits`
+    (`nat ≤ 8`, `t2 ≤ 64`, `nacc ≤ 64`, `1 ≤ prevp ≤ 64` with measures).
+  - `verify/jpegifdct/src/main.rt`: adds `uniform_diff` differential check
+    (2048 uniform-row blocks incl. all 256 constant values) comparing the
+    uniform fast path coefficient-for-coefficient against the generic fused
+    path; `uniform_diff=0`.
+- Verification: full `//:uhdr` theorem/typing/proof build green (final
+  source build 143.5 s, 6 actions: 1 cached + 5 executed, contracts before
+  the `requires` unchanged, no new axioms/requires/proved=False changes);
+  `verify/jpegcolorenc:jpegcolorenc_verify` exit 0 with
+  `simd_rgb_exhaustive_2p24_bad=0`, `guards_ok=true`, all 4:4:4/4:2:0 fixture
+  hashes and lengths unchanged (e.g. 444 32x32 `72f9ba2404537910` len 2363,
+  420 32x32 `025ea515928b0e06` len 1516, 17x13 444
+  `5f766c026b2174c6` len 1129, 420 `ebb64530eb3ab8f5` len 945);
+  `verify/jpegifdct:jpegifdct_verify` exit 0 (`c_vector diff=0`,
+  `fast_diff=0`, `oor_diff=0`, `uniform_diff=0`, gray/444 byte-identical);
+  `verify/purerun:purerun_verify` exit 0 (`exact=1024/884`,
+  `pure_vs_shim total=0`, `guards_ok=true`); `verify/planardiff:planardiff`
+  exit 0 (`unchecked=0`, all planar/sampling/stride/rgb/gray/meta summaries
+  diff=0).  Pipeline spot run `bad=0`, lengths 206127/105748/397042/208931
+  and chk=2360 unchanged; sample fill component 547314 ns (4:4:4) /
+  416538 ns (4:2:0) per call.
+- Reverted/rejected experiments (measured, not kept): full-width
+  constant-preload and explicit transposed fused FDCT rewrites (`c1`/`c2`/
+  `c3`) gave no consistent win and up to ~4-8% slower plus larger kernels;
+  removing block-end `flush_acc` from the uniform path was 4-6% slower on
+  fill; vector 8-lane row-0 quantization was ~18% slower than the scalar
+  bounded row-0 quantization; an early-exit first-two-row equality check
+  improved gradient ~1% but slowed fill 0.6-0.9% and was reverted to protect
+  the fill target margin; the temporary profiling harness edit to
+  `bench/purejpeg/src/main.rt` was restored to the committed harness; a
+  temporary reordering of the new `jpegifdct` helpers was neutral and
+  restored to the original placement.
