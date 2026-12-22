@@ -12,7 +12,7 @@ Google's [libultrahdr](https://github.com/google/libultrahdr) puts an HDR gain m
 
 ## Benchmarks — encode/decode only
 
-Only encode and decode are timed; no CLI, no wrappers. Each row is one 512×512 image at q90, same picture and settings on both sides, one pinned CPU core, 15 interleaved rounds, outputs checked by checksum or byte comparison. On this shared host milliseconds move with load, so the ratios are the more stable evidence. Full per-profile/fixture tables: [`docs/benchmarks.md`](docs/benchmarks.md).
+Only encode and decode are timed; no CLI, no wrappers. Each row is one 512×512 image at q90, same picture and settings on both sides, one pinned CPU core, 15 interleaved rounds, every output is checked by checksum, and byte-for-byte where that is claimed. On this shared host milliseconds move with load, so the ratios are the more stable evidence. Full per-profile/fixture tables: [`docs/benchmarks.md`](docs/benchmarks.md).
 
 ### Plain JPEG encode/decode — vs libjpeg-turbo 2.1.5
 
