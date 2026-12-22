@@ -64,4 +64,4 @@ bytes/size/q, not bit-identical pipelines: Google libultrahdr packs HDR as
 10-bit HLG and uses its default decode output; libjpeg-turbo's plain-JPEG path
 uses its own conversion/upsampling defaults.
 
-Results and caveats: `docs/benchmarks.md`, `notes/perf-plan.md` §26.
+Results and caveats: `docs/benchmarks.md`, `notes/perf-plan.md` §30.
