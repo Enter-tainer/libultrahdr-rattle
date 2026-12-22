@@ -1,0 +1,189 @@
+//! Pure-Rattle UltraHDR pipeline performance sweep over image size × quality.
+//!
+//! Times our full in-process JPEGR encode (`encode_jpegr_full_pure_420`) and
+//! decode+render (`decode_render_full_pure`) drivers at q = base/gain-map
+//! quality on synthetic SDR/HDR gradient content, s=8.  One warm-up call is
+//! discarded; ITERS timed calls follow.  No external codec / FFI in this
+//! binary and no quality metrics.
+
+#![dialect(Rust)]
+
+use std::time::Instant;
+use uhdr::purerun::{
+    decode_render_full_pure, encode_jpegr_full_pure_420,
+};
+
+fn parse_usize(s: &str) -> usize {
+    match s.parse::<usize>() {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+}
+
+fn fnv(p: &[u8]) -> u64 {
+    let mut h: u64 = 1469598103934665603u64;
+    for i in 0..p.len() {
+        h = (h ^ (p[i] as u64)).wrapping_mul(1099511628211u64);
+    }
+    h
+}
+
+fn sample_pair(p: &[u8]) -> u64 {
+    let n = p.len();
+    (p[0] as u64) + (p[n - 1] as u64)
+}
+
+fn sample_rgba(p: &[u8]) -> u64 {
+    let n = p.len();
+    (p[0] as u64) + (p[1] as u64) + (p[n - 4] as u64) + (p[n - 1] as u64)
+}
+
+fn main() -> u8 {
+    let mut argv = std::env::args();
+    let _prog = argv.next();
+    let mut words: Vec<String> = Vec::new();
+    while let Some(w) = argv.next() {
+        words.push(w);
+    }
+    if words.len() < 7 {
+        println!("ERR usage: uhdr_perf W H q iters round sdr_rgba hdr_rgba");
+        return 1;
+    }
+    let w = parse_usize(words[0].as_str());
+    let h = parse_usize(words[1].as_str());
+    let q = parse_usize(words[2].as_str());
+    let iters = parse_usize(words[3].as_str());
+    let round = parse_usize(words[4].as_str());
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || q == 0 || q > 100
+        || iters == 0 || round == 0
+    {
+        println!("ERR args W={} H={} q={} iters={} round={}", w, h, q, iters, round);
+        return 1;
+    }
+    let px = w * h;
+    let s: usize = 8;
+    let sdr = match std::fs::read(words[5].as_str()) {
+        Ok(v) => {
+            if v.len() != px * 4 {
+                println!("ERR sdr len={} expected={}", v.len(), px * 4);
+                return 1;
+            }
+            v
+        }
+        Err(_) => {
+            println!("ERR read sdr {}", words[5].as_str());
+            return 1;
+        }
+    };
+    let hdr = match std::fs::read(words[6].as_str()) {
+        Ok(v) => {
+            if v.len() != px * 4 {
+                println!("ERR hdr len={} expected={}", v.len(), px * 4);
+                return 1;
+            }
+            v
+        }
+        Err(_) => {
+            println!("ERR read hdr {}", words[6].as_str());
+            return 1;
+        }
+    };
+    let rq = q as u32;
+    let gq = q as u32;
+
+    // Warm-up encode (discarded from timing; retained for validation/decode).
+    let warm_stream = match encode_jpegr_full_pure_420(
+        &sdr, &hdr, w, h, s,
+        true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
+        1000.0f32, -1.0f32,
+        false, false, true, true, rq, gq,
+    ) {
+        Some(v) => v,
+        None => {
+            println!("ERR enc warm returned None");
+            return 1;
+        }
+    };
+    let stream_len = warm_stream.len();
+    if stream_len < 4 || warm_stream[0] != 0xFF || warm_stream[1] != 0xD8 {
+        println!("ERR enc warm invalid len={}", stream_len);
+        return 1;
+    }
+    let stream_full = fnv(&warm_stream);
+
+    // Encode timing.
+    let mut ebad: u32 = 0;
+    let mut elen_sum: usize = 0;
+    let mut echk: u64 = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        match encode_jpegr_full_pure_420(
+            &sdr, &hdr, w, h, s,
+            true, 0.0f32, 8.0f32, 1.0f32, 1000.0f32, 1.0f32,
+            1000.0f32, -1.0f32,
+            false, false, true, true, rq, gq,
+        ) {
+            Some(v) => {
+                if v.len() < 4 {
+                    ebad += 1;
+                } else {
+                    elen_sum += v.len();
+                    echk += sample_pair(&v);
+                }
+            }
+            None => ebad += 1,
+        }
+    }
+    let ens = t0.elapsed().as_nanos();
+
+    // Warm decode / output validation (outside timed decode).
+    let warm_out = match decode_render_full_pure(&warm_stream, 0, 0, 0) {
+        Some(v) => v,
+        None => {
+            println!("ERR dec warm returned None");
+            return 1;
+        }
+    };
+    if warm_out.len() != px * 4 {
+        println!("ERR dec warm len={}", warm_out.len());
+        return 1;
+    }
+    let out_full = fnv(&warm_out);
+    let enc_valid = if ebad == 0 && elen_sum == stream_len * iters { 1 } else { 0 };
+
+    println!(
+        "UROW impl=rattle op=encode profile=uhdr420 size={}x{} content=photo q={} px={} iters={} bad={} len={} len_sum={} chk={} full={} valid={} ns={} ns_per_px={}",
+        w, h, q, px, iters, ebad, stream_len, elen_sum, echk, stream_full, enc_valid, ens,
+        (ens as f64) / ((iters * px) as f64)
+    );
+
+    // Decode timing.
+    let mut dbad: u32 = 0;
+    let mut dlen_sum: usize = 0;
+    let mut dchk: u64 = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        match decode_render_full_pure(&warm_stream, 0, 0, 0) {
+            Some(v) => {
+                if v.len() != px * 4 {
+                    dbad += 1;
+                } else {
+                    dlen_sum += v.len();
+                    dchk += sample_rgba(&v);
+                }
+            }
+            None => dbad += 1,
+        }
+    }
+    let dns = t0.elapsed().as_nanos();
+    let dec_valid = if dbad == 0 && dlen_sum == px * 4 * iters { 1 } else { 0 };
+    println!(
+        "UROW impl=rattle op=decode profile=uhdr420 size={}x{} content=photo q={} px={} iters={} bad={} stream_len={} len_sum={} chk={} full={} valid={} ns={} ns_per_px={}",
+        w, h, q, px, iters, dbad, stream_len, dlen_sum, dchk, out_full, dec_valid, dns,
+        (dns as f64) / ((iters * px) as f64)
+    );
+    if enc_valid == 0 || dec_valid == 0 {
+        return 1;
+    }
+    0
+}

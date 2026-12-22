@@ -1,27 +1,30 @@
 # Benchmarks
 
-Two separate benchmark spheres live here — please keep them apart when reading
-or citing numbers:
-
-- **Sphere A — JPEG codec only:** `bench/purejpeg/` compares the standalone
-  Rattle-only baseline JPEG encoder/decoder with **standard libjpeg-turbo 2.1.5**
-  (direct C calls). No UltraHDR, no gain maps,
-  no metadata, no container.
-- **Sphere B — UltraHDR system:** `bench/purepipeline/` times the in-process
-  JPEGR encode/decode pipeline (Rattle-only vs Google's C++ libultrahdr). No
-  CLI timings.
-
-Read **[METHODOLOGY.md](METHODOLOGY.md)** for the exact fair-comparison rules,
-fixtures, output-parity gates, and the list of non-like-for-like bits.
-Worked numbers and their commit/date/section citations are in
+Public benchmark results are encode/decode **performance only** — no quality
+metrics. Harness code is in **`matrix/`**;
+methodology, round schedule and caveats are in **[METHODOLOGY.md](METHODOLOGY.md)**;
+full numbers and data citations are in
 **[../docs/benchmarks.md](../docs/benchmarks.md)**.
 
-The remaining docs in this directory are historical run logs for each sphere;
-comparison rows against the standard JPEG library mean **libjpeg-turbo 2.1.5**, never Google libultrahdr. Older logs retain their original labels.
+## Figures (from committed CSV data, drawn by `matrix/plot_curves.py`)
 
-| Directory / file | Sphere | What it times |
-|---|---|---|
-| `purejpeg/` | A | Standalone Rattle JPEG codec kernels vs libjpeg-turbo 2.1.5 |
-| `purepipeline/` | B1 | In-process JPEGR encode/decode + components vs libjpeg-turbo 2.1.5 / Google C++ libultrahdr |
+| Figure | What it shows |
+|---|---|
+| `../docs/assets/jpeg-encode-vs-libjpeg-turbo.svg` | Plain JPEG encode throughput (MP/s) vs image size (MP) and q, our Rattle vs libjpeg-turbo 2.1.5 C++ baseline |
+| `../docs/assets/jpeg-decode-vs-libjpeg-turbo.svg` | Plain JPEG decode throughput (MP/s) vs size and q, our Rattle vs libjpeg-turbo 2.1.5 C++ baseline |
+| `../docs/assets/uhdr-encode-vs-cpp.svg` | UltraHDR pipeline encode throughput (MP/s) vs size and q, our Rattle vs Google libultrahdr (C++) |
+| `../docs/assets/uhdr-decode-vs-cpp.svg` | UltraHDR pipeline decode throughput (MP/s) vs size and q, our Rattle vs Google libultrahdr (C++) |
+
+Data sources: `../notes/benchmatrix-perf.csv` (q90 codec matrix),
+`../notes/benchmatrix-jpeg-size-q.csv`, `../notes/benchmatrix-uhdr-size-q.csv`,
+`../notes/benchmatrix-sizes.csv`. Raw logs and caveats: `../notes/perf-plan.md`
+§26.
+
+## Directories
+
+| Directory / file | Role |
+|---|---|
+| `matrix/` | Clean pure-Rattle codec matrix, size × q throughput sweeps, C++ baselines and figure scripts |
+| `purejpeg/`, `purepipeline/` | Legacy exploratory harnesses superseded publicly by `matrix/`; historical internal records are in `notes/perf-plan.md` |
 
 All harnesses are test helpers; none is proof evidence.

@@ -1,0 +1,249 @@
+//! Size × quality performance sweep for the pure-Rattle 4:2:0 codec.
+//!
+//! Times encode and decode separately at one (size, q) point on fixed content
+//! (profile 4:2:0).  One warm-up call is discarded; ITERS timed calls follow.
+//! No quality metrics and no external codec are computed here.
+
+#![dialect(Rust)]
+
+use std::time::Instant;
+use uhdr::jpegcolordec::decode_color_jpeg;
+use uhdr::jpegcolorenc::encode_color_jpeg_420;
+
+fn parse_usize(s: &str) -> usize {
+    match s.parse::<usize>() {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+}
+
+fn make_grad_rgba(w: usize, h: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            v.push(((x * 17 + y * 7 + 3) % 256) as u8);
+            v.push(((x * 5 + y * 19 + 31) % 256) as u8);
+            v.push(((x * 13 + y * 29 + 77) % 256) as u8);
+            v.push(255);
+        }
+    }
+    v
+}
+
+fn make_dense_rgba(n: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(n);
+    for i in 0..n {
+        v.push(((i * 37 + 11) % 256) as u8);
+    }
+    v
+}
+
+fn fnv(p: &[u8]) -> u64 {
+    let mut h: u64 = 1469598103934665603u64;
+    for i in 0..p.len() {
+        h = (h ^ (p[i] as u64)).wrapping_mul(1099511628211u64);
+    }
+    h
+}
+
+fn sample_pair(p: &[u8]) -> u64 {
+    let n = p.len();
+    (p[0] as u64) + (p[n - 1] as u64)
+}
+
+fn jpeg_magic(v: &[u8]) -> bool {
+    let n = v.len();
+    n >= 4 && v[0] == 0xFF && v[1] == 0xD8 && v[n - 2] == 0xFF && v[n - 1] == 0xD9
+}
+
+fn main() -> u8 {
+    let mut argv = std::env::args();
+    let _prog = argv.next();
+    let mut words: Vec<String> = Vec::new();
+    while let Some(w) = argv.next() {
+        words.push(w);
+    }
+    if words.len() < 6 {
+        println!("ERR usage: qperf W H content q iters round real_rgba_or_dash");
+        return 1;
+    }
+    let w = parse_usize(words[0].as_str());
+    let h = parse_usize(words[1].as_str());
+    let content = match words[2].as_str() {
+        "grad" => "grad",
+        "dense" => "dense",
+        "real" => "real",
+        _ => {
+            println!("ERR content={}", words[2].as_str());
+            return 1;
+        }
+    };
+    let q = parse_usize(words[3].as_str());
+    let iters = parse_usize(words[4].as_str());
+    let round = parse_usize(words[5].as_str());
+    if w == 0 || h == 0 || w > 65535 || h > 65535 || q == 0 || q > 100
+        || iters == 0 || round == 0
+    {
+        println!("ERR args W={} H={} q={} iters={} round={}", w, h, q, iters, round);
+        return 1;
+    }
+    let px = w * h;
+
+    let rgba: Vec<u8>;
+    if content == "grad" {
+        rgba = make_grad_rgba(w, h);
+    } else if content == "dense" {
+        rgba = make_dense_rgba(px * 4);
+    } else {
+        match std::fs::read(words[6].as_str()) {
+            Ok(v) => {
+                if v.len() != px * 4 {
+                    println!("ERR real_rgba len={} expected={}", v.len(), px * 4);
+                    return 1;
+                }
+                rgba = v;
+            }
+            Err(_) => {
+                println!("ERR read real_rgba {}", words[6].as_str());
+                return 1;
+            }
+        }
+    }
+
+    // Fixture stream for decode timing is encoded once before timing.
+    let stream = match encode_color_jpeg_420(&rgba, w, h, q as u32) {
+        Some(v) => v,
+        None => {
+            println!("ERR fixture encode returned None");
+            return 1;
+        }
+    };
+    let stream_len = stream.len();
+    if stream_len < 4 || !jpeg_magic(&stream) {
+        println!("ERR fixture stream invalid len={}", stream_len);
+        return 1;
+    }
+
+    let enc_ns: u128;
+    let dec_ns: u128;
+    if round % 2 == 0 {
+        dec_ns = bench_decode(&stream, w, h, px, iters, content, q);
+        enc_ns = bench_encode(&rgba, w, h, px, iters, content, q);
+    } else {
+        enc_ns = bench_encode(&rgba, w, h, px, iters, content, q);
+        dec_ns = bench_decode(&stream, w, h, px, iters, content, q);
+    }
+    if enc_ns == 0 || dec_ns == 0 {
+        return 1;
+    }
+    0
+}
+
+fn bench_encode(rgba: &[u8], w: usize, h: usize, px: usize, iters: usize, content: &str, q: usize) -> u128 {
+    match encode_color_jpeg_420(rgba, w, h, q as u32) {
+        Some(_) => {}
+        None => {
+            println!("ERR enc warm");
+            return 0;
+        }
+    }
+    let mut bad: u32 = 0;
+    let mut len_sum: usize = 0;
+    let mut chk: u64 = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        match encode_color_jpeg_420(rgba, w, h, q as u32) {
+            Some(v) => {
+                if v.len() < 4 {
+                    bad += 1;
+                } else {
+                    len_sum += v.len();
+                    chk += sample_pair(&v);
+                }
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    let mut vlen: usize = 0;
+    let mut full: u64 = 0;
+    let mut valid: u32 = 0;
+    match encode_color_jpeg_420(rgba, w, h, q as u32) {
+        Some(v) => {
+            vlen = v.len();
+            full = fnv(&v);
+            let mut ok = jpeg_magic(&v);
+            match decode_color_jpeg(&v) {
+                Some(im) => {
+                    if im.width != w || im.height != h || im.pixels.len() != px * 4 {
+                        ok = false;
+                    }
+                }
+                None => ok = false,
+            }
+            if ok {
+                valid = 1;
+            }
+        }
+        None => {}
+    }
+    println!(
+        "QROW impl=rattle op=encode profile=420 size={}x{} content={} q={} px={} iters={} bad={} len={} len_sum={} chk={} full={} valid={} ns={} ns_per_px={}",
+        w, h, content, q, px, iters, bad, vlen, len_sum, chk, full, valid, ns,
+        (ns as f64) / ((iters * px) as f64)
+    );
+    if bad != 0 || valid != 1 || len_sum != vlen * iters { 0 } else { ns }
+}
+
+fn bench_decode(stream: &[u8], w: usize, h: usize, px: usize, iters: usize, content: &str, q: usize) -> u128 {
+    match decode_color_jpeg(stream) {
+        Some(im) => {
+            if im.width != w || im.height != h || im.pixels.len() != px * 4 {
+                println!("ERR dec warm dims");
+                return 0;
+            }
+        }
+        None => {
+            println!("ERR dec warm None");
+            return 0;
+        }
+    }
+    let mut bad: u32 = 0;
+    let mut len_sum: usize = 0;
+    let mut chk: u64 = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        match decode_color_jpeg(stream) {
+            Some(im) => {
+                let p = im.pixels;
+                if p.len() != px * 4 {
+                    bad += 1;
+                } else {
+                    len_sum += p.len();
+                    chk += sample_pair(&p);
+                }
+            }
+            None => bad += 1,
+        }
+    }
+    let ns = t0.elapsed().as_nanos();
+    let mut full: u64 = 0;
+    let mut valid: u32 = 0;
+    let mut out_len: usize = 0;
+    match decode_color_jpeg(stream) {
+        Some(im) => {
+            out_len = im.pixels.len();
+            full = fnv(&im.pixels);
+            if im.width == w && im.height == h && out_len == px * 4 {
+                valid = 1;
+            }
+        }
+        None => {}
+    }
+    println!(
+        "QROW impl=rattle op=decode profile=420 size={}x{} content={} q={} px={} iters={} bad={} stream_len={} len_sum={} chk={} full={} valid={} ns={} ns_per_px={}",
+        w, h, content, q, px, iters, bad, stream.len(), len_sum, chk, full, valid, ns,
+        (ns as f64) / ((iters * px) as f64)
+    );
+    if bad != 0 || valid != 1 || len_sum != out_len * iters { 0 } else { ns }
+}
