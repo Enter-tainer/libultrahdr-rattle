@@ -12,19 +12,11 @@ Google's [libultrahdr](https://github.com/google/libultrahdr) puts an HDR gain m
 
 ## Benchmarks — encode/decode only
 
-Only encode and decode are timed; no CLI, no wrappers. Each row is one 512×512 image at q90, same picture and settings on both sides, one pinned CPU core, 15 interleaved rounds, every output is checked by checksum, and byte-for-byte where that is claimed. On this shared host milliseconds move with load, so the ratios are the more stable evidence. Full per-profile/fixture tables: [`docs/benchmarks.md`](docs/benchmarks.md).
+Only encode and decode are timed; no CLI, no wrappers. The Ultra HDR rows below use one 512×512 image at q90, same settings on both sides, one pinned CPU core, 15 interleaved rounds; outputs are checksummed and byte-compared where claimed. On this shared host milliseconds move with load, so ratios are the more stable evidence. Plain-JPEG and profile/size numbers are tracked as they land in `notes/perf-plan.md`.
 
-### Plain JPEG encode/decode — vs libjpeg-turbo 2.1.5
+### Our JPEG codec — encode/decode
 
-No HDR here: baseline JPEG only. Decoders read the exact same JPEG bytes.
-
-| Profile | Encode: Rattle vs libjpeg-turbo | Decode: Rattle vs libjpeg-turbo |
-|---|---|---|
-| gray | 3.015 vs 1.636 ns/px — **1.84× slower** | fill: 3.404 vs 1.293 ns/px — **2.63× slower** |
-| 4:2:0 | fill: 2.377 vs 2.152 ns/px — **1.10× slower** | fill: 2.142 vs 2.318 ns/px — **faster (0.92×)**; dense fill **faster (0.98×)**; gradient **1.07× slower** |
-| 4:4:4 | fill: 4.030 vs 2.152 ns/px — **1.87× slower** (we encode 4:4:4, libjpeg default is 4:2:0) | — |
-
-*4:2:2 and 4:4:0 decoding of the same JPEG bytes is also faster on dense fill (0.97× and 0.73× of libjpeg-turbo's time).*
+Standalone baseline JPEG encoder and decoder. The benchmark matrix sweeps image size and JPEG profile (gray, 4:2:0, 4:2:2, 4:4:0, 4:4:4) with gradient, dense-fill and real-photo content; encode and decode are timed separately. Current numbers after the optimization pass are recorded in `notes/perf-plan.md` and refreshed here as they land.
 
 ### Ultra HDR encode/decode — vs Google libultrahdr (C++)
 
@@ -39,10 +31,10 @@ Full Ultra HDR pipeline in process: 512×512, q90, 4:2:0, gain-map scale 8.
 
 ## Scope and proof boundary
 
-Our library is all Rattle and calls no libjpeg code. The repository also keeps optional benchmark glue that calls the standard libjpeg-turbo 2.1.5 library for comparison; that external library and the glue are outside the proofs. Everything in our library is proved. The compiled executable, system loader and libc are outside the proof, as usual. Only the JPEG / Ultra HDR path is implemented; HEIF/AVIF containers and GPU/Java bindings are future work. Detailed proof records: [`docs/technical-notes.md`](docs/technical-notes.md).
+Our library is all Rattle; everything in it is proved. External benchmark helpers and tooling are not part of the proved library. The compiled executable, system loader and libc are outside the proof, as usual. Only the JPEG / Ultra HDR path is implemented; HEIF/AVIF containers and GPU/Java bindings are future work. Detailed proof records: [`docs/technical-notes.md`](docs/technical-notes.md).
 
 Benchmark numbers are from `notes/perf-plan.md` §24 (2026-12-21, commit `01831f4`); later optimization commits are recorded there as they land. Build: `bazel build //:uhdr` (Bazel 9.3.1, Rattle compiler at `../rattle/rattle`).
 
 ## Links
 
-[Repository](https://github.com/Enter-tainer/libultrahdr-rattle) · [Rattle](https://github.com/anthropics/rattle) · [Google libultrahdr](https://github.com/google/libultrahdr) · [Progress](PROGRESS.md) · [Benchmark details](docs/benchmarks.md) · [Technical notes](docs/technical-notes.md)
+[Repository](https://github.com/Enter-tainer/libultrahdr-rattle) · [Rattle](https://github.com/anthropics/rattle) · [Google libultrahdr](https://github.com/google/libultrahdr) · [Progress](PROGRESS.md) · [Technical notes](docs/technical-notes.md)
