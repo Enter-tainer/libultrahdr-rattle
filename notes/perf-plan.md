@@ -4009,3 +4009,93 @@ decode 4:4:4 2.791→2.642 / 37.404→35.013 / 251.915→237.834; decode 4:2:2
   plain-JPEG note, base commit/§28), `docs/benchmarks.md` (all tables, sources,
   caveats), `bench/README.md`/`bench/METHODOLOGY.md`/`docs/technical-notes.md`
   §26→§28 references.
+
+## 29. Real-photo JPEG decode continuation: wide chroma path, folded range bias, vector table fills and tail strips (branch `realdec3`, 2026-12-22, base `7567539`)
+
+Status: honest partial; `//:uhdr` full theorem build green. Changes are
+confined to `src/jpegcolordec.rt` and one obsolete invariant record removed
+from `proofs/Invariants.antt`; no README/charts/CSV changes.
+
+### 29.1 Source and proof changes
+
+- `render_420_block32_into` now keeps the horizontal chroma blend in
+  `u16x16` and calls a new `rgb_pack16_parts_w` that consumes u16 chroma
+  lanes directly (values 0..255), removing the narrow/pack/re-widen round
+  trip per 16 pixels; `render_420_block32_into` writes through `&mut [u8]`
+  instead of re-borrowing the output `Vec` per store.
+- `idct_fast_into` folds the `+512` range-mask bias into the pass-2 rounding
+  constant (`131072 + 512*2^18 = 134348800`) and uses `range_mask_vec8_b`
+  (mask, subtract 384, clamp; no XOR); output bytes unchanged.
+- `fill_wide_run` now uses the existing 16-lane `fill_wide_vec` instead of
+  recursive scalar stores; `fill_ac10_uniform` writes 8-lane `u32x8` chunks
+  with scalar tail.
+- `render_420_strip_into` pads the colsum arrays by 32 extra entries and
+  vectorises the last partial 32-pixel strip block: tail >16 px uses the
+  32-pixel block path (only when the output row has room, so the last image
+  row stays scalar), tail ≥16 px uses `render_420_block16`; widths whose tail
+  is <16 px keep the existing scalar tail. Extra lanes written into the next
+  row's leading bytes are overwritten when that row renders later.
+- Proofs: removed the obsolete `jpegcolordec-fill_wide_run-size` invariant
+  record (function is no longer recursive); `render_420_block32_into` requires
+  uses `length out.old` for the `&mut [u8]` output. No new axioms, no weakened
+  requires, no `proved = False` in the library. `bazel build //:uhdr --jobs=1`
+  green; `verify/jpegcolordec` reports `bad_ok=true` and
+  `420=[true×7] 444=[true×2] 422=true 440=true dri=[true×5]`;
+  `verify/colordiff` all 96 cases exact; `verify/purerun` exact 1024/884 with
+  `guards_ok=true`; `verify/planardiff` all summaries ok;
+  `verify:codecshim_verify` rc=0.
+- Exact output: all 35 same-bytes streams (7 sizes × q50/75/90/95/100) have
+  byte-identical FNV output between the base (`7567539`) and final proved
+  `qperf` builds.
+
+### 29.2 Same-session paired measurement
+
+Real-photo fixtures `/home/mgt/.hermes/cache/scratch/benchmatrix_b3626a0/sizes_fix/*_sdr.rgba`
+and the same 35 pre-encoded streams `samebytes/*.jpg`; pinned core 5,
+interleaved final vs C++ `jpeg_cpp` (libjpeg-turbo 2.1.5, JDCT_ISLOW, fancy
+upsampling, RGBA, reused output, same stream bytes). Rounds 9/9/9/7/7/5/5 and
+per-call iters 15/15/15/7/7/5/3 for 448x672 .. 4472x6708; every timed row
+`bad=0`, `valid=1`. Ratios are median of per-round paired ratios (median
+ours / median cpp agrees within 0.01–0.03):
+
+| size | q50 | q75 | q90 | q95 | q100 |
+|---|---:|---:|---:|---:|---:|
+| 448x672 | 1.182 | 1.084 | 1.013 | 1.004 | 1.010 |
+| 816x1224 | 1.167 | 1.076 | 1.017 | 0.995 | 0.986 |
+| 1152x1728 | 1.184 | 1.100 | 1.032 | 0.989 | 0.975 |
+| 1632x2448 | 1.215 | 1.130 | 1.060 | 1.015 | 0.965 |
+| 2304x3456 | 1.264 | 1.181 | 1.090 | 1.037 | 0.954 |
+| 3168x4752 | 1.304 | 1.227 | 1.131 | 1.062 | 0.948 |
+| 4472x6708 | 1.332 | 1.250 | 1.171 | 1.179 | 0.968 |
+
+Same-session base vs final paired medians (5 rounds, sampled points) are
+0.966–0.987 (448 q50/q100 0.966/0.978, 1152 q50/q90 0.978/0.971, 4472
+q50/q100 0.987/0.977). Relative to §28 the 35-point grid improves at every
+cell (e.g. 4472 q50 1.420→1.332, 3168 q50 1.341→1.304, 1152 q50
+1.230→1.184, 1152 q100 0.998→0.975).
+
+### 29.3 Remaining gap and caveats
+
+- Still slower than libjpeg-turbo at q50/q75 for every size (1.076–1.332) and
+  at q90/q95 for sizes ≥1632x2448 (1.015–1.179); q100 is below 1.00 for sizes
+  ≥1152x1728 (0.948–0.975) and at parity/slightly above for 448x672/816x1224
+  (1.010/0.986). Target ≤1.00 all 35 points remains unmet (honest partial).
+- Profile (true symbol addresses after correcting perf symbol offset) shows
+  the remaining gap is dominated by `decode_block_call` (~62–85%: 32-bit i32x8
+  ISLOW IDCT + entropy) and `render_420_strip_into` block32 (~8–15%); ablation
+  on the pre-change baseline gave IDCT ~0.93–1.0 ns/px and render ~0.67–0.74
+  ns/px at q50. 16-bit packed alternatives tried as unproved probes lower to
+  xmm pairs/4×vpmaddwd under Rattle's baseline generator and do not beat the
+  i32x8 path; further closure needs a packed 16-bit/widening IDCT or a
+  fused/simpler colour+upsample kernel.
+- Rejected in this pass (measured, not committed): `range_mask_vec8` via
+  `cast::<u8>()` (+5–7%), u8 byte-transpose final stage (+11–20%), pairing
+  range-mask stores (+1–2% vs kept), `rgb_pack8` in block32 (+2–3%), RGB
+  constant tables from rodata (+1–3%), `idct_fast_into` `inline(never)`
+  (mixed, +1% at q100), `decode_mcus_420_fast` `inline(never)` (+10–13%),
+  `BlockCtx` argument struct (≤1%), early DC-only check (+0.5%), non-short-
+  circuit entropy scan (+2%), unrolling two block32 calls (mixed/noisy).
+- Caveats: shared 12-vCPU host with load ~8–14 during this session (other
+  theorem builds); absolute ns/px moved by up to ~2×, so only same-session
+  paired ratios are evidence. Large sizes use 5 rounds. No source changes to
+  the encoder, parser, or public docs in this pass.
