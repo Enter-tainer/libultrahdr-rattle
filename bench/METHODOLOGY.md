@@ -89,6 +89,6 @@ renders 8-bit RGBA, so streams differ besides same size/q.
   image bytes/size/q; they differ in HDR pixel format/transfer or JPEG
   conversion/upsampling internals and are not bit-identical.
 - Raw logs live under `/home/mgt/.hermes/cache/scratch/` (not committed) and
-  are cited in `notes/perf-plan.md` §30; committed CSV data are in `notes/`.
+  are cited in `notes/perf-plan.md` §32; committed CSV data are in `notes/`.
   Historical internal comparison records remain in `notes/perf-plan.md`.
 - Do not compare across different sizes/profiles/content as if equal work.

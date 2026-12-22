@@ -41,6 +41,6 @@ differential and 3,115-case C++ numeric differential are recorded in
   GPU, platform NEON, Java/JNI, Android.bp, fuzzers and benchmark tools remain
   excluded per SPEC §0.2 (platform SIMD must be bit-identical to scalar
   reference, not to libultrahdr NEON).  `//bench:bench_dev` has `cc_deps = []`
-  fixed. `notes/perf-plan.md` §30 is the source record for the public
+  fixed. `notes/perf-plan.md` §32 is the source record for the public
   encode/decode matrix; internal historical records live in `notes/`.
   Benchmark harnesses and outputs are separate from the proved library.
