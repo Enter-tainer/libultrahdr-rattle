@@ -24,7 +24,7 @@ Only encode and decode are timed; no quality metrics and no CLI/wrapper timings.
 
 *Decode throughput (MP/s, higher is better) vs size and q, same setup; C++ baseline is libjpeg-turbo 2.1.5's plain-JPEG path on identical bytes (directional).*
 
-*Plain JPEG is directional and mixed: our encoder is faster at q100 for every size (0.868–0.936 of baseline time), at q95 and q90 for ≤2304×3456, but slower at q50/q75 for every size (1.009–1.134), at q90 for 3168×4752/4472×6708 (1.022) and at q95 for 4472×6708 (1.042). Decode is slower at q50/q75 (1.076–1.373), at q90 everywhere (1.010–1.204) and at q95 for ≥1632×2448 (1.013–1.180); it is at parity or slightly faster at q95 for ≤1152×1728 (0.994–0.999) and slightly faster at q100 for 816×1224–4472×6708 (0.950–0.987), with 448×672 at parity (1.002).*
+*Plain JPEG is directional and mixed: our encoder is faster at q100 for every size (0.788–0.894 of baseline time), at q95 for ≤3168×4752 (0.883–0.929; 4472×6708 is 1.029), at q90 for ≤2304×3456 (0.896–0.983; 3168×4752 1.004 and 4472×6708 1.013) and at q75 for ≤1152×1728 (0.972–0.996), but slower at q50 for every size (1.037–1.121), at q75 for ≥1632×2448 (1.006–1.090), at q90 for 3168×4752/4472×6708 (1.004–1.013) and at q95 for 4472×6708 (1.029). Decode is slower at q50/q75 (1.054–1.319), at q90 for ≥1152×1728 (1.007–1.169) and at q95 for ≥2304×3456 (1.013–1.143); it is faster at q100 for every size (0.933–0.989), at q90 for 448×672/816×1224 (0.987–0.993) and at q95 for ≤1632×2448 (0.969–0.992).*
 
 ### UltraHDR pipeline vs Google libultrahdr (C++)
 
@@ -40,20 +40,20 @@ Only encode and decode are timed; no quality metrics and no CLI/wrapper timings.
 
 | Operation | Profile | 512×512 | 2048×2048 | 6000×5000 |
 |---|---|---:|---:|---:|
-| Encode | gray | 0.929 | 12.187 | 69.068 |
-| Encode | 4:2:0 | 1.132 | 15.861 | 96.752 |
-| Encode | 4:4:4 | 1.838 | 24.172 | 145.703 |
-| Decode | gray | 1.062 | 13.800 | 74.112 |
-| Decode | 4:2:0 | 1.621 | 22.073 | 163.364 |
-| Decode | 4:4:4 | 2.584 | 34.213 | 231.058 |
-| Decode | 4:2:2 (decode-only) | 1.958 | 25.632 | 169.338 |
-| Decode | 4:4:0 (decode-only) | 1.888 | 25.164 | 167.495 |
+| Encode | gray | 0.943 | 12.364 | 70.017 |
+| Encode | 4:2:0 | 1.085 | 15.311 | 96.004 |
+| Encode | 4:4:4 | 1.749 | 23.532 | 145.227 |
+| Decode | gray | 1.061 | 13.802 | 74.113 |
+| Decode | 4:2:0 | 1.623 | 22.090 | 165.364 |
+| Decode | 4:4:4 | 2.587 | 34.291 | 232.649 |
+| Decode | 4:2:2 (decode-only) | 1.959 | 25.701 | 171.249 |
+| Decode | 4:4:0 (decode-only) | 1.888 | 25.311 | 169.010 |
 
 ## Scope and proof boundary
 
 Our library is all Rattle; everything in it is proved. External benchmark helpers and tooling are not part of the proved library. The compiled executable, system loader and libc are outside the proof, as usual. Only the JPEG / Ultra HDR path is implemented; HEIF/AVIF containers and GPU/Java bindings are future work. Detailed proof records: [`docs/technical-notes.md`](docs/technical-notes.md).
 
-Benchmark numbers are from `notes/perf-plan.md` §30 (2026-12-22, base commit `5db0e14`). Build: `bazel build //:uhdr` (Bazel 9.3.1, Rattle compiler at `../rattle/rattle`).
+Benchmark numbers are from `notes/perf-plan.md` §32 (2026-12-22, base commit `b37636b`). Build: `bazel build //:uhdr` (Bazel 9.3.1, Rattle compiler at `../rattle/rattle`).
 
 ## Links
 
