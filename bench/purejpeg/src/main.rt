@@ -74,12 +74,29 @@ fn sample_gray(p: &[u8]) -> u64 {
     (p[0] as u64) + (p[n / 2] as u64) + (p[n - 1] as u64)
 }
 
+/// FNV-1a 64-bit checksum of a whole decoded byte buffer; printed on every
+/// decoder line so pure/shim/libjpeg outputs are byte-verified on the exact
+/// same JPEG stream (not just the three sampled pixels).
+fn fnv_gray(p: &[u8]) -> u64 {
+    let mut h: u64 = 1469598103934665603u64;
+    for i in 0..p.len() {
+        h = (h ^ (p[i] as u64)).wrapping_mul(1099511628211u64);
+    }
+    h
+}
+
 fn sample_rgba(p: &[u8]) -> u64 {
     let n = p.len();
     (p[0] as u64) + (p[1] as u64) + (p[n - 4] as u64) + (p[n - 1] as u64)
 }
 
 fn main() -> u8 {
+    let mut argv = std::env::args();
+    let _prog = argv.next();
+    let mut words: Vec<String> = Vec::new();
+    while let Some(w) = argv.next() {
+        words.push(w);
+    }
     let gray = make_fill(PX);
     let rgba = make_fill(PX * 4);
 
@@ -131,9 +148,13 @@ fn main() -> u8 {
         }
     }
     let ns = t0.elapsed().as_nanos();
+    let full_pure = match decode_jpeg_gray_pure(&gray_fix) {
+        Some(img) => fnv_gray(&img.pixels),
+        None => 0u64,
+    };
     println!(
-        "KERNEL dec_gray_pure px={} iters={} warm_len={} len_sum={} chk={} ns={} ns_per_px={}",
-        PX, ITERS, warm, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+        "KERNEL dec_gray_pure px={} iters={} warm_len={} len_sum={} chk={} full={} ns={} ns_per_px={}",
+        PX, ITERS, warm, len_sum, chk, full_pure, ns, (ns as f64) / ((ITERS * PX) as f64)
     );
 
     // ---- decode gray, shim ----
@@ -160,10 +181,88 @@ fn main() -> u8 {
         len_sum += written as usize;
     }
     let ns = t0.elapsed().as_nanos();
+    let full_shim = fnv_gray(&outg);
     println!(
-        "KERNEL dec_gray_shim px={} iters={} bad={} len_sum={} chk={} ns={} ns_per_px={}",
-        PX, ITERS, bad, len_sum, chk, ns, (ns as f64) / ((ITERS * PX) as f64)
+        "KERNEL dec_gray_shim px={} iters={} bad={} len_sum={} chk={} full={} ns={} ns_per_px={}",
+        PX, ITERS, bad, len_sum, chk, full_shim, ns, (ns as f64) / ((ITERS * PX) as f64)
     );
+
+    // ---- extra grayscale fixtures (gradient, dense, real) from files ----
+    // The same JPEG bytes are decoded by pure and shim; the C harness decodes
+    // those identical files via shimc and direct libjpeg-turbo.
+    if words.len() >= 3 {
+        let labels = ["grad", "dense", "real"];
+        for k in 0..3usize {
+            match std::fs::read(words[k].as_str()) {
+                Ok(jf) => {
+                    let flen = jf.len();
+                    let wlen = match decode_jpeg_gray_pure(&jf) {
+                        Some(img) => img.pixels.len(),
+                        None => {
+                            println!("ERR dec_gray_pure_{} warm returned None", labels[k]);
+                            return 1;
+                        }
+                    };
+                    let mut pchk: u64 = 0;
+                    let mut plen_sum: usize = 0;
+                    let mut pbad: u32 = 0;
+                    let t0 = Instant::now();
+                    for _ in 0..ITERS {
+                        match decode_jpeg_gray_pure(&jf) {
+                            Some(img) => {
+                                pchk += sample_gray(&img.pixels);
+                                plen_sum += img.pixels.len();
+                            }
+                            None => pbad += 1,
+                        }
+                    }
+                    let pns = t0.elapsed().as_nanos();
+                    let pfull = match decode_jpeg_gray_pure(&jf) {
+                        Some(img) => fnv_gray(&img.pixels),
+                        None => 0u64,
+                    };
+                    println!(
+                        "KERNEL dec_gray_pure_{} px={} iters={} bad={} warm_len={} stream_len={} len_sum={} chk={} full={} ns={} ns_per_px={}",
+                        labels[k], PX, ITERS, pbad, wlen, flen, plen_sum, pchk, pfull, pns,
+                        (pns as f64) / ((ITERS * PX) as f64)
+                    );
+                    let mut sout = vec![0u8; PX];
+                    let mut sdims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+                    let mut swritten: u32 = 0;
+                    let code0 = jpeg_decode_gray(&jf, &mut sdims, sout.as_mut_slice(), &mut swritten);
+                    if code0 != 0 || swritten as usize != PX {
+                        println!("ERR dec_gray_shim_{} warm code={} written={}", labels[k], code0, swritten);
+                        return 1;
+                    }
+                    let mut schk: u64 = 0;
+                    let mut slen_sum: usize = 0;
+                    let mut sbad: u32 = 0;
+                    let t0 = Instant::now();
+                    for _ in 0..ITERS {
+                        sdims = JpegDecodeDims { width: 0, height: 0, num_components: 0, out_fmt: 0 };
+                        swritten = 0;
+                        let code = jpeg_decode_gray(&jf, &mut sdims, sout.as_mut_slice(), &mut swritten);
+                        if code != 0 || swritten as usize != PX {
+                            sbad += 1;
+                        }
+                        schk += sample_gray(&sout);
+                        slen_sum += swritten as usize;
+                    }
+                    let sns = t0.elapsed().as_nanos();
+                    let sfull = fnv_gray(&sout);
+                    println!(
+                        "KERNEL dec_gray_shim_{} px={} iters={} bad={} stream_len={} len_sum={} chk={} full={} ns={} ns_per_px={}",
+                        labels[k], PX, ITERS, sbad, flen, slen_sum, schk, sfull, sns,
+                        (sns as f64) / ((ITERS * PX) as f64)
+                    );
+                }
+                Err(_) => {
+                    println!("ERR read gray fixture {}", words[k].as_str());
+                    return 1;
+                }
+            }
+        }
+    }
 
     // ---- decode color (4:2:0 fixture), pure ----
     let warmc = match decode_color_jpeg(&color_fix) {

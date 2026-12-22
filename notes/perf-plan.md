@@ -2704,3 +2704,111 @@ Load fell from ~9.6 during 512 to ~4.6 during 30MP/gallery.
 - Directory totals at `01831f4`: `src/*.rt` 66 files / 37,883 lines,
   `specs/*.antt` 76 files / 13,847 lines, `proofs/*.antt` 84 files / 60,907
   lines.
+
+## 25. Gray JPEG decode: beat/parity libjpeg-turbo via shared 64-bit LUT + SIMD ISLOW fast path (branch `graydec`, 2026-12-22, base `e06c0bf`)
+
+Target was the recorded §24.4 grayscale baseline: pure Rattle
+`dec_gray_pure` fill 512x512 q90 3.404 ns/px vs libjpeg-turbo 2.1.5
+1.293 ns/px (2.63x slower), aiming for ≤1.00x on the same fixture without
+regressing other fixtures/kernels.  All optimisations preserve byte-exact
+decoded output and the existing contracts/proofs.
+
+### 25.1 Changes kept
+
+1. **Reuse the proven colour-decoder fast kernels for aligned grayscale
+   frames (`src/jpeggraydec.rt`, `src/jpegcolordec.rt` visibility only).**
+   When `width % 8 == 0 && height % 8 == 0` the gray decoder now uses the
+   shared `jpegcolordec` fast path: `DecHuff` (8-bit prefix LUT plus 10-bit
+   combined AC lookup `ac10` and 16-bit full lookup `wide`), the 64-bit
+   left-aligned entropy buffer with four-byte unstuffed refills, `decode_block_fast`
+   (DC/AC decode + exact SIMD/32-bit ISLOW IDCT with sparse row-only/column-only
+   fast paths and 64-bit fallback above the `maxd <= 35000` guard), and
+   `write_block_full` for direct full 8x8 block stores into the width-wide
+   raster.  Only visibility (`pub`) was added to `Bits64`, `DecHuff`,
+   `make_dec_huff`, `build_wide_lut`, `decode_block_fast`, `write_block_full`;
+   no contracts changed and omitted helpers keep their old path.  Odd/cropped
+   frame sizes (e.g. 17x13, 23x19, 31x17 DRI fixtures) still take the old
+   `FastBits`/`idct_islow` path unchanged.
+2. **Aligned-path DRI support (`wb_restart`)** consumes the expected
+   RST0..RST7 marker, resets the DC predictor and handles `restart_interval`
+   exactly like the legacy path.
+3. **Proof/invariant wiring (`proofs/Invariants.antt`).** Added the
+   `jpeggraydec-decode_gray_aligned` loop record (`wb_l` 64-bit cursor bounds,
+   countdown `rest_l ≥ 1`, `rst_num ≤ 7`, decreasing `rem_l`) so the new loop
+   proves without weakening any contract/requires, without new axioms and
+   without `proved = False`.  No goal answers were needed beyond the default
+   tactic.
+4. **Benchmark/verification harness additions.** `bench/purejpeg` now decodes
+   three additional grayscale fixtures from files (gradient, high-frequency
+   dense, real-photo `gallery-primary.jpg` resize via `gen_gray.c`) in both
+   the Rattle and C harnesses, prints a whole-buffer FNV-1a 64 checksum (`full=`)
+   on every gray decoder line, and uses the exact same JPEG bytes for
+   pure/shim/shimc/libjpeg.  `verify/jpeggraydec` adds a 16x16 aligned DRI
+   (RI=2) fixture to cover the new aligned restart path.
+
+### 25.2 Measurements: 15 interleaved pinned-core O3, same-session before/after + libjpeg-turbo control
+
+Same harness source, O3 whole-program binaries:
+`before` = base `e06c0bf` decoder, `after` = this branch, plus C harness
+(`gray_bench_c`) for direct libjpeg-turbo 2.1.5 and the shim path.  All runs
+alternate order each round on core 9 (`taskset -c 9`) and consume byte-identical
+JPEG streams.  Raw log: `/home/mgt/.hermes/cache/scratch/gray_ab15_raw.txt`.
+Paired same-round ratios are primary; absolute min/median shown for reference
+(host load ~13, so absolute times are host-dependent).
+
+| Fixture (512x512 q90, stream bytes) | Before pure med ns/px | After pure med ns/px | After min ns/px | Libjpeg med ns/px | Shim med ns/px | Paired B/A speedup | Paired After/Libjpeg |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fill/dense built-in (`66762`) | 3.418 | **0.885** | 0.875 | 1.298 | 1.290 (shimc 1.324) | **3.864x** | **0.680x** (beats) |
+| gradient (`142874`) | 6.284 | **3.205** | 3.163 | 3.846 | 3.860 (shimc 3.886) | **1.962x** | **0.832x** (beats) |
+| dense high-freq (`195121`) | 15.217 | **5.296** | 5.283 | 5.693 | 5.682 (shimc 5.680) | **2.874x** | **0.931x** (beats) |
+| real photo (`150835`) | 12.771 | **4.547** | 4.528 | 4.784 | 4.808 (shimc 4.802) | **2.808x** | **0.950x** (beats) |
+
+- Paired after/shimc: fill 0.679x, gradient 0.827x, dense 0.932x, real 0.949x;
+  paired before/libjpeg: fill 2.629x (matches recorded §24.4 2.63x baseline),
+  gradient 1.642x, dense 2.680x, real 2.673x.  Same-round paired min/max
+  ranges: fill B/A 1.978-4.155, gradient 1.851-2.177, dense 2.294-3.905,
+  real 2.796-3.090.
+- **Checksums/bytes verified:** every measured line has `bad=0` and identical
+  `chk`, `len_sum`, `stream_len`, `iters`, `px` across before/after and
+  pure/shim/shimc/libjpeg; FNV-1a whole-output `full` matches exactly on all
+  four fixtures: fill `11457704077128799107`, gradient
+  `14549630751022515219`, dense `14744268570133511379`, real
+  `1191128592572648623` (chk 1260/1205/660/1100).  Before binary also matches
+  the same bytes/checksums, so the speedup is not a fixture change.
+- Rattle shim controls (`dec_gray_shim_*`) are flat (paired B/A 0.9965-1.0014,
+  i.e. within ±0.4%), confirming the host drift is small relative to the
+  median; `dec_gray_libjpeg` is ~1.298 ns/px on fill, consistent with §24.4.
+- All existing kernels in the same benchmark run unchanged (same binary also
+  times colour encode/decode and micro kernels; no code paths in those kernels
+  changed, only visibility of shared helpers).
+
+### 25.3 Verification
+
+- `bazel build //:uhdr --jobs=1`: full theorem/typing verdict green (42 total
+  actions, exit 0; no new axioms, no `proved=False`, no weakened
+  contracts/requires; new invariant record only).
+- `verify/jpeggraydec:jpeggraydec_verify`: gray8x8 (aligned new path),
+  gray17x13, gray23x19 exact vs libjpeg (`libjpeg_islow_exact=true`,
+  `diff_pixels=0`); DRI `16x16 RI=2` (new aligned path), `17x13 RI=2`,
+  `23x19 RI=1`, `31x17 RI=3` all exact; `huff_ok=true` (both 65536-prefix
+  exhaustive tables matched 65536/65536), `bad_ok=true`.
+- `verify/diffgray:diffgray`: 288/288 cases, A/B/C exact=288, `sum=0 max=0`
+  for shim-decoder-vs-pure and pure-decoder-vs-shim, 0 unchecked; `verify/purerun:purerun_verify`
+  unchanged (`pure_vs_shim total=0`, exact 1024/884, `guards_ok=true`).
+  `verify/dri` manual aligned 512x512 RI=2 fixture also matched libjpeg full
+  hash (15018247792462895067) in the bench harness.
+
+### 25.4 Reverts / honest remaining
+
+- **Reverts:** none in the final branch; the only interim fix was aliasing the
+  `decode_block_fast` import in `src/jpeggraydec.rt` to avoid colliding with
+  the legacy gray helper of the same name (no behaviour change).
+- Remaining gaps: aligned fast path is gated on both dimensions being multiples
+  of 8; non-multiple-of-8 frames (including the odd DRI verify fixtures) keep
+  the old slower right-aligned 32-bit `FastBits` path (correct but ~3.4 ns/px
+  on equivalent 512 fill work).  The 16-bit AC wide LUT is 65536 u16 entries
+  built per decode; on tiny/near-uniform images that fixed allocation/fill cost
+  could dominate (not measured here).  Byte-exact decoded output remains
+  differential-verified (as before); the formal top-level contract is still
+  `grayImageOk` shape, while the shared fast kernels carry their existing
+  total/bounds contracts and the exact 64-bit fallback above `maxd <= 35000`.

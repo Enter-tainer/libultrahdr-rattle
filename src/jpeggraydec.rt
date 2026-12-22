@@ -22,6 +22,9 @@ use crate::jpegbits::{
     st_restart,
 };
 use crate::misc::{byte_at, rd16_be};
+use crate::jpegcolordec::{
+    Bits64, DecHuff, build_wide_lut, decode_block_fast as decode_block_shared, make_dec_huff, write_block_full,
+};
 
 ghost {
     from Rattle.uhdr.specs.JpegGrayDec use extendF, grayImageOk, sumFromIdx
@@ -1126,6 +1129,165 @@ fn decode_blocks(
     Some(ScanEnd { rest: st_l, dc: dc_l })
 }
 
+// ---- Accelerated 64-bit aligned-image path -----------------------------
+
+/// Discard pending padding bits and consume the expected restart marker
+/// RST`want` at `wb.pos` for the wide left-state path.
+#[total]
+#[inline(always)]
+fn wb_restart(bytes: &[u8], wb: Bits64, want: u32) -> Option<Bits64>
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+        × want ≤ 7
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≡ 0)
+              × (r.buf ≡ 0)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if wb.pos >= bytes.len() {
+        return None;
+    }
+    if wb.pos + 1 >= bytes.len() {
+        return None;
+    }
+    if byte_at(bytes, wb.pos) != 0xFF {
+        return None;
+    }
+    let m = byte_at(bytes, wb.pos + 1) as u32;
+    if m != 0xD0u32 + want {
+        return None;
+    }
+    Some(Bits64 { pos: wb.pos + 2, buf: 0, nbits: 0 })
+}
+
+/// Decode all MCU blocks for a frame whose width and height are multiples of
+/// eight, using the shared 64-bit/10+16-bit combined AC decoder and SIMD
+/// ISLOW fast paths, writing each full 8x8 block directly into the width-wide
+/// output raster.  Supports DRI restart intervals with DC predictor reset.
+#[total]
+#[inline(always)]
+fn decode_gray_aligned(
+    rem: usize,
+    bytes: &[u8],
+    wb: Bits64,
+    prev_dc: i16,
+    quant: &[u8],
+    dc: &DecHuff,
+    ac: &DecHuff,
+    wide: &[u16],
+    width: usize,
+    num_mcu_x: usize,
+    num_mcu_y: usize,
+    restart_interval: usize,
+    out: &mut Vec<u8>,
+) -> Option<Bits64>
+    requires {
+        wb.pos ≤ length bytes.now
+        × wb.nbits ≤ 64
+        × wb.buf < 2 ^ wb.nbits
+        × length quant.now ≡ 64
+        × length wide.now ≡ 65536
+    }
+    ensures {
+        elim result [
+            | Some r ↦
+                (r.pos ≤ length bytes.now)
+              × (r.nbits ≤ 64)
+              × (r.buf < 2 ^ r.nbits)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if num_mcu_x == 0 || num_mcu_y == 0 {
+        return None;
+    }
+    let Some(rowspan) = width.checked_mul(7) else {
+        return None;
+    };
+    let mut rem_l: usize = rem;
+    let mut wb_l: Bits64 = wb;
+    let mut dc_l: i16 = prev_dc;
+    let mut bx_l: usize = 0;
+    let mut by_l: usize = 0;
+    let mut blk: [u8; 64] = [0u8; 64];
+    let mut rest_l: usize = if restart_interval == 0 {
+        1
+    } else {
+        restart_interval
+    };
+    let mut rst_num: u32 = 0;
+    while rem_l > 0 {
+        let Some((d, wb1)) = decode_block_shared(bytes, wb_l, dc_l, quant, dc, ac, wide, &mut blk) else {
+            return None;
+        };
+        let Some(by8) = by_l.checked_mul(8) else {
+            return None;
+        };
+        let Some(bx8) = bx_l.checked_mul(8) else {
+            return None;
+        };
+        let Some(row) = by8.checked_mul(width) else {
+            return None;
+        };
+        let Some(base) = row.checked_add(bx8) else {
+            return None;
+        };
+        let Some(base2) = base.checked_add(rowspan) else {
+            return None;
+        };
+        let Some(base3) = base2.checked_add(8) else {
+            return None;
+        };
+        if base3 <= out.len() {
+            write_block_full(&blk, out, base, width);
+        } else {
+            return None;
+        }
+        let Some(nbx) = bx_l.checked_add(1) else {
+            return None;
+        };
+        if nbx >= num_mcu_x {
+            bx_l = 0;
+            let Some(nby) = by_l.checked_add(1) else {
+                return None;
+            };
+            by_l = nby;
+        } else {
+            bx_l = nbx;
+        }
+        rem_l = rem_l - 1;
+        let mut wb_next: Bits64 = wb1;
+        let mut dc_next: i16 = d;
+        if restart_interval > 0 && rem_l > 0 {
+            rest_l = rest_l - 1;
+            if rest_l == 0 {
+                let Some(wbr) = wb_restart(bytes, wb1, rst_num) else {
+                    return None;
+                };
+                wb_next = wbr;
+                dc_next = 0;
+                rest_l = restart_interval;
+                if rst_num == 7 {
+                    rst_num = 0;
+                } else {
+                    rst_num = rst_num + 1;
+                }
+            }
+        }
+        wb_l = wb_next;
+        dc_l = dc_next;
+    }
+    Some(wb_l)
+}
+
 // ---- Whole-file baseline grayscale decoder --------------------------------
 
 /// Decode a baseline sequential grayscale JPEG (whole file) with pure Rattle:
@@ -1177,18 +1339,12 @@ pub fn decode_jpeg_gray_pure(bytes: &[u8]) -> Option<GrayImage>
     if dcls != 0 || did != 0 {
         return None;
     }
-    let Some(dc_tbl) = make_huff_table(&dcounts, &dsyms) else {
-        return None;
-    };
     let Some((acls, aid, acounts, asyms, _)) = parse_dht_at(bytes, hd.ac_pos) else {
         return None;
     };
     if acls != 1 || aid != 0 {
         return None;
     }
-    let Some(ac_tbl) = make_huff_table(&acounts, &asyms) else {
-        return None;
-    };
     let width = hd.width;
     let height = hd.height;
     let num_mcu_x: usize = (width + 7) / 8;
@@ -1198,6 +1354,47 @@ pub fn decode_jpeg_gray_pure(bytes: &[u8]) -> Option<GrayImage>
     if pixels.len() != width * height {
         return None;
     }
+    if width % 8 == 0 && height % 8 == 0 {
+        let Some(dc_dec) = make_dec_huff(&dcounts, &dsyms) else {
+            return None;
+        };
+        let Some(ac_dec) = make_dec_huff(&acounts, &asyms) else {
+            return None;
+        };
+        let wide: Vec<u16> = build_wide_lut(&ac_dec);
+        let start_wb = Bits64 {
+            pos: hd.entropy_pos,
+            buf: 0,
+            nbits: 0,
+        };
+        let Some(_end) = decode_gray_aligned(
+            total,
+            bytes,
+            start_wb,
+            0,
+            &quant,
+            &dc_dec,
+            &ac_dec,
+            &wide,
+            width,
+            num_mcu_x,
+            num_mcu_y,
+            hd.restart_interval,
+            &mut pixels,
+        ) else {
+            return None;
+        };
+        if pixels.len() != width * height {
+            return None;
+        }
+        return Some(GrayImage { width, height, pixels });
+    }
+    let Some(dc_tbl) = make_huff_table(&dcounts, &dsyms) else {
+        return None;
+    };
+    let Some(ac_tbl) = make_huff_table(&acounts, &asyms) else {
+        return None;
+    };
     let start_fb = FastBits {
         pos: hd.entropy_pos,
         buf: 0,
