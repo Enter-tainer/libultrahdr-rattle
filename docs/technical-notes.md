@@ -11,13 +11,11 @@ differential and 3,115-case C++ numeric differential are recorded in
 `verify/*/last_run_summary.txt`).
 
 - `//:uhdr` is a proved library, not `proved = False`; `proved = False` occurs
-  only in benchmark, bake and verification observer binaries. The verified
-  driver for the optional libjpeg-turbo reference comparison exits 0 and its
-  generated assumption file lists 24 lines — 22 external JPEG-helper contracts
-  plus the 2 classical logic assumptions `Prim.Axiom.lem` and
-  `Prim.Axiom.ac` — with no other axioms. The repository also keeps that
-  optional C helper for the libjpeg-turbo reference comparison; it is not part
-  of the proved Rattle implementation.
+  only in benchmark and verification observer binaries. The optional reference
+  observer's generated assumption file lists 24 lines — 22 external JPEG-helper
+  contracts plus the 2 classical logic assumptions `Prim.Axiom.lem` and
+  `Prim.Axiom.ac` — with no other axioms. The optional external helper is not
+  part of the proved Rattle implementation.
 - **Proved fast paths:** `proofs/JpegFast.antt` (range mask, ISLOW quantizer
   including reciprocal multiply, bit-writer/accumulator, canonical Huffman
   LUT); `proofs/JpegQ20.antt` (Q20-vs-binary32 byte equality for every RGB
@@ -42,7 +40,7 @@ differential and 3,115-case C++ numeric differential are recorded in
   libheif boundary but are deferred (TODO-extern; no libheif path implemented).
   GPU, platform NEON, Java/JNI, Android.bp, fuzzers and benchmark tools remain
   excluded per SPEC §0.2 (platform SIMD must be bit-identical to scalar
-  reference, not to libultrahdr NEON). `//bench:bench_dev` has `cc_deps = []`
-  fixed. `notes/perf-plan.md` §24 and `notes/bake-cli-report.md` §20 are the
-  source records for all quoted numbers; benchmark harnesses and outputs were
-  not modified for this documentation.
+  reference, not to libultrahdr NEON).  `//bench:bench_dev` has `cc_deps = []`
+  fixed. `notes/perf-plan.md` §26 is the source record for the public
+  encode/decode matrix; internal historical records live in `notes/`.
+  Benchmark harnesses and outputs were not modified for this documentation.
