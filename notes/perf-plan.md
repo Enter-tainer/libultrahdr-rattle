@@ -4316,3 +4316,76 @@ noise; stream bytes unchanged). Ratio cells improving on §28: encode 29/35
   plain-JPEG note, base commit/§30), `docs/benchmarks.md` (all tables, sources,
   caveats), `bench/README.md`/`bench/METHODOLOGY.md`/`bench/matrix/README.md`/
   `docs/technical-notes.md` §26/§28→§30 references.
+
+## 31. Real-photo 4:2:0 JPEG decode: wide byte packing, lane-local render interleave and direct chroma strip writes (branch `realdec4`, 2026-12-22, base `983d9e2`)
+
+### 31.1 Changes
+
+- `rgb_pack16_parts_w` now packs clamped R/G/B (0..255) directly as two
+  `u16x16` lanes `R | (G << 8)` / `B | (255 << 8)` and returns two `u8x32`
+  interleaved RGBA chunks, removing the three `i16x16 -> u8x16` narrow/pack
+  round trips and halving the store count per 16 pixels.
+- `render_420_block32_into` uses `interleave16_lane` (x86 unpack order) for
+  the chroma blend and pairs the two lane-local groups with matching 8+8
+  pixel Y shuffles, replacing the four `vpermq` lane reorders per interleave;
+  the four 32-byte stores remain byte-identical to the append path.
+- `decode_mcus_420_fast` accepts `off1`/`off2` plane offsets so the 4:2:0
+  strip loop decodes chroma directly into `cb0/cr0` (or `cb1/cr1`) rows 1..8
+  instead of staging through `cbt/crt` and copying 8 rows per MCU row.  The
+  write bounds are checked with explicit checked arithmetic; the stale
+  `cbt/crt` fields are removed from the `decode_color_jpeg_420_into.loop-k`
+  invariant record.
+- IDCT, entropy/AC tables, and all output math are unchanged.
+
+### 31.2 Protocol and exactness
+
+- Same JPEG bytes: `/home/mgt/.hermes/cache/scratch/realdec4/samebytes/`
+  (7 sizes × 5 q), `qperf <w> <h> real <q> <iters> 1 <sdr> <jpg>` vs the
+  libjpeg-turbo 2.1.5 C++ baseline `jpeg_cpp`, pinned core 7, alternating
+  order per round, median ns/px.
+- All 35 points: `valid=1` and the `full=` FNV output hash is identical
+  between `qperf` at base `983d9e2`, current `qperf`, and `jpeg_cpp`
+  (`bad=0/35`).
+- `jpegcolordec_verify` reports `summary: 420=[true×7] 444=[true true]
+  422=true 440=true dri=[true×5]` and `bad_ok=true`; `purerun_verify`
+  `guards_ok=true`; `planardiff` all exact (p420/p444/enc/dec/unified
+  `exact=...`, `tolerance_bad=0`); `colordiff/run.sh` `tolerance_bad=0`,
+  `A420/A444 exact=96`, `C exact_cases=96`; `//:uhdr` theorem build green.
+
+### 31.3 Same-session ratios (ours / libjpeg, 5 rounds, core 7)
+
+| size | q50 | q75 | q90 | q95 | q100 |
+|---|---:|---:|---:|---:|---:|
+| 448x672 | 1.022 | 1.042 | 0.958 | 0.899 | 0.999 |
+| 816x1224 | 1.022 | 0.960 | 1.005 | 0.945 | 0.977 |
+| 1152x1728 | 1.027 | 0.940 | 0.973 | 0.961 | 0.974 |
+| 1632x2448 | 1.021 | 0.996 | 1.000 | 0.954 | 0.963 |
+| 2304x3456 | 1.029 | 1.012 | 1.006 | 0.979 | 0.938 |
+| 3168x4752 | 1.058 | 1.046 | 1.020 | 0.990 | 0.930 |
+| 4472x6708 | 1.082 | 1.057 | 1.012 | 1.013 | 0.951 |
+
+The shared 12-vCPU host was heavily loaded by unrelated `rattle` proof
+builds during parts of the grid (absolute ns/px moved by up to 2×); the
+paired base-vs-current comparison (7 rounds, same JPEG bytes, no libjpeg)
+is the reliable relative measure:
+
+| size/q | base→current ratio (current/base) | speedup |
+|---|---:|---:|
+| 448x672 q50 | 0.9477 | 5.2% |
+| 448x672 q75 | 0.9620 | 3.8% |
+| 448x672 q90 | 0.9900 | 1.0% |
+| 4472x6708 q50 | 0.9458 | 5.4% |
+| 4472x6708 q75 | 0.9674 | 3.3% |
+| 4472x6708 q90 | 0.9736 | 2.6% |
+
+### 31.4 Remaining gap and blockers
+
+- q50 is still 2–8% slower at 448–4472, q75 is mixed (0.94–1.06), and
+  4472 q90/q95 are 1.012/1.013; all other q90/q95/q100 points are ≤1.00.
+- Remaining cost is dominated by `decode_block_call` (~46% of samples):
+  entropy/AC decode and the i32-lane ISLOW IDCT.  Rattle's SIMD library still
+  exposes no pack/narrow or multiply-add intrinsics (no `vpmaddwd`/`vpackssdw`
+  at source level), so the 16-bit two-row libjpeg IDCT layout and branchless
+  entropy refills remain blocked; sparse IDCT, `cast::<u8>` range masks,
+  pair-table AC lookup and 8-byte parser scans all measured slower or failed
+  proof obligations and were not kept.
