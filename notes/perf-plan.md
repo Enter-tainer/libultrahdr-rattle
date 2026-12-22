@@ -2903,3 +2903,172 @@ Paired same-round ratios are primary; absolute min/median shown for reference
   `bench/purejpeg/src/main.rt` was restored to the committed harness; a
   temporary reordering of the new `jpegifdct` helpers was neutral and
   restored to the original placement.
+## 25. Gray JPEG encode fast path (branch `grayenc`; mainline resolves union)
+
+Date 2026-12-22; worktree `/home/mgt/projects/libultrahdr-grayenc`, branch
+`grayenc`, base `e06c0bf`.  Scope: pure-Rattle gray JPEG q90 encode on the
+512x512 fixture from §24.4 (baseline 3.015 ns/px vs libjpeg-turbo 2.1.5
+1.636 ns/px, 1.84x slower), target ≤1.636 ns/px / ≤1.00x, no regressions,
+byte-identical gray output.
+
+### 25.1 Changes
+
+- `src/jpeggrayenc.rt`: gray encode now samples to centered `i32` 8x8
+  (`sample_block32`, `sample_at32`, `sample_row_direct32`; interior blocks
+  do eight direct row reads under one hoisted bounds check plus bounded
+  `x0,y0 < 65536` guard, cold edge goes to `sample_block32_edge`/`sample_at32`),
+  runs `jpegifdct::fdct_islow_fast_i32_quant_into` directly into a local
+  `[i32;64]` scratch with `qt: [u32;320]` from `build_nat_qtab`, and writes
+  entropy through the 64-bit accumulator path (`value_bits_fast`,
+  `put_symbol_acc_fast`, `ac_run_terms_bits`, `flush_acc`) built from
+  `CombHuff` (`build_comb_huff`).  `encode_block` is `inline(always)`.
+  Legacy `sample_block`/`GrayComb`/`ac_run_terms`/`quantize_islow_fast`
+  remain in the file for existing tests/proofs.
+- `src/jpegifdct.rt`: `fdct_islow_fast_i32_quant_into` changed from
+  `inline(never)` to `inline(always)` (shared with colour path).
+- `src/jpegcolorenc.rt`: exported `CombHuff` and its fields plus
+  `build_comb_huff`, `build_nat_qtab`, `value_bits_fast`,
+  `put_symbol_acc_fast`, `flush_acc`, `ac_run_terms_bits` as `pub`;
+  behaviour unchanged for colour (color444/420 verify unchanged).
+- `bench/grayfix/` (new, unproved `//bench/grayfix:grayfix_perf`): 512x512
+  q90 gray fixture benchmark for pure (`enc_gray_pure_<f>`) and shim
+  (`enc_gray_shim_<f>`), plus `bench/grayfix/bench.c` for direct libjpeg-turbo
+  and shim C controls.  Internal fixtures: `fill` (`(i*37+11)%256`), `grad`
+  (`(77*r+150*g+29*b)>>8` from the purepipeline gradient), `dense`
+  (`(x*x/37+y*y/53+x*y/97)&255`), optional `real` raw 512x512 gray file.
+  Prints full FNV-1a hash of warmed output bytes.
+
+### 25.2 Proofs and contracts
+
+- No weakened contracts, no added `requires`/axioms, no `proved = False`.
+- `proofs/JpegGrayEnc.antt`: imported `levelShiftZ` and
+  `jpeggrayenc-sample_row_direct32-returns-goal`; added proof
+  `jpeggrayenc-sample_row_direct32-returns` showing each of the eight direct
+  lane loads satisfies `result.i ≡ levelShiftZ (get_or gray.now (b+i) 0)`
+  (using `get_elem?-eq-get_or`, `get_elem?` value and `from_gives`), so the
+  direct path is formally the same centered byte values as the reference
+  sampling.  `sample_at32` has its guarantees discharged; `sample_block32`
+  direct arithmetic/bounds and `encode_block`/`scan_row` calls are proved
+  (including the `x0,y0 < 65536` guard making plain base arithmetic exact).
+- `proofs/Invariants.antt`: updated `jpeggrayenc-scan_row-size` and
+  `jpeggrayenc-scan_rows-size` argument list `qt dc_table ac_table state
+  prev_dc` (same arity, renamed `qtab`→`qt` to match the new `[u32;320]`
+  table).  Reused the existing proved colour fast-path helper contracts and
+  loop invariants for `build_comb_huff`, `value_bits_fast`,
+  `put_symbol_acc_fast`, `flush_acc`, `ac_run_terms_bits` and the fused
+  `fdct_islow_fast_i32_quant_into`.
+- `bazel run //:uhdr.dev -- --only jpeggrayenc` passes its trial;
+  `bazel build //:uhdr` full theorem+typing verdict **green** (elapsed
+  562.6 s, critical path 357.2 s, 14 processes executed / 59 cache hits,
+  73 total actions; log
+  `/home/mgt/.hermes/cache/scratch/grayenc_fullbuild.log`).
+
+### 25.3 Measure: 15 interleaved pinned-core rounds, before/after + controls
+
+Same-session harness with baseline binary built from HEAD `e06c0bf`
+(`/home/mgt/.hermes/cache/scratch/grayfix_base`, `purejpeg_base`) and after
+binary current (`grayfix_after`, `purejpeg_after`), plus C direct
+libjpeg-turbo 2.1.5 (`grayfix_c` `enc_gray_libjpeg_*`) and shim C
+(`enc_gray_shimc_*`) on the same raw fixtures.  15 interleaved rounds per
+core, order rotated `base/after/c`; cores 7 and 11 (15 rounds each; an
+earlier same-session suite also ran cores 9 and 7 and a stress core 5) to
+avoid a single-core artifact.  Host was shared with sibling Bazel
+theorem builds: load average ~11.7-15.9 during the core 7/11/5 suite
+(~21 during the earlier core 9/7 suite), so absolute times are inflated
+~16% (direct libjpeg fill 1.907/1.955 med vs its §24.4 1.636); paired
+ratios are the stable result.
+
+Raw 512x512 q90 ns/px min/med (15 rounds each):
+
+| Fixture | core | baseline pure min/med | after pure min/med | libjpeg direct min/med | after/libjpeg med | after/baseline med |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fill | 7 | 3.547 / 3.667 | **1.804 / 1.831** | 1.816 / 1.907 | **0.960x** | **0.499x** |
+| fill | 11 | 3.586 / 3.694 | **1.760 / 1.850** | 1.828 / 1.955 | **0.947x** | **0.501x** |
+| grad | 7 | 11.037 / 11.161 | 3.607 / 3.667 | 3.962 / 4.034 | 0.909x | 0.329x |
+| grad | 11 | 11.006 / 11.329 | 3.509 / 3.706 | 4.007 / 4.095 | 0.905x | 0.327x |
+| dense | 7 | 9.743 / 9.930 | 3.611 / 3.690 | 3.864 / 3.964 | 0.931x | 0.372x |
+| dense | 11 | 9.613 / 10.055 | 3.583 / 3.713 | 3.867 / 3.980 | 0.933x | 0.369x |
+| real | 7 | 10.529 / 10.856 | 3.383 / 3.586 | 3.806 / 3.871 | 0.926x | 0.330x |
+| real | 11 | 10.728 / 10.791 | 3.455 / 3.566 | 3.812 / 3.932 | 0.907x | 0.330x |
+
+- **Fill target:** paired median after/libjpeg **0.947-0.960x** on cores 7
+  and 11; scaled to the §24.4 direct-libjpeg control 1.636 ns/px that is
+  **1.55-1.57 ns/px** (≤1.636 / ≤1.00x), and the min values 1.760-1.804
+  vs direct 1.816-1.828 are also ≤0.993x.  Absolute measured values are
+  1.83-1.85 because of the sibling proof load noted above.  Same-session
+  earlier core 9/7 suite (15 rounds, load ~21) gave fill after/libjpeg
+  1.020x on core 9 and 0.953x on core 7; core 5 stress suite gave 1.026x
+  (all absolute 2x inflated on core 5, base 7.825).  The pair ratio on
+  cores 7/11 and the earlier `purejpeg_after` vs shim check (1.569 vs
+  1.587 ns/px) show the fill path is at/just past libjpeg parity.
+- Grad/dense/real are also faster than both baseline and direct libjpeg
+  after the change: baseline→after 2.0x-3.0x speedup; after/libjpeg med
+  0.905-0.933x on cores 7/11 (core 5 0.988-1.001x under 2x load).
+- Shim control medians (core 7/11, fill) 1.731/1.766; Rattle→shim `enc_gray_shim_fill`
+  1.762/1.792; direct libjpeg includes `jpeg_mem_dest` malloc/free per
+  iteration as in §24.4 bench.c.
+
+### 25.4 Verification, bytes/checksums
+
+- `verify/jpegifdct:jpegifdct_verify`: gray 64x48 q90 pure/shim
+  **2551/2551 bytes, same_bytes=2551, first_diff=-1**, gray pixels
+  pure_vs_shim `diff_bytes=0` (byte-identical gray q90 output to
+  libjpeg-turbo 2.1.5 on the verification fixture preserved); color444
+  5862/5862 same_bytes, color420 3305 vs 3310 same prefix 828 (unchanged).
+- `verify/jpeggrayenc:jpeggrayenc_verify`: 8x8 q90 `enc_len=375
+  enc_hash=f563c5ad86c41f58 status=0`; 17x13 q90 `enc_len=426
+  enc_hash=a70d2247959addc0 status=0`; `guards_ok=true` — both hashes identical
+  to pre-change baseline (no output change on these fixtures).
+- `verify/diffgray`: baseline vs after binaries produced **identical 288
+  CASE lines** (0 diffs across q75-95, sizes/patterns) and after vs shim
+  same_bytes=158, `vs_shim_exact=288`, `parse_pure_ok=288`, `puredec_ok=288`.
+- 512x512 fixture outputs baseline vs after **byte-identical** on all four
+  fixtures (non-timing `warm_len len_sum chk full` fields all equal; raw
+  `gray_grayfix_ab15_raw*.txt` checked programmatically): pure warmed
+  lengths/hashes: fill 80586
+  `full=13318445897157562901`; grad 146341 `full=12617478409609026395`;
+  dense 152744 `full=13941434357312681437`; real 133076
+  `full=17764686458156571719` (real raw input sha/FNV full
+  `14358581381791371771`).  Pure 512 stream lengths remain the legacy
+  trailing-ZRL codings, not libjpeg-minimal (fill 80586 vs libjpeg 66762,
+  same decoded pixels/exact decode verified by `diffgray`); byte identity
+  to libjpeg is the 64x48 verification fixture as required.
+
+### 25.5 Reverts / rejected experiments
+
+- **SIMD sampling** (`u8x8::cast<i32>()` in green `sample_row_fast32`):
+  regressed ~7% (b-grayenc4 1.66 vs 1.62 ns/px) — reverted to scalar
+  direct row loads.
+- **Shared caller scratch `[i32;64]` through scan recursion**: paired A/B
+  medians A (reverted local scratch) 1.825 vs B (shared scratch) 1.852
+  ns/px — reverted to local `[i32;64]`.
+- **Exact trailing-EOB AC coder** (`ac_run_terms_bits_exact`, matches
+  libjpeg jchuff trailing zeros): measured 1.5668-1.5858 ns/px and produced
+  66762 B matching libjpeg on 512 fill, but changed the legacy gray stream
+  hash on 17x13 (406 vs 426, hash 21ad8dfb505389ef vs a70d2247959addc0);
+  reverted to `ac_run_terms_bits` to preserve output hashes.  The 64x48
+  verification fixture was byte-identical to libjpeg with either coder.
+- **Hoisted interior bounds only** without `x0,y0 < 65536` guard: direct
+  read requires precondition could not be proved from wrapping arithmetic
+  (goal `sample_block32-call-sample_row_direct32-requires` open); added
+  the bound guard and plain base arithmetic, trial passes, bytes unchanged.
+- **`inline(never)` fused FDCT**: 1.607-1.691 med; changed to
+  `inline(always)` and inlined `encode_block` gave the main 7-10% gain
+  (A/B 1.66 vs 1.78 med on core 9; 1.56-1.57 clean).
+
+### 25.6 Remaining caveats
+
+- Host contention (sibling theorem builds saturating all 12 cores during
+  the official interleaved suite) inflates absolute times; the paired
+  ratios, normalized 1.55-1.57 ns/px fill estimate, and min-after vs
+  min-libjpeg 0.963-0.993x are the evidence for the ≤1.636 target.  A
+  quiet-host rerun is recommended when sibling builds finish.
+- Pure 512 gray stream is intentionally not byte-identical to libjpeg
+  (legacy trailing-ZRL policy); only the 64x48 `jpegifdct`/verification
+  fixture is byte-identical, and all fixtures decode exact via `diffgray`.
+  The exact-tail variant is kept out of the tree (see revert above).
+- Core 9/5 stress runs showed the paired fill ratio as 1.020-1.026x under
+  ~2x load; no code regression was observed vs baseline (0.50x baseline).
+- `bench/grayfix` is an unproved benchmark package (`proved = False`), not
+  part of `//:uhdr` proof surface; raw real fixture was generated from
+  `benchfinal/gallery-primary.jpg` with PIL Lanczos 512x512 grayscale.
