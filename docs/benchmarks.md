@@ -121,8 +121,9 @@ transfer math, metadata, JPEGR container assembly, and the JPEG codec inside
 that pipeline. Two separate protocols:
 
 - **B1 — in-process pipeline/component timings:** our Rattle implementation
-  `enc_pure`/`dec_pure` (4:2:0) and Rattle-only 4:4:4 variants vs libjpeg-turbo 2.1.5
-  in the same pipeline and Google libultrahdr (C++) v2.0.2.
+  `enc_pure`/`dec_pure` (4:2:0) and Rattle-only 4:4:4 variants vs a codec-swap control
+  (the same Rattle HDR pipeline with libjpeg-turbo 2.1.5 as its JPEG step; libjpeg-turbo has
+  no HDR features) and Google libultrahdr (C++) v2.0.2 (full HDR baseline).
 - **B2 — bake CLI end-to-end wall time:** the Rattle `bake_cli` helper
   process vs the libultrahdr-rs `ultrahdr-bake` reference process, including
   process startup and file I/O on both sides.
